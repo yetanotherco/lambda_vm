@@ -4550,17 +4550,51 @@ fn macro_key_class(key: &str) -> Option<char> {
 #[cfg(test)]
 pub(crate) struct Macros {
     pub(crate) recs: HashMap<String, Arc<GroupRec>>,
-    /// BLAKE3 of the file after its magic and digest (as checked against its header).
-    pub(crate) digest: [u8; 32],
+    /// The file's header digest ([`MacroFile::digest`]).
+    pub(crate) digest: MacroDigest,
 }
 
 /// The magic of a release macro file ([`macros_bytes`], [`MacroFile`]).
 const MACROS_MAGIC: &[u8; 8] = b"DBMAC004";
 
-/// The digest of a macro file's header and of each of its records: the one place its hash is
-/// chosen.
-fn macro_hash(b: &[u8]) -> [u8; 32] {
-    *blake3::hash(b).as_bytes()
+/// The width in bytes of the suite's macro digests (the header's and each record's). A file
+/// states its width (the byte after the magic); a file of another width is refused by name.
+pub(crate) const MACRO_DIGEST: usize = 32;
+
+/// A macro digest of the suite.
+pub(crate) type MacroDigest = [u8; MACRO_DIGEST];
+
+/// The bytes before a macro file's header: the magic, the digest width, the header's digest and
+/// the header's length.
+const MACROS_TOP: usize = 8 + 1 + MACRO_DIGEST + 8;
+
+/// What a macro digest is of: each part hashes in its own domain.
+#[derive(Clone, Copy)]
+enum MacroPart {
+    Header,
+    Record,
+}
+
+/// The suite's digest of `pieces` (concatenated) as `part`: the one place a macro file's hash is
+/// chosen (BLAKE3 in its derive-key mode, a context per part).
+fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
+    let mut h = blake3::Hasher::new_derive_key(match part {
+        MacroPart::Header => "lambda-vm DBMAC004 header",
+        MacroPart::Record => "lambda-vm DBMAC004 record",
+    });
+    for p in pieces {
+        h.update(p);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// A header's digest: of the magic, the digest width, the header's length and the header.
+fn macro_header_digest(head: &[u8]) -> MacroDigest {
+    let hl = (head.len() as u64).to_le_bytes();
+    macro_hash(
+        MacroPart::Header,
+        &[MACROS_MAGIC, &[MACRO_DIGEST as u8], &hl, head],
+    )
 }
 
 /// LEB128 of `x` (at most 10 bytes).
@@ -4619,6 +4653,11 @@ fn record4_bytes(r: &GroupRec) -> Vec<u8> {
     }
     put_var(&mut v, r.runs.len() as u64);
     for (run, no) in r.runs.iter().zip(nos) {
+        assert_eq!(
+            run.stride.len(),
+            run.base.len(),
+            "a run's strides and recipes differ in number"
+        );
         put_var(&mut v, no);
         put_var(&mut v, run.count as u64);
         put_var(&mut v, run.base.len() as u64);
@@ -4826,15 +4865,19 @@ fn macros_file_of(recs: &[(&str, Vec<u8>)]) -> Vec<u8> {
         head.extend_from_slice(&(k.len() as u64).to_le_bytes());
         head.extend_from_slice(k.as_bytes());
         head.extend_from_slice(&(b.len() as u64).to_le_bytes());
-        head.extend_from_slice(&macro_hash(b));
+        head.extend_from_slice(&macro_hash(MacroPart::Record, &[b]));
     }
+    macros_file(&head, recs.iter().map(|(_, b)| b.as_slice()))
+}
+
+/// A macro file of a header and its records, the header's digest computed here.
+fn macros_file<'a>(head: &[u8], recs: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut v = MACROS_MAGIC.to_vec();
-    v.extend_from_slice(&macro_hash(&head));
+    v.push(MACRO_DIGEST as u8);
+    v.extend_from_slice(&macro_header_digest(head));
     v.extend_from_slice(&(head.len() as u64).to_le_bytes());
-    v.extend_from_slice(&head);
-    for (_, b) in recs {
-        v.extend_from_slice(b);
-    }
+    v.extend_from_slice(head);
+    recs.for_each(|b| v.extend_from_slice(b));
     v
 }
 
@@ -4842,7 +4885,9 @@ fn macros_file_of(recs: &[(&str, Vec<u8>)]) -> Vec<u8> {
 enum MacroSrc {
     /// The whole file, in memory.
     Bytes(Vec<u8>),
-    /// The file, read a record at a time.
+    /// The file, read a record at a time through the handle opened at the open: a file replaced
+    /// by a rename never reaches a running verifier, and one overwritten in place is caught by
+    /// each record's digest.
     File(Mutex<std::fs::File>),
 }
 
@@ -4854,8 +4899,9 @@ enum MacroSrc {
 pub(crate) struct MacroFile {
     src: MacroSrc,
     recs: HashMap<String, MacroAt>,
-    /// The digest ([`macro_hash`]) of the file's header, as checked against the file.
-    pub(crate) digest: [u8; 32],
+    /// The digest of the file's header ([`macro_header_digest`]), as checked against the file:
+    /// the digest a verifier key pins.
+    pub(crate) digest: MacroDigest,
 }
 
 /// One record of a [`MacroFile`]: its number, its bytes' place in the file, its digest, and the
@@ -4863,7 +4909,7 @@ pub(crate) struct MacroFile {
 struct MacroAt {
     no: usize,
     at: std::ops::Range<u64>,
-    digest: [u8; 32],
+    digest: MacroDigest,
     rec: std::sync::OnceLock<Result<Arc<GroupRec>, String>>,
 }
 
@@ -4886,7 +4932,8 @@ impl MacroFile {
     pub(crate) fn open_path(path: &str) -> Result<Self, String> {
         use std::io::{Read as _, Seek as _};
         let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let len = f.metadata().map_err(|e| e.to_string())?.len() as usize;
+        let len = usize::try_from(f.metadata().map_err(|e| e.to_string())?.len())
+            .map_err(|_| "a macro file too large for this platform")?;
         let mut read = |at: usize, n: usize| {
             let mut b = vec![0u8; n];
             f.seek(std::io::SeekFrom::Start(at as u64)).ok()?;
@@ -4901,32 +4948,43 @@ impl MacroFile {
         })
     }
 
-    /// ★ A `DBMAC004` file (little endian): the header's digest ([`macro_hash`], 32 bytes), the
-    /// header's length, the header (the record count, then per record its key (length, bytes),
-    /// its record's length and the record's digest), then the records ([`record4_bytes`]) in the
-    /// header's order, back to back. Refuses a `DBMAC003` file by name, a header digest that
-    /// differs from the header, a key that is not a K, C or E group's ([`macro_key_class`]), a key
-    /// twice, a truncated file and bytes after the last record. What a record holds is checked by
+    /// ★ A `DBMAC004` file (little endian): the magic, the width of its digests (one byte, the
+    /// suite's [`MACRO_DIGEST`]), the header's digest ([`macro_header_digest`]), the header's
+    /// length, the header (the record count, then per record its key (length, bytes), its
+    /// record's length and the record's digest), then the records ([`record4_bytes`]) in the
+    /// header's order, back to back. Refuses a `DBMAC003` file by name, a file of another digest
+    /// width by name, a header digest that differs from the header, a key that is not a K, C or E
+    /// group's ([`macro_key_class`]), a key twice, a truncated file, bytes after the last record
+    /// and a length this platform's word cannot hold. What a record holds is checked by
     /// [`Self::get`]. `read(at, n)` is the file's `n` bytes at `at`, `None` past its end.
     fn open_header(
         mut read: impl FnMut(usize, usize) -> Option<Vec<u8>>,
         len: usize,
-    ) -> Result<([u8; 32], HashMap<String, MacroAt>), String> {
-        let top = read(0, 48.min(len)).ok_or("an unreadable macro file")?;
+    ) -> Result<(MacroDigest, HashMap<String, MacroAt>), String> {
+        let top = read(0, MACROS_TOP.min(len)).ok_or("an unreadable macro file")?;
         if top.len() >= 8 && &top[..8] == b"DBMAC003" {
             return Err("a DBMAC003 file: this verifier reads DBMAC004 only".into());
         }
-        if top.len() < 48 || &top[..8] != MACROS_MAGIC {
+        if top.len() < 9 || &top[..8] != MACROS_MAGIC {
             return Err("not a DBMAC004 file".into());
         }
-        let want: [u8; 32] = top[8..40].try_into().expect("32 bytes");
-        let hl = u64::from_le_bytes(top[40..48].try_into().expect("8 bytes"));
+        if top[8] as usize != MACRO_DIGEST {
+            return Err(format!(
+                "a DBMAC004 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
+                top[8]
+            ));
+        }
+        if top.len() < MACROS_TOP {
+            return Err("truncated at byte 9".into());
+        }
+        let want: MacroDigest = top[9..9 + MACRO_DIGEST].try_into().expect("a digest");
+        let hl = u64::from_le_bytes(top[MACROS_TOP - 8..].try_into().expect("8 bytes"));
         let hl = usize::try_from(hl)
             .ok()
-            .filter(|&n| n <= len - 48)
-            .ok_or("truncated at byte 40")?;
-        let head = read(48, hl).ok_or("truncated at byte 48")?;
-        let digest = macro_hash(&head);
+            .filter(|&n| n <= len - MACROS_TOP)
+            .ok_or_else(|| format!("truncated at byte {}", MACROS_TOP - 8))?;
+        let head = read(MACROS_TOP, hl).ok_or_else(|| format!("truncated at byte {MACROS_TOP}"))?;
+        let digest = macro_header_digest(&head);
         if digest != want {
             return Err("the macro digest differs from its header".into());
         }
@@ -4936,21 +4994,22 @@ impl MacroFile {
             let end = at
                 .checked_add(n)
                 .filter(|&e| e <= d.len())
-                .ok_or_else(|| format!("truncated at byte {}", 48 + at))?;
+                .ok_or_else(|| format!("truncated at byte {}", MACROS_TOP + at))?;
             Ok(std::mem::replace(&mut at, end)..end)
         };
         let u64_ =
             |r: std::ops::Range<usize>| u64::from_le_bytes(d[r].try_into().expect("8 bytes"));
-        let n = u64_(take(8)?) as usize;
-        let mut recs = HashMap::with_capacity(n.min(1 << 16));
-        let mut pos = (48 + hl) as u64;
+        let n = u64_(take(8)?);
+        let mut recs = HashMap::with_capacity(n.min(1 << 16) as usize);
+        let mut pos = (MACROS_TOP + hl) as u64;
         for no in 0..n {
-            let kl = u64_(take(8)?) as usize;
+            let kl = usize::try_from(u64_(take(8)?))
+                .map_err(|_| format!("macro {no}: a key length over this platform's word"))?;
             let key = std::str::from_utf8(&d[take(kl)?])
                 .map_err(|_| format!("macro {no}: a key that is not UTF-8"))?
                 .to_string();
             let rl = u64_(take(8)?);
-            let digest: [u8; 32] = d[take(32)?].try_into().expect("32 bytes");
+            let digest: MacroDigest = d[take(MACRO_DIGEST)?].try_into().expect("a digest");
             let end = pos
                 .checked_add(rl)
                 .filter(|&e| e <= len as u64)
@@ -4959,6 +5018,7 @@ impl MacroFile {
             if macro_key_class(&key).is_none() {
                 return Err(format!("macro {no}: not a K, C or E group's key"));
             }
+            let no = no as usize;
             let rec = Default::default();
             if recs
                 .insert(
@@ -4996,7 +5056,8 @@ impl MacroFile {
 
     /// A record's bytes, as the file holds them.
     fn record_bytes_at(&self, at: &std::ops::Range<u64>) -> Result<Vec<u8>, String> {
-        let (s, n) = (at.start as usize, (at.end - at.start) as usize);
+        let word = |x: u64| usize::try_from(x).map_err(|_| "a place over this platform's word");
+        let (s, n) = (word(at.start)?, word(at.end - at.start)?);
         match &self.src {
             MacroSrc::Bytes(b) => Ok(b[s..s + n].to_vec()),
             MacroSrc::File(f) => {
@@ -5021,9 +5082,18 @@ impl MacroFile {
     /// [`capture_fits`]) and a malformed record.
     pub(crate) fn get(&self, key: &str) -> Option<Result<Arc<GroupRec>, String>> {
         let m = self.recs.get(key)?;
+        let named = |e: String| format!("macro {}: {e}", m.no);
+        if let Some(r) = m.rec.get() {
+            return Some(r.clone());
+        }
+        // A read that fails is not kept: the next use reads again. What the bytes read are (their
+        // digest, their decode) is kept.
+        let bytes = match self.record_bytes_at(&m.at) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(named(e))),
+        };
         let checked = || {
-            let bytes = self.record_bytes_at(&m.at)?;
-            if macro_hash(&bytes) != m.digest {
+            if macro_hash(MacroPart::Record, &[&bytes]) != m.digest {
                 return Err("the record differs from its digest in the header".to_string());
             }
             let rec = record4_of(&bytes)?;
@@ -5041,11 +5111,7 @@ impl MacroFile {
             }
             Ok(Arc::new(rec))
         };
-        Some(
-            m.rec
-                .get_or_init(|| checked().map_err(|e| format!("macro {}: {e}", m.no)))
-                .clone(),
-        )
+        Some(m.rec.get_or_init(|| checked().map_err(named)).clone())
     }
 }
 
@@ -5583,14 +5649,30 @@ mod tests {
         // A key twice.
         let twice = macros_bytes(&[(C_KEY.into(), rec.clone()), (C_KEY.into(), rec.clone())]);
         assert!(refused(&twice).contains("twice"));
-        // The header digest, a header byte, the magic, the older format, a truncated file,
-        // bytes after the last record or the header's last entry.
+        // The header digest, a header byte, the header's length, the magic (bound to the header's
+        // digest too), the digest width, the older format, a truncated file, bytes after the last
+        // record or the header's last entry.
+        let differs = "the macro digest differs from its header";
         let mut d = good.clone();
-        d[8] ^= 1;
-        assert!(refused(&d).contains("digest"));
+        d[9] ^= 1;
+        assert!(refused(&d).contains(differs));
         let mut d = good.clone();
-        d[48 + 8 + 8] ^= 1;
-        assert!(refused(&d).contains("digest"));
+        d[MACROS_TOP + 8 + 8] ^= 1;
+        assert!(refused(&d).contains(differs));
+        let mut d = good.clone();
+        d[MACROS_TOP - 8] ^= 1;
+        assert!(refused(&d).contains(differs));
+        let mut d = good.clone();
+        d[8] = 40;
+        assert!(refused(&d).contains("a DBMAC004 file of 40-byte digests"));
+        // The header's digest is of its own domain: the same bytes hashed as a record (or with
+        // plain BLAKE3) are not it.
+        let hl = u64::from_le_bytes(good[MACROS_TOP - 8..MACROS_TOP].try_into().unwrap()) as usize;
+        let head = &good[MACROS_TOP..MACROS_TOP + hl];
+        let header = macro_header_digest(head);
+        assert_eq!(good[9..9 + MACRO_DIGEST], header);
+        assert_ne!(macro_hash(MacroPart::Record, &[head]), header);
+        assert_ne!(*blake3::hash(head).as_bytes(), header);
         let mut d = good.clone();
         d[0] = b'X';
         assert!(refused(&d).contains("not a DBMAC004 file"));
@@ -5601,14 +5683,9 @@ mod tests {
         let mut long = good.clone();
         long.push(0);
         assert!(refused(&long).contains("past the last"));
-        let hl = u64::from_le_bytes(good[40..48].try_into().unwrap()) as usize;
-        let mut head = good[48..48 + hl].to_vec();
-        head.push(0);
-        let mut d = MACROS_MAGIC.to_vec();
-        d.extend_from_slice(&macro_hash(&head));
-        d.extend_from_slice(&(head.len() as u64).to_le_bytes());
-        d.extend_from_slice(&head);
-        d.extend_from_slice(&good[48 + hl..]);
+        let mut long_head = head.to_vec();
+        long_head.push(0);
+        let d = macros_file(&long_head, std::iter::once(&good[MACROS_TOP + hl..]));
         assert!(refused(&d).contains("header bytes past"));
         // A record's bytes are checked against the header when it is used, not at the open: a
         // changed byte in the last record leaves the others in use and refuses that one.
@@ -5664,11 +5741,20 @@ mod tests {
             base: vec![Rc::Own(0)],
             stride: vec![0],
         });
+        // A run of the first run's body: the body table holds it once.
+        all.runs.push(Run {
+            body: 7,
+            count: 2,
+            base: vec![Rc::B3(9), Rc::Val(1)],
+            stride: vec![0, 3],
+        });
         all.unread = vec![5, 3, u64::MAX, 0];
         all.slots = vec![1, u64::MAX];
         all.label = u64::MAX;
         all.label_fixed = true;
-        assert_eq!(record4_of(&record4_bytes(&all)).expect("round trip"), all);
+        let bytes = record4_bytes(&all);
+        assert_eq!(bytes[0], 2, "two bodies for three runs");
+        assert_eq!(record4_of(&bytes).expect("round trip"), all);
         // A record is checked when it is asked for: the open takes a file with a bad record, its
         // use is refused by name each time, the sound one beside it is one record for every use.
         let mut aff = rec.clone();
@@ -5701,7 +5787,7 @@ mod tests {
     }
 
     /// The release reader reads the header from the file and a record from its place on first use,
-    /// the same records as the file held in memory.
+    /// the same records as the file held in memory; a failed read is not kept.
     #[test]
     fn a_macro_file_read_from_disk_reads_its_records() {
         let rec = macro_rec();
@@ -5711,7 +5797,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("dbmac004-{}.bin", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let f = MacroFile::open_path(path.to_str().unwrap()).expect("the file opens");
-        assert_eq!(f.digest, MacroFile::open(bytes).unwrap().digest);
+        assert_eq!(f.digest, MacroFile::open(bytes.clone()).unwrap().digest);
+        // A read that fails (the file cut short under the process) is refused and not kept: once
+        // the file is whole again, the record reads.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(bytes.len() as u64 - 1)
+            .unwrap();
+        let e = f.get(K_KEY).expect("held").expect_err("a short read");
+        assert!(e.starts_with("macro 1: reading it"), "{e}");
+        std::fs::write(&path, &bytes).unwrap();
         assert_eq!(*f.get(K_KEY).expect("held").expect("sound"), other);
         assert_eq!(*f.get(C_KEY).expect("held").expect("sound"), rec);
         std::fs::remove_file(&path).unwrap();
@@ -5741,7 +5838,8 @@ mod tests {
             assert!(*got == *r, "macro {k:.80}: decodes differently");
         }
         let n4 = std::fs::metadata(&p4).unwrap().len();
-        let hl = u64::from_le_bytes(std::fs::read(&p4).unwrap()[40..48].try_into().unwrap());
+        let top = std::fs::read(&p4).unwrap()[..MACROS_TOP].to_vec();
+        let hl = u64::from_le_bytes(top[MACROS_TOP - 8..].try_into().unwrap());
         println!(
             "DBMAC004 DECODE-EQUAL {} records: DBMAC003 {} B -> DBMAC004 {n4} B (header {hl} B, \
              digest {})",
