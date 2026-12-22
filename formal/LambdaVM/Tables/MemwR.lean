@@ -18,8 +18,9 @@ handle their own register tokens on `REG`, and this table picks up the two cases
 behind.
 
 **Register accesses from outside the CPU.** It is the only receiver of `MEMW`, and in `main`
-eleven chips send on that bus -- `cpu32` and ten accelerator and syscall tables, listed in
-`Buses/Memw.lean`. They want to touch a register and are not CPU rows, so they ask here.
+eleven modules build a send on that bus -- `cpu32` and ten accelerator and syscall ones, listed
+in `Buses/Memw.lean` with the tables that send through their helpers. They want to touch a
+register and are not CPU rows, so they ask here.
 
 **Keep-alives.** A register nobody touches still has to keep its token chain alive. When the
 CPU's step range is too small to span the gap, this table emits a row that advances one
@@ -153,16 +154,6 @@ def req (r : Var Row (F p)) : Var Memw.Req (F p) :=
 def oldWords (r : Var Row (F p)) : Vector (Expression (F p)) 8 :=
   #v[r.old0, r.old1, 0, 0, 0, 0, 0, 0]
 
-/-- **What the two `IS_HALF` lookups buy.** The step a row takes is
-`T − prev = 1 + step[0] + 2^16·step[1]`, so with both limbs halfwords it lies in
-`[1, maxStep]`: a row can only move a register's clock **forward**, and no further than
-`2^32`. Without these lookups a row could run the clock backwards and replay a token the
-register had already consumed. Stated on naturals, where the bound is the claim; the field
-reading is sound by `timestamps_do_not_wrap`. -/
-theorem step_bounds {d0 d1 : ℕ} (h0 : d0 < 2 ^ 16) (h1 : d1 < 2 ^ 16) :
-    1 ≤ 1 + d0 + 2 ^ 16 * d1 ∧ 1 + d0 + 2 ^ 16 * d1 ≤ maxStep := by
-  simp only [maxStep]; omega
-
 /-- A padding row. `generate_residual_trace_segments_as` writes the rows in order and then
 zeroes out to the next power of two of at least four. -/
 def padRow : Row (F p) where
@@ -190,6 +181,20 @@ def tsVal (r : Row (F p)) : F p := r.ts0 + 4294967296 * r.ts1
 /-- The timestamp of the token the row consumes, `T − 1 − step[0] − 2^16·step[1]`. The value
 spelling of `prevTs`. -/
 def prevTsVal (r : Row (F p)) : F p := tsVal r - 1 - r.d0 - 65536 * r.d1
+
+/-- **What the two `IS_HALF` lookups buy.** The step a row takes is
+`T − prev = 1 + step[0] + 2^16·step[1]`, so with both limbs halfwords it lies in
+`[1, maxStep]`: a row can only move a register's clock **forward**, and no further than
+`2^32`. Without these lookups a row could run the clock backwards and replay a token the
+register had already consumed. The bound is on a natural, where it is the claim; reading the
+timestamps themselves as integers is sound by `timestamps_do_not_wrap`. -/
+theorem step_forward {r : Row (F p)} (h0 : r.d0.val < 2 ^ 16) (h1 : r.d1.val < 2 ^ 16) :
+    ∃ s : ℕ, 1 ≤ s ∧ s ≤ maxStep ∧ tsVal r = prevTsVal r + (s : F p) := by
+  refine ⟨1 + r.d0.val + 2 ^ 16 * r.d1.val, by omega, by simp only [maxStep]; omega, ?_⟩
+  push_cast
+  rw [ZMod.natCast_zmod_val, ZMod.natCast_zmod_val]
+  simp only [prevTsVal]
+  norm_num
 
 def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   -- equations: IS_BIT on each flag and on their sum
@@ -266,19 +271,13 @@ theorem flags_onehot {r : Row (F p)} (h : RowSpec r) :
   rw [e]
   rcases hs with hs | hs <;> rw [hs] <;> simp [IsBool]
 
-/-- **What an honest active row establishes.** The shared half of both proofs: soundness
-derives `Honest` from the equations and the two `IS_HALF` pulls and then runs this;
-completeness assumes `Honest` and owes the equations instead. The step is `1 + d0 + 2^16·d1`,
-which `step_bounds` puts in `[1, maxStep]`. -/
+/-- **An honest row meets the spec.** `Honest` bounds both step limbs on every row, so
+`step_forward` applies outright. Soundness cannot go through here: on a row with `μ = 0` the
+`IS_HALF` pulls deliver nothing and `Honest` is not derivable, so it calls `step_forward` itself,
+on active rows only. -/
 theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := by
   obtain ⟨hr, hw, hk, hs, h0, h1, hkeep, -⟩ := h
-  refine ⟨hr, hw, hk, hs, hkeep, fun _ => ⟨1 + r.d0.val + 2 ^ 16 * r.d1.val, ?_, ?_, ?_⟩⟩
-  · omega
-  · simpa only [maxStep] using (step_bounds h0 h1).2
-  · push_cast
-    rw [ZMod.natCast_zmod_val, ZMod.natCast_zmod_val]
-    simp only [prevTsVal]
-    norm_num
+  exact ⟨hr, hw, hk, hs, hkeep, fun _ => step_forward h0 h1⟩
 
 /-- **Nothing in the AIR bounds `reg`.** `memw_r.toml` types it a `Byte`, but unlike
 REGISTER's it is an `auxiliary` and not `precomputed`. What `circuit` proves of a row does not
@@ -327,8 +326,8 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     tauto
 
   soundness := by
-    circuit_proof_start [main, isBit, mu, ts, prevTs, req, oldWords, RowSpec, tsVal, prevTsVal,
-      Reg.channel, Reg.Guarantees, Memw.readChannel, Memw.writeChannel, Memw.Guarantees,
+    circuit_proof_start [main, isBit, mu, ts, prevTs, req, oldWords, RowSpec, Reg.channel,
+      Reg.Guarantees, Memw.readChannel, Memw.writeChannel, Memw.Guarantees,
       Bitwise.isHalfTable, RequestIsWords]
     obtain ⟨hr, hw, hk, hsum, hkv0, hkv1, h_old, h_d0, h_d1⟩ := h_holds
     -- the three flags and their sum are bits
@@ -362,16 +361,10 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     · intro hkne
       exact ⟨sub_eq_zero.mp ((mul_eq_zero.mp hkv0).resolve_left hkne),
         sub_eq_zero.mp ((mul_eq_zero.mp hkv1).resolve_left hkne)⟩
-    -- the step is `1 + d0 + 2^16·d1`, which the two halfwords put in `[1, maxStep]`; only an
-    -- active row has them, since the `IS_HALF` pulls go out with multiplicity `μ`
+    -- the two halfwords put the step in `[1, maxStep]`; only an active row has them, since the
+    -- `IS_HALF` pulls go out with multiplicity `μ`
     intro h0
-    have hd0 := h_d0 (hcount.resolve_left h0)
-    have hd1 := h_d1 (hcount.resolve_left h0)
-    refine ⟨1 + input_d0.val + 2 ^ 16 * input_d1.val, by omega, ?_, ?_⟩
-    · simpa only [maxStep] using (step_bounds hd0 hd1).2
-    · push_cast
-      rw [ZMod.natCast_zmod_val, ZMod.natCast_zmod_val]
-      norm_num
+    exact step_forward (h_d0 (hcount.resolve_left h0)) (h_d1 (hcount.resolve_left h0))
 
   completeness := by
     circuit_proof_start [main, isBit, mu, ts, prevTs, req, oldWords, Honest, tsVal, prevTsVal,
@@ -382,10 +375,6 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       mul_one_sub_eq_zero_iff.mpr hkb, mul_one_sub_eq_zero_iff.mpr hsb, ?_, ?_,
       fun _ => hold, fun _ => hd0, fun _ => hd1⟩
     -- the keep-alive equations: vacuous off a keep-alive, and `OLD = VAL` on one
-    all_goals by_cases h : input_muKeep = 0
-    · simp [h]
-    · simp [(hkeep h).1]
-    · simp [h]
-    · simp [(hkeep h).2]
+    all_goals by_cases h : input_muKeep = 0 <;> simp [h, hkeep]
 
 end LambdaVM.MEMW_R
