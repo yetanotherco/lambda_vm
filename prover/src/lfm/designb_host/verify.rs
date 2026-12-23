@@ -513,10 +513,10 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
 
 /// One body's bytes ([`parse_rom`]'s layout), stored under id `h` (body `b` of the index): refuses
 /// a truncated or overlong body, a chip whose cells are not rows times width, a cell whose word is
-/// past the body's words, a constant that is not below the field's modulus (each constant has one
-/// encoding), and a body that is not its id's template ([`super::body_id`]). Every length is checked
-/// against the bytes left before anything is reserved for it, and no sum or product of lengths can
-/// wrap.
+/// past the body's words, value words that start past them, a constant that is not below the
+/// field's modulus (each constant has one encoding), and a body that is not its id's template
+/// ([`super::body_id`]). Every length is checked against the bytes left before anything is reserved
+/// for it, and no sum or product of lengths can wrap.
 fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
     /// The Goldilocks modulus.
     const P: u64 = 0xffff_ffff_0000_0001;
@@ -540,6 +540,12 @@ fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
     let n_instrs = u32_(take(4)?);
     let n_words = u32_(take(4)?);
     let val0 = u32_(take(4)?);
+    // The value words start among the body's words ([`Facts::of`] makes room by `val0`).
+    if val0 > n_words {
+        return Err(format!(
+            "body {b} ({h:032x}): its value words start at {val0} of {n_words}"
+        ));
+    }
     let mut rows = [0u32; NUM_CHIPS];
     let mut width = [0usize; NUM_CHIPS];
     let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
@@ -2951,8 +2957,9 @@ mod tests {
     /// ★ The key reader takes a well-formed file and refuses each malformed one: a DBROM002 file
     /// by name, another magic, a truncated or overlong file, an index digest that differs from its
     /// header, ids out of order or twice, a body whose bytes are not its index digest's, a body
-    /// under an id that is not its template's, a cell past the body's words, a body with bytes
-    /// past its end. Each body's own rules are checked whatever its place.
+    /// under an id that is not its template's, a cell past the body's words, value words that
+    /// start past them, a body with bytes past its end. Each body's own rules are checked whatever
+    /// its place.
     #[test]
     fn rom_reader_refuses_malformed_keys() {
         let (a, b) = (body(&[(0, 0), (1, 0)], 3), body(&[(0, 3), (5, NONE)], 4));
@@ -2999,6 +3006,12 @@ mod tests {
         let wide = body(&[(0, 9)], 3);
         let e = refused(&rom_raw(&[(body_id(&wide), body_bytes(&wide))]));
         assert!(e.contains("word 9"), "{e}");
+        // Value words that start past the body's words (the id covers neither count).
+        let mut past = body(&[(0, 0), (1, 0)], 3);
+        past.val0 = 4;
+        assert_eq!(body_id(&past), ia);
+        let e = refused(&rom_raw(&[(ia, body_bytes(&past))]));
+        assert!(e.contains("value words start at 4 of 3"), "{e}");
         // A body with a byte past its end.
         let mut extra = body_bytes(&a);
         extra.push(0);

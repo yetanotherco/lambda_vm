@@ -155,7 +155,8 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// template that holds leaves stamped a call of some such walk (a template without leaves is
 /// never stamped, its calls run the body: named, and it fails nothing), every record of the
 /// bundle is visited by some proof, every release macro passes the checks a verify runs on the
-/// ones it uses, and the environment holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
+/// ones it uses, some verify closed a record from the bundle's shipped items, and the environment
+/// holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
 /// record its groups and the proofs that cover it, then the summary line. Needs the walk
 /// (`canon-tiers`). Before any proof is read: at least one proof is given, `key` is this
 /// verifier's and `elf`'s and pins the ROM, the release macros and the bundle this process
@@ -216,8 +217,9 @@ pub fn kc_release_gate(
         // bundle's shipped items required to be those, to decode and to pass the check.
         let (_, file) = super::designb_host::verify::release_macros()?
             .ok_or("KC RELEASE GATE: refused: no release macros")?;
-        let shipped = super::designb_host::sched2::kcclose::closed_lib()?
-            .ok_or("KC RELEASE GATE: refused: no release macros")?
+        let lib = super::designb_host::sched2::kcclose::closed_lib()?
+            .ok_or("KC RELEASE GATE: refused: no release macros")?;
+        let shipped = lib
             .check_shipped(file.keys(), own)
             .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         KC_SHADOW_ARM.store(true, Ordering::SeqCst);
@@ -236,6 +238,7 @@ pub fn kc_release_gate(
                 .unwrap_or_else(std::sync::PoisonError::into_inner))
         };
         walks(&|w| *w = Some(GateWalks::default()));
+        let taken = lib.made().shipped;
         let mut visits = Vec::new();
         let mut uncovered = 0;
         for (name, bytes) in proofs {
@@ -255,6 +258,13 @@ pub fn kc_release_gate(
             let (m, u) = take().unwrap_or_default();
             uncovered += u;
             visits.push((name.clone(), m));
+        }
+        // The verifies ran on closed items decoded from the bundle, as a release verify does.
+        let taken = lib.made().shipped - taken;
+        if taken == 0 {
+            return Err(
+                "KC RELEASE GATE: FAIL: no verify closed a record from the K / C bundle".into(),
+            );
         }
         let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
         let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
@@ -277,7 +287,8 @@ pub fn kc_release_gate(
             0,
             format!(
                 "KC RELEASE GATE: {macros} release macros checked, structure and premises; the \
-                 bundle's closed items of {shipped} macros equal the search's and pass the check"
+                 bundle's closed items of {shipped} macros equal the search's and pass the check; \
+                 {taken} records closed from the bundle in the verifies"
             ),
         );
         lines.insert(

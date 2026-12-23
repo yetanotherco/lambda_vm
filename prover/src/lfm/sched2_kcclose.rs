@@ -918,7 +918,10 @@ pub(crate) fn check(rec: &GroupRec, c: &KcClosed) -> Result<(), String> {
 pub(crate) struct ClosedLib {
     /// The record of a key, the same `Arc` at every call; `None`: the release holds none.
     rec_of: Box<RecOf>,
-    by_key: Mutex<HashMap<String, Arc<Slot>>>,
+    /// A slot per macro key and source of its items: the bundle that ships them (its file digest)
+    /// with the full check on or off, or `None`, the search. So no caller gets another source's
+    /// items or refusal, nor items the full check skipped once it is on.
+    by_key: Mutex<HashMap<(String, Source), Arc<Slot>>>,
     /// The reductions over the sets of records blocks used, by the records' addresses (they live as
     /// long as the library).
     sets: Mutex<HashMap<Vec<usize>, Arc<Reduced>>>,
@@ -930,6 +933,7 @@ const SETS: usize = 16;
 
 type RecOf = dyn Fn(&str) -> Option<Result<Arc<GroupRec>, String>> + Send + Sync;
 type Slot = OnceLock<Result<Arc<KcClosed>, String>>;
+type Source = Option<([u8; 32], bool)>;
 
 /// What a library closed so far: records, items, and the milliseconds of finding the items, of
 /// checking them against their records (CPU) and of the classes' reductions (wall).
@@ -969,24 +973,41 @@ impl ClosedLib {
         key: &str,
         shipped: Option<&crate::lfm::kc_bundle::KcBundle>,
     ) -> Result<Option<Arc<KcClosed>>, String> {
+        self.get_checked(key, shipped, super::items::full_check())
+    }
+
+    /// [`Self::get_from`], under the full check or not (`full`).
+    fn get_checked(
+        &self,
+        key: &str,
+        shipped: Option<&crate::lfm::kc_bundle::KcBundle>,
+        full: bool,
+    ) -> Result<Option<Arc<KcClosed>>, String> {
         let Some(rec) = (self.rec_of)(key) else {
             return Ok(None);
         };
         let named = |e: String| format!("design B release macros: macro {key}: {e}");
         let rec = rec.map_err(named)?;
+        let bytes = shipped.and_then(|b| b.closed_items(key));
+        let source = bytes.and(shipped).map(|b| (b.file_digest, full));
         let slot = {
             let mut m = self.by_key.lock().unwrap_or_else(|e| e.into_inner());
-            Arc::clone(m.entry(key.to_string()).or_default())
+            Arc::clone(m.entry((key.to_string(), source)).or_default())
         };
-        let bytes = shipped.and_then(|b| b.closed_items(key));
-        slot.get_or_init(|| self.close(&rec, bytes).map(Arc::new).map_err(named))
+        slot.get_or_init(|| self.close(&rec, bytes, full).map(Arc::new).map_err(named))
             .clone()
             .map(Some)
     }
 
     /// The record's items: decoded from `shipped` if given, else searched ([`close`]); then
-    /// checked against the record ([`check`]) either way.
-    fn close(&self, rec: &Arc<GroupRec>, shipped: Option<&[u8]>) -> Result<KcClosed, String> {
+    /// checked against the record ([`check`]) either way, and shipped ones against the search's
+    /// under the full check (`full`).
+    fn close(
+        &self,
+        rec: &Arc<GroupRec>,
+        shipped: Option<&[u8]>,
+        full: bool,
+    ) -> Result<KcClosed, String> {
         let t = Instant::now();
         let ms = || t.elapsed().as_secs_f64() * 1e3;
         let mut c = match shipped {
@@ -999,7 +1020,7 @@ impl ClosedLib {
         // Under the full check (gates, DBV_CROSS), shipped items are also the search's, item for
         // item: a closing is not unique ((2, 10) or (2, 5) + (2, 5)), and another one, sound by
         // `check` + `exact`, only changes the layout (an honest proof refused), which this names.
-        if shipped.is_some() && super::items::full_check() {
+        if shipped.is_some() && full {
             let own = close(rec, PMAX)?;
             if !same_items(&own, &c) {
                 return Err("the shipped closed items are not the search's: refused".into());
@@ -1673,16 +1694,7 @@ mod tests {
     fn the_release_check_compares_with_a_fresh_search() {
         let r = Arc::new(rec(10));
         let own = close(&r, PMAX).expect("closed");
-        assert_eq!((own.items[0].per, own.items[0].n), (2, 10));
-        let mut alt = own.clone();
-        let first = alt.items[0].clone();
-        let mut second = first.clone();
-        for (x, &d) in second.rc0.iter_mut().zip(&first.delta) {
-            *x = rc_moved(x, d * 5);
-        }
-        alt.items[0].n = 5;
-        second.n = 5;
-        alt.items.insert(1, second);
+        let alt = split_first(&own);
         assert_eq!((check(&r, &alt), exact(&alt)), (Ok(()), Ok(())));
         let a = Arc::clone(&r);
         let lib = ClosedLib::new(move |_| Some(Ok(Arc::clone(&a))));
@@ -1694,6 +1706,86 @@ mod tests {
         let e = lib
             .check_shipped(["k"].into_iter(), &b)
             .expect_err("refused");
+        assert!(
+            e.contains("macro k") && e.contains("not the search's"),
+            "{e}"
+        );
+    }
+
+    /// `own` with its first item, (2, 10), as (2, 5) + (2, 5): a closing of the same record that is
+    /// sound by [`check`] and [`exact`] and not the search's.
+    fn split_first(own: &KcClosed) -> KcClosed {
+        assert_eq!((own.items[0].per, own.items[0].n), (2, 10));
+        let mut alt = own.clone();
+        let first = alt.items[0].clone();
+        let mut second = first.clone();
+        for (x, &d) in second.rc0.iter_mut().zip(&first.delta) {
+            *x = rc_moved(x, d * 5);
+        }
+        alt.items[0].n = 5;
+        second.n = 5;
+        alt.items.insert(1, second);
+        alt
+    }
+
+    /// A library over one record, and the bundle that ships `items` for its key, "k".
+    fn lib_and_bundle(
+        r: &GroupRec,
+        items: &KcClosed,
+    ) -> (ClosedLib, crate::lfm::kc_bundle::KcBundle) {
+        let a = Arc::new(r.clone());
+        let sec = [(crate::lfm::kc_bundle::closed_digest("k"), encode(items))];
+        let lib = ClosedLib::new(move |_| Some(Ok(Arc::clone(&a))));
+        (lib, bundle_of(&sec.into_iter().collect()))
+    }
+
+    /// ★ Each source of a record's closed items has its own slot: the search and a bundle that ships
+    /// another closing each get their own items, whichever is asked first; the release's section is
+    /// the search's encoding after a shipped fill too; and a refused shipped entry leaves the search
+    /// working.
+    #[test]
+    fn each_source_of_closed_items_has_its_own_slot() {
+        let r = rec(10);
+        let own = close(&r, PMAX).expect("closed");
+        let alt = split_first(&own);
+        for shipped_first in [false, true] {
+            let (lib, b) = lib_and_bundle(&r, &alt);
+            for shipped in [shipped_first, !shipped_first, shipped_first] {
+                let got = lib.get_checked("k", shipped.then_some(&b), false);
+                let want = if shipped { &alt } else { &own };
+                assert!(same_items(&got.expect("taken").expect("held"), want));
+            }
+            assert_eq!((lib.made().records, lib.made().shipped), (2, 1));
+        }
+        let (lib, b) = lib_and_bundle(&r, &alt);
+        lib.get_checked("k", Some(&b), false).expect("taken");
+        let sec = lib.shipped_section(["k"].into_iter()).expect("encoded");
+        assert_eq!(sec.into_values().collect::<Vec<_>>(), [encode(&own)]);
+        let mut bad = own.clone();
+        bad.items[0].delta[0] += 1;
+        let (lib, b) = lib_and_bundle(&r, &bad);
+        for _ in 0..2 {
+            let e = lib
+                .get_checked("k", Some(&b), false)
+                .err()
+                .expect("refused");
+            assert!(
+                e.contains("macro k") && e.contains("not the record's"),
+                "{e}"
+            );
+            let got = lib.get("k").expect("searched").expect("held");
+            assert!(same_items(&got, &own));
+        }
+    }
+
+    /// ★ Shipped items taken with the full check off are compared with the search once it is on.
+    #[test]
+    fn the_full_check_compares_items_taken_before_it() {
+        let r = rec(10);
+        let own = close(&r, PMAX).expect("closed");
+        let (lib, b) = lib_and_bundle(&r, &split_first(&own));
+        lib.get_checked("k", Some(&b), false).expect("taken");
+        let e = lib.get_checked("k", Some(&b), true).err().expect("refused");
         assert!(
             e.contains("macro k") && e.contains("not the search's"),
             "{e}"
