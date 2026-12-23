@@ -11,10 +11,11 @@ public import Mathlib.Tactic.LinearCombination
 Constraint templates on `DWordWL` operands. `ADD<cond; lhs, rhs> = sum` has two virtual
 carries, `carry[0] = 2⁻³²·(lhs[0] + rhs[0] − sum[0])` and
 `carry[1] = 2⁻³²·(lhs[1] + rhs[1] + carry[0] − sum[1])`, and applies `IS_BIT<cond, ·>` to both.
-`SUB<cond; lhs, rhs> = diff` is `ADD<cond; rhs, diff> = lhs`. Chips use the unconditional forms
-`add` and `sub` (`emit_add_pair` in the prover) and read the carries on naturals through
-`Add.carries_lift` and `Add.carries_of_sum`; `Add.circuit` is the general template with its
-meaning proven.
+`SUB<cond; lhs, rhs> = diff` is `ADD<cond; rhs, diff> = lhs`. Most chips use the unconditional
+forms `add` and `sub` (`emit_add_pair` in the prover); BRANCH uses the guarded `addIf`. All read
+the carries on naturals through `Add.carries_lift` and `Add.carries_of_sum`. `Add.circuit` is
+`addIf` with its meaning proven; chips do not call it as a subcircuit, because its
+`Assumptions` ask for the words in range unconditionally, and BRANCH has them only once `μ ≠ 0`.
 -/
 
 namespace LambdaVM
@@ -54,6 +55,23 @@ instance (lhs rhs sum : DWordWL (Expression (F p))) : ExplicitCircuit (add lhs r
 
 instance (lhs rhs diff : DWordWL (Expression (F p))) : ExplicitCircuit (sub lhs rhs diff) :=
   inferInstanceAs (ExplicitCircuit (add rhs diff lhs))
+
+/-- `ADD<cond; lhs, rhs> = sum`: both carries are bits whenever `cond ≠ 0`.
+
+BRANCH is the first chip here to need the guarded form. It computes one `next_pc_unmasked`
+from two possible bases and lets `JALR` select, so it writes this addition twice, with
+`cond = 1 − JALR` and `cond = JALR`; exactly one is active on a row. -/
+@[circuit_norm]
+def addIf (cond : Expression (F p)) (lhs rhs sum : DWordWL (Expression (F p))) :
+    Circuit (F p) Unit := do
+  isBitIf cond (Add.carry0 lhs rhs sum)
+  isBitIf cond (Add.carry1 lhs rhs sum)
+
+instance (cond : Expression (F p)) (lhs rhs sum : DWordWL (Expression (F p))) :
+    ExplicitCircuit (addIf cond lhs rhs sum) :=
+  .of_eq (circuit' := do
+      isBitIf cond (Add.carry0 lhs rhs sum)
+      isBitIf cond (Add.carry1 lhs rhs sum)) rfl (by infer_explicit_circuit)
 
 namespace Add
 
@@ -118,10 +136,9 @@ structure Inputs (F : Type) where
   sum : DWordWL F
 deriving ProvableStruct
 
-/-- `IS_BIT<cond, carry[i]>` for both carries. -/
-def main (i : Var Inputs (F p)) : Circuit (F p) Unit := do
-  IsBit.main ⟨i.cond, carry0 i.lhs i.rhs i.sum⟩
-  IsBit.main ⟨i.cond, carry1 i.lhs i.rhs i.sum⟩
+/-- `IS_BIT<cond, carry[i]>` for both carries: `addIf`, with its inputs bundled. -/
+def main (i : Var Inputs (F p)) : Circuit (F p) Unit :=
+  addIf i.cond i.lhs i.rhs i.sum
 
 /-- `ADD<cond; lhs, rhs> = sum` on words in range: when `cond ≠ 0`, `sum = lhs + rhs (mod 2⁶⁴)`. -/
 def circuit : FormalAssertion (F p) Inputs where
@@ -135,7 +152,7 @@ def circuit : FormalAssertion (F p) Inputs where
     i.cond ≠ 0 → dword i.sum.lo i.sum.hi = (dword i.lhs.lo i.lhs.hi + dword i.rhs.lo i.rhs.hi) % 2^64
 
   soundness := by
-    circuit_proof_start [main, IsBit.main, carry0, carry1, dword]
+    circuit_proof_start [main, addIf, isBitIf, carry0, carry1, dword]
     obtain ⟨hl0, hl1, hr0, hr1, hs0, hs1⟩ := h_assumptions
     obtain ⟨h0, h1⟩ := h_holds
     intro hcond
@@ -147,7 +164,7 @@ def circuit : FormalAssertion (F p) Inputs where
     omega
 
   completeness := by
-    circuit_proof_start [main, IsBit.main, carry0, carry1, dword]
+    circuit_proof_start [main, addIf, isBitIf, carry0, carry1, dword]
     obtain ⟨hl0, hl1, hr0, hr1, hs0, hs1⟩ := h_assumptions
     by_cases hcond : input_cond = 0
     · simp [hcond]
