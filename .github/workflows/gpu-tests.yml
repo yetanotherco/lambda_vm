@@ -16,6 +16,9 @@ name: GPU Tests (merge queue)
 # merges, add the job name `gpu-tests` to the branch-protection required status checks for
 # `main` (GitHub UI).
 #
+# A merge group that changes only the Lean directories skips the suite the same way (the
+# `changes` job): no Lean file reaches the GPU code. Any other file, or a failure to tell, runs it.
+#
 # Requires repo secrets:
 #   VAST_API_KEY        — https://cloud.vast.ai/manage-keys/
 #   VAST_TEMPLATE_HASH  — hash of the "NVIDIA CUDA Lambda VM 64GB" template
@@ -50,11 +53,40 @@ env:
   VAST_CLI_COMMIT: "28494d92c6c03d887f8375085243c22eb68c5874"
 
 jobs:
-  gpu-tests:
+  changes:
+    name: Detect Lean-only changes
     runs-on: ubuntu-latest
-    # Skip on PRs (reports as Skipped = required check satisfied, no GPU rental); run for
-    # real on merge_group and manual dispatch.
-    if: github.event_name != 'pull_request'
+    timeout-minutes: 5
+    if: github.event_name == 'merge_group'
+    outputs:
+      lean_only: ${{ steps.diff.outputs.lean_only }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Compare the merge group with its base
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          # --no-renames: a file moved into a Lean directory also lists the path it left.
+          files=$(git diff --name-only --no-renames "$BASE_SHA" HEAD)
+          echo "$files"
+          lean_only=false
+          if [ -n "$files" ] && ! grep -qvE '^(formal|formal-riscv|sail-riscv-lean)/' <<< "$files"; then
+            lean_only=true
+          fi
+          echo "lean_only=$lean_only" | tee -a "$GITHUB_OUTPUT"
+
+  gpu-tests:
+    needs: changes
+    runs-on: ubuntu-latest
+    # Skip on PRs and on Lean-only merge groups (reports as Skipped = required check satisfied,
+    # no GPU rental); run for real on every other merge_group and on manual dispatch.
+    # `!cancelled()`: a skipped or failed `changes` job must not skip the suite.
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && needs.changes.outputs.lean_only != 'true'
     # Provisioning, CUDA builds and all eight test groups. Leave room for a cold build.
     timeout-minutes: 240
     steps:
