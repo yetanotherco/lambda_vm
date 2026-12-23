@@ -883,15 +883,6 @@ fn series_lines<'a>(stream: impl BufRead + 'a, output_dir: &'a Path) -> SeriesBl
     Box::new(blocks)
 }
 
-/// The block's cycles in millions estimated from its GP2 input's size (a fit
-/// over 180 mainnet blocks of 3–117 M cycles; R² 0.78), never below 1.
-fn estimated_mcycles(input_bytes: u64) -> f64 {
-    (-5.48 + 9.168 * input_bytes as f64 / 1e6).max(1.0)
-}
-
-// Below 14 million estimated cycles, the coordinator proves on its own card.
-const PAIR_ALONE_BELOW_MCYCLES: f64 = 14.0;
-
 /// Prove the input series with one resident coordinator and workers.
 fn cmd_prove_cluster_series(
     elf: &Path,
@@ -901,9 +892,7 @@ fn cmd_prove_cluster_series(
     compression: Option<ProofCompression>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
-    let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
-    // Read once, within the cluster's limit: the pair and the local blocks
-    // prove the same bytes ([`cluster_runner::ResidentCoordinator::elf`]).
+    // Read once, within the cluster's limit.
     let elf =
         cluster_runner::read_guest_elf(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
@@ -931,27 +920,9 @@ fn cmd_prove_cluster_series(
         let wall = Instant::now();
         let lock_before = prover::block_whir::pinned_pool_lock_seconds();
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
-        let pair = estimated_mcycles(size) >= PAIR_ALONE_BELOW_MCYCLES;
-        let mode = if pair { "pair" } else { "alone" };
-        let proved = if pair {
-            coordinator
-                .prove_file_unchecked_to(&input, &output)
-                .map_err(|e| e.to_string())
-        } else {
-            std::fs::read(&input)
-                .map_err(|e| format!("Failed to read private input file {input:?}: {e}"))
-                .and_then(|bytes| {
-                    prove_block_to(
-                        coordinator.elf(),
-                        &bytes,
-                        ProofOutput::New(&output),
-                        (false, true),
-                        false,
-                        level,
-                        stream_wrap,
-                    )
-                })
-        };
+        let proved = coordinator
+            .prove_file_unchecked_to(&input, &output)
+            .map_err(|e| e.to_string());
         let wall = wall.elapsed().as_secs_f64();
         let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
         let memory = ProcMemory::read().line(&before);
@@ -965,7 +936,7 @@ fn cmd_prove_cluster_series(
                 // One resident coordinator: a one-time pool lock is left out.
                 let levels = (levels - lock).max(0.0);
                 println!(
-                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B · proof {}",
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · input {size} B · proof {}",
                     input.display(),
                     output.display()
                 );
@@ -1894,6 +1865,18 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("already exists"), "{error}");
         assert_eq!(std::fs::read(&output).unwrap(), b"an earlier proof");
+    }
+
+    /// The cluster series hands every block to the coordinator, whatever its
+    /// input's size: the size says little about the block's cycles.
+    #[test]
+    fn the_cluster_series_sends_every_block_to_the_coordinator() {
+        let source = include_str!("main.rs");
+        let start = source.find("fn cmd_prove_cluster_series(").unwrap();
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert_eq!(body.matches(".prove_file_unchecked_to(").count(), 1);
+        assert!(!body.contains("prove_block_to("), "a one-card prove");
     }
 
     /// `verify` checks the chain configuration on both compression paths: the
