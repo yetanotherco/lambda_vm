@@ -451,7 +451,8 @@ jobs:
     name: Prover comprehensive tests
     needs: [build-prover-tests, guest-elfs]
     if: github.event_name == 'merge_group'
-    # Not ubuntu-latest (16 GB): the production mutants test in the posture step peaks at 15.7 GiB.
+    # Not ubuntu-latest (16 GB): the levels driver test peaks at 37 GiB and the posture step's mutants test at 16 GiB.
+    # This runner has 62.8 GiB.
     runs-on: lambda-vm-16core
     timeout-minutes: 25
     steps:
@@ -486,21 +487,24 @@ jobs:
           path: executor/program_artifacts
 
       - name: Run comprehensive prover tests
-        # The BLAKE3 base test, which the PR shards skip through ci-slow-tests.txt.
-        # The levels driver test (lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block) does NOT run in this
-        # job: on a CPU it peaks at 37 GiB in this build and at 72 GiB at the production posture. The GPU suite runs it
-        # in the merge queue: `make test-prover-comprehensive-cuda`, from gpu-tests.yml.
+        # `all`, not `ignored-only`: the BLAKE3 base test is not #[ignore]d
+        # (the PR shards skip it through ci-slow-tests.txt), and the levels
+        # driver test is; the filter names both.
         run: |
           cargo nextest run \
             --archive-file prover-tests.tar.zst \
             --test-threads=1 \
             --run-ignored all \
-            -E 'test(=tests::block_whir_b3_tests::a_blake3_base_proves_verifies_and_refuses_its_tampers)'
+            -E 'test(=tests::block_whir_b3_tests::a_blake3_base_proves_verifies_and_refuses_its_tampers) | test(=lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block)'
 
       - name: Check production posture and prover doctests on the host
-        # The posture list without two tests: the levels driver test (see the step above), and the two-leaf program-id
-        # pin, which only accepts its fixture ELF as clang 18.1.3 assembles it; the Guest ELFs job's clang lays it out
-        # differently. No workflow runs that pin: run it with `make test-production-posture` and clang 18.1.3's ELFs.
+        # The posture list without two tests:
+        # - the levels driver test, which at this posture needs more memory on a CPU than the runner has (72 GiB
+        #   measured; the list's own comment says 85-97). The GPU suite runs it at this posture in the merge queue:
+        #   `make test-prover-comprehensive-cuda`, from gpu-tests.yml;
+        # - the two-leaf program-id pin, which only accepts its fixture ELF as clang 18.1.3 assembles it; the Guest ELFs
+        #   job's clang lays it out differently. No workflow runs that pin: run it with `make test-production-posture`
+        #   and clang 18.1.3's ELFs.
         run: |
           grep -vxF \
             -e lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block \
