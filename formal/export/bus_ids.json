@@ -8,6 +8,7 @@
  "IS_HALF": 1,
  "IS_B20": 2,
  "HWSL": 9,
+ "DECODE": 18,
  "COMMIT": 21,
  "BYTE_ALU": 24,
  "BRANCH": 17,

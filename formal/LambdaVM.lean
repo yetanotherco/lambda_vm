@@ -27,6 +27,8 @@ public import LambdaVM.Tables.KeccakRoundCore
 public import LambdaVM.Buses.Keccak
 public import LambdaVM.Tables.KeccakRound
 public import LambdaVM.Tables.LocalBytes
+public import LambdaVM.Tables.DecodeCore
+public import LambdaVM.Tables.Decode
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical
