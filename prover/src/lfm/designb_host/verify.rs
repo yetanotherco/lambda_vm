@@ -30,7 +30,7 @@ use crate::tables::types::{FE, FEE};
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
-/// The environment variable that names the release macros of K and C groups (`DBMAC003`,
+/// The environment variable that names the release macros of K and C groups (`DBMAC004`,
 /// [`super::sched2::MacroFile`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
@@ -45,13 +45,11 @@ pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> 
         .get_or_init(|| match std::env::var(MACROS_ENV) {
             Ok(path) => {
                 let t = std::time::Instant::now();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("the design B release macros {path}: {e}"))?;
-                let m = super::sched2::MacroFile::open(bytes)
+                let m = super::sched2::MacroFile::open_path(&path)
                     .map_err(|e| format!("the design B release macros {path}: {e}"))?;
                 eprintln!(
-                    "DBV MACROS: {} K / C / E macros read in {:.0} ms from {path} (digest {}; a \
-                     record is decoded and checked on first use)",
+                    "DBV MACROS: {} K / C / E macros indexed in {:.0} ms from {path} (header \
+                     digest {}; a record is read, hashed, decoded and checked on first use)",
                     m.len(),
                     t.elapsed().as_secs_f64() * 1e3,
                     hex32(&m.digest)
@@ -1256,11 +1254,35 @@ fn walk_schedule(
     // The walk's caches outlive one verify: a file that is refused leaves none of what it added,
     // and the shape map is dropped at its cap (a file refused after the walk adds to it too).
     trim_walk_caches(&state.rom, &state.dmap, &state.release, false, DMAP_CAP);
+    // Armed until the walk returns Ok: a refusal or a panic (caught upstream) trims on drop.
+    let mut trim = TrimUnlessAccepted {
+        rom: &state.rom,
+        dmap: &state.dmap,
+        release: &state.release,
+        armed: true,
+    };
     let walked = walk_on(state, t_state, plan, of, key, pin);
-    if walked.is_err() {
-        trim_walk_caches(&state.rom, &state.dmap, &state.release, true, DMAP_CAP);
-    }
+    trim.armed = walked.is_err();
     walked
+}
+
+/// Runs the refused trim of [`trim_walk_caches`] when dropped while `armed`: a walk that is
+/// refused or that unwinds leaves none of the cache entries it added.
+#[cfg(any(test, feature = "canon-tiers"))]
+struct TrimUnlessAccepted<'a> {
+    rom: &'a super::Rom,
+    dmap: &'a super::sched2::DMap,
+    release: &'a std::collections::HashSet<u128>,
+    armed: bool,
+}
+
+#[cfg(any(test, feature = "canon-tiers"))]
+impl Drop for TrimUnlessAccepted<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            trim_walk_caches(self.rom, self.dmap, self.release, true, DMAP_CAP);
+        }
+    }
 }
 
 /// The most shape map buckets a walk starts with: honest blocks level off at a few hundred.
@@ -1278,12 +1300,30 @@ fn trim_walk_caches(
     refused: bool,
     cap: usize,
 ) {
-    let mut dmap = dmap.lock().unwrap();
-    if refused {
-        rom.lock().unwrap().retain(|h, _| release.contains(h));
-        dmap.clear();
-    } else if dmap.len() > cap {
-        dmap.clear();
+    // A lock poisoned by a walk that panicked is taken anyway: both maps are caches, and this
+    // runs while that panic unwinds (a second panic here would abort).
+    let mut dmap_g = dmap
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rom_g = rom
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A poisoned map gets the refused trim too, whatever `refused` says: what the panicking walk
+    // left in it is not trusted.
+    if refused || rom.is_poisoned() || dmap.is_poisoned() {
+        rom_g.retain(|h, _| release.contains(h));
+        dmap_g.clear();
+        // Both maps are back to their clean state (release ids only, no shapes) and both guards
+        // are still held, so no walk can lock either map between the restore and the clear: the
+        // next lock sees clean, unpoisoned maps. Without the clear every later `lock().unwrap()`
+        // of the walk (sched2's `leaf_body`, `derive_leaf`) panics and the verifier refuses
+        // every file until the process restarts. A walk on another thread that locks between
+        // the panicking guard's drop (which sets the poison) and this trim panics in turn; it is
+        // refused and trimmed like the first.
+        rom.clear_poison();
+        dmap.clear_poison();
+    } else if dmap_g.len() > cap {
+        dmap_g.clear();
     }
 }
 
@@ -2935,6 +2975,65 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [1, 2]);
         assert!(dmap.lock().unwrap().is_empty());
+
+        // A walk that panics holding the lock is trimmed as it unwinds; an accepted one is not.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _trim = TrimUnlessAccepted {
+                rom: &rom,
+                dmap: &dmap,
+                release: &release,
+                armed: true,
+            };
+            add(6);
+            let _held = rom.lock().unwrap();
+            panic!("a walk that panics");
+        }));
+        assert!(unwound.is_err());
+        let mut ids: Vec<u128> = rom
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2], "a panicking walk leaves no new rom entries");
+        assert!(
+            dmap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        // The trim cleared the poison: a later walk's plain `lock().unwrap()` works.
+        assert!(
+            !rom.is_poisoned() && !dmap.is_poisoned(),
+            "the trim clears the poison"
+        );
+        assert!(rom.lock().is_ok() && dmap.lock().is_ok());
+        // A poisoned map is trimmed even by the accepted-walk call (`refused` false).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            add(8);
+            let _held = dmap.lock().unwrap();
+            panic!("a walk that panics holding the shape map");
+        }));
+        assert!(dmap.is_poisoned());
+        trim_walk_caches(&rom, &dmap, &release, false, DMAP_CAP);
+        assert!(!rom.is_poisoned() && !dmap.is_poisoned());
+        assert_eq!(rom.lock().unwrap().len(), 2);
+        assert!(dmap.lock().unwrap().is_empty());
+        {
+            let mut trim = TrimUnlessAccepted {
+                rom: &rom,
+                dmap: &dmap,
+                release: &release,
+                armed: true,
+            };
+            add(7);
+            trim.armed = false;
+        }
+        assert_eq!(
+            rom.lock().unwrap().len(),
+            3,
+            "an accepted walk keeps its entries"
+        );
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.

@@ -152,6 +152,7 @@ pub(crate) fn canonical_kind_records(
 /// The tallest log height a slot may state: a table's rows are at most `2^`[`HEIGHT_CAP`] (the
 /// product format's stack, `2^27` cells a polynomial). A verifier constant; the per-slot profile
 /// bound (piece C1) is at most this.
+#[cfg(test)]
 pub(crate) const HEIGHT_CAP: usize = 27;
 
 /// A record kind's capacity: the tallest log height its typed phase-C body is compiled at (the
