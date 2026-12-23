@@ -27,7 +27,7 @@ use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
 use super::{Body, Entry, NONE, NUM_CHIPS, Page, RomMap, compiler};
 use crate::tables::types::{FE, FEE};
 
-/// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
+/// The environment variable that names the release key's level-1 ROM file (`DBROM003`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
 /// The environment variable that names the release macros of K and C groups (`DBMAC004`,
@@ -139,11 +139,12 @@ fn macros_pin_holds(
     }
 }
 
-/// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the digest of the bytes
-/// this process read (a version-6 key, [`super::super::verifier_key::VerifierKey::designb_rom`]):
-/// a ROM under no key, under a key that pins none, or whose bytes are not the pinned ones is
-/// refused by name, BEFORE one of its bytes is parsed ([`pin_then_parse`]): the parser only ever
-/// reads a file the key vouches for. A file that holds the pin is parsed here (once a process),
+/// ★ The level-1 ROM ([`KEY_ENV`]) is taken only if the verifier key pins the index digest of the
+/// bytes this process read ([`rom_index`]; a version-6 key,
+/// [`super::super::verifier_key::VerifierKey::designb_rom`]): a ROM under no key, under a key that
+/// pins none, whose index does not read or is not the pinned one is refused by name, BEFORE one
+/// of its bodies is parsed ([`pin_then_parse`]); the parser then holds each body to its index
+/// digest, so it only ever takes bytes the key vouches for. A file that holds the pin is parsed here (once a process),
 /// so one that does not parse is refused here too. The path is never read again: the digest is
 /// of the bytes [`rom_as_read`] read, the same bytes [`parse_rom`] then takes. No ROM given:
 /// nothing (the key's pin, if any, names no file in use).
@@ -165,7 +166,13 @@ fn pin_then_parse(
     pin: Option<[u8; 32]>,
     parse: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    rom_pin_holds(&file.path, &file.digest, pin)?;
+    let digest = file.digest.as_ref().map_err(|e| {
+        format!(
+            "the design B level-1 ROM {}: {e}: refused before any body is read",
+            file.path
+        )
+    })?;
+    rom_pin_holds(&file.path, digest, pin)?;
     parse()
 }
 
@@ -292,17 +299,18 @@ pub(crate) struct ReleaseKey {
     pub(crate) rom: RomMap,
     /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
     pub(crate) facts: FactsMap,
-    /// BLAKE3 of the file as read and parsed: the verifier key's ROM pin is held to it
-    /// ([`check_rom_pin`]).
+    /// The file's index digest ([`rom_index`]; every body is held to it through its index
+    /// entry): the verifier key's ROM pin is held to it ([`check_rom_pin`]).
     pub(crate) file_digest: [u8; 32],
     pub(crate) path: String,
 }
 
-/// The ROM file [`KEY_ENV`] names, as read: its path, the BLAKE3 of its bytes, and the bytes
-/// themselves until [`release_key`] parses them. Nothing here looks inside the file.
+/// The ROM file [`KEY_ENV`] names, as read: its path, its index digest ([`index_pin`]: the index
+/// bytes hashed, nothing parsed; an error when the file is too short to hold the index its header
+/// counts), and the bytes themselves until [`release_key`] parses them.
 pub(crate) struct RomRead {
     path: String,
-    digest: [u8; 32],
+    digest: Result<[u8; 32], String>,
     read: std::time::Duration,
     bytes: std::sync::Mutex<Option<Vec<u8>>>,
 }
@@ -311,7 +319,7 @@ impl RomRead {
     fn of(path: String, bytes: Vec<u8>, read: std::time::Duration) -> Self {
         Self {
             path,
-            digest: *blake3::hash(&bytes).as_bytes(),
+            digest: index_pin(&bytes),
             read,
             bytes: std::sync::Mutex::new(Some(bytes)),
         }
@@ -369,15 +377,15 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
         let rom = parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
         let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         eprintln!(
-            "DBV KEY: the release key read in {:.0} ms ({} bodies; ids, order and digest \
-             checked; made once a process)",
+            "DBV KEY: the release key read in {:.0} ms ({} bodies; the index pinned, each body \
+             held to its digest and checked; made once a process)",
             (file.read + t.elapsed()).as_secs_f64() * 1e3,
             rom.len()
         );
         Ok(Some(ReleaseKey {
             rom,
             facts,
-            file_digest: file.digest,
+            file_digest: file.digest.clone()?,
             path: path.clone(),
         }))
     })
@@ -386,16 +394,130 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
     .map_err(Clone::clone)
 }
 
-/// A ROM file as the release build writes it (`DBROM002`, little endian): its ROM digest (32
-/// bytes), the body count, then per body its template id (u128), label, instruction count, word
-/// count, first value word, and per chip its rows, width and cells (a canonical u64 constant and
-/// a u32 word each). Refuses a truncated or overlong file, a repeated id, a chip whose cells are
-/// not rows times width, a cell whose word is past the body's words, a constant that is not below
-/// the field's modulus (each constant has one encoding), a body stored under an id that is not its
-/// template's ([`super::body_id`]), bodies out of positional order and a digest that differs from
-/// the one recomputed ([`super::rom_digest_of`]). Every length is checked against the bytes left
-/// before anything is reserved for it, and no sum or product of lengths can wrap.
+/// A ROM file as the release build writes it (`DBROM003`, little endian): the magic, the ROM's
+/// index digest ([`rom_index`]: what the verifier key's ROM pin holds), the body count, the index
+/// (per body, in strictly increasing id order: its template id (u128), its byte length (u64) and
+/// the BLAKE3 of its bytes), then the bodies in index order, each its label, instruction count,
+/// word count, first value word, and per chip its rows, width and cells (a canonical u64 constant
+/// and a u32 word each). `DBROM002` (one digest over every body, recomputed in full on every load)
+/// is refused by name.
+pub(crate) const ROM_MAGIC: &[u8; 8] = b"DBROM003";
+
+/// Bytes of one index entry: id, length, digest.
+const ROM_ENTRY: usize = 16 + 8 + 32;
+
+/// A `DBROM003` file's index as read: each body's id, byte range and digest, and the index digest
+/// recomputed over the index and this build's format constants.
+pub(crate) struct RomIndex {
+    pub(crate) digest: [u8; 32],
+    pub(crate) bodies: Vec<(u128, std::ops::Range<usize>, [u8; 32])>,
+}
+
+/// ★ The index of a `DBROM003` file and its digest, BLAKE3 over a domain string, the body count,
+/// the index bytes, and the format constants a key carries (the canonical tier rule's digest and
+/// the release constant list, as `DBROM002`'s digest hashed them): so a ROM made under other
+/// constants has another digest. Refuses another magic (`DBROM002` by name), a truncated index, a
+/// header digest that is not the one recomputed, ids not strictly increasing, and body lengths
+/// that do not tile the rest of the file exactly. Looks at no body's bytes.
+pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
+    let digest = index_pin(d)?;
+    let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
+    let n = u64::from_le_bytes(d[40..48].try_into().expect("8 bytes"));
+    let index_len = n as usize * ROM_ENTRY;
+    let index = &d[48..48 + index_len];
+    if digest != want {
+        return Err("the ROM index digest differs from its header".into());
+    }
+    let mut at = 48 + index_len;
+    let mut bodies = Vec::with_capacity(index_len / ROM_ENTRY);
+    for (b, e) in index.chunks_exact(ROM_ENTRY).enumerate() {
+        let h = u128::from_le_bytes(e[..16].try_into().expect("16 bytes"));
+        if bodies
+            .last()
+            .is_some_and(|(l, _, _): &(u128, _, _)| *l >= h)
+        {
+            return Err(format!(
+                "index entry {b} ({h:032x}): the ids are not strictly increasing"
+            ));
+        }
+        let len = u64::from_le_bytes(e[16..24].try_into().expect("8 bytes"));
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|l| at.checked_add(l))
+            .filter(|&end| end <= d.len())
+            .ok_or_else(|| format!("body {b} ({h:032x}): {len} bytes past the file's end"))?;
+        bodies.push((h, at..end, e[24..].try_into().expect("32 bytes")));
+        at = end;
+    }
+    if at != d.len() {
+        return Err(format!("{} bytes past the last body", d.len() - at));
+    }
+    Ok(RomIndex { digest, bodies })
+}
+
+/// ★ The digest a verifier key's ROM pin holds for the `DBROM003` file `d`: the index bytes hashed
+/// ([`index_digest`]) as the header's count delimits them, with nothing else read (no id, length or
+/// body looked at), so the pin is checked before any structure of the file is parsed
+/// ([`pin_then_parse`]); [`rom_index`] then parses the index of a pinned file. Refuses another magic
+/// (`DBROM002` by name) and an index past the file's end.
+pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
+    let magic = d.get(..8).ok_or("truncated at byte 0")?;
+    if magic == b"DBROM002" {
+        return Err(
+            "a DBROM002 file (the ROM format before per-body digests): refused; give the release's \
+             DBROM003 ROM"
+                .into(),
+        );
+    }
+    if magic != ROM_MAGIC {
+        return Err("not a DBROM003 file".into());
+    }
+    let n = u64::from_le_bytes(
+        d.get(40..48)
+            .ok_or("truncated at byte 40")?
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let index = usize::try_from(n)
+        .ok()
+        .and_then(|n| n.checked_mul(ROM_ENTRY))
+        .and_then(|l| d.get(48..48usize.checked_add(l)?))
+        .ok_or_else(|| format!("an index of {n} bodies past the file's end"))?;
+    Ok(index_digest(n, index))
+}
+
+/// ★ A `DBROM003` file's bodies ([`rom_index`] first): each body's bytes held to its index digest,
+/// then parsed and checked on its own, beside the others ([`parse_body`]). Every rule `DBROM002`'s
+/// reader checked on one body holds here per body; the order and the digest over all bodies are
+/// the index's (the release tool runs the whole-ROM checks before it writes the file).
 pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
+    let index = rom_index(d)?;
+    let bodies = index
+        .bodies
+        .par_iter()
+        .enumerate()
+        .map(|(b, (h, range, digest))| {
+            let bytes = &d[range.clone()];
+            if blake3::hash(bytes).as_bytes() != digest {
+                return Err(format!(
+                    "body {b} ({h:032x}): its bytes are not its index digest's"
+                ));
+            }
+            parse_body(b, *h, bytes).map(|body| (*h, Arc::new(body)))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut rom = RomMap::with_capacity_and_hasher(bodies.len(), Default::default());
+    rom.extend(bodies);
+    Ok(rom)
+}
+
+/// One body's bytes ([`parse_rom`]'s layout), stored under id `h` (body `b` of the index): refuses
+/// a truncated or overlong body, a chip whose cells are not rows times width, a cell whose word is
+/// past the body's words, value words that start past them, more words than its cells can name, a
+/// constant that is not below the field's modulus (each constant has one encoding), and a body that
+/// is not its id's template ([`super::body_id`]). Every length is checked against the bytes left
+/// before anything is reserved for it, and no sum or product of lengths can wrap.
+fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
     /// The Goldilocks modulus.
     const P: u64 = 0xffff_ffff_0000_0001;
     let mut at = 0usize;
@@ -403,104 +525,165 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
         let s = at
             .checked_add(n)
             .and_then(|end| d.get(at..end))
-            .ok_or_else(|| format!("truncated at byte {at}"))?;
+            .ok_or_else(|| format!("body {b} ({h:032x}): truncated at byte {at}"))?;
         at += n;
         Ok(s)
     };
-    if take(8)? != b"DBROM002" {
-        return Err("not a DBROM002 file".into());
-    }
-    let want: [u8; 32] = take(32)?.try_into().expect("32 bytes");
     let u32_ = |s: &[u8]| u32::from_le_bytes(s.try_into().expect("4 bytes"));
     let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes"));
-    let n = u64_(take(8)?) as usize;
-    let mut rom = RomMap::with_capacity_and_hasher(n.min(1 << 20), Default::default());
-    let mut order = Vec::with_capacity(n.min(1 << 20));
-    for b in 0..n {
-        let h = u128::from_le_bytes(take(16)?.try_into().expect("16 bytes"));
-        let ll = u32_(take(4)?) as usize;
-        let label: &'static str = Box::leak(
-            String::from_utf8_lossy(take(ll)?)
-                .into_owned()
-                .into_boxed_str(),
-        );
-        let n_instrs = u32_(take(4)?);
-        let n_words = u32_(take(4)?);
-        let val0 = u32_(take(4)?);
-        let mut rows = [0u32; NUM_CHIPS];
-        let mut width = [0usize; NUM_CHIPS];
-        let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
-        let mut word: [Vec<u32>; NUM_CHIPS] = Default::default();
-        for c in 0..NUM_CHIPS {
-            rows[c] = u32_(take(4)?);
-            width[c] = u32_(take(4)?) as usize;
-            let k = u64_(take(8)?);
-            // Two u32 factors: their product fits a u64.
-            if k != u64::from(rows[c]) * width[c] as u64 {
-                return Err(format!(
-                    "body {b} ({h:032x}) chip {c}: {k} cells for {} rows of {}",
-                    rows[c], width[c]
-                ));
-            }
-            let size = usize::try_from(k)
-                .ok()
-                .and_then(|k| k.checked_mul(12))
-                .ok_or_else(|| format!("body {b} ({h:032x}) chip {c}: {k} cells"))?;
-            // The cells are in the file before room is made for them.
-            let cells = take(size)?;
-            let k = size / 12;
-            cst[c].reserve(k);
-            word[c].reserve(k);
-            for cell in cells.chunks_exact(12) {
-                let w = u32_(&cell[8..]);
-                if w != NONE && w >= n_words {
-                    return Err(format!(
-                        "body {b} ({h:032x}) chip {c}: a cell of word {w} of {n_words}"
-                    ));
-                }
-                let v = u64_(&cell[..8]);
-                if v >= P {
-                    return Err(format!(
-                        "body {b} ({h:032x}) chip {c}: a constant {v:#x} that is not below the \
-                         field's modulus"
-                    ));
-                }
-                cst[c].push(FE::from(v));
-                word[c].push(w);
-            }
-        }
-        let body = Body {
-            rows,
-            width,
-            cst,
-            word,
-            n_words,
-            val0,
-            n_instrs,
-            label,
-            nz: Default::default(),
-        };
-        if super::body_id(&body) != h {
+    let ll = u32_(take(4)?) as usize;
+    let label: &'static str = Box::leak(
+        String::from_utf8_lossy(take(ll)?)
+            .into_owned()
+            .into_boxed_str(),
+    );
+    let n_instrs = u32_(take(4)?);
+    let n_words = u32_(take(4)?);
+    let val0 = u32_(take(4)?);
+    // The value words start among the body's words.
+    if val0 > n_words {
+        return Err(format!(
+            "body {b} ({h:032x}): its value words start at {val0} of {n_words}"
+        ));
+    }
+    let mut rows = [0u32; NUM_CHIPS];
+    let mut width = [0usize; NUM_CHIPS];
+    let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
+    let mut word: [Vec<u32>; NUM_CHIPS] = Default::default();
+    for c in 0..NUM_CHIPS {
+        rows[c] = u32_(take(4)?);
+        width[c] = u32_(take(4)?) as usize;
+        let k = u64_(take(8)?);
+        // Two u32 factors: their product fits a u64.
+        if k != u64::from(rows[c]) * width[c] as u64 {
             return Err(format!(
-                "body {b} is stored under {h:032x}, which is not its template's id"
+                "body {b} ({h:032x}) chip {c}: {k} cells for {} rows of {}",
+                rows[c], width[c]
             ));
         }
-        if rom.insert(h, Arc::new(body)).is_some() {
-            return Err(format!("template id {h:032x} twice"));
+        let size = usize::try_from(k)
+            .ok()
+            .and_then(|k| k.checked_mul(12))
+            .ok_or_else(|| format!("body {b} ({h:032x}) chip {c}: {k} cells"))?;
+        // The cells are in the body's bytes before room is made for them.
+        let cells = take(size)?;
+        let k = size / 12;
+        cst[c].reserve(k);
+        word[c].reserve(k);
+        for cell in cells.chunks_exact(12) {
+            let w = u32_(&cell[8..]);
+            if w != NONE && w >= n_words {
+                return Err(format!(
+                    "body {b} ({h:032x}) chip {c}: a cell of word {w} of {n_words}"
+                ));
+            }
+            let v = u64_(&cell[..8]);
+            if v >= P {
+                return Err(format!(
+                    "body {b} ({h:032x}) chip {c}: a constant {v:#x} that is not below the \
+                     field's modulus"
+                ));
+            }
+            cst[c].push(FE::from(v));
+            word[c].push(w);
         }
-        order.push(h);
+    }
+    // Every word from the first outside one up is some cell's ([`super::derive`]), so a body holds
+    // no more of them than cells ([`Facts::of`] makes room by the words).
+    let cells: usize = word.iter().map(Vec::len).sum();
+    if n_words as usize > super::W_EXT0 as usize + cells {
+        return Err(format!(
+            "body {b} ({h:032x}): {n_words} words for {cells} cells"
+        ));
     }
     if at != d.len() {
-        return Err(format!("{} bytes past the last body", d.len() - at));
+        return Err(format!(
+            "body {b} ({h:032x}): {} bytes past its end",
+            d.len() - at
+        ));
     }
-    let (digest, positional) = super::rom_digest_of(rom.iter().map(|(h, b)| (*h, &**b)));
-    if positional != order {
-        return Err("the bodies are not in positional order".into());
+    let body = Body {
+        rows,
+        width,
+        cst,
+        word,
+        n_words,
+        val0,
+        n_instrs,
+        label,
+        nz: Default::default(),
+    };
+    if super::body_id(&body) != h {
+        return Err(format!(
+            "body {b} is stored under {h:032x}, which is not its template's id"
+        ));
     }
-    if digest != want {
-        return Err("the ROM digest differs from its header".into());
+    Ok(body)
+}
+
+/// One body's bytes as [`parse_body`] reads them.
+pub(crate) fn body_bytes(b: &Body) -> Vec<u8> {
+    let mut v = Vec::with_capacity(b.cells() * 12 + 64 + b.label.len());
+    v.extend_from_slice(&(b.label.len() as u32).to_le_bytes());
+    v.extend_from_slice(b.label.as_bytes());
+    v.extend_from_slice(&b.n_instrs.to_le_bytes());
+    v.extend_from_slice(&b.n_words.to_le_bytes());
+    v.extend_from_slice(&b.val0.to_le_bytes());
+    for c in 0..NUM_CHIPS {
+        v.extend_from_slice(&b.rows[c].to_le_bytes());
+        v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
+        v.extend_from_slice(&(b.cst[c].len() as u64).to_le_bytes());
+        for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
+            v.extend_from_slice(&super::canon(x).to_le_bytes());
+            v.extend_from_slice(&w.to_le_bytes());
+        }
     }
-    Ok(rom)
+    v
+}
+
+/// ★ The `DBROM003` file of `bodies` (each under its id; [`parse_rom`]'s inverse): the index in id
+/// order, its digest in the header ([`rom_index`]'s rule).
+pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Vec<u8> {
+    let mut all: Vec<(u128, Vec<u8>)> = bodies.map(|(h, b)| (h, body_bytes(b))).collect();
+    all.sort_unstable_by_key(|x| x.0);
+    let mut index = Vec::with_capacity(all.len() * ROM_ENTRY);
+    for (h, bytes) in &all {
+        index.extend_from_slice(&h.to_le_bytes());
+        index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        index.extend_from_slice(blake3::hash(bytes).as_bytes());
+    }
+    rom_file_of(&index, all.iter().map(|x| x.1.as_slice()))
+}
+
+/// The file of an index and its bodies, with the index's digest in the header.
+fn rom_file_of<'a>(index: &[u8], bodies: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let n = (index.len() / ROM_ENTRY) as u64;
+    let mut v = ROM_MAGIC.to_vec();
+    v.extend_from_slice(&[0; 32]);
+    v.extend_from_slice(&n.to_le_bytes());
+    v.extend_from_slice(index);
+    for b in bodies {
+        v.extend_from_slice(b);
+    }
+    v[8..40].copy_from_slice(&index_digest(n, index));
+    v
+}
+
+/// [`rom_index`]'s digest of an index of `n` bodies.
+fn index_digest(n: u64, index: &[u8]) -> [u8; 32] {
+    let mut hs = blake3::Hasher::new();
+    hs.update(b"design-b release rom v3");
+    hs.update(&n.to_le_bytes());
+    hs.update(index);
+    hs.update(&super::super::wlfm::canon_tiers::rule_digest());
+    let release = super::super::l1_release::release_words();
+    hs.update(&(release.len() as u64).to_le_bytes());
+    for w in release.iter() {
+        for x in w.iter() {
+            hs.update(&super::canon(x).to_le_bytes());
+        }
+    }
+    *hs.finalize().as_bytes()
 }
 
 /// [`Facts`] by template digest (probed only).
@@ -1517,7 +1700,12 @@ fn walk_on(
         .v2
         .as_ref()
         .ok_or("design B verify: layout v3 needs the walk's units")?;
-    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers)
+    // Shipped closed items only from the bundle this walk's pin put in its context.
+    #[cfg(feature = "parallel")]
+    let shipped = kc.bundle();
+    #[cfg(not(feature = "parallel"))]
+    let shipped = None;
+    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers, shipped)
         .map_err(|e| format!("design B verify: {e}"))?;
     eprintln!("DBV L1 V3: {line}");
     let v3 = Some(v3);
@@ -2332,7 +2520,7 @@ pub(crate) fn level1_values(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{body_id, rom_digest_of};
+    use super::super::body_id;
     use super::*;
 
     /// ★ The ROM is held to the key's pin on the digest of the bytes parsed: a key that pins no
@@ -2755,38 +2943,16 @@ mod tests {
         check_premises(&k, &touch).expect("reads across two touching extents");
     }
 
-    /// A `DBROM002` file holding `bodies` under the ids given, in the order given, with `digest`.
-    fn rom_file(bodies: &[(u128, &Body)], digest: [u8; 32]) -> Vec<u8> {
-        let mut v = b"DBROM002".to_vec();
-        v.extend_from_slice(&digest);
-        v.extend_from_slice(&(bodies.len() as u64).to_le_bytes());
-        for (h, b) in bodies {
-            v.extend_from_slice(&h.to_le_bytes());
-            v.extend_from_slice(&(b.label.len() as u32).to_le_bytes());
-            v.extend_from_slice(b.label.as_bytes());
-            v.extend_from_slice(&b.n_instrs.to_le_bytes());
-            v.extend_from_slice(&b.n_words.to_le_bytes());
-            v.extend_from_slice(&b.val0.to_le_bytes());
-            for c in 0..NUM_CHIPS {
-                v.extend_from_slice(&b.rows[c].to_le_bytes());
-                v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
-                v.extend_from_slice(&(b.cst[c].len() as u64).to_le_bytes());
-                for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
-                    v.extend_from_slice(&super::super::canon(x).to_le_bytes());
-                    v.extend_from_slice(&w.to_le_bytes());
-                }
-            }
+    /// A `DBROM003` file of `bodies`, each stored under the id given with these bytes, in the
+    /// order given (the index entries as listed; the reader wants them in id order).
+    fn rom_raw(bodies: &[(u128, Vec<u8>)]) -> Vec<u8> {
+        let mut index = Vec::new();
+        for (h, bytes) in bodies {
+            index.extend_from_slice(&h.to_le_bytes());
+            index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            index.extend_from_slice(blake3::hash(bytes).as_bytes());
         }
-        v
-    }
-
-    /// The honest file of `bodies`: each under its own id, in positional order, with its digest.
-    fn rom_bytes(bodies: &[&Body]) -> Vec<u8> {
-        let ided: Vec<(u128, &Body)> = bodies.iter().map(|b| (body_id(b), *b)).collect();
-        let (digest, order) = rom_digest_of(ided.iter().copied());
-        let by_id: std::collections::HashMap<u128, &Body> = ided.into_iter().collect();
-        let placed: Vec<(u128, &Body)> = order.iter().map(|h| (*h, by_id[h])).collect();
-        rom_file(&placed, digest)
+        rom_file_of(&index, bodies.iter().map(|b| b.1.as_slice()))
     }
 
     fn refused(d: &[u8]) -> String {
@@ -2796,48 +2962,78 @@ mod tests {
         }
     }
 
-    /// The key reader takes a well-formed file and refuses each malformed one: its shape, a
-    /// body under an id that is not its template's, bodies out of positional order, a digest
-    /// that differs.
+    /// ★ The key reader takes a well-formed file and refuses each malformed one: a DBROM002 file
+    /// by name, another magic, a truncated or overlong file, an index digest that differs from its
+    /// header, ids out of order or twice, a body whose bytes are not its index digest's, a body
+    /// under an id that is not its template's, a cell past the body's words, value words that
+    /// start past them, more words than cells to name them, a body with bytes past its end. Each
+    /// body's own rules are checked whatever its place.
     #[test]
     fn rom_reader_refuses_malformed_keys() {
         let (a, b) = (body(&[(0, 0), (1, 0)], 3), body(&[(0, 3), (5, NONE)], 4));
         let (ia, ib) = (body_id(&a), body_id(&b));
         assert_ne!(ia, ib);
-        let good = rom_bytes(&[&a, &b]);
+        let good = rom_file([(ia, &a), (ib, &b)].into_iter());
         let rom = parse_rom(&good).expect("a well-formed key");
         assert_eq!(rom.len(), 2);
         assert_eq!(Facts::of(&rom[&ib]), Facts::of(&b));
-        assert!(refused(&good[..good.len() - 1]).contains("truncated"));
+        assert_eq!(rom_index(&good).expect("an index").bodies.len(), 2);
+        let mut two = good.clone();
+        two[..8].copy_from_slice(b"DBROM002");
+        assert!(refused(&two).contains("a DBROM002 file"));
+        let mut magic = good.clone();
+        magic[7] = b'9';
+        assert!(refused(&magic).contains("not a DBROM003 file"));
+        assert!(refused(&good[..good.len() - 1]).contains("past the file's end"));
         let mut long = good.clone();
         long.push(0);
         assert!(refused(&long).contains("past the last body"));
-        let (digest, order) = rom_digest_of([(ia, &a), (ib, &b)].into_iter());
-        let first_a = order[0] == ia;
-        let (first, second) = if first_a { (&a, &b) } else { (&b, &a) };
-        let (h1, h2) = (body_id(first), body_id(second));
-        assert!(refused(&rom_file(&[(h1, first), (h1, first)], digest)).contains("twice"));
-        let wide = body(&[(0, 9)], 3);
-        assert!(refused(&rom_file(&[(body_id(&wide), &wide)], digest)).contains("word 9"));
-        let mut magic = good.clone();
-        magic[7] = b'1';
-        assert!(refused(&magic).contains("DBROM002"));
-        // Each body under the other's id.
-        assert!(
-            refused(&rom_file(&[(h2, first), (h1, second)], digest))
-                .contains("not its template's id")
-        );
-        // Honest ids and digest, the bodies swapped out of positional order.
-        assert!(
-            refused(&rom_file(&[(h2, second), (h1, first)], digest)).contains("positional order")
-        );
-        // One digest byte changed.
         let mut dig = good.clone();
         dig[8] ^= 1;
-        assert!(refused(&dig).contains("digest differs"));
+        assert!(refused(&dig).contains("index digest differs"));
+        // Ids out of order, and twice (the index digest recomputed: the header is honest).
+        let (lo, hi) = if ia < ib {
+            ((ia, &a), (ib, &b))
+        } else {
+            ((ib, &b), (ia, &a))
+        };
+        let raw = |x: &[(u128, &Body)]| -> Vec<(u128, Vec<u8>)> {
+            x.iter().map(|(h, b)| (*h, body_bytes(b))).collect()
+        };
+        assert!(refused(&rom_raw(&raw(&[hi, lo]))).contains("not strictly increasing"));
+        assert!(refused(&rom_raw(&raw(&[lo, lo]))).contains("not strictly increasing"));
+        // A body byte changed under its index entry (the index and its digest honest).
+        let mut flip = good.clone();
+        let last = flip.len() - 1;
+        flip[last] ^= 1;
+        assert!(refused(&flip).contains("not its index digest's"));
+        // Each body under the other's id (ids in order, digests of the bytes given).
+        let swapped = rom_raw(&[(lo.0, body_bytes(hi.1)), (hi.0, body_bytes(lo.1))]);
+        assert!(refused(&swapped).contains("not its template's id"));
+        // A cell whose word is past the body's words.
+        let wide = body(&[(0, 9)], 3);
+        let e = refused(&rom_raw(&[(body_id(&wide), body_bytes(&wide))]));
+        assert!(e.contains("word 9"), "{e}");
+        // Value words that start past the body's words (the id covers neither count).
+        let mut past = body(&[(0, 0), (1, 0)], 3);
+        past.val0 = 4;
+        assert_eq!(body_id(&past), ia);
+        let e = refused(&rom_raw(&[(ia, body_bytes(&past))]));
+        assert!(e.contains("value words start at 4 of 3"), "{e}");
+        // More words than the three fixed ones and one a cell: 5 of two cells read, 6 do not.
+        let mut many = body(&[(0, 0), (1, 0)], 5);
+        parse_rom(&rom_file([(ia, &many)].into_iter())).expect("a word a cell");
+        (many.n_words, many.val0) = (6, 6);
+        let e = refused(&rom_raw(&[(ia, body_bytes(&many))]));
+        assert!(e.contains("6 words for 2 cells"), "{e}");
+        // A body with a byte past its end.
+        let mut extra = body_bytes(&a);
+        extra.push(0);
+        assert!(refused(&rom_raw(&[(ia, extra)])).contains("past its end"));
         // A changed cell constant under the honest body's id.
         let a2 = body(&[(0, 0), (2, 0)], 3);
-        assert!(refused(&rom_file(&[(ia, &a2)], digest)).contains("not its template's id"));
+        let e = refused(&rom_raw(&[(ia, body_bytes(&a2))]));
+        assert!(e.contains("not its template's id"), "{e}");
     }
 
     /// The key reader refuses a constant that is not below the field's modulus (the same value
@@ -2846,48 +3042,47 @@ mod tests {
     fn rom_reader_refuses_a_constant_past_the_modulus_and_a_wrapping_size() {
         const P: u64 = 0xffff_ffff_0000_0001;
         let a = body(&[(5, 0), (1, 0)], 3);
-        let good = rom_bytes(&[&a]);
-        parse_rom(&good).expect("a well-formed key");
+        let ia = body_id(&a);
+        parse_rom(&rom_file([(ia, &a)].into_iter())).expect("a well-formed key");
         // The first cell's constant, 5, written as 5 + p: the same field element.
-        let five = good
+        let mut big = body_bytes(&a);
+        let five = big
             .windows(8)
             .position(|w| w == 5u64.to_le_bytes())
             .expect("the constant 5");
-        let mut big = good.clone();
         big[five..five + 8].copy_from_slice(&(5 + P).to_le_bytes());
         assert_eq!(FE::from(5 + P), FE::from(5u64));
-        assert!(refused(&big).contains("not below the field's modulus"));
+        assert!(refused(&rom_raw(&[(ia, big)])).contains("not below the field's modulus"));
         // Chip 0 with 2^31 rows of 2^31: 2^62 cells, whose 12 bytes each wrap to 0 in a u64.
-        // Before: `take(0)` passed and 2^62 cells were reserved. Now the size is refused.
-        let mut v = b"DBROM002".to_vec();
-        v.extend_from_slice(&[0; 32]);
-        v.extend_from_slice(&1u64.to_le_bytes());
-        v.extend_from_slice(&0u128.to_le_bytes());
+        let mut v = Vec::new();
         v.extend_from_slice(&0u32.to_le_bytes());
         for word in [1u32, 1, 1, 1 << 31, 1 << 31] {
             v.extend_from_slice(&word.to_le_bytes());
         }
         v.extend_from_slice(&(1u64 << 62).to_le_bytes());
-        assert!(refused(&v).contains("4611686018427387904 cells"));
-        // A label length past the file's end reads as truncated.
-        let mut long = b"DBROM002".to_vec();
-        long.extend_from_slice(&[0; 32]);
-        long.extend_from_slice(&1u64.to_le_bytes());
-        long.extend_from_slice(&0u128.to_le_bytes());
-        long.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(refused(&long).contains("truncated"));
+        assert!(refused(&rom_raw(&[(0, v)])).contains("4611686018427387904 cells"));
+        // A label length past the body's end reads as truncated.
+        let long = u32::MAX.to_le_bytes().to_vec();
+        assert!(refused(&rom_raw(&[(0, long)])).contains("truncated"));
+        // An index of more bodies than the file holds is refused before room is made for it.
+        let mut many = rom_file([(ia, &a)].into_iter());
+        many[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(refused(&many).contains("past the file's end"));
     }
 
-    /// ★ The ROM is held to the key's pin before it is parsed: under a key that pins no ROM, or
-    /// another one, the refusal is the pin's and the parser is never called (the file's bytes
-    /// are still held, whatever they are); under the key that pins these bytes it is called.
+    /// ★ The ROM is held to the key's pin before a body is parsed: under a key that pins no ROM,
+    /// or another one, the refusal is the pin's and the parser is never called; a file whose
+    /// index does not read is refused before the pin; under the key that pins its index digest
+    /// it is parsed.
     #[test]
     fn a_rom_off_the_keys_pin_is_refused_before_it_is_parsed() {
-        let file = RomRead::of(
-            "rom.bin".into(),
-            b"no parser takes this".to_vec(),
-            std::time::Duration::ZERO,
-        );
+        let a = body(&[(0, 0), (1, 0)], 3);
+        let mut bytes = rom_file([(body_id(&a), &a)].into_iter());
+        // A body byte changed: the index (and so the pin) still read, the body does not.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        let file = RomRead::of("rom.bin".into(), bytes, std::time::Duration::ZERO);
+        let pin = *file.digest.as_ref().expect("the index reads");
         let parsed = std::cell::Cell::new(0);
         let parse = || {
             parsed.set(parsed.get() + 1);
@@ -2902,10 +3097,55 @@ mod tests {
         let why = pin_then_parse(&file, None, parse).unwrap_err();
         assert!(why.contains("pins no ROM"), "{why}");
         assert_eq!(parsed.get(), 0, "an unpinned file reached the parser");
-        // Under its own pin the file is parsed, and refused for what it holds.
-        let why = pin_then_parse(&file, Some(file.digest), parse).unwrap_err();
-        assert_eq!((parsed.get(), why.as_str()), (1, "not a DBROM002 file"));
+        // Under its own pin the file is parsed, and refused for what its body holds.
+        let why = pin_then_parse(&file, Some(pin), parse).unwrap_err();
+        assert_eq!(parsed.get(), 1);
+        assert!(why.contains("not its index digest's"), "{why}");
         assert!(file.take().is_none());
+        // `rompin` gives no pin for that file: its bodies are checked first.
+        let tampered = {
+            let mut b = rom_file([(body_id(&a), &a)].into_iter());
+            let last = b.len() - 1;
+            b[last] ^= 1;
+            b
+        };
+        assert_eq!(index_pin(&tampered), Ok(pin));
+        let e = crate::lfm::kc_release::designb_rom_pin(&tampered).expect_err("no pin");
+        assert!(e.contains("not its index digest's"), "{e}");
+        let honest = rom_file([(body_id(&a), &a)].into_iter());
+        assert_eq!(crate::lfm::kc_release::designb_rom_pin(&honest), Ok(pin));
+        // The pin is taken over the index bytes before their structure is read: an index whose
+        // ids go back is refused by the pin under another key, and by the parser only under its
+        // own pin.
+        let b2 = body(&[(0, 3), (5, NONE)], 4);
+        let (lo, hi) = {
+            let (x, y) = ((body_id(&a), &a), (body_id(&b2), &b2));
+            if x.0 < y.0 { (x, y) } else { (y, x) }
+        };
+        let back = RomRead::of(
+            "rom.bin".into(),
+            rom_raw(&[(hi.0, body_bytes(hi.1)), (lo.0, body_bytes(lo.1))]),
+            std::time::Duration::ZERO,
+        );
+        let own = *back.digest.as_ref().expect("the index bytes hash");
+        let why = pin_then_parse(&back, Some(pin), || panic!("parsed")).unwrap_err();
+        assert!(
+            why.contains("is not the one the verifier key pins"),
+            "{why}"
+        );
+        let why = pin_then_parse(&back, Some(own), || {
+            parse_rom(&back.take().expect("the bytes")).map(|_| ())
+        })
+        .unwrap_err();
+        assert!(why.contains("not strictly increasing"), "{why}");
+        // A file whose index does not read: refused by name, never parsed, whatever the pin.
+        let junk = RomRead::of(
+            "rom.bin".into(),
+            b"no parser takes this".to_vec(),
+            std::time::Duration::ZERO,
+        );
+        let why = pin_then_parse(&junk, Some(pin), || panic!("parsed")).unwrap_err();
+        assert!(why.contains("not a DBROM003 file: refused before"), "{why}");
     }
 
     /// ★ The release macros are taken only under a key that pins their digest: with no key, under
