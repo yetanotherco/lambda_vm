@@ -402,60 +402,6 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
     }
 }
 
-/// PoC only (G2, never merged): `ZF_POC_PLAN=1`: the chain's level plans
-/// derived from level 1's build, each next level's program emitted over the
-/// one below's shape and built with its stacks committed on the host, no
-/// proof: per level its binding, rows, groups, polynomials per group and
-/// whether it takes the wrap.
-fn poc_plan_chain(
-    plan: &WhirBlockPlan,
-    level1: &WlfmBuild,
-    stop: LevelStop,
-    last: LastLevel,
-    greedy_lean_tail: bool,
-) -> Result<(), String> {
-    let print = |index: usize, a: &WlfmArtifacts| -> Result<(), String> {
-        let rows: u64 = a.table_num_vars.iter().map(|&v| 1u64 << v).sum();
-        let shapes = a.stacked_shapes(&a.airs())?;
-        let layouts = crate::multilinear_prove::stacks(&shapes, &a.sizes, &a.config)
-            .map_err(|e| format!("{e:?}"))?
-            .0;
-        let polys: Vec<usize> = layouts.iter().map(|l| l.num_polys()).collect();
-        let stack_polys: Vec<usize> = a.stacks.iter().map(|s| s.layout.num_polys()).collect();
-        let (wrap2, wrap4) = (
-            fits_wrap(a, last.rate, 2).unwrap_or(false),
-            fits_wrap(a, last.rate, 4).unwrap_or(false),
-        );
-        println!(
-            "G2 PLAN level {index}: prep {:?} rows {rows} tables {} groups {} polys {polys:?} prepared stacks {stack_polys:?} fits_wrap(2) {wrap2} fits_wrap(4) {wrap4}",
-            a.prep,
-            a.table_num_vars.len(),
-            a.sizes.len(),
-        );
-        Ok(())
-    };
-    print(1, &level1.artifacts)?;
-    let mut child = child_of_build(plan, level1, 1);
-    for index in 2..=MAX_LEVELS {
-        let (program, _) = next_program(&child, index, greedy_lean_tail)?;
-        let rounds = child.artifacts.rounds;
-        let bound = ChainKind::after(&child.artifacts);
-        let _canon =
-            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
-        let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
-            prepare_level_as(&program, rate, levers, rounds)
-        })?;
-        let build = pre.commit(StackPlace::Host)?;
-        print(index, &build.artifacts)?;
-        if !level_more(stop, index, &build) {
-            println!("G2 PLAN levels {index}");
-            return Ok(());
-        }
-        child = child_of_build(plan, &build, index);
-    }
-    Err(format!("G2 PLAN: no last level in {MAX_LEVELS}"))
-}
-
 /// The first level that may take the wrap: level 2 (level 1 is the block's leaf).
 pub(crate) const WRAP_MIN_LEVEL: usize = 2;
 
@@ -1165,6 +1111,7 @@ static LANES_FOR_TEST: std::sync::Mutex<Option<stark::multilinear_block::PhaseAL
 /// Tests only: every level's phase-A lanes for the process, whatever the
 /// knob says (`None` restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_commits_by_card_for_test(lanes: Option<stark::multilinear_block::PhaseALanes>) {
     *LANES_FOR_TEST.lock().unwrap_or_else(|e| e.into_inner()) = lanes;
 }
@@ -1179,6 +1126,7 @@ thread_local! {
 /// Tests only: the phase-A lanes of every level proved on this thread
 /// (`None` restores the process's).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_commits_by_card_on_thread_for_test(
     lanes: Option<stark::multilinear_block::PhaseALanes>,
 ) {
@@ -1412,6 +1360,7 @@ std::thread_local! {
 /// Tests only: [`fill_parts`] forced on this thread (`None` restores the
 /// default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_fill_parts_for_test(on: Option<bool>) {
     FILL_PARTS_FOR_TEST.with(|c| c.set(on));
 }
@@ -1436,6 +1385,7 @@ std::thread_local! {
 /// Tests only: [`commit_next_early`] forced on this thread (`None` restores
 /// the default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_commit_next_early_for_test(on: Option<bool>) {
     COMMIT_NEXT_EARLY_FOR_TEST.with(|c| c.set(on));
 }
@@ -1508,6 +1458,7 @@ std::thread_local! {
 /// Tests only: [`waves_in_order`] forced on this thread (`None` restores the
 /// default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_waves_in_order_for_test(on: Option<bool>) {
     WAVES_IN_ORDER_FOR_TEST.with(|c| c.set(on));
 }
@@ -1711,6 +1662,7 @@ static VALIDATE_AT_ONCE_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomi
 /// Tests only: [`validate_at_once`] forced for the process (`None` restores
 /// the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_validate_at_once_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -1748,6 +1700,7 @@ static VALIDATE_AFTER_FILL_FOR_TEST: std::sync::atomic::AtomicU8 =
 /// Tests only: [`validate_after_fill`] forced for the process (`None`
 /// restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_validate_after_fill_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -2028,6 +1981,7 @@ static PACKS_BESIDE_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::A
 /// the knob): a level's prepare runs on threads of the driver's own. A test
 /// that sets it runs alone.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_packs_beside_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -2184,6 +2138,7 @@ std::thread_local! {
 /// Tests only: [`next_beside`] forced on this thread (`None` restores the
 /// default). The driver reads it on its own thread.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_next_beside_for_test(on: Option<bool>) {
     NEXT_BESIDE_FOR_TEST.with(|c| c.set(on));
 }
@@ -2671,6 +2626,7 @@ static FREE_BESIDE_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 /// Tests only: [`free_beside`] forced for the process (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_free_beside_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -2874,6 +2830,7 @@ thread_local! {
 /// Tests only: [`settle_late`] forced on this thread (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_settle_late_for_test(on: Option<bool>) {
     SETTLE_LATE_FOR_TEST.with(|c| c.set(on));
 }
@@ -3602,10 +3559,24 @@ pub(crate) fn derive_levels_last(
     Ok(levels)
 }
 
+/// Tests only: level 1's program paged as the prover pages it ([`level1_program`]), admitted.
+/// Refused when the compile kept the emission order (it only prints that): the driver's proofs are
+/// over the paged rows.
+#[cfg(test)]
+pub(crate) fn paged_level1_program(plan: &WhirBlockPlan) -> Result<LfmProgram, String> {
+    let (program, ..) = level1_program(plan)?;
+    let pages = cfg!(all(feature = "parallel", not(feature = "blake2b-320")));
+    if pages && program.page.is_none() {
+        return Err("level 1's program is not paged".into());
+    }
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    Ok(program)
+}
+
 /// Tests only: every level of `plan`'s chain bound by evaluation
-/// ([`check_stop`]): level 1 digested and bound to the plan's id, each next
-/// level over the one below's shape. ⛔ Not an entry: it hands
-/// out a digested chain's level 2 (the levels' leg program) with nothing that
+/// ([`check_stop`]): level 1 paged ([`paged_level1_program`]), digested and
+/// bound to the plan's id, each next level over the one below's shape. ⛔ Not
+/// an entry: it hands out a digested chain's level 2 (the levels' leg program) with nothing that
 /// compares its digest words, so it exists in tests alone. The verifier
 /// derives its own and frees level 1 before level 2
 /// ([`verify_levels_digested`]).
@@ -3618,7 +3589,7 @@ pub(crate) fn derive_levels_bound(
 ) -> Result<Vec<Level>, String> {
     check_stop(stop)?;
     let level1 = build_level_bound(
-        plan.closed_block_program()?,
+        paged_level1_program(plan)?,
         level_rounds(plan),
         on_host,
         (stop, 1),
@@ -3706,8 +3677,13 @@ pub(crate) fn prove_levels(
         };
         let arena = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let filled =
-            super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)?;
+        // A paged level 1's records follow its page order.
+        let filled = execute_level_filled_by(
+            &level.program,
+            || Ok(&level.program),
+            &arenas,
+            level.build.artifacts.hasher,
+        )?;
         let proof =
             prove_wlfm_traces_as(&level.build, filled, prefix_check(), WlfmProving::Streamed)
                 .map_err(|e| format!("level {}: {e}", k + 1))?;
@@ -4199,13 +4175,13 @@ pub(super) fn verify_derived_level(
 /// evaluation, against a plan the caller
 /// derived: level 1 derived on the host with its columns (and no prepared
 /// stack committed), the last proof's words cut into the block's and the
-/// columns digest, the digest checked against level 1's columns at the
-/// file's `points` ([`super::wlfm::check_digested`]), level 1 freed, then
-/// level 2 derived from level 1's shape, `last` verified against it and its
+/// columns digest, the digest checked against the whole paged level 1's
+/// columns at the file's `points` ([`paged_level1_digest`]), level 2 derived
+/// from level 1's shape, `last` verified against it and its
 /// words claiming the block. It trusts `plan`, so it is not a public entry.
 ///
-/// ⚠ The order of the refusals: the comparison runs first, so that level 1's
-/// columns are freed before level 2 is derived. Level 1's identity holds the
+/// ⚠ The order of the refusals: the comparison's comes first, before level
+/// 2's or the last proof's. Level 1's identity holds the
 /// statement's id, so a file whose statement is not the proved one is
 /// refused by the comparison ("the published columns digest differs"),
 /// before the last proof's check or the claim check would see it; its text
@@ -4365,11 +4341,10 @@ fn verify_levels_with_points(
     match last {
         #[cfg(test)]
         LastProof::Legacy(proof) if !test_hooks::get().skip_digested_check => {
-            super::wlfm::compare_digested(
-                &level1.artifacts,
-                &tables,
-                &level1_points,
-                &values,
+            // The whole paged program's digest, as below: the pieces fold's values are in
+            // emission order.
+            super::wlfm::compare_digest_words(
+                &paged_level1_digest(plan, stop, last_level, &level1_points)?,
                 &published(proof, 1),
             )?
         }
@@ -7967,10 +7942,6 @@ fn prove_levels_from_level1(
             &levels[0].build.artifacts,
         ))
         .map_err(|e| format!("level 1 (design B change U): {e}"))?;
-    }
-    if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
-        poc_plan_chain(plan, &levels[0].build, stop, last, greedy_lean_tail)?;
-        return Err("ZF_POC_PLAN: plan only, nothing proved".into());
     }
 
     // Level 1: fill and prove; then each level over the one below, its

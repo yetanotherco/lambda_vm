@@ -60,6 +60,7 @@ static TAIL_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// Tests only: [`tail`] forced for the whole process (`None` restores the
 /// knob). A test that sets it runs alone.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_tail_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -92,6 +93,7 @@ static UNTRIMMED_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 /// Tests only: [`UNTRIMMED_ENV`] forced for the whole process (`None`
 /// restores the knob). A test that sets it runs alone.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_untrimmed_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,

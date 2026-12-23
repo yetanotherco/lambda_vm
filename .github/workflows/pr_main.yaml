@@ -26,7 +26,7 @@ jobs:
     # "Lint" is a required check, don't change the name
     name: Lint
     runs-on: lambda-vm-16core
-    timeout-minutes: 12
+    timeout-minutes: 20
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
       - name: Checkout sources
@@ -445,7 +445,7 @@ jobs:
                 | test(compression_one_refuses_several_chains_before_it_proves)
                 | test(a_w_leaf_above_the_list_pads_to_a_ceiling) | test(a_stated_family_short_of_the_programs_rows_is_refused)
                 | test(a_bundle_off_the_keys_pin_or_release_is_refused) | test(the_fixed_tables_match_the_sum_over_their_rows)
-                | test(the_evaluators_match_the_sum_over_the_rows) | test(macros_pin) | test(a_refused_walk_leaves_no_new_cache_entries)'
+                | test(the_evaluators_match_the_sum_over_the_rows) | test(macros_pin) | test(macro_file) | test(a_refused_walk_leaves_no_new_cache_entries)'
 
   test-prover-comprehensive:
     name: Prover comprehensive tests

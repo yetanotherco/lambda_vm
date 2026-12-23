@@ -81,6 +81,7 @@ impl WhirTranscript {
     /// segment: the next operation draws or reads the state. A value past the count that shares
     /// the final block with live bytes must be zero (the circuit refuses it otherwise); the caller
     /// binds `count`.
+    #[cfg(test)]
     pub fn absorb_exts_bounded(
         &mut self,
         b: &mut LfmBuilder,
@@ -165,6 +166,7 @@ impl WhirTranscript {
 
     /// Route 2, B2c: `append_field_element` of every value in `values` if `present` (a boolean
     /// cell the caller binds), else nothing ([`TranscriptReplay::append_halves_if`]).
+    #[cfg(test)]
     pub fn absorb_exts_if(&mut self, b: &mut LfmBuilder, present: Felt, values: &[Ext]) {
         let mut halves = Vec::with_capacity(2 * COORDINATES_PER_EXT * values.len());
         for v in values {
@@ -214,6 +216,7 @@ impl WhirTranscript {
     /// Runtime halves as they stand: each half a `u32` whose four little-endian bytes enter the
     /// stream (a small value's little-endian `u64` is `[v, 0]`). The caller bounds each half below
     /// `2^32`.
+    #[cfg(test)]
     pub(crate) fn absorb_runtime_halves(&mut self, halves: &[Felt]) {
         append_runtime_halves(&mut self.t, halves);
     }
@@ -257,6 +260,7 @@ impl WhirTranscript {
     }
 
     /// Every later field draw live under `live` ([`TranscriptReplay::set_live`]).
+    #[cfg(test)]
     pub(crate) fn set_live(&mut self, live: Option<Felt>) {
         self.t.set_live(live);
     }
