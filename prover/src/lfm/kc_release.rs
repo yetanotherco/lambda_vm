@@ -51,6 +51,12 @@ pub fn kc_bundle_of_proofs(
         };
         let (pieces, pieces_line) = super::designb_host::sched2::prec::finish_record()?;
         super::kc_bundle::set_collected_pieces(pieces)?;
+        // Section (e): every release macro's closed items, each searched and checked above
+        // (`check_every_release_macro`), in their shipped form.
+        let (_, file) = release_macros()?.ok_or("kcbundle: no release macros")?;
+        let lib = super::designb_host::sched2::kcclose::closed_lib()?
+            .ok_or("kcbundle: no release macros")?;
+        super::kc_bundle::set_collected_closed(lib.shipped_section(file.keys())?)?;
         let out = collect_finish(&ids)?;
         let t = std::time::Instant::now();
         let b = super::kc_bundle::KcBundle::parse(&out)?;
@@ -58,12 +64,14 @@ pub fn kc_bundle_of_proofs(
         let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
         let line = format!(
             "KCBUNDLE proofs {} release macros checked {macros} bus decisions {} fixed-row lists {} \
-             bytes {} blake3 {} source {}\n\
+             closed items of {} macros ({} bytes) bytes {} blake3 {} source {}\n\
              {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
              keys; the bundle parsed in {parse_ms:.1} ms",
             proofs.len(),
             b.buses.len(),
             b.rows.len(),
+            b.closed.len(),
+            b.closed.values().map(Vec::len).sum::<usize>(),
             out.len(),
             super::kc_bundle::hex(&b.file_digest),
             super::kc_bundle::hex(&b.source),
@@ -79,6 +87,29 @@ pub fn kc_bundle_of_proofs(
     {
         let _ = (elf, key, proofs);
         Err("kcbundle needs the design B walk (build with --features designb-v3)".into())
+    }
+}
+
+/// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM003`): its index
+/// digest, which covers every body through the body's own digest in the index (`lean_plan
+/// rompin`). Given only for a file the verifier's reader takes whole: the index (ids strictly
+/// increasing, bodies tiling the file), every body held to its index digest, and every body's rules
+/// (lengths, cells, words, canonical constants, the body under its own template id).
+pub fn designb_rom_pin(rom: &[u8]) -> Result<[u8; 32], String> {
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    {
+        use super::designb_host::verify::{parse_rom, rom_index};
+        let index = rom_index(rom)?;
+        let bodies = parse_rom(rom)?;
+        if bodies.len() != index.bodies.len() {
+            return Err("the ROM's bodies are not its index's".into());
+        }
+        Ok(index.digest)
+    }
+    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    {
+        let _ = rom;
+        Err("the design B ROM needs the parallel BLAKE3 build".into())
     }
 }
 
@@ -124,13 +155,15 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// template that holds leaves stamped a call of some such walk (a template without leaves is
 /// never stamped, its calls run the body: named, and it fails nothing), every record of the
 /// bundle is visited by some proof, every release macro passes the checks a verify runs on the
-/// ones it uses, and the environment holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
+/// ones it uses, some verify closed a record from the bundle's shipped items, and the environment
+/// holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
 /// record its groups and the proofs that cover it, then the summary line. Needs the walk
 /// (`canon-tiers`). Before any proof is read: at least one proof is given, `key` is this
 /// verifier's and `elf`'s and pins the ROM, the release macros and the bundle this process
 /// loaded, the bundle was made for the key's release, and `prover_bundle`, the bundle the
 /// prover's build reads, equals this build's in every byte but the stamp
-/// ([`super::kc_bundle::same_after_the_stamp`]).
+/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds every
+/// record closed already, counts none as closed from the bundle and fails.
 pub fn kc_release_gate(
     elf: &[u8],
     key: &VerifierKey,
@@ -181,6 +214,15 @@ pub fn kc_release_gate(
             .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         let macros = super::designb_host::verify::check_every_release_macro()
             .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
+        // Section (e): every record searched here (above, never from the bundle) and the
+        // bundle's shipped items required to be those, to decode and to pass the check.
+        let (_, file) = super::designb_host::verify::release_macros()?
+            .ok_or("KC RELEASE GATE: refused: no release macros")?;
+        let lib = super::designb_host::sched2::kcclose::closed_lib()?
+            .ok_or("KC RELEASE GATE: refused: no release macros")?;
+        let shipped = lib
+            .check_shipped(file.keys(), own)
+            .map_err(|e| format!("KC RELEASE GATE: FAIL: {e}"))?;
         KC_SHADOW_ARM.store(true, Ordering::SeqCst);
         // Every walk against its full emission too: what cross-checks the stamped templates.
         super::designb_host::FULL_CHECK.store(true, Ordering::SeqCst);
@@ -197,6 +239,7 @@ pub fn kc_release_gate(
                 .unwrap_or_else(std::sync::PoisonError::into_inner))
         };
         walks(&|w| *w = Some(GateWalks::default()));
+        let taken = lib.made().shipped;
         let mut visits = Vec::new();
         let mut uncovered = 0;
         for (name, bytes) in proofs {
@@ -220,6 +263,13 @@ pub fn kc_release_gate(
         let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
         let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
         let mut lines = gate_verdict(&records, &visits, uncovered)?;
+        // The verifies ran on closed items decoded from the bundle, as a release verify does.
+        let taken = lib.made().shipped - taken;
+        if taken == 0 {
+            return Err(
+                "KC RELEASE GATE: FAIL: no verify closed a record from the K / C bundle".into(),
+            );
+        }
         let templates = b.pieces.as_ref().map_or_else(Vec::new, |p| p.labels());
         // Every template that holds leaves stamped a call under the full emission, or the gate
         // fails: the walks' tally is the only thing that compares a template's leaves with its
@@ -236,7 +286,11 @@ pub fn kc_release_gate(
         lines.splice(at..at, checked);
         lines.insert(
             0,
-            format!("KC RELEASE GATE: {macros} release macros checked, structure and premises"),
+            format!(
+                "KC RELEASE GATE: {macros} release macros checked, structure and premises; the \
+                 bundle's closed items of {shipped} macros equal the search's and pass the check; \
+                 {taken} records closed from the bundle in the verifies"
+            ),
         );
         lines.insert(
             0,
@@ -266,6 +320,48 @@ pub fn kc_release_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test release files only (`--ignored`; never a release): a format-3 K / C bundle
+    /// (`KCROM_BUNDLE_IN`) made format 4 by appending section (e), every release macro's closed
+    /// items searched and checked here (`check_every_release_macro`, under LAMBDA_DESIGNB_KEY and
+    /// LAMBDA_DESIGNB_MACROS), written to `KCROM_BUNDLE_OUT`. The stamp is the caller's to set;
+    /// the release gate then checks section (e) against its own search.
+    #[cfg(all(
+        feature = "parallel",
+        feature = "canon-tiers",
+        not(feature = "blake2b-320")
+    ))]
+    #[test]
+    #[ignore = "makes a test bundle from the release files the environment names"]
+    fn kcrom_test_bundle_with_closed_items() {
+        let get = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let mut b = std::fs::read(get("KCROM_BUNDLE_IN")).expect("the bundle reads");
+        assert_eq!(&b[..8], super::super::kc_bundle::KC_BUNDLE_MAGIC);
+        assert_eq!(b[8..12], 3u32.to_le_bytes(), "a format-3 bundle");
+        b[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let n = super::super::designb_host::verify::check_every_release_macro().expect("checked");
+        let (_, file) = super::super::designb_host::verify::release_macros()
+            .expect("read")
+            .expect("given");
+        let sec = super::super::designb_host::sched2::kcclose::closed_lib()
+            .expect("a library")
+            .expect("given")
+            .shipped_section(file.keys())
+            .expect("closed");
+        b.extend_from_slice(&(sec.len() as u32).to_le_bytes());
+        for (d, v) in &sec {
+            b.extend_from_slice(d);
+            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            b.extend_from_slice(v);
+        }
+        std::fs::write(get("KCROM_BUNDLE_OUT"), &b).expect("the bundle writes");
+        println!(
+            "KCROM BUNDLE: {n} macros checked, section (e) {} entries {} bytes, bundle {} bytes",
+            sec.len(),
+            sec.values().map(Vec::len).sum::<usize>(),
+            b.len()
+        );
+    }
 
     /// The release gate refuses, before it reads a file or a proof: no proof at all, a key of
     /// another ELF, and a key that pins no K / C bundle. With one proof, the ELF's key and a

@@ -4034,25 +4034,7 @@ pub(crate) fn emit_index_sumcheck(
     }
 }
 
-/// D-ROUTE2-OPENINGS piece 3b: a variable group's commit-time OOD entry at data `(h, t)`.
-/// Natively ([`super::whir_block::emit_commit_ood_transcript`]) a fresh sponge absorbs
-/// `COMMIT_OOD_LABEL ‖ label ‖ h ‖ t ‖ log_blowup ‖ fold_word` (five little-endian `u64`s) and the
-/// group's root, draws `z₀` and refuses it inside the group's domain of `2^(h + log_blowup)`
-/// points. Here `h` and `t` enter as runtime halves `[v, 0]` (their envelope bounds them far
-/// below `2^32`), the refusal reads `z₀^(2^(h + log_blowup))` selected by `h`'s one-hot, and the
-/// point is returned at `h_max` coordinates (`z₀^(2^j)`; entries past `h` unread by a consumer
-/// that masks by `h`). Returns the point and the sponge.
-#[allow(clippy::too_many_arguments)]
-/// A group's commit-time label in level 1: a program constant (today's chains and tests), or the
-/// descriptor's own LABEL cell (route 2's leaf: one program serves every split of a tuple; review
-/// R-ROUTE2-PAIR-FMT F1 / F7). Absorbed as the native prefix's `label.to_le_bytes()`: a cell as
-/// the runtime halves `[label, 0]` (the bound digest fixes it below 2^32).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CommitLabel {
-    Const(u64),
-    #[cfg_attr(not(test), allow(dead_code))]
-    Cell(Felt),
-}
+pub(crate) use super::whir_block::CommitLabel;
 
 impl CommitLabel {
     /// `COMMIT_OOD_LABEL` then the label's eight bytes, into `tr`.
@@ -4074,6 +4056,14 @@ impl CommitLabel {
     }
 }
 
+/// D-ROUTE2-OPENINGS piece 3b: a variable group's commit-time OOD entry at data `(h, t)`.
+/// Natively ([`super::whir_block::emit_commit_ood_transcript`]) a fresh sponge absorbs
+/// `COMMIT_OOD_LABEL ‖ label ‖ h ‖ t ‖ log_blowup ‖ fold_word` (five little-endian `u64`s) and the
+/// group's root, draws `z₀` and refuses it inside the group's domain of `2^(h + log_blowup)`
+/// points. Here `h` and `t` enter as runtime halves `[v, 0]` (their envelope bounds them far
+/// below `2^32`), the refusal reads `z₀^(2^(h + log_blowup))` selected by `h`'s one-hot, and the
+/// point is returned at `h_max` coordinates (`z₀^(2^j)`; entries past `h` unread by a consumer
+/// that masks by `h`). Returns the point and the sponge.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(crate) fn emit_commit_ood_entry(
