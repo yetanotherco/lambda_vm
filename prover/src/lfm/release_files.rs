@@ -235,6 +235,14 @@ fn rule_from_the_difference(rule: &[u8], other: &[u8]) -> String {
 /// The most machines a range tier file is looked up for, to name the count it was built for.
 const MOST_MACHINES: usize = 16;
 
+/// Parses the header of the release macros given, if any: a file cut short stops a process at its
+/// start, not at its first block.
+fn parse_macros() -> Result<(), String> {
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    super::designb_host::verify::release_macros()?;
+    Ok(())
+}
+
 /// A digest's first bytes, as the log names it.
 fn short(digest: &Option<[u8; 32]>) -> String {
     match digest {
@@ -254,9 +262,11 @@ pub(crate) struct ReleaseFiles([Option<[u8; 32]>; FILES.len()]);
 impl ReleaseFiles {
     pub(crate) const BYTES: usize = ENTRY * FILES.len();
 
-    /// This process's files: each is read and parsed here if it was not yet, and its digest is the
-    /// one kept with the parsed bytes (no path is read again). A file that does not load is an
-    /// error that names it.
+    /// This process's files: each is read here if it was not yet, and its digest is the one kept
+    /// with the bytes read (no path is read again). Each is parsed here too, but the release
+    /// macros: only their header is read and its digest checked, so that a key's pin is held
+    /// before they are parsed ([`parse_macros`], next in [`Self::hold_loaded`] and
+    /// [`Self::loaded_to_prove`]). A file that does not load is an error that names it.
     pub(crate) fn loaded() -> Result<Self, String> {
         #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
         {
@@ -285,10 +295,13 @@ impl ReleaseFiles {
         Ok(Self::default())
     }
 
-    /// [`Self::loaded`] for a process that is to prove ([`refuse_without_bundle`]).
+    /// [`Self::loaded`] for a process that is to prove ([`refuse_without_bundle`]), the release
+    /// macros parsed.
     pub(crate) fn loaded_to_prove() -> Result<Self, String> {
         refuse_without_bundle()?;
-        Self::loaded()
+        let files = Self::loaded()?;
+        parse_macros()?;
+        Ok(files)
     }
 
     /// Whether a verifier under `key` takes proofs made with these files, one-card and two-card
@@ -389,6 +402,7 @@ impl ReleaseFiles {
     pub(crate) fn hold_loaded(key: &VerifierKey) -> Result<(), String> {
         let files = Self::loaded()?;
         files.held_to(key)?;
+        parse_macros()?;
         #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
         if let Some((path, bundle)) = super::kc_bundle::release_bundle()? {
             super::designb_host::verify::bundle_is_for(path, bundle, key)?;
@@ -646,5 +660,45 @@ pub(crate) mod tests {
         } else {
             refused.unwrap();
         }
+    }
+
+    /// ★ A release macro file cut one byte short, its header whole, is refused by name when a
+    /// process that is to prove starts. The files are read once a process, so the start is a
+    /// process of its own ([`a_start_on_a_cut_file`]).
+    #[test]
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    fn a_cut_macro_file_is_refused_at_startup() {
+        use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
+        let key = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
+        let mut bytes = macros_bytes(&[(key.into(), test_rec(10))]);
+        bytes.pop();
+        let path = std::env::temp_dir().join(format!("cut-macros-{}.bin", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let mut start = std::process::Command::new(std::env::current_exe().unwrap());
+        for (_, env) in FILES {
+            start.env_remove(env);
+        }
+        let name = "lfm::release_files::tests::a_start_on_a_cut_file";
+        let out = start
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .env(FILES[MACROS].1, &path)
+            .output()
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    /// [`a_cut_macro_file_is_refused_at_startup`]'s process.
+    #[test]
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
+    fn a_start_on_a_cut_file() {
+        ReleaseFiles::loaded().expect("the header is whole");
+        let e = ReleaseFiles::loaded_to_prove().unwrap_err();
+        assert!(
+            e.contains("release macros") && e.contains("macro 0: truncated"),
+            "{e}"
+        );
     }
 }
