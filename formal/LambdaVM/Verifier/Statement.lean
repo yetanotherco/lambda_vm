@@ -114,7 +114,7 @@ theorem witness_interactionsFit [ComputableRingChar F] {ens : Ensemble F PublicI
 
 `Balance.logUpUpTo N` (every ensemble since counted pulls, `N = muMax = 510`) also asks `count · N < p`, so that a pull of
 multiplicity up to `N` is matched by a push. The uniform bound above, `2^16 · 2^27 · B`, is too
-coarse for that: the idealized static providers interact `2^16` times in their one row. So here
+coarse for that: the idealized static providers interact `2^20` times in their one row. So here
 each table gets its own bound `b component`, and only the tables of the ensemble count:
 `count ≤ V + 2^27 · Σ b`. -/
 

@@ -723,25 +723,133 @@ outside that probability, under the cover hypothesis `hcover` (below).
   `q ≡ 1`). It is `mle_append` (`combine_holds`), and a false chunk claim
   survives for at most `ℓ/|K|` of the `s'` (`sound`).
 
+Eight more files put the pieces together:
+
+- `Ladder.lean`: the ladder's schedule, `ladder_steps` in Rust. Step `i`
+  starts on layer `2i`; the active trees are those taller than `2i`, in the
+  bin's order; a tree descends two layers if it is at least `2i + 2` tall and
+  one otherwise. `state` is what the verifier holds after `i` steps (the common
+  point, each active tree's values, the claim each finished tree was left
+  with at its step's point, shared by the trees of its height), so
+  `ladder_sound`'s `Good`, `hbad` and `hnext` hold by construction and
+  `ladder_steps_sound` has no hypothesis on the schedule: a false root
+  survives `L` steps with probability at most
+  `Σ_i ((2A_i − 1) + 2i·deg_i + lay_i)/|K|`. `Tree.ofLeaves` builds a tree
+  from its leaves; its root is `Gkr.root` (`ofLeaves_root`).
+- `Block.lean`: the block. A cut table's combined claim on `ℓ + (b' + n)`
+  variables is the group sumcheck's leaf claim on `(ℓ + b') + n`
+  (`combine_argue_holds`, `combine_argue_sound`); the `s'` of all the cut
+  tables of a bin, drawn together, catch a false chunk claim but for
+  `L/|K|` (`chunks_stage`); a group is a sequence of stages, each with a
+  prover that sees the challenges before it and sends each stage's roots
+  after them, and its bounds add up (`pipeline_sound`). `class_sound` is one
+  class of buses: unbalanced leaves pass the check on the claimed roots for
+  at most `(n·L + n)/|K|` of `(α, z)` when the roots are true, and a false
+  root is caught by what follows. `block_sound` is the block: `(α, z)` and
+  `β` drawn once, the groups on their own forks, the global balance on all
+  the groups' outputs after them. If the global leaves do not balance, a row
+  breaks a constraint or a local class does not balance, the block is
+  accepted with probability at most `((n·L + n) + m + Σ_g ε_g)/|K|`, `ε_g`
+  group `g`'s bound (`hgroup`).
+- `Group.lean`: a group, end to end. Its layout (rows, chunk and slot bits,
+  the chunks built, the bin of each pair, the steps and the trees' order in
+  each bin), its sides and its prover. Bin `j`'s stage is its ladder, then the
+  `s'` of its pairs: with false outputs it accepts and leaves true leaf
+  claims for at most `(Σ_i (…) + cut)/|K|` (`bin_sound`). The bins in
+  sequence, then the group's sumcheck: with false outputs or a failing row
+  the group accepts for at most the sum (`rest_sound`). With the local class
+  (`class_sound` at `(α_g, z_g)`) it is `block_sound`'s `hgroup`
+  (`group_sound`).
+- `BlockWitness.lean`: the block on a Clean witness. Each interaction is in
+  the global class or one group's local class; if every class balances, the
+  witness does (`balanced_of_classes`). The Rust tables cover the witness by
+  row and by
+  component (`Covers`), which holds with several groups, split chips, tables
+  Rust omits when empty and BITWISE (no constraints). `witness_block_sound`:
+  if the witness does not satisfy `witness.Constraints` and
+  `witness.Balanced`, the block is accepted with probability at most
+  `((n·L + n) + m + Σ_g ε_g)/|K|`.
+- `Slots.lean`: a tree's leaf is a slot of a table (table, pair, chunk and
+  slot bits, row): `leafSlot` is injective onto the slots of the class'
+  trees, so interactions at distinct table slots, with `0/1` on the other
+  slots, are `Gkr.Placed` in the trees, whatever the bins' order
+  (`placed_pull`).
+- `EndToEnd.lean`: `witness_block_sound` with every group running
+  `Group.lean`'s verifier, so `hgroup` and `hglobal` are theorems
+  (`block_e2e`). Each group's prover also sees the other groups'
+  challenges, since Rust's forks depend only on `(α, z, β)` and the group.
+  The global check is Rust's, against what the tables owe COMMIT for the
+  published bytes (`OutputCheck`, zero with no output); on the true roots
+  it is LogUp on the global class, the verifier's pushes included
+  (`global_passes`). `spec_e2e` ends at Clean: for an ensemble sound for
+  `logUpUpTo N` whose trees have fewer than `p/N` leaves (`leafCount`, which
+  bounds the interactions), a public input that fails the ensemble's `Spec`
+  is accepted with at most the same probability plus `Σ_g rounds_g/|K|`,
+  the fixed-column check (`FixedCheck`, `card_fixed_le`). What is left as
+  hypotheses, when the fixed columns are the verifier's, is what the data
+  are: the prover's data are a Clean witness, each interaction at its own
+  slot of the tables with `0/1` on the others (`Slotted`, which gives the
+  trees' `Gkr.Placed` and `Chunks.Padded`, `Slots.lean`) and its rows
+  covered by Rust's (`Covers`); the tables' degree; every tree fits in its
+  bin's steps; the verifier publishes `out` (`Publishes`); and WHIR and
+  Fiat-Shamir. The ensemble owes the rest: it is sound for `logUpUpTo N`
+  (`hsound`) and its Clean heights, not Rust's, meet its `Assumptions`
+  (`hassm`); no Clean lookups (`hlookups`); distinct bus ids (`hbus`);
+  messages fit in `L` (`hL`), constraints in `m` (`hm`). The theorem is
+  about Rust's verifier when `committed` are the fixed columns the prover
+  commits; nothing in it ties them to `rows`. The bins may be in any order
+  (`loc`); Rust runs the local ones first, so an instance numbers them
+  first.
+- `Static.lean`: `Fixed` and `StaticLookupChannel`. Rust commits BITWISE as
+  `2^n` rows of fixed columns and a multiplicity column; the model has one
+  row of multiplicities (`countedPushStatic`). If the verifier's own columns
+  spell the static table, the committed table's leaves add up message by
+  message to the idealized provider's, except with probability `n/|K|` over
+  the fixed-column check (`static_sound`). It is not in `spec_e2e`'s chain:
+  there `card_fixed_le` counts wrong fixed columns, and with the verifier's
+  columns BITWISE's rows are slots of `Slotted` like any table's.
+- `Chips.lean`: the facts the ensembles owe these theorems. No component of
+  `eqLookup` or `LtStaged` uses Clean's lookups (`hlookups`), and both fit
+  under the statement checks for counted pulls (`TableBound`, with `2^20 +
+  2^20 + 6` and `14` interactions per row set; `eqLookup_fitsUpTo`,
+  `ltStaged_fitsUpTo`). These bound Clean's heights; `spec_e2e` bounds the
+  interactions by Rust's tree leaves instead (`leafCount`), since Clean has
+  one table per component and Rust several per chip.
+
+Signs follow Rust (`multilinear_logup.rs`): `+` for a sender, `−` for a
+receiver. `lean_diff` pairs a Rust sender with a Clean pull, so a leaf's
+numerator is minus Clean's `signedMult` (`Witness.leafNum`), and COMMIT's
+counterparty is a verifier push (`CommitWitness.push`, numerator `−1`).
+Balance does not see the sign.
+
+The model covers `verify_block_whir`, the base proof of one block. The
+recursion (`prover/src/lfm/`, the LFM machine and the chain of levels that
+`verify` checks by default; #1096 replaces it with Route 2) is not modelled.
+
 Hypotheses and gaps: WHIR (the column values at `r` are the committed
-columns' extensions) and Fiat-Shamir are assumed. Reads of a row's neighbour
-(shifted factors and `claim_reduce`) are not modelled, since Clean's
-constraints are per row; nor are the in-guest emitter or the recursion of
-#1096. #1096 (open) changes the ladder's schedule and the transcript's labels,
-not the relations of a step, and makes `DoubleC2`, which draws `c₂` in every
-step, the default; the schedule is a hypothesis of `ladder_sound` and the
-theorems count challenges without modelling the transcript, so they hold for
-both routes. The model always draws `c₂`, as `DoubleC2` does; `Double` draws
-it only in a step with a two-layer relation. A one-layer relation does not
-read it, so the bound is the same. That `N_{t,i}, D_{t,i}` are the
-interactions of `Witness.lean`, split into the global and local classes, and
-the step from `ladder_sound` and `Argue.sound` to the bus balance, are left
-for the end-to-end theorem. So is a cover of the witness by the tables:
-`sound_witness` asks that each table of the Clean witness be one table of the
-group with all its rows (`hcover`), which fails for a block with several
-groups, a chip split into several tables (`LT[0]`, `LT[1]`), a table Rust
-omits when empty, and `BITWISE` (one Rust table of `2^20` rows; one row per
-entry in the model).
+columns' extensions) and Fiat-Shamir are assumed. No production constraint
+reads a row's neighbour: `all_table_windows_match_captured_ir`
+(`prover/src/tests/ood_window_ir_tests.rs`) requires that the only next-row
+reads be the LogUp accumulator of the univariate path, so shifted factors and
+`claim_reduce` are not needed. `end_exemptions` (`RowDomain::except_last`) is
+not used in production and is not modelled. The in-guest emitter is not
+modelled. #1096 (open) changes the ladder's schedule and the transcript's
+labels, not the relations of a step, and makes `DoubleC2`, which draws `c₂` in
+every step, the default; the theorems count challenges without modelling the
+transcript, so the relations' bounds hold for both routes, and `Ladder.lean`
+follows main's `ladder_steps`. The model always draws `c₂`, as `DoubleC2`
+does; `Double` draws it in every step but one with only one-layer relations
+(the last step of a bin whose tallest tree has odd height). A one-layer
+relation does not read it, so the bound is the same. The partition of the
+tables into groups and of the trees into bins are parameters (`Layout`),
+not derived from `argue_plan_packed`, which #1096 changes: the theorems hold
+for any partition and any order of a bin's trees. The zero-denominator
+rejection in Rust looks only at the trees' outputs; with true roots that is
+enough, as a root's denominator is the product of its leaves'. LOCAL_BYTES has
+no global pair in Rust (rules `[C, N^L, D^L]`); in the model all its
+interactions are in its group's local class (`cls`), so it adds nothing to the
+global sum. `ξ` has the length of the group's tallest table, global class or
+not, which `Argue` allows (`n_t ≤ N`).
 
 ## What is intentionally not proven
 

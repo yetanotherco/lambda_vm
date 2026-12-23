@@ -10,19 +10,23 @@ public import LambdaVM.Field
 # The public output, for a Clean witness
 
 In Clean, the participant that is not a table is the ensemble's verifier program. For the
-public output, its role is the one `compute_commit_bus_offset` plays in Rust: it pulls, from the
+public output, its role is the one `compute_commit_bus_offset` plays in Rust: it receives, on the
 COMMIT channel, the message `(s + j, bⱼ)` of every published byte (`s` the start index, `0` for a
-block proof). `Publishes` states that the ensemble's verifier interactions are exactly those
-pulls, in order.
+block proof), which COPY_W sends. The signs are Rust's (`Witness.lean`): a Rust sender is a
+Clean pull and a Rust receiver a Clean push, as `lean_diff` pairs them, so the verifier pushes
+each published message with multiplicity `1` (numerator `−1`) and the tables pull them.
+`Publishes` states that the ensemble's verifier interactions are exactly those pushes, in
+order.
 
 For such an ensemble:
 
 * `check_iff_passes`: the Rust check on the tables' fractions, "they add up to `owed`", is the
-  LogUp check on all the witness's fractions, the verifier's pulls included;
+  LogUp check on all the witness's fractions, the verifier's pushes included;
 * `card_bad_challenges_le` (soundness) and `check_of_balanced` (completeness) follow from
   `Witness.lean`;
-* `tables_send_output`: balance on the COMMIT channel means the tables' net sends of a message are
-  the number of positions that publish it. For Goldilocks and `s + m ≤ p` (the verifier caps the
+* `tables_send_output`: balance on the COMMIT channel means the tables' net sends of a message
+  (Rust's sends, Clean's pulls minus pushes) are the number of positions that publish it. For
+  Goldilocks and `s + m ≤ p` (the verifier caps the
   output at 1 MiB): `tables_send_output_goldilocks`, the net sends are `1` for a published
   `(s + j, bⱼ)` and `0` for anything else, counted in `F`, so modulo `p`;
 * `card_bad_of_not_sent`: the end-to-end form. If the tables do not send exactly
@@ -40,10 +44,11 @@ section Generic
 
 variable {F : Type} [FiniteField F] {K : Type} [Field K] [DecidableEq K] [Algebra F K]
 
-/-- The verifier's pull of byte `b` at position `j` from the COMMIT channel `ch` (arity 2). -/
-def pull (ch : RawChannel F) (h : ch.arity = 2) (j : ℕ) (b : F) : Interaction F where
+/-- The verifier's push of byte `b` at position `j` on the COMMIT channel `ch` (arity 2): Rust's
+receiver, numerator `−1`. -/
+def push (ch : RawChannel F) (h : ch.arity = 2) (j : ℕ) (b : F) : Interaction F where
   channel := ch
-  direction := .pull
+  direction := .push
   mult := 1
   msg := #[(j : F), b]
   same_size := by simp [h]
@@ -72,16 +77,16 @@ lemma passes_iff (busId : String → F) (l : List (Interaction F)) (α z : K) :
   rw [Passes, forall_leaves_iff, sum_leaves_eq]
 
 omit [DecidableEq K] in
-lemma leafNum_pull (ch : RawChannel F) (h : ch.arity = 2) (j : ℕ) (b : F) :
-    leafNum (K := K) (pull ch h j b) = -1 := by
-  simp [leafNum, pull, Interaction.signedMult]
+lemma leafNum_push (ch : RawChannel F) (h : ch.arity = 2) (j : ℕ) (b : F) :
+    leafNum (K := K) (push ch h j b) = -1 := by
+  simp [leafNum, push, Interaction.signedMult]
 
 omit [DecidableEq K] in
-/-- The verifier's pull carries the message `Commit.msg` of `Commit.lean`. -/
-lemma leafMsg_pull (busId : String → F) (ch : RawChannel F) (h : ch.arity = 2)
+/-- The verifier's push carries the message `Commit.msg` of `Commit.lean`. -/
+lemma leafMsg_push (busId : String → F) (ch : RawChannel F) (h : ch.arity = 2)
     (hbus : busId ch.name = 21) (j : ℕ) (b : F) :
-    leafMsg (K := K) busId (pull ch h j b) = Commit.msg j (algebraMap F K b) := by
-  simp [leafMsg, pull, Commit.msg, Commit.bus, hbus, map_ofNat]
+    leafMsg (K := K) busId (push ch h j b) = Commit.msg j (algebraMap F K b) := by
+  simp [leafMsg, push, Commit.msg, Commit.bus, hbus, map_ofNat]
 
 /-- Clean's balance of a concatenation is the sum of the parts' balances. -/
 lemma balanceOf_append (a b : List (Interaction F)) (msg : Array F) :
@@ -104,12 +109,12 @@ variable [ComputableRingChar F] {PublicIO : TypeMap} [ProvableType PublicIO]
 def tableInteractions (witness : EnsembleWitness ens) : List (Interaction F) :=
   witness.tables.flatMap (·.interactions)
 
-/-- The ensemble's verifier pulls the published bytes `out`, at positions `s, s + 1, …`, from the
+/-- The ensemble's verifier pushes the published bytes `out`, at positions `s, s + 1, …`, on the
 COMMIT channel `ch`, in order, and does nothing else. -/
 def Publishes (witness : EnsembleWitness ens) (ch : RawChannel F) (h : ch.arity = 2) (s : ℕ)
     {m : ℕ} (out : Fin m → F) : Prop :=
   ens.verifierOperations.interactionValues witness.data.publicEnvironment =
-    List.ofFn fun j : Fin m => pull ch h (s + j) (out j)
+    List.ofFn fun j : Fin m => push ch h (s + j) (out j)
 
 /-- The tables' fractions, which are what the Rust verifier sums. -/
 noncomputable def tableNum (witness : EnsembleWitness ens) :
@@ -126,14 +131,14 @@ variable {witness : EnsembleWitness ens} {ch : RawChannel F} {h : ch.arity = 2} 
 omit [ComputableRingChar F] in
 lemma interactions_eq (hpub : Publishes witness ch h s out) :
     witness.interactions =
-      List.ofFn (fun j : Fin m => pull ch h (s + j) (out j)) ++ tableInteractions witness := by
+      List.ofFn (fun j : Fin m => push ch h (s + j) (out j)) ++ tableInteractions witness := by
   rw [EnsembleWitness.interactions, hpub]
   rfl
 
 omit [ComputableRingChar F] [DecidableEq K] in
 /-- **The Rust COMMIT check is the LogUp check on the whole witness.** That the tables' fractions
 add up to `owed` (with no zero denominator) is that all the witness's fractions, the verifier's
-pulls of the published bytes included, add up to zero. -/
+pushes of the published bytes included, add up to zero. -/
 theorem check_iff_passes (busId : String → F) (hbus : busId ch.name = 21)
     (hpub : Publishes witness ch h s out) (α z : K) :
     Commit.Check s (tableNum witness) (tableMsg busId witness) (fun j => algebraMap F K (out j))
@@ -147,13 +152,13 @@ theorem check_iff_passes (busId : String → F) (hbus : busId ch.name = 21)
       (z - compress α (leafMsg busId (tableInteractions witness)[k])) = _ ↔ _
   rw [forall_leaves_iff, sum_leaves_eq, interactions_eq hpub, List.map_append, List.sum_append,
     List.forall_mem_append, List.map_ofFn, List.sum_ofFn, List.forall_mem_ofFn_iff]
-  simp only [Function.comp_def, leafNum_pull, leafMsg_pull busId ch h hbus, Commit.owed, neg_div]
+  simp only [Function.comp_def, leafNum_push, leafMsg_push busId ch h hbus, Commit.owed, neg_div]
   rw [sum_neg_distrib, neg_add_eq_sub, sub_eq_zero]
   tauto
 
 open scoped Classical in
 /-- **Soundness of the COMMIT check for a Clean witness.** If the witness, the verifier's
-pulls of the published bytes included, does not balance in Clean's sense, the Rust check
+pushes of the published bytes included, does not balance in Clean's sense, the Rust check
 "the tables add up to `owed`" passes for at most `(n · L + n) · |K|` challenge pairs. -/
 theorem card_bad_challenges_le [Fintype K] (busId : String → F)
     (hbusDistinct : DistinctBusIds busId ens.channels) (hbus : busId ch.name = 21)
@@ -178,42 +183,37 @@ theorem check_of_balanced (busId : String → F) (hbusDistinct : DistinctBusIds 
   (check_iff_passes busId hbus hpub α z).2 (passes_of_witness_balanced hbusDistinct witness hbal α z hz)
 
 /-- **What balance on COMMIT means.** In a balanced witness, the tables' net sends of a message
-`msg` on the COMMIT channel are the number of positions `j` whose published message
-`(s + j, bⱼ)` is `msg`, counted in `F`. -/
+`msg` on the COMMIT channel (Rust's sends: minus Clean's balance, pulls minus pushes) are the
+number of positions `j` whose published message `(s + j, bⱼ)` is `msg`, counted in `F`. -/
 theorem tables_send_output (hpub : Publishes witness ch h s out) (hc : ch ∈ ens.channels)
     (hbal : witness.Balanced Balance.logUp) (msg : Array F) :
-    balanceOf ((tableInteractions witness).filter (·.channel.name == ch.name)) msg =
+    -balanceOf ((tableInteractions witness).filter (·.channel.name == ch.name)) msg =
       ∑ j : Fin m, if #[((s + j : ℕ) : F), out j] = msg then 1 else 0 := by
   have hb : LogUpBalanced (witness.interactionsWith ch) := hbal ch hc
   rw [EnsembleWitness.interactionsWith_eq_filter_name hc, interactions_eq hpub,
     List.filter_append] at hb
   have h0 := hb msg
-  have hpulls : (List.ofFn fun j : Fin m => pull ch h (s + j) (out j)).filter
-      (·.channel.name == ch.name) = List.ofFn fun j : Fin m => pull ch h (s + j) (out j) :=
+  have hpushes : (List.ofFn fun j : Fin m => push ch h (s + j) (out j)).filter
+      (·.channel.name == ch.name) = List.ofFn fun j : Fin m => push ch h (s + j) (out j) :=
     List.filter_eq_self.2 fun i hi => by
       obtain ⟨j, rfl⟩ := List.mem_ofFn.1 hi
-      simp [pull]
-  rw [hpulls, balanceOf_append, balanceOf_eq_sum (List.ofFn _), List.map_ofFn,
+      simp [push]
+  rw [hpushes, balanceOf_append, balanceOf_eq_sum (List.ofFn _), List.map_ofFn,
     List.sum_ofFn] at h0
-  simp only [Function.comp_def, pull, Interaction.signedMult] at h0
-  have hneg : (∑ j : Fin m, if #[((s + j : ℕ) : F), out j] = msg then (-1 : F) else 0) =
-      -∑ j : Fin m, if #[((s + j : ℕ) : F), out j] = msg then (1 : F) else 0 := by
-    rw [← sum_neg_distrib]
-    exact sum_congr rfl fun j _ => by split_ifs <;> simp
-  rw [hneg] at h0
-  linear_combination h0
+  simp only [Function.comp_def, push, Interaction.signedMult] at h0
+  linear_combination -h0
 
 end Generic
 
 /-- **For Goldilocks: the tables send exactly the published bytes.** With positions below `p`,
 they are distinct field elements, so in a balanced witness the tables send each published
-message `(s + j, bⱼ)` once on net, and any other message zero times on net. "Net" is pushes
-minus pulls, as an element of `F p`. -/
+message `(s + j, bⱼ)` once on net, and any other message zero times on net. "Net" is Rust's
+sends minus receives, Clean's pulls minus pushes, as an element of `F p`. -/
 theorem tables_send_output_goldilocks {PublicIO : TypeMap} [ProvableType PublicIO] {ens : Ensemble (F p) PublicIO}
     {witness : EnsembleWitness ens} {ch : RawChannel (F p)} {h : ch.arity = 2} {m : ℕ}
     {s : ℕ} {out : Fin m → F p} (hm : s + m ≤ p) (hpub : Publishes witness ch h s out) (hc : ch ∈ ens.channels)
     (hbal : witness.Balanced Balance.logUp) (msg : Array (F p)) :
-    balanceOf ((tableInteractions witness).filter (·.channel.name == ch.name)) msg =
+    -balanceOf ((tableInteractions witness).filter (·.channel.name == ch.name)) msg =
       if ∃ j : Fin m, #[((s + j : ℕ) : F p), out j] = msg then 1 else 0 := by
   rw [tables_send_output hpub hc hbal msg]
   split_ifs with hex
@@ -246,7 +246,7 @@ theorem card_bad_of_not_sent {K : Type} [Field K] [DecidableEq K] [Fintype K]
     (hc : ch ∈ ens.channels) (busId : String → F p)
     (hbusDistinct : DistinctBusIds busId ens.channels) (hbus : busId ch.name = 21)
     (L : ℕ) (hL : ∀ c ∈ ens.channels, c.arity + 1 ≤ L) (msg : Array (F p))
-    (hsent : balanceOf ((tableInteractions witness).filter (·.channel.name == ch.name)) msg ≠
+    (hsent : -balanceOf ((tableInteractions witness).filter (·.channel.name == ch.name)) msg ≠
       if ∃ j : Fin m, #[((s + j : ℕ) : F p), out j] = msg then 1 else 0) :
     (univ.filter fun αz : K × K => Commit.Check s (tableNum witness) (tableMsg busId witness)
         (fun j => algebraMap (F p) K (out j)) αz.1 αz.2).card ≤

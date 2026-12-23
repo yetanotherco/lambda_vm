@@ -12,7 +12,11 @@ public import Clean.Air.FlatEnsemble
 ensemble witness, the way the verifier builds them (`crypto/stark/src/multilinear_logup.rs`;
 "From a row to a fraction" in `spec/logup.typ` of PR #1049):
 
-* the numerator is the signed multiplicity, `+m` for a push and `−m` for a pull;
+* the numerator is the signed multiplicity with Rust's sign (`multilinear_logup.rs`): `+m` for a
+  sender and `−m` for a receiver. `lean_diff` pairs a Rust sender with a Clean pull (a chip
+  pulls a range check that BITWISE, a Clean push, serves), so the numerator is `−m` for a Clean
+  push and `+m` for a Clean pull: minus Clean's `signedMult`. Balance does not see the sign,
+  since negating every numerator keeps every sum zero;
 * the message is the bus ID of the interaction's channel followed by the message's elements;
 * the base field `F` (Goldilocks for the Lambda VM) sits inside the challenge field `K` (its
   cubic extension), where `α` and `z` are drawn.
@@ -37,8 +41,9 @@ variable {F : Type} [FiniteField F] {K : Type} [Field K] [DecidableEq K] [Algebr
 
 /-! ## The leaves of a list of interactions -/
 
-/-- The numerator of an interaction's leaf: its signed multiplicity, in `K`. -/
-def leafNum (i : Interaction F) : K := algebraMap F K i.signedMult
+/-- The numerator of an interaction's leaf: its multiplicity with Rust's sign, `+` for a sender
+(a Clean pull) and `−` for a receiver (a Clean push), in `K`. -/
+def leafNum (i : Interaction F) : K := algebraMap F K (-i.signedMult)
 
 /-- The message of an interaction's leaf: its channel's bus ID, then its message, in `K`. -/
 def leafMsg (busId : String → F) (i : Interaction F) : List K :=
@@ -100,17 +105,18 @@ lemma leafMsg_eq_iff (hbus : DistinctBusIds busId chans) {i : Interaction F} (hi
   · rintro ⟨hname, rfl⟩
     exact ⟨by rw [hname], rfl⟩
 
-/-- The leaves carrying the leaf message of channel `c` and message `m` add up to Clean's
+/-- The leaves carrying the leaf message of channel `c` and message `m` add up to minus Clean's
 balance of `m` on `c`. -/
 lemma sum_leaves_eq_balanceOf (hbus : DistinctBusIds busId chans) (l : List (Interaction F))
     (hl : ∀ i ∈ l, i.channel ∈ chans) {c : RawChannel F} (hc : c ∈ chans) (m : Array F) :
     ∑ k : Fin l.length with
         leafMsg (K := K) busId l[k] = (busId c.name :: m.toList).map (algebraMap F K),
       leafNum (K := K) l[k] =
-    algebraMap F K (balanceOf (l.filter (·.channel.name == c.name)) m) := by
+    -algebraMap F K (balanceOf (l.filter (·.channel.name == c.name)) m) := by
   classical
   simp only [fun k : Fin l.length => leafMsg_eq_iff (K := K) hbus (hl l[k] (List.getElem_mem _)) hc m,
     leafNum]
+  simp only [map_neg, sum_neg_distrib]
   rw [← map_sum (algebraMap F K), balanceOf, List.filter_filter,
     show (fun a : Interaction F => decide (a.msg = m) && a.channel.name == c.name) =
       fun a => decide ((a.channel.name == c.name) = true ∧ a.msg = m) by
@@ -128,7 +134,7 @@ theorem logUpBalanced_of_balanced (hbus : DistinctBusIds busId chans) (l : List 
   intro m
   have h := hbal ((busId c.name :: m.toList).map (algebraMap F K))
   rw [sum_leaves_eq_balanceOf hbus l hl hc m] at h
-  exact (algebraMap F K).injective (h.trans (map_zero _).symm)
+  exact (algebraMap F K).injective ((neg_eq_zero.1 h).trans (map_zero _).symm)
 
 /-- And conversely: if every channel balances in Clean's sense, the leaves balance. A leaf
 message no interaction carries has an empty sum; one that some interaction carries is the leaf
@@ -144,7 +150,7 @@ theorem balanced_of_logUpBalanced (hbus : DistinctBusIds busId chans) (l : List 
     have hc := hl l[k₀] (List.getElem_mem _)
     change ∑ k : Fin l.length with leafMsg (K := K) busId l[k] =
         (busId l[k₀].channel.name :: l[k₀].msg.toList).map (algebraMap F K), leafNum (K := K) l[k] = 0
-    rw [sum_leaves_eq_balanceOf hbus l hl hc, hbal _ hc, map_zero]
+    rw [sum_leaves_eq_balanceOf hbus l hl hc, hbal _ hc, map_zero, neg_zero]
   · exact sum_eq_zero fun k hk => absurd ⟨k, (mem_filter.1 hk).2⟩ hM
 
 /-! ## The witness -/

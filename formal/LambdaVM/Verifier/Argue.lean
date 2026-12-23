@@ -37,8 +37,10 @@ Why it closes both checks: over the rows, `eq(ξ_{<n_t}, ·) · C_t` adds up to 
 `C_t`'s values at `ξ_{<n_t}`, and `eq(ρ_{t,i}, ·) · N_{t,i}` to the extension of the tree's
 leaves at `(s_{t,i}, ρ_{t,i})` (`cubeSum_rule`, `mle_leaves`). If a row breaks a constraint, the
 first is not zero for most `ξ`; if a leaf claim is false, the second differs from it. Either way
-one of the `(2k+1)T` errors is not zero, the combination with `λ^{(2k+1)t+j}` is not zero for
-most `λ` (`Batch.card_rules_zero_le`), and the sumcheck's claim is false.
+one of the `(2k+1)T` errors is not zero. The group's sumcheck is the front-loaded sumcheck on
+the `(2k+1)T` rules, rule `j` of table `t` at `λ^{(2k+1)t+j}` (`accepts_rules`: the padding is
+linear), so `FrontLoaded.sound` bounds it: the combination is not zero for most `λ`, and then the
+sumcheck's claim is false.
 
 * `sound`: if some leaf claim is false or some table breaks its combined constraint on a row,
   the verifier accepts for at most a fraction `(N + ((2k+1)T − 1) + N · (d + 1)) / |K|` of the
@@ -55,8 +57,8 @@ here, against the columns' values at `r`. What is left as hypotheses: WHIR (the 
 `r` are the committed columns' extensions) and Fiat-Shamir. The reads of a row's neighbour
 (shifted factors and their claim reduction, `claim_reduce`) are not modelled: Clean's constraints
 are on one row. The in-guest emitter and the recursion of #1096 are not modelled either. That
-`num` and `den` are the interactions of `Witness.lean`, split into the global and local classes,
-is left for the end-to-end theorem.
+`num` and `den` hold the interactions of `Witness.lean`, one slot each with `0 / 1` padding, is
+`EndToEnd.Slotted`, a hypothesis of `EndToEnd.spec_e2e`.
 -/
 
 namespace LambdaVM.Verifier.Argue
@@ -281,6 +283,44 @@ lemma card_prefix_zeros_le [Fintype K] {n N : ℕ} (h : n ≤ N) (g : (Fin n →
   rw [card_point, card_point, pow_add]
   ring
 
+omit [Field K] in
+lemma rules_injective {k T : ℕ} :
+    Function.Injective fun x : Fin T × Rule k => (2 * k + 1) * (x.1 : ℕ) + x.2.pow :=
+  stride_injective Rule.pow Rule.pow_injective Rule.pow_lt
+
+omit [Field K] in
+lemma rules_le {k T : ℕ} (t : Fin T) (o : Rule k) :
+    (2 * k + 1) * (t : ℕ) + o.pow ≤ (2 * k + 1) * T - 1 :=
+  stride_le Rule.pow Rule.pow_lt t o
+
+/-- The group's sumcheck is the front-loaded sumcheck on the rules, one function per rule `o` of
+table `t`, with weight `λ^{(2k+1)t + o.pow}`: the padding is linear, so the batch is the same. -/
+lemma accepts_rules (d : ℕ) (s : (Fin N → K) → K → Strategy K N) (ξ : Fin N → K) (lam : K)
+    (r : Fin N → K) :
+    FrontLoaded.Accepts (ι := Fin T × Rule k) (fun x => (tb x.1).n) (fun x => hn x.1) (d + 1)
+        (fun x => lam ^ ((2 * k + 1) * (x.1 : ℕ) + x.2.pow))
+        (fun x => (tb x.1).part (prefixPt (hn x.1) ξ) (fun i => (cl x.1 i).point) x.2) (s ξ lam)
+        (∑ x : Fin T × Rule k, lam ^ ((2 * k + 1) * (x.1 : ℕ) + x.2.pow) * claimVal (cl x.1) x.2)
+        r ↔
+      Accepts tb hn cl d s (ξ, lam, r) := by
+  have hS : (∑ x : Fin T × Rule k,
+      lam ^ ((2 * k + 1) * (x.1 : ℕ) + x.2.pow) * claimVal (cl x.1) x.2) = claimed tb cl lam := by
+    rw [claimed, Fintype.sum_prod_type]
+    refine sum_congr rfl fun t _ => ?_
+    rw [mul_sum]
+    exact sum_congr rfl fun o _ => by rw [pow_add]; ring
+  have hB : FrontLoaded.batched (ι := Fin T × Rule k) (fun x => (tb x.1).n) (fun x => hn x.1)
+      (fun x => lam ^ ((2 * k + 1) * (x.1 : ℕ) + x.2.pow))
+      (fun x => (tb x.1).part (prefixPt (hn x.1) ξ) (fun i => (cl x.1 i).point) x.2) r =
+      FrontLoaded.batched (fun t => (tb t).n) hn (fun t => lam ^ ((2 * k + 1) * (t : ℕ)))
+        (fun t => (tb t).rule (prefixPt (hn t) ξ) (fun i => (cl t i).point) lam) r := by
+    simp only [FrontLoaded.batched, FrontLoaded.pad, Table.rule, sum_mul, mul_sum,
+      Fintype.sum_prod_type]
+    exact sum_congr rfl fun t _ => sum_congr rfl fun o _ => by rw [pow_add]; ring
+  unfold FrontLoaded.Accepts Accepts
+  rw [hS, hB]
+  rfl
+
 open scoped Classical in
 /-- **Soundness of the group's sumcheck.** Every table has degree at most `d`. If some leaf
 claim is false, or some table breaks its combined constraint on a row, the verifier accepts for
@@ -311,34 +351,21 @@ theorem sound [Fintype K] (d : ℕ) (hdeg : ∀ t, (tb t).DegreeBound d)
         (Nat.mul_le_mul_right _ (hn t)))
       refine Nat.mul_le_mul_right _ (card_filter_mono' fun ξ hξ => ?_)
       simpa [v, Table.target, claimVal] using hξ t none
-  · -- for any other `ξ`: few `λ` cancel the errors, and elsewhere the sumcheck's claim is false
+  · -- for any other `ξ`: the front-loaded sumcheck on the rules, one function per rule
     simp only [not_forall] at hξ
     obtain ⟨t₀, o₀, ho₀⟩ := hξ
-    have h2 := card_prod_mul_le (Fintype.card K) ((2 * k + 1) * T - 1) (N * (d + 1))
-      (fun lr : K × (Fin N → K) => Accepts tb hn cl d s (ξ, lr))
-      (fun lam => ∑ t : Fin T, ∑ o, lam ^ ((2 * k + 1) * (t : ℕ) + o.pow) * v ξ t o = 0)
-      (Nat.mul_le_mul_right _ (Batch.card_rules_zero_le Rule.pow Rule.pow_injective
-        Rule.pow_lt (v ξ) ⟨t₀, o₀, ho₀⟩)) fun lam hlam => ?_
-    · simpa only [Fintype.card_prod, card_point] using h2
-    · rw [card_point]
-      refine le_trans ?_ (FrontLoaded.sound_weighted (fun t => (tb t).n) hn
-        (Nat.le_add_left 1 d) (fun t => lam ^ ((2 * k + 1) * (t : ℕ)))
-        (fun t => (tb t).rule (prefixPt (hn t) ξ) (fun i => (cl t i).point) lam)
-        (fun t => (tb t).degreeLE_rule (hdeg t) _ _ _) (s ξ lam) (claimed tb cl lam)
-        fun h' => hlam ?_)
-      · exact Nat.mul_le_mul_right _ (card_filter_mono' fun r hr => hr)
-      have key : ∑ t : Fin T, ∑ o, lam ^ ((2 * k + 1) * (t : ℕ) + o.pow) * v ξ t o =
-          (∑ t : Fin T, lam ^ ((2 * k + 1) * (t : ℕ)) *
-            cubeSum (tb t).n ((tb t).rule (prefixPt (hn t) ξ) (fun i => (cl t i).point) lam)) -
-            claimed tb cl lam := by
-        rw [claimed, ← sum_sub_distrib]
-        refine sum_congr rfl fun t _ => ?_
-        rw [Table.cubeSum_rule, ← mul_sub, ← sum_sub_distrib, mul_sum]
-        refine sum_congr rfl fun o _ => ?_
-        simp only [v, pow_add]
-        ring
-      rw [key]
-      exact sub_eq_zero.2 h'
+    have h2 := FrontLoaded.sound (ι := Fin T × Rule k) (fun x => (tb x.1).n) (fun x => hn x.1)
+      (Nat.le_add_left 1 d) (fun x => (2 * k + 1) * (x.1 : ℕ) + x.2.pow)
+      (rules_injective (k := k) (T := T)) ((2 * k + 1) * T - 1) (fun x => rules_le x.1 x.2)
+      (fun x => (tb x.1).part (prefixPt (hn x.1) ξ) (fun i => (cl x.1 i).point) x.2)
+      (fun x => (tb x.1).degreeLE_part (hdeg x.1) _ _ x.2) (fun x => claimVal (cl x.1) x.2)
+      ⟨(t₀, o₀), fun h => ho₀ (by
+        simp only [v]
+        rw [← (tb t₀).cubeSum_part]
+        exact sub_eq_zero.2 h)⟩ (s ξ)
+    refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun lr hlr => ?_))
+      (h2.trans (le_of_eq (by rw [Fintype.card_prod, card_point])))
+    exact (accepts_rules tb hn cl d s ξ lr.1 lr.2).2 hlr
 
 /-- **Completeness of the group's sumcheck.** If every leaf claim is true and every table's
 combined constraint is zero on every row, the honest prover is accepted at every challenge. -/
@@ -437,8 +464,9 @@ fraction `(m + N + ((2k+1)T − 1) + N · (d + 1)) / |K|` of the challenges `(β
 
 `hcover` asks that each table of the witness be one of the group's, whole. It does not hold for a
 block with several groups, a chip split into several tables (`LT[0]`, `LT[1]`), a table Rust omits
-when empty, or `BITWISE` (one Rust table of `2^20` rows, one row per entry here); covering by row
-and by component is left for the end-to-end theorem. -/
+when empty, or `BITWISE` (one Rust table of `2^20` rows, one row per entry here).
+`BlockWitness.Covers` covers by row and by component instead, and `BlockWitness` joins the
+groups. -/
 theorem sound_witness [Fintype K] (witness : EnsembleWitness ens)
     (hlookups : ∀ component ∈ ens.tables, component.operations.lookups = [])
     (hcover : ∀ table ∈ witness.tables, ∃ t, tables t = table ∧
