@@ -970,8 +970,8 @@ fn job_end_keeps(retain: bool, room: impl FnOnce() -> bool) -> bool {
 /// coordinator (`retain`) keeps them for the next one
 /// ([`purge_unless_retained`]). A pair's worker always purges: it idles
 /// between its jobs, and only the coordinator sees the next block's size. The
-/// pinned pool's arenas keep their pages, and purging leaves the CUDA context
-/// untouched.
+/// pinned pool keeps its pages (what its arenas took past it goes back), and
+/// purging leaves the CUDA context untouched.
 pub(crate) fn purge_resident_job(retain: bool) {
     let purge = if job_end_keeps(retain, retained) {
         None
