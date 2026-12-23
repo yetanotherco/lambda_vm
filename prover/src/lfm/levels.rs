@@ -4175,13 +4175,13 @@ pub(super) fn verify_derived_level(
 /// evaluation, against a plan the caller
 /// derived: level 1 derived on the host with its columns (and no prepared
 /// stack committed), the last proof's words cut into the block's and the
-/// columns digest, the digest checked against level 1's columns at the
-/// file's `points` ([`super::wlfm::check_digested`]), level 1 freed, then
-/// level 2 derived from level 1's shape, `last` verified against it and its
+/// columns digest, the digest checked against the whole paged level 1's
+/// columns at the file's `points` ([`paged_level1_digest`]), level 2 derived
+/// from level 1's shape, `last` verified against it and its
 /// words claiming the block. It trusts `plan`, so it is not a public entry.
 ///
-/// ⚠ The order of the refusals: the comparison runs first, so that level 1's
-/// columns are freed before level 2 is derived. Level 1's identity holds the
+/// ⚠ The order of the refusals: the comparison's comes first, before level
+/// 2's or the last proof's. Level 1's identity holds the
 /// statement's id, so a file whose statement is not the proved one is
 /// refused by the comparison ("the published columns digest differs"),
 /// before the last proof's check or the claim check would see it; its text

@@ -1558,11 +1558,12 @@ fn the_count_pass_is_the_same_on_any_number_of_threads() {
 /// proof). Honest, level 1 passes and the last proof is refused; each rule's
 /// mutant is refused by its own rule: the count pass's addresses off (the
 /// piece's addresses against them), a declared cell left out (by name), a
-/// cross-piece read dropped (the integer balance), a cross-piece count read
-/// at another row (the comparison alone: with the comparison left out it
-/// passes level 1), a panic while a piece is checked (a refusal, not a
-/// crash); and the points wrong in count or height, refused before any piece
-/// is folded.
+/// cross-piece read dropped (the integer balance), a panic while a piece is
+/// checked (a refusal, not a crash); a cross-piece count read at another row
+/// passes level 1 (the digest is the paged program's, not the fold's); a
+/// published digest changed (the comparison alone: with the comparison left
+/// out it passes level 1); and the points wrong in count or height, refused
+/// before any piece is folded.
 #[test]
 fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     use super::levels::test_hooks::{self, PiecesFault};
@@ -1617,7 +1618,9 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         public_words: words,
     };
     let format = super::whir_block::words_tests::UNGOVERNED_FIXTURE_FORMAT;
-    let verify = |points: &[Vec<FEE>]| -> (String, Vec<String>) {
+    let verify_proof = |proof: &super::wlfm::WlfmProof,
+                        points: &[Vec<FEE>]|
+     -> (String, Vec<String>) {
         let (verdict, stamps) = super::verify_stamps::record(|| {
             refuse_a_panic(|| {
                 let plan = verifier_level_plan(
@@ -1626,18 +1629,13 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
                     statement.view(),
                     super::merkle_cap::CapMux::Packed,
                 )?;
-                verify_levels_digested(
-                    &plan,
-                    LevelStop::DEFAULT,
-                    DEFAULT_BLOCK_LAST,
-                    &proof,
-                    points,
-                )
+                verify_levels_digested(&plan, LevelStop::DEFAULT, DEFAULT_BLOCK_LAST, proof, points)
             })
         });
         let refused = verdict.expect_err("no proof is accepted");
         (refused, stamps.into_iter().map(|s| s.step).collect())
     };
+    let verify = |points: &[Vec<FEE>]| verify_proof(&proof, points);
     const LAST_PROOF: &str = "the last level does not verify";
     let (honest, steps) = verify(&w.points);
     println!("PIECES ENTRY honest: {honest}");
@@ -1653,16 +1651,10 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
             "is read by a later piece and is neither a constant nor declared",
         ),
         (PiecesFault::OutsideReadDropped, "reads recounted and"),
-        (
-            PiecesFault::CountMoved,
-            // Under witness multiplicities (`SOUNDNESS.md` section 8) a send count is a free witness
-            // column, out of the digest: the moved count is inert at level 1.
-            if w.artifacts.witness_mult {
-                LAST_PROOF
-            } else {
-                "the published columns digest differs from the host's"
-            },
-        ),
+        // The digest is the whole paged program's: the fold's values, the moved count among them,
+        // are compared with nothing here (`the_verifiers_level_1_in_pieces_is_the_whole_derivation`
+        // holds them).
+        (PiecesFault::CountMoved, LAST_PROOF),
         (
             PiecesFault::PanicInPiece,
             "the verifier's derivation panicked on this statement (piece 1: a test's panic while \
@@ -1680,11 +1672,18 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         println!("PIECES ENTRY {fault:?}: {refused}");
         assert!(refused.contains(want), "{fault:?}: {refused}");
     }
-    // The count moved, the comparison left out: level 1 passes.
+    // A published digest changed: refused by the comparison; left out, level 1 passes.
+    let mut changed = proof.clone();
+    changed.public_words[top].1[0] += FE::one();
+    let (refused, _) = verify_proof(&changed, &w.points);
+    println!("PIECES ENTRY digest changed: {refused}");
+    assert!(
+        refused.contains("the published columns digest differs from the host's"),
+        "{refused}"
+    );
     let (unchecked, _) = {
-        let _fault = test_hooks::pieces_fault(PiecesFault::CountMoved);
         let _skip = test_hooks::skip_digested_check();
-        verify(&w.points)
+        verify_proof(&changed, &w.points)
     };
     assert!(unchecked.contains(LAST_PROOF), "{unchecked}");
     // The points wrong: refused before any piece is folded.
