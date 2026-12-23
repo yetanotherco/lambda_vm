@@ -1583,10 +1583,20 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     }
     // `whole_level1`'s statement and format: the ungoverned fixture's.
     let (elf, statement) = super::whir_block::words_tests::level_1_fixture_statement_ungoverned();
-    // The digest the leg publishes, by the host's rule (`digest_of_values`: the send counts left
-    // out under witness multiplicities, as the leg leaves them out).
-    let digest_words = super::wlfm::digest_of_values(&w.artifacts, &w.tables, &w.points, &w.values)
-        .expect("the digest");
+    // The digest the leg publishes, over level 1's columns as the prover pages them, by the host's
+    // rule (`digest_of_values`: the send counts left out under witness multiplicities, as the leg
+    // leaves them out).
+    let paged = build_level_bound(
+        super::levels::paged_level1_program(&w.plan).expect("level 1 paged"),
+        level_rounds(&w.plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        Some(*w.plan.id()),
+    )
+    .expect("the paged level 1 builds");
+    let digest_words =
+        super::wlfm::derive_digest_words(&paged.build.artifacts, &w.points).expect("the digest");
     let top = w.plan.top_layout().total();
     let mut words: Vec<(u32, super::LfmWord)> = (0..top)
         .map(|i| (i as u32, super::word::base_word(FE::zero())))

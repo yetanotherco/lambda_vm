@@ -3559,10 +3559,24 @@ pub(crate) fn derive_levels_last(
     Ok(levels)
 }
 
+/// Tests only: level 1's program paged as the prover pages it ([`level1_program`]), admitted.
+/// Refused when the compile kept the emission order (it only prints that): the driver's proofs are
+/// over the paged rows.
+#[cfg(test)]
+pub(crate) fn paged_level1_program(plan: &WhirBlockPlan) -> Result<LfmProgram, String> {
+    let (program, ..) = level1_program(plan)?;
+    let pages = cfg!(all(feature = "parallel", not(feature = "blake2b-320")));
+    if pages && program.page.is_none() {
+        return Err("level 1's program is not paged".into());
+    }
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    Ok(program)
+}
+
 /// Tests only: every level of `plan`'s chain bound by evaluation
-/// ([`check_stop`]): level 1 digested and bound to the plan's id, each next
-/// level over the one below's shape. ⛔ Not an entry: it hands
-/// out a digested chain's level 2 (the levels' leg program) with nothing that
+/// ([`check_stop`]): level 1 paged ([`paged_level1_program`]), digested and
+/// bound to the plan's id, each next level over the one below's shape. ⛔ Not
+/// an entry: it hands out a digested chain's level 2 (the levels' leg program) with nothing that
 /// compares its digest words, so it exists in tests alone. The verifier
 /// derives its own and frees level 1 before level 2
 /// ([`verify_levels_digested`]).
@@ -3575,7 +3589,7 @@ pub(crate) fn derive_levels_bound(
 ) -> Result<Vec<Level>, String> {
     check_stop(stop)?;
     let level1 = build_level_bound(
-        plan.closed_block_program()?,
+        paged_level1_program(plan)?,
         level_rounds(plan),
         on_host,
         (stop, 1),
@@ -3663,8 +3677,13 @@ pub(crate) fn prove_levels(
         };
         let arena = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let filled =
-            super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)?;
+        // A paged level 1's records follow its page order.
+        let filled = execute_level_filled_by(
+            &level.program,
+            || Ok(&level.program),
+            &arenas,
+            level.build.artifacts.hasher,
+        )?;
         let proof =
             prove_wlfm_traces_as(&level.build, filled, prefix_check(), WlfmProving::Streamed)
                 .map_err(|e| format!("level {}: {e}", k + 1))?;
@@ -4322,11 +4341,10 @@ fn verify_levels_with_points(
     match last {
         #[cfg(test)]
         LastProof::Legacy(proof) if !test_hooks::get().skip_digested_check => {
-            super::wlfm::compare_digested(
-                &level1.artifacts,
-                &tables,
-                &level1_points,
-                &values,
+            // The whole paged program's digest, as below: the pieces fold's values are in
+            // emission order.
+            super::wlfm::compare_digest_words(
+                &paged_level1_digest(plan, stop, last_level, &level1_points)?,
                 &published(proof, 1),
             )?
         }
