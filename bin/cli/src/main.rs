@@ -1066,6 +1066,9 @@ fn cmd_prove_cluster_series(
     verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
+    // Read here only to refuse a bad value before the first block: the join
+    // reads it for each block.
+    prover::lfm::last_level::wrap_stream_setting()?;
     let key = read_verifier_key(verifier_key)?;
     // Read once, within the cluster's limit.
     let elf =
@@ -1112,7 +1115,7 @@ fn cmd_prove_cluster_series(
                 // One resident coordinator: a one-time pool lock is left out.
                 let levels = (levels - lock).max(0.0);
                 println!(
-                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · input {size} B{} · proof {}",
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · pair · input {size} B{} · proof {}",
                     input.display(),
                     bundle_field(),
                     output.display()
