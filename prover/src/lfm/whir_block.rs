@@ -4017,7 +4017,7 @@ fn legacy_emit_commit_ood_transcript(
 /// with the label's eight absorbed from its cell (route 2: the descriptor's LABEL cell).
 pub(crate) fn emit_commit_ood_transcript_labelled(
     b: &mut LfmBuilder,
-    label: super::l1_open::CommitLabel,
+    label: CommitLabel,
     layout: &multilinear::stacking::StackedLayout,
     config: &multilinear::whir_chain::ChainConfig,
     roots: &[Cell],
@@ -4027,7 +4027,7 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
     // a label cell (route 2) and the 160-bit suite (BLAKE2b) keep the form below.
     if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         && !kc_legacy()
-        && let super::l1_open::CommitLabel::Const(c) = label
+        && let Some(c) = label.constant()
     {
         let prefix = stark::multilinear_block::commit_ood_prefix(
             super::builder::census_hook::absorbed_label(c) as usize,
@@ -4046,22 +4046,34 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
         return (point, transcript);
     }
     let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
-    let super::l1_open::CommitLabel::Cell(_) = label else {
-        let super::l1_open::CommitLabel::Const(c) = label else {
-            unreachable!()
-        };
-        let prefix = stark::multilinear_block::commit_ood_prefix(
-            super::builder::census_hook::absorbed_label(c) as usize,
-            layout,
-            config,
-        );
-        // KC_LEGACY: the pre-port emitter, the port test's oracle for the body's form above.
-        #[cfg(test)]
-        if kc_legacy() {
-            return legacy_emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
-        }
-        return emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
-    };
+    #[cfg(test)]
+    if let CommitLabel::Cell(_) = label {
+        return emit_commit_ood_transcript_cell(b, label, layout, config, roots);
+    }
+    let c = label.constant().expect("a constant label");
+    let prefix = stark::multilinear_block::commit_ood_prefix(
+        super::builder::census_hook::absorbed_label(c) as usize,
+        layout,
+        config,
+    );
+    // KC_LEGACY: the pre-port emitter, the port test's oracle for the body's form above.
+    #[cfg(test)]
+    if kc_legacy() {
+        return legacy_emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
+    }
+    emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size)
+}
+
+/// [`emit_commit_ood_transcript_labelled`] for a label cell (tests only: route 2's leaf).
+#[cfg(test)]
+fn emit_commit_ood_transcript_cell(
+    b: &mut LfmBuilder,
+    label: CommitLabel,
+    layout: &multilinear::stacking::StackedLayout,
+    config: &multilinear::whir_chain::ChainConfig,
+    roots: &[Cell],
+) -> (Vec<Ext>, WhirTranscript) {
+    let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
     assert!(n_stack <= log_size, "the stack lies inside its domain");
     let mut transcript = WhirTranscript::for_builder(b);
     label.absorb(b, &mut transcript);
@@ -4093,15 +4105,36 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
     (powers, transcript)
 }
 
+/// A group's commit-time label in level 1: a program constant (today's chains), or, in tests
+/// only, the descriptor's own LABEL cell (route 2's leaf: one program serves every split of a
+/// tuple; review R-ROUTE2-PAIR-FMT F1 / F7). Absorbed as the native prefix's
+/// `label.to_le_bytes()`: a cell as the runtime halves `[label, 0]` (the bound digest fixes it
+/// below 2^32).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CommitLabel {
+    Const(u64),
+    #[cfg(test)]
+    Cell(super::builder::Felt),
+}
+
+impl CommitLabel {
+    /// The label's constant; `None` for a label cell (tests only).
+    pub(crate) fn constant(self) -> Option<u64> {
+        match self {
+            CommitLabel::Const(c) => Some(c),
+            #[cfg(test)]
+            CommitLabel::Cell(_) => None,
+        }
+    }
+}
+
 /// Group `g`'s commit-time label in level 1: the plan's constant.
 fn group_commit_label(
     plan: &WhirBlockPlan,
     _front: Option<&LeafFront>,
     g: usize,
-) -> Result<super::l1_open::CommitLabel, String> {
-    Ok(super::l1_open::CommitLabel::Const(
-        plan.commit_label(g) as u64
-    ))
+) -> Result<CommitLabel, String> {
+    Ok(CommitLabel::Const(plan.commit_label(g) as u64))
 }
 
 /// A group's local challenges, emitted ([`emit_local_challenges`]): its
@@ -4214,7 +4247,7 @@ fn emit_local_challenges(
     local: &PlanLocal,
     roots: &[Cell],
     answers: &[Ext],
-    label: super::l1_open::CommitLabel,
+    label: CommitLabel,
 ) -> Result<LocalChallenges, String> {
     let _cs = super::builder::census_hook::Scope::new("emit_local_challenges");
     let config = &plan.frame.config;
@@ -4298,7 +4331,7 @@ pub(crate) fn local_challenges_program(
     let answer_at = plan.answer_start(g);
     let roots = &front.carried[dw * root_at..dw * (root_at + plan.trees(layout).len())];
     let answers = &front.answers[answer_at..answer_at + layout.num_polys()];
-    let label = super::l1_open::CommitLabel::Const(plan.commit_label(g) as u64);
+    let label = CommitLabel::Const(plan.commit_label(g) as u64);
     let drawn = emit_local_challenges(&mut b, plan, g, local, roots, answers, label)?;
     for e in [drawn.z, drawn.alpha] {
         b.public(e.as_cell());
@@ -4348,11 +4381,11 @@ fn emit_local_argue(
     answers: &[Ext],
     arena: super::instr::ArenaId,
     at: &mut u32,
-    label: super::l1_open::CommitLabel,
+    label: CommitLabel,
 ) -> Result<LocalLeaf, String> {
     // The value-blind body's ([`kc_body::block::emit_local_argue`]): a constant label, a local
     // tree, BLAKE3; a test's mutant keeps the pre-port form.
-    if let super::l1_open::CommitLabel::Const(c) = label
+    if let Some(c) = label.constant()
         && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         && classes.local.plan.trees() > 0
         && !local_fault_any()
@@ -6145,8 +6178,7 @@ fn emit_kc_group(
         return Ok(None);
     }
     // A label or cap the pre-port sequence would refuse is refused there.
-    let Ok(super::l1_open::CommitLabel::Const(label)) = group_commit_label(plan, Some(front), g)
-    else {
+    let Ok(CommitLabel::Const(label)) = group_commit_label(plan, Some(front), g) else {
         return Ok(None);
     };
     // Test only: the decoded arm's label is its classifier's (the emitter's own function).
