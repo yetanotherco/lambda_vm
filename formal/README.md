@@ -293,6 +293,18 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   rather than the `2^40` helper every other limb uses. `decode.toml` is identical in all three spec revisions;
   PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
 
+- `LambdaVM/Buses/Reg.lean` and `Tables/Register.lean` — the REGISTER chip,
+  one row a register (`x0`-`x31`, `x254`, `x255` the PC), padded from 34 rows to
+  64, six of its seven columns preprocessed. Like DECODE it has no `circuit`:
+  `create_register_air` builds it with `EmptyConstraints`. Its content is the
+  three `REG` interactions that open and close the register chain, pinned by
+  `lean_diff_register`, and the shape of `traceRow`: `registerOfRow` is
+  injective, `is_pc` is one on the PC's row alone, and the padding cancels on
+  the honest trace (`padding_cancels`, completeness only: `TS` is committed and
+  unconstrained, and `padding_tokens` says what any padding row sends). The
+  header of `Tables/Register.lean` has the details, including why
+  `register.toml` exists only in PR #1049.
+
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
 - Precompute the `ElaboratedCircuit` instance (`instance elaborated := by
@@ -341,7 +353,9 @@ that they are the same polynomials and the same bus interactions is mechanical:
    `export/local_bytes.json`, the same for the LOCAL_BYTES table. Last, it
    writes `export/keccak_rc.json` (the whole KECCAK_RC table),
    `export/decode.json` (DECODE's packing samples and three of its table
-   entries) and `export/bus_ids.json` (the bus ID of every channel the verifier
+   entries), `export/register_trace.json` (a register file, its `final_ts` map,
+   REGISTER's trace on them, its base addresses and the `final_pc_ts` of
+   `register.json`) and `export/bus_ids.json` (the bus ID of every channel the verifier
    proofs name).
 2. `prover/src/tests/lean_diff.rs` is the prover test that reads them:
    `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.
@@ -349,7 +363,12 @@ that they are the same polynomials and the same bus interactions is mechanical:
 For each table the test evaluates the Lean asserts and the Rust `ConstraintSet`
 on 64 random rows and matches them as multisets of functions, does the same for
 the interactions, and checks that every Lean constraint vanishes on honest
-traces from `generate_*_trace`, padding rows included. Each test asserts that
+traces from `generate_*_trace`, padding rows included, and that on each honest
+row the two sides send the same interactions. The random rows are the strong
+check: matching there is a polynomial identity, so it already holds on every
+row. What the honest rows add is that the cases a test builds by hand are
+evaluated too and a disagreement is reported at the row that shows it; they do
+not catch a mutation the random rows would miss. Each test asserts that
 all four unmatched lists are empty: no table has a Lean-only or a Rust-only
 constraint or interaction left. The Rust side of an interaction is what the
 verifier enforces: the multiplicity and the LogUp fingerprint
@@ -437,6 +456,24 @@ enforces, on every PR:
   checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
   `instructions_from_elf` on an ELF made in the test, and that a map with an
   instruction at `pc = 1` breaks them.
+- REGISTER: no constraints and no circuit either. `lean_diff_register` matches
+  the three `REG` interactions and their multiplicities -- `1`, `IS_PC`,
+  `1 − IS_PC` -- on the random rows, as every test does, and also on the 64 rows
+  of `generate_trace`. That trace is built from the register file and
+  `final_ts` map `export/register_trace.json` carries, and compared cell by cell
+  with `REGISTER.traceRow` on the same inputs, which is what ties
+  `padding_cancels` and the `IS_PC` lemmas to the Rust; `register_base_address`
+  is compared with `REGISTER.registerBaseAddress` on the 34 registers.
+  The register file has `x0` zero in both `init` and `fini`, `x1` all ones in
+  `init`, and a register of low limb `0` and high limb `1` in each (`x3` in
+  `init`, `x2` in `fini`); every fifth register but the PC is left
+  unaccessed, so both branches of the `final_ts` fallback appear and the PC's
+  `TS` is not `1`.
+  `final_pc_ts` is a constant the AIR is built with, so it has to be fixed on
+  both sides; the export is taken at `1234567`, deliberately neither `0` nor
+  `1`, the values a model is most likely to have hardcoded in place of the
+  parameter (`1` is the initial token's timestamp): such a model would match an
+  export taken at either.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
@@ -743,11 +780,11 @@ Scope limits, not bugs. Each is also noted where it applies.
   checked.
 - **BRANCH is in no ensemble.** Nothing modelled pulls the `BRANCH` bus: its
   only puller is `CPU`, with multiplicity `branch_cond` (`cpu.rs`), and the
-  CPU reaches nine buses of which four — `Reg`, `Cpu32`, `MemoryOp`, `Ecall`
-  — have no model at all, `Decode` being the one that now does. So
+  CPU reaches nine buses of which three — `Cpu32`, `MemoryOp`, `Ecall` — have
+  no model at all, `Decode` and `Reg` being the ones that now do. So
   `BRANCH.circuit` is a row theorem and a differential check, and no more: no
-  `LogUpBalanced` argument
-  ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
+  `LogUpBalanced` argument ties its rows to anything, the way `LtStaged` and
+  `DvrmStaged` do for theirs.
   Adding it to `DvrmStaged` would not help, since a bus that is only pushed
   cannot balance.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The

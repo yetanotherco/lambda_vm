@@ -11,9 +11,11 @@
 //! them as multisets of functions (Schwartz–Zippel over [`TRIALS`] rows).
 //! Direction, multiplicity and fingerprint are matched separately. It also
 //! checks that the Lean constraints vanish on honest Rust traces, padding rows
-//! included. These tables read the current row only; a constraint on
-//! another row or an aux column fails in `eval_program_roots`, it is not
-//! skipped.
+//! included, and that on each honest row the two sides send the same
+//! interactions. The random rows are the strong check; the honest rows add
+//! readable diagnostics on the cases a test builds by hand. These tables read
+//! the current row only; a constraint on another row or an aux column fails in
+//! `eval_program_roots`, it is not skipped.
 //!
 //! `formal/export/bitwise.json` holds the size of the Lean BITWISE table and of
 //! each static lookup channel, and a sample of the table: the precomputed
@@ -29,7 +31,8 @@
 //!
 //! `formal/export/keccak_rc.json` holds the whole KECCAK_RC table and
 //! `formal/export/decode.json` DECODE's packing samples and three of its table
-//! entries; their tests say what each is checked against.
+//! entries, and `formal/export/register_trace.json` a register file with
+//! REGISTER's trace on it; their tests say what each is checked against.
 //!
 //! `formal/export/bus_ids.json` holds the bus ID of each channel in the Lean
 //! verifier proofs, checked against `BusId`.
@@ -170,6 +173,9 @@ fn bus_id_of(channel: &str) -> u64 {
         // picks one pair or the other by which bus its group argues on, not by what it asks.
         "LOCAL_ARE_BYTES" => BusId::LocalAreBytes,
         "LOCAL_BYTE_ALU" => BusId::LocalByteAlu,
+        // Not a lookup: no table and no output, four chips pushing and pulling. See
+        // `formal/LambdaVM/Buses/Reg.lean`.
+        "REG" => BusId::Reg,
         "COMMIT" => BusId::Commit,
         "DECODE" => BusId::Decode,
         other => panic!("unknown channel {other}"),
@@ -368,13 +374,14 @@ fn compare<CS: ConstraintSet<Gl, Gl3>>(
             )
         })
         .collect();
+    let rust_progs: Vec<_> = interactions.iter().map(capture_interaction).collect();
     let rust_ifp: Vec<InteractionKey> = interactions
         .iter()
-        .map(|i| {
-            let prog = capture_interaction(i);
+        .zip(&rust_progs)
+        .map(|(i, prog)| {
             let evals: Vec<_> = rows
                 .iter()
-                .map(|r| rust_interaction_at(&prog, r, &ch))
+                .map(|r| rust_interaction_at(prog, r, &ch))
                 .collect();
             (
                 i.bus_id,
@@ -411,6 +418,36 @@ fn compare<CS: ConstraintSet<Gl, Gl3>>(
                 "[{label}] Rust constraint {i} on honest row {r}"
             );
         }
+    }
+
+    // On the honest trace the two sides also send the same interactions, row by row: each
+    // `(bus, direction, multiplicity, fingerprint)` as a multiset. The random rows above already
+    // pin the interactions as polynomials, so this finds nothing they would miss; what it adds
+    // is that the cases a test builds by hand -- padding, edge values -- are evaluated as
+    // interactions too, and a disagreement is reported at the row that shows it.
+    for (r, row) in honest_rows.iter().enumerate() {
+        let mut lean_row: Vec<(u64, bool, [u64; 3], [u64; 3])> = lean
+            .interacts
+            .iter()
+            .map(|i| {
+                let (m, f) = lean_interaction_at(i, row, &ch);
+                (bus_id_of(&i.channel), i.pull, fp(&m), fp(&f))
+            })
+            .collect();
+        let mut rust_row: Vec<(u64, bool, [u64; 3], [u64; 3])> = interactions
+            .iter()
+            .zip(&rust_progs)
+            .map(|(i, prog)| {
+                let (m, f) = rust_interaction_at(prog, row, &ch);
+                (i.bus_id, i.is_sender, fp(&m), fp(&f))
+            })
+            .collect();
+        lean_row.sort_unstable();
+        rust_row.sort_unstable();
+        assert!(
+            lean_row == rust_row,
+            "[{label}] the interactions differ on honest row {r}"
+        );
     }
 
     println!(
@@ -1168,6 +1205,142 @@ fn lean_diff_local_bytes() {
         &bus_interactions(),
         NUM_ROWS,
         &challenges,
+    );
+}
+
+/// REGISTER has no constraints at all -- `create_register_air` in `prover/src/table_airs.rs`
+/// builds it with `EmptyConstraints` -- so what there is to compare is the three `REG`
+/// interactions, the column count, and the trace itself. The AIR takes `final_pc_ts` as a
+/// constant that changes with every proof, so the two sides have to agree on one value: the
+/// model exports at `REGISTER.exportFinalPcTs`, which `register_trace.json` carries.
+///
+/// The trace is `generate_trace` on the register file and `final_ts` map the export carries,
+/// and it is compared cell by cell with `REGISTER.traceRow` on the same inputs: that is what
+/// ties `padding_cancels` and the `IS_PC` lemmas, which are about `traceRow`, to the Rust. The
+/// same rows are then the honest rows of `compare`, so the three interactions are evaluated on
+/// the real rows, the PC row and the padding included. `register_base_address` is compared
+/// with `REGISTER.registerBaseAddress` on the 34 registers.
+#[test]
+fn lean_diff_register() {
+    use stark::constraints::builder::EmptyConstraints;
+
+    use crate::tables::register::inrow::{
+        NUM_ROWS, bus_interactions, cols, generate_trace, register_of_row,
+    };
+    use crate::tables::register::{NUM_REGISTERS, WORDS_PER_REGISTER, register_base_address};
+
+    let json = load_export("register_trace");
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
+    };
+    assert_eq!(
+        json["numRows"].as_u64(),
+        Some(NUM_ROWS as u64),
+        "[REGISTER] numRows"
+    );
+    assert_eq!(
+        json["numRegisters"].as_u64(),
+        Some(NUM_REGISTERS as u64),
+        "[REGISTER] numRegisters"
+    );
+    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1, the values a model is most likely
+    // to have hardcoded in place of the parameter (`1` is the initial token's timestamp).
+    let final_pc_ts = json["finalPcTs"].as_u64().expect("finalPcTs");
+    assert!(final_pc_ts > 1, "[REGISTER] finalPcTs is neither 0 nor 1");
+    let base_address = as_u64s(&json["baseAddress"]);
+    assert_eq!(base_address.len(), NUM_REGISTERS, "[REGISTER] baseAddress");
+    for (row, &lean) in base_address.iter().enumerate() {
+        let reg = u8::try_from(register_of_row(row)).expect("a register index");
+        assert_eq!(
+            register_base_address(reg),
+            lean,
+            "[REGISTER] base address of x{reg}"
+        );
+    }
+    let words = NUM_REGISTERS * WORDS_PER_REGISTER;
+    let to_u32s = |v: &Value| -> Vec<u32> {
+        as_u64s(v)
+            .into_iter()
+            .map(|x| u32::try_from(x).expect("a word"))
+            .collect()
+    };
+    let init = to_u32s(&json["init"]);
+    let fini = to_u32s(&json["fini"]);
+    assert_eq!(init.len(), words, "[REGISTER] init words");
+    assert_eq!(fini.len(), words, "[REGISTER] fini words");
+    let final_ts_map: HashMap<u64, Option<u64>> = json["finalTs"]
+        .as_array()
+        .expect("finalTs")
+        .iter()
+        .map(|e| (e[0].as_u64().expect("register"), e[1].as_u64()))
+        .collect();
+    assert_eq!(
+        final_ts_map.len(),
+        NUM_REGISTERS,
+        "[REGISTER] one final_ts per register"
+    );
+    assert!(
+        final_ts_map.values().any(Option::is_none) && final_ts_map.values().any(Option::is_some),
+        "[REGISTER] both branches of the final_ts fallback"
+    );
+    let final_ts = |reg: u64| -> Option<u64> {
+        *final_ts_map
+            .get(&reg)
+            .unwrap_or_else(|| panic!("[REGISTER] no final_ts for x{reg}"))
+    };
+
+    let trace = generate_trace(&init, &fini, &final_ts);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_eq!(
+        honest.len(),
+        NUM_ROWS,
+        "[REGISTER] 34 registers padded to 64"
+    );
+
+    // Cell by cell against `REGISTER.traceRow`.
+    let lean_rows = json["rows"].as_array().expect("rows");
+    assert_eq!(lean_rows.len(), NUM_ROWS, "[REGISTER] exported rows");
+    for (r, (lean, rust)) in lean_rows.iter().zip(&honest).enumerate() {
+        let lean: Vec<FE> = as_u64s(lean).into_iter().map(FE::from).collect();
+        assert_eq!(
+            &lean, rust,
+            "[REGISTER] row {r}: traceRow against generate_trace"
+        );
+    }
+    // With the trace equal to `traceRow`, what the Lean lemmas prove about `traceRow` -- `IS_PC`
+    // one on the PC's row alone, the padding all zero but `TS = 1` -- holds of it too, so it is
+    // not asserted again here.
+
+    let lean = load_lean("register");
+    let interactions = bus_interactions(final_pc_ts);
+    assert_eq!(interactions.len(), 3, "[REGISTER] three REG interactions");
+    let report = compare(
+        "REGISTER",
+        &lean,
+        &EmptyConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[REGISTER] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[REGISTER] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[REGISTER] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[REGISTER] Rust-only interactions"
     );
 }
 

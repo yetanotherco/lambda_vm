@@ -179,11 +179,54 @@ meta def exportLocalBytes : IO Unit := do
 /-- The bus ID `Verifier.rustBusId` gives each channel name, for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
-    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "LOCAL_ARE_BYTES",
+    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "REG", "LOCAL_ARE_BYTES",
     "LOCAL_BYTE_ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
   IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
   IO.println "wrote export/bus_ids.json"
+
+/-- The register file `exportRegisterTrace` builds its trace from: pseudo-random words with
+`x0` zero, `x1` all ones, and one word pair in each of `init` and `fini` whose low limb is `0`
+and high limb `1`, so a model that read either half of a value from the wrong column would
+show. -/
+meta def registerInit (i : ℕ) : ℕ :=
+  if i < 2 then 0 else if i < 4 then 2 ^ 32 - 1 else if i = 6 then 0 else if i = 7 then 1
+  else (i * 2654435761 + 12345) % 2 ^ 32
+
+meta def registerFini (i : ℕ) : ℕ :=
+  if i < 2 then 0 else if i = 4 then 0 else if i = 5 then 1
+  else (i * 40503 + 777) % 2 ^ 32
+
+/-- A register's final timestamp, or none for every fifth one, which was never accessed, so
+both branches of `traceRow`'s `getD 1` appear. The PC is excepted, though `255 % 5 = 0`, so that
+its row's `TS` is not the `1` of the initial token. -/
+meta def registerFinalTs (reg : ℕ) : Option ℕ :=
+  if reg % 5 = 0 ∧ reg ≠ 255 then none else some (reg * 977 + 3)
+
+/-- `REGISTER.traceRow` on every row of the table, with the inputs it was taken at, so
+`lean_diff_register` can run `generate_trace` on the same inputs and compare cell by cell.
+`padding_cancels` and the `IS_PC` lemmas are about `traceRow`; this is what ties it to the
+Rust. It also carries `exportFinalPcTs`, the constant `register.json` is taken at, and
+`registerBaseAddress` on each register row, for `register_base_address` to be compared with. -/
+meta def exportRegisterTrace : IO Unit := do
+  let words := REGISTER.numRegisters * REGISTER.wordsPerRegister
+  let rows := (List.range REGISTER.numRows).map fun r =>
+    let row : REGISTER.Row (F p) :=
+      REGISTER.traceRow registerInit registerFini registerFinalTs r
+    (toElements row).toList.map (·.val)
+  let finalTs := (List.range REGISTER.numRegisters).map fun row =>
+    let reg := REGISTER.registerOfRow row
+    Json.arr #[toJson reg, match registerFinalTs reg with | some t => toJson t | none => Json.null]
+  let baseAddress := (List.range REGISTER.numRegisters).map fun row =>
+    REGISTER.registerBaseAddress (REGISTER.registerOfRow row)
+  let json := Json.mkObj [("name", "register_trace"), ("numRows", REGISTER.numRows),
+    ("numRegisters", REGISTER.numRegisters), ("finalPcTs", REGISTER.exportFinalPcTs),
+    ("init", toJson ((List.range words).map registerInit)),
+    ("fini", toJson ((List.range words).map registerFini)),
+    ("finalTs", Json.arr finalTs.toArray), ("baseAddress", toJson baseAddress),
+    ("rows", toJson rows)]
+  IO.FS.writeFile "export/register_trace.json" json.compress
+  IO.println "wrote export/register_trace.json"
 
 public meta def main : IO Unit := do
   exportCircuit "lt" LT.main
@@ -194,6 +237,8 @@ public meta def main : IO Unit := do
   exportCircuit "dvrm" DVRM.main
   exportCircuit "branch" BRANCH.main
   exportCircuit "keccak_round" KECCAK_ROUND.main
+  exportCircuit "register" (REGISTER.main (REGISTER.exportFinalPcTs : F p))
+  exportRegisterTrace
   exportBitwise
   exportKeccakRc
   exportDecode
