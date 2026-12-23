@@ -287,6 +287,7 @@ pub(super) fn prove_block_with(
         .enumerate()
         .zip(&borrowed)
         .map(|((k, (group, tables)), columns)| BlockPrepared {
+            joint_prefix: false,
             group: *group,
             tables: tables.to_vec(),
             commitment: if retired {
@@ -430,6 +431,7 @@ pub(super) fn verify_block_under(
         .zip(&roots)
         .map(
             |(((group, tables), commitment), roots)| BlockPreparedCheck {
+                joint_prefix: false,
                 group: *group,
                 tables: tables.to_vec(),
                 roots,
@@ -978,6 +980,53 @@ fn an_owners_short_transition_opens_alone_and_the_rest_overlap() {
             multilinear_block::OWNER_HELD,
         ]
     );
+}
+
+/// ★ Route 2's two-layer ladder that draws `c₂` on every step (`DoubleC2`)
+/// builds the double ladder's trees, so a pair owner's admission prices it:
+/// on a card with ample room no batched group under `Double` or `DoubleC2`
+/// opens alone for its layout, and each proves its serial proof. A one-layer
+/// batched group is still a layout the price does not describe.
+#[test]
+fn an_owner_prices_both_two_layer_ladders() {
+    use multilinear::whir_chain::GkrLadder;
+    for ladder in [GkrLadder::Double, GkrLadder::DoubleC2, GkrLadder::Single] {
+        let argue = ArgueFormat::BATCHED.with_ladder(ladder);
+        assert_eq!(
+            multilinear_block::owner_prices_ladder(ladder),
+            ladder.layers() == 2,
+            "{ladder:?}: the guard"
+        );
+        let (serial, _) = prove(
+            argue,
+            PhaseBOverlap::Off,
+            &in_order(),
+            OverlapFaults::default(),
+        );
+        let serial = serial.expect("one group at a time");
+        let carded = prove_block(
+            &config(argue),
+            PhaseBOverlap::Off,
+            &in_order(),
+            OverlapFaults {
+                owner_budget: Some(OwnerBudget::Known(1 << 50)),
+                ..OverlapFaults::default()
+            },
+            &|block| block.set_owner_phase_b(PhaseBOverlap::Pinned),
+        )
+        .0
+        .expect("prove");
+        assert_eq!(bytes(&carded), bytes(&serial), "{ladder:?}: the proof");
+        let unpriced = stamps(&carded)
+            .iter()
+            .filter(|g| g.owner_why == multilinear_block::OWNER_LAYOUT)
+            .count();
+        if ladder.layers() == 2 {
+            assert_eq!(unpriced, 0, "{ladder:?}: every layout is priced");
+        } else {
+            assert!(unpriced > 0, "{ladder:?}: one layer is not priced");
+        }
+    }
 }
 
 /// The order phase B takes under `reorder`, from group order: each turn's
@@ -1597,4 +1646,37 @@ fn an_owners_admission_refuses_one_byte_short_through_the_driver() {
     assert_eq!((s[3].owner_why, s[4].owner_why), (OWNER_ENTRY, OWNER_ENTRY));
     assert!(s.iter().all(|g| !g.serial_after_refusal));
     assert_eq!(bytes(&entry), bytes(&roomy));
+}
+
+/// The overlap's latch counts a drain only when no bin's plan made it: nine
+/// drains a planned hand-back made add nothing, while a tree's retry drain
+/// (one of `build_trims`, not of the planned ones) and any other drain still
+/// count. Driven through the readings the latch reads.
+#[test]
+fn latch_counts_only_planned_hand_back_drains_out() {
+    use crate::multilinear_block::RefusalReadings;
+    let before = RefusalReadings {
+        drains: 3,
+        ..RefusalReadings::default()
+    };
+    // Nine planned drains in the transition: no rise.
+    let planned = RefusalReadings {
+        drains: 12,
+        planned_drains: 9,
+        ..before
+    };
+    assert_eq!(planned.count(), before.count());
+    // A retry's drain (the card refused or held up the planned build): rises.
+    let retry = RefusalReadings {
+        drains: 13,
+        planned_drains: 9,
+        ..before
+    };
+    assert!(retry.count() > before.count());
+    // A refused promise still rises with any drains.
+    let refused = RefusalReadings {
+        gkr_tree: 1,
+        ..planned
+    };
+    assert!(refused.count() > before.count());
 }

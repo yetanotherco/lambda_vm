@@ -13,19 +13,19 @@
 //
 // Buffer layouts (ALL on device):
 //   main_lde    base, column-major: main_lde[c * lde_stride + r]
-//   aux_lde     ext3 de-interleaved: aux_lde[(c*3 + k) * lde_stride + r]
-//   h_lde       ext3 de-interleaved: h_lde[(p*3 + k) * lde_stride + r]
-//   h_ood       num_parts * 3  (ext3 interleaved)
-//   trace_ood   num_total_cols * num_eval_points * 3 (ext3 interleaved,
-//               indexed as (col_idx * num_eval_points + k) * 3 + comp)
-//   gammas_h    num_parts * 3
-//   gammas_tr   num_total_cols * num_eval_points * 3
-//   inv_h       domain_size * 3
-//   inv_t       num_eval_points * domain_size * 3
-//   deep_out    domain_size * 3 (ext3 interleaved; caller reinterprets)
+//   aux_lde     ext3 de-interleaved: aux_lde[(c*EXT_DEGREE + k) * lde_stride + r]
+//   h_lde       ext3 de-interleaved: h_lde[(p*EXT_DEGREE + k) * lde_stride + r]
+//   h_ood       num_parts * EXT_DEGREE  (ext3 interleaved)
+//   trace_ood   num_total_cols * num_eval_points * EXT_DEGREE (ext3 interleaved,
+//               indexed as (col_idx * num_eval_points + k) * EXT_DEGREE + comp)
+//   gammas_h    num_parts * EXT_DEGREE
+//   gammas_tr   num_total_cols * num_eval_points * EXT_DEGREE
+//   inv_h       domain_size * EXT_DEGREE
+//   inv_t       num_eval_points * domain_size * EXT_DEGREE
+//   deep_out    domain_size * EXT_DEGREE (ext3 interleaved; caller reinterprets)
 
 #include "goldilocks.cuh"
-#include "ext3.cuh"
+#include "extension.cuh"
 
 extern "C" __global__ void deep_composition_ext3_row(
     const uint64_t *main_lde,
@@ -49,69 +49,55 @@ extern "C" __global__ void deep_composition_ext3_row(
     if (i >= domain_size) return;
     uint64_t row = i * row_stride;
 
-    ext3::Fe3 result = ext3::zero();
-    ext3::Fe3 inv_h_i = {inv_h[i * 3], inv_h[i * 3 + 1], inv_h[i * 3 + 2]};
+    extension::Fe result = extension::zero();
+    extension::Fe inv_h_i = extension::load(inv_h + i * EXT_DEGREE);
 
     // H-terms
     for (uint64_t j = 0; j < num_parts; ++j) {
-        ext3::Fe3 h_val = {
-            h_lde[(j * 3 + 0) * lde_stride + row],
-            h_lde[(j * 3 + 1) * lde_stride + row],
-            h_lde[(j * 3 + 2) * lde_stride + row],
-        };
-        ext3::Fe3 h_ood_j = {h_ood[j * 3], h_ood[j * 3 + 1], h_ood[j * 3 + 2]};
-        ext3::Fe3 num = ext3::sub(h_val, h_ood_j);
-        ext3::Fe3 gamma = {gammas_h[j * 3], gammas_h[j * 3 + 1], gammas_h[j * 3 + 2]};
-        ext3::Fe3 tmp = ext3::mul(gamma, num);
-        tmp = ext3::mul(tmp, inv_h_i);
-        result = ext3::add(result, tmp);
+        extension::Fe h_val = extension::load(h_lde + j * EXT_DEGREE * lde_stride + row, lde_stride);
+        extension::Fe h_ood_j = extension::load(h_ood + j * EXT_DEGREE);
+        extension::Fe num = extension::sub(h_val, h_ood_j);
+        extension::Fe gamma = extension::load(gammas_h + j * EXT_DEGREE);
+        extension::Fe tmp = extension::mul(gamma, num);
+        tmp = extension::mul(tmp, inv_h_i);
+        result = extension::add(result, tmp);
     }
 
     // Main trace terms: t_val (base) - t_ood (ext3)
     for (uint64_t j = 0; j < num_main; ++j) {
         uint64_t t_val = main_lde[j * lde_stride + row];
         for (uint64_t k = 0; k < num_eval_points; ++k) {
-            uint64_t idx = (j * num_eval_points + k) * 3;
-            ext3::Fe3 t_ood = {trace_ood[idx], trace_ood[idx + 1], trace_ood[idx + 2]};
-            ext3::Fe3 num = {
-                goldilocks::sub(t_val, t_ood.a),
-                goldilocks::neg(t_ood.b),
-                goldilocks::neg(t_ood.c),
-            };
-            ext3::Fe3 gamma = {gammas_tr[idx], gammas_tr[idx + 1], gammas_tr[idx + 2]};
-            uint64_t inv_t_idx = (k * domain_size + i) * 3;
-            ext3::Fe3 inv_t_ki = {inv_t[inv_t_idx], inv_t[inv_t_idx + 1], inv_t[inv_t_idx + 2]};
-            ext3::Fe3 tmp = ext3::mul(gamma, num);
-            tmp = ext3::mul(tmp, inv_t_ki);
-            result = ext3::add(result, tmp);
+            uint64_t idx = (j * num_eval_points + k) * EXT_DEGREE;
+            extension::Fe t_ood = extension::load(trace_ood + idx);
+            extension::Fe num = extension::sub(extension::from_base(t_val), t_ood);
+            extension::Fe gamma = extension::load(gammas_tr + idx);
+            uint64_t inv_t_idx = (k * domain_size + i) * EXT_DEGREE;
+            extension::Fe inv_t_ki = extension::load(inv_t + inv_t_idx);
+            extension::Fe tmp = extension::mul(gamma, num);
+            tmp = extension::mul(tmp, inv_t_ki);
+            result = extension::add(result, tmp);
         }
     }
 
     // Aux trace terms: t_val (ext3) - t_ood (ext3)
     for (uint64_t j = 0; j < num_aux; ++j) {
-        ext3::Fe3 t_val = {
-            aux_lde[(j * 3 + 0) * lde_stride + row],
-            aux_lde[(j * 3 + 1) * lde_stride + row],
-            aux_lde[(j * 3 + 2) * lde_stride + row],
-        };
+        extension::Fe t_val = extension::load(aux_lde + j * EXT_DEGREE * lde_stride + row, lde_stride);
         uint64_t trace_j = num_main + j;
         for (uint64_t k = 0; k < num_eval_points; ++k) {
-            uint64_t idx = (trace_j * num_eval_points + k) * 3;
-            ext3::Fe3 t_ood = {trace_ood[idx], trace_ood[idx + 1], trace_ood[idx + 2]};
-            ext3::Fe3 num = ext3::sub(t_val, t_ood);
-            ext3::Fe3 gamma = {gammas_tr[idx], gammas_tr[idx + 1], gammas_tr[idx + 2]};
-            uint64_t inv_t_idx = (k * domain_size + i) * 3;
-            ext3::Fe3 inv_t_ki = {inv_t[inv_t_idx], inv_t[inv_t_idx + 1], inv_t[inv_t_idx + 2]};
-            ext3::Fe3 tmp = ext3::mul(gamma, num);
-            tmp = ext3::mul(tmp, inv_t_ki);
-            result = ext3::add(result, tmp);
+            uint64_t idx = (trace_j * num_eval_points + k) * EXT_DEGREE;
+            extension::Fe t_ood = extension::load(trace_ood + idx);
+            extension::Fe num = extension::sub(t_val, t_ood);
+            extension::Fe gamma = extension::load(gammas_tr + idx);
+            uint64_t inv_t_idx = (k * domain_size + i) * EXT_DEGREE;
+            extension::Fe inv_t_ki = extension::load(inv_t + inv_t_idx);
+            extension::Fe tmp = extension::mul(gamma, num);
+            tmp = extension::mul(tmp, inv_t_ki);
+            result = extension::add(result, tmp);
         }
     }
 
-    uint64_t out_idx = i * 3;
-    deep_out[out_idx + 0] = result.a;
-    deep_out[out_idx + 1] = result.b;
-    deep_out[out_idx + 2] = result.c;
+    uint64_t out_idx = i * EXT_DEGREE;
+    extension::store(deep_out + out_idx, result);
 }
 
 // Out-of-place bit-reverse permutation of an interleaved ext3 codeword:
@@ -125,9 +111,7 @@ extern "C" __global__ void bit_reverse_ext3_interleaved(
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (uint64_t)gridDim.x * blockDim.x) {
         uint64_t j = __brevll(i) >> (64 - log_n);
-        out[i * 3 + 0] = in[j * 3 + 0];
-        out[i * 3 + 1] = in[j * 3 + 1];
-        out[i * 3 + 2] = in[j * 3 + 2];
+        extension::store(out + i * EXT_DEGREE, extension::load(in + j * EXT_DEGREE));
     }
 }
 
@@ -156,7 +140,7 @@ extern "C" __global__ void bit_reverse_ext3_interleaved(
 // the instantiation and keeps the buffered kernel for any other M. Every row is
 // read at stride 1. `zero_flag` (nullable) as in `invert_denoms_rowwise_ext3_k*`.
 // ---------------------------------------------------------------------------
-#include "ext3_inv.cuh"
+#include "extension_inv.cuh"
 
 template <int M>
 __device__ __forceinline__ void deep_hoisted_body(
@@ -172,61 +156,51 @@ __device__ __forceinline__ void deep_hoisted_body(
     if (i >= domain_size) return;
 
     uint64_t x = coset_points[i];
-    ext3::Fe3 inv[M];
+    extension::Fe inv[M];
 #pragma unroll
-    for (int m = 0; m < M; ++m) inv[m] = ext3_inv::x_minus_z(x, z_scalars + 3 * m);
-    uint64_t product = ext3_inv::batch_inv<M>(inv);
+    for (int m = 0; m < M; ++m) inv[m] = extension::x_minus_z(x, z_scalars + EXT_DEGREE * m);
+    uint64_t product = extension::batch_inv<M>(inv);
     if (zero_flag != nullptr && goldilocks::canonical(product) == 0) atomicOr(zero_flag, 1u);
 
-    ext3::Fe3 acc_h = ext3::zero();
+    extension::Fe acc_h = extension::zero();
     for (uint64_t j = 0; j < num_parts; ++j) {
-        ext3::Fe3 h_val = {
-            h_lde[(j * 3 + 0) * lde_stride + i],
-            h_lde[(j * 3 + 1) * lde_stride + i],
-            h_lde[(j * 3 + 2) * lde_stride + i],
-        };
-        ext3::Fe3 gamma = {gammas_h[j * 3], gammas_h[j * 3 + 1], gammas_h[j * 3 + 2]};
-        acc_h = ext3::add(acc_h, ext3::mul(gamma, h_val));
+        extension::Fe h_val = extension::load(h_lde + j * EXT_DEGREE * lde_stride + i, lde_stride);
+        extension::Fe gamma = extension::load(gammas_h + j * EXT_DEGREE);
+        acc_h = extension::add(acc_h, extension::mul(gamma, h_val));
     }
 
-    ext3::Fe3 acc[KA];
+    extension::Fe acc[KA];
 #pragma unroll
-    for (int k = 0; k < KA; ++k) acc[k] = ext3::zero();
+    for (int k = 0; k < KA; ++k) acc[k] = extension::zero();
     for (uint64_t j = 0; j < num_main; ++j) {
         uint64_t t_val = main_lde[j * lde_stride + i];
 #pragma unroll
         for (int k = 0; k < K; ++k) {
-            uint64_t idx = (j * K + k) * 3;
-            ext3::Fe3 gamma = {gammas_tr[idx], gammas_tr[idx + 1], gammas_tr[idx + 2]};
-            acc[k] = ext3::add(acc[k], ext3::mul_base(gamma, t_val));
+            uint64_t idx = (j * K + k) * EXT_DEGREE;
+            extension::Fe gamma = extension::load(gammas_tr + idx);
+            acc[k] = extension::add(acc[k], extension::mul_base(gamma, t_val));
         }
     }
     for (uint64_t j = 0; j < num_aux; ++j) {
-        ext3::Fe3 t_val = {
-            aux_lde[(j * 3 + 0) * lde_stride + i],
-            aux_lde[(j * 3 + 1) * lde_stride + i],
-            aux_lde[(j * 3 + 2) * lde_stride + i],
-        };
+        extension::Fe t_val = extension::load(aux_lde + j * EXT_DEGREE * lde_stride + i, lde_stride);
         uint64_t trace_j = num_main + j;
 #pragma unroll
         for (int k = 0; k < K; ++k) {
-            uint64_t idx = (trace_j * K + k) * 3;
-            ext3::Fe3 gamma = {gammas_tr[idx], gammas_tr[idx + 1], gammas_tr[idx + 2]};
-            acc[k] = ext3::add(acc[k], ext3::mul(gamma, t_val));
+            uint64_t idx = (trace_j * K + k) * EXT_DEGREE;
+            extension::Fe gamma = extension::load(gammas_tr + idx);
+            acc[k] = extension::add(acc[k], extension::mul(gamma, t_val));
         }
     }
 
-    ext3::Fe3 c_h = {consts[0], consts[1], consts[2]};
-    ext3::Fe3 result = ext3::mul(ext3::sub(acc_h, c_h), inv[0]);
+    extension::Fe c_h = extension::load(consts);
+    extension::Fe result = extension::mul(extension::sub(acc_h, c_h), inv[0]);
 #pragma unroll
     for (int k = 0; k < K; ++k) {
-        ext3::Fe3 c_k = {consts[3 + 3 * k], consts[4 + 3 * k], consts[5 + 3 * k]};
-        result = ext3::add(result, ext3::mul(ext3::sub(acc[k], c_k), inv[1 + k]));
+        extension::Fe c_k = extension::load(consts + (k + 1) * EXT_DEGREE);
+        result = extension::add(result, extension::mul(extension::sub(acc[k], c_k), inv[1 + k]));
     }
-    result = ext3::canonical(result);
-    deep_out[i * 3 + 0] = result.a;
-    deep_out[i * 3 + 1] = result.b;
-    deep_out[i * 3 + 2] = result.c;
+    result = extension::canonical(result);
+    extension::store(deep_out + i * EXT_DEGREE, result);
 }
 
 #define DEEP_HOISTED(M)                                                                           \

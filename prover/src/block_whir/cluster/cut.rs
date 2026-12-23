@@ -95,7 +95,11 @@ impl Weights {
         // Not fitted: the blocks above make none of these calls.
         sha256: 0,
         arith256: 0,
-        field: 0,
+        // One microsecond a call, from a fixed-cut sweep of 26427147 (794,080 field
+        // calls) on the 160-bit ext4 pair: cut 39 left the coordinator's leaf 0.95 s
+        // behind the worker's and walled 11.13 s; cut 42 walled 10.50 s and 45 10.52 s.
+        // This weight places 42; blocks without field calls keep their cuts.
+        field: 1,
         // Fit from the two-machine leaf end times of blocks 26427147 and
         // 26551942, with the model's time scale calibrated on zero-call blocks.
         bn254: 1_100,
@@ -715,7 +719,7 @@ pub(crate) enum CutRule {
 impl CutRule {
     fn id(&self) -> &str {
         match self {
-            Self::Sum => "sum-fitted-cl22-cl23",
+            Self::Sum => "sum-fitted-cl22-cl23-field1",
             Self::Staged(m) => &m.id,
         }
     }
@@ -1117,6 +1121,10 @@ pub(super) fn place_late(
     let mut lower = Lower::new();
     let mut staged = LowerStaged::new();
     let counts = count(program, input, window, stop, |counts| {
+        // The block's size so far: a large block's kept pages go back.
+        crate::alloc_purge::note_job_cycles(
+            (counts.windows() as u64).saturating_mul(window as u64),
+        );
         let bound = match &placement {
             Placement::Sum(w) => lower.advance(counts, window, workers, w),
             Placement::Staged(m) => staged.advance(counts, window, workers, m),

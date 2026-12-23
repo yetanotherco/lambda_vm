@@ -160,6 +160,17 @@ pub const WIDE_ROW_BYTES: u64 = 8 * super::blake2b_round::WIDTH as u64 + (ROW_BY
 /// instead: the constant is kept for every machine.
 pub const BASE_BYTES: u64 = 32 << 30;
 
+/// Rounds from which a block's round tables (1 GiB packed, [`ROW_BYTES`] a
+/// row) admit with the pages a resident prover kept returned first
+/// ([`crate::alloc_purge::purge_kept_before_admission`]): 2^20.
+pub const KEPT_PAGES_ROUNDS: u64 = 1 << 20;
+
+/// Whether a block of `rounds` BLAKE2B rounds returns kept pages before its
+/// admission ([`KEPT_PAGES_ROUNDS`]).
+pub fn purges_kept_pages(rounds: u64) -> bool {
+    rounds >= KEPT_PAGES_ROUNDS
+}
+
 /// The round tables as the builder keeps them until their groups open, and
 /// what the process holds when it asks: what [`admit`] charges.
 #[derive(Clone, Copy, Debug)]
@@ -170,7 +181,7 @@ pub struct Kept {
     /// Whether the builder packs each table as it is generated
     /// (`StreamSkip::pack`); else it stays at eight bytes a cell.
     pub packed: bool,
-    /// The process's held bytes now (`block_whir::held_bytes`): a resident
+    /// The process's held bytes now (`block_whir::held_bytes_after`): a resident
     /// coordinator's caches make it more than a fresh process's.
     pub held: u64,
 }

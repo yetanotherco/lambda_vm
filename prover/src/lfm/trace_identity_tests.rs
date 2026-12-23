@@ -32,7 +32,7 @@ use std::time::Instant;
 
 use stark::trace::TraceTable;
 
-use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
 
 use super::compiler::{ColumnGroup, LfmProgram};
 use super::executor::execute;
@@ -71,8 +71,16 @@ fn value_chips_program() -> (LfmProgram, Vec<Vec<LfmWord>>) {
     let m = b.mul(s, x);
     let q = b.div(m, s);
     b.assert_eq(q, x);
-    let e1 = b.ext_const(&FEE::new([FE::from(1u64), FE::from(2u64), FE::from(3u64)]));
-    let e2 = b.ext_const(&FEE::new([FE::from(4u64), FE::from(5u64), FE::from(6u64)]));
+    let e1 = b.ext_const(&crate::tables::types::fee3([
+        FE::from(1u64),
+        FE::from(2u64),
+        FE::from(3u64),
+    ]));
+    let e2 = b.ext_const(&crate::tables::types::fee3([
+        FE::from(4u64),
+        FE::from(5u64),
+        FE::from(6u64),
+    ]));
     let p = b.emul(e1, e2);
     let pm = b.emul_add(p, e1, e2);
     let pb = b.emul_base(pm, q);

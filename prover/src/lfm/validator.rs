@@ -17,14 +17,14 @@
 //! The compiler's invariant panics are tripwires; this validator is the gate.
 //! There is no off-switch, and there must never be one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use math::field::traits::IsPrimeField;
 
 use crate::tables::types::{FE, GoldilocksField};
 
 use super::compiler::{ColumnGroup, LfmColumnGroups, LfmProgram};
-use super::instr::{Addr, Instr};
+use super::instr::{Addr, ExtOp, Instr};
 use super::layout;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +83,28 @@ pub enum LfmViolation {
     /// only the lean tables prove them, and a program without compressions
     /// has none.
     CapWithoutLeanTables,
+    /// Check 10 — an `Instr::B2l` naming a digest length other than the
+    /// build's: `B2L_HEAD`'s IV constraint enforces the build's alone and the
+    /// compiled rows carry no length, so the instruction and the proof would
+    /// name different hashes.
+    B2lOffSuiteLength { outlen: u8 },
+    /// Check 12 — an extension `Div` whose quotient is read while its
+    /// numerator is not a nonzero constant. XALU constrains `b · out = a`, so
+    /// at `a = b = 0` every `out` satisfies the row: the quotient is the
+    /// prover's choice. A divisor that can be 0 takes `a · ediv(1, b)`
+    /// (`whir_block::emit_share`), where `b = 0` has no assignment, and an
+    /// assertion (`assert_eq_ext`) never reads its quotient.
+    FreeQuotientRead { instr: usize },
+    /// Witness multiplicities (`check_witness_mult`): an instruction writes
+    /// the sink, address 0.
+    SinkWritten,
+    /// Witness multiplicities (`check_witness_mult`): a nonzero address in two
+    /// send slots that can carry a count.
+    DoubleSendSlot {
+        chip: &'static str,
+        row: usize,
+        addr: u64,
+    },
 }
 
 pub fn validate(program: &LfmProgram) -> Result<(), LfmViolation> {
@@ -90,20 +112,22 @@ pub fn validate(program: &LfmProgram) -> Result<(), LfmViolation> {
     check_multiplicities(program)?;
     check_arenas(program)?;
     check_groups(program)?;
+    check_quotients(program)?;
     Ok(())
 }
 
-/// [`validate`]'s four checks at once, each on a thread of its own: the same
+/// [`validate`]'s five checks at once, each on a thread of its own: the same
 /// checks over the same program, so the same verdict. Of several failures,
 /// the one [`validate`] reports, the earliest check's in its order, is the
 /// answer (every check runs to its end; none is skipped).
 pub fn validate_at_once(program: &LfmProgram) -> Result<(), LfmViolation> {
     type Check = fn(&LfmProgram) -> Result<(), LfmViolation>;
-    const CHECKS: [Check; 4] = [
+    const CHECKS: [Check; 5] = [
         check_writes_and_reads,
         check_multiplicities,
         check_arenas,
         check_groups,
+        check_quotients,
     ];
     let verdicts: Vec<Result<(), LfmViolation>> = std::thread::scope(|scope| {
         let others: Vec<_> = CHECKS[1..]
@@ -294,6 +318,19 @@ pub(crate) fn check_instr_multiplicities(
                 }
             }
         }
+        Instr::B2l(k) => {
+            for i in 0..4 {
+                check(k.outs[i], k.mults[i])?;
+            }
+            if let Some((a, m)) = k.tail {
+                check(a, m)?;
+            }
+            if let Some(rev) = &k.rev {
+                for i in 0..2 {
+                    check(rev.outs[i], rev.mults[i])?;
+                }
+            }
+        }
         Instr::Public { .. } => {}
     }
     Ok(())
@@ -317,6 +354,38 @@ fn check_arenas(program: &LfmProgram) -> Result<(), LfmViolation> {
     Ok(())
 }
 
+/// Check 12: no extension quotient that 0/0 leaves free is read
+/// ([`LfmViolation::FreeQuotientRead`]). A `Div` passes when nothing reads
+/// its output (`mult` 0, held to the read count by check 4) or when its
+/// numerator is a nonzero constant, where `b · out = a ≠ 0` forces `b ≠ 0`
+/// and so `out = a / b`.
+fn check_quotients(program: &LfmProgram) -> Result<(), LfmViolation> {
+    let nonzero: HashSet<u64> = program
+        .instrs
+        .iter()
+        .filter_map(|instr| match instr {
+            Instr::Const { out, value, .. } if value.iter().any(|v| *v != FE::zero()) => {
+                Some(out.0)
+            }
+            _ => None,
+        })
+        .collect();
+    for (idx, instr) in program.instrs.iter().enumerate() {
+        if let Instr::ExtAlu {
+            op: ExtOp::Div,
+            a,
+            mult,
+            ..
+        } = instr
+            && *mult != 0
+            && !nonzero.contains(&a.0)
+        {
+            return Err(LfmViolation::FreeQuotientRead { instr: idx });
+        }
+    }
+    Ok(())
+}
+
 fn is_bool(v: &FE) -> bool {
     *v == FE::zero() || *v == FE::one()
 }
@@ -325,9 +394,20 @@ fn is_bool(v: &FE) -> bool {
 /// rows, all-zero padding beyond the program length — plus the shape
 /// cross-check against the instruction partition.
 fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
+    for i in &program.instrs {
+        if let Instr::B2l(k) = i
+            && usize::from(k.outlen) != super::b3l_tables::b2l_outlen()
+        {
+            return Err(LfmViolation::B2lOffSuiteLength { outlen: k.outlen });
+        }
+    }
     let g = &program.groups;
     check_group_shapes(g, &program.instrs)?;
-    check_rows(g, RowStarts::WHOLE, g.b3l.real_rows > 0)?;
+    check_rows(
+        g,
+        RowStarts::WHOLE,
+        g.b3l.real_rows > 0 || g.b2l.real_rows > 0,
+    )?;
 
     // Padding: everything beyond the real rows is zero.
     for (chip, group) in [
@@ -343,6 +423,7 @@ fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
         ("LEAN_MUX", &g.mux),
         ("LEAN_CAP", &g.cap),
         ("LEAN_CAP_READ", &g.cap_read),
+        ("B2L_HEAD", &g.b2l),
     ] {
         for row in group.real_rows..group.padded_rows {
             for col in 0..group.width {
@@ -383,6 +464,7 @@ pub(crate) fn check_group_shapes(
     chip_real("LEAN_MUX", &g.mux, counts.mux)?;
     chip_real("LEAN_CAP", &g.cap, counts.cap)?;
     chip_real("LEAN_CAP_READ", &g.cap_read, counts.cap_read)?;
+    chip_real("B2L_HEAD", &g.b2l, counts.b2l)?;
     Ok(())
 }
 
@@ -392,6 +474,8 @@ pub(crate) fn check_group_shapes(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowStarts {
     pub(crate) b3l: usize,
+    /// The ordinal of the part's first `B2L_HEAD` row.
+    pub(crate) b2l: usize,
     pub(crate) cap_row: usize,
     pub(crate) cap_tag: u64,
 }
@@ -400,6 +484,7 @@ impl RowStarts {
     /// A whole program's: every row from the first.
     pub(crate) const WHOLE: Self = Self {
         b3l: 0,
+        b2l: 0,
         cap_row: 0,
         cap_tag: 0,
     };
@@ -434,6 +519,7 @@ pub(crate) fn check_rows(
     flag_is_one(&g.cap, "LEAN_CAP", layout::cap::IS_REAL)?;
     flag_is_one(&g.cap_read, "LEAN_CAP_READ", layout::cap_read::IS_REAL)?;
     check_b3l_rows(&g.b3l, starts.b3l)?;
+    check_b2l_rows(&g.b2l, starts.b2l)?;
     check_cap_rows(g, starts, lean_tables)?;
     Ok(())
 }
@@ -477,6 +563,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
         (chip::MUX, 3),    // BIT, IN_L, IN_R
         (chip::CAP, 1),    // the node
         (chip::CAP_READ, 2), // the handle, the index
+        (chip::B2L, 12),   // h (4) | the block (8)
     ];
     let reads = receives_per_row.iter().fold(0u64, |acc, &(c, per_row)| {
         acc.saturating_add((rows[c] as u64).saturating_mul(per_row))
@@ -530,7 +617,63 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
                 .chain((0..layout::b3l::DIGEST_WORDS).map(layout::b3l::rcnt))
                 .collect(),
         ),
+        ("B2L_HEAD", &g.b2l, {
+            use super::blake2b_lean::head as h;
+            (0..4)
+                .map(|j| h::OCNT + j)
+                .chain([h::TCNT, h::RCNT, h::RCNT + 1])
+                .collect()
+        }),
     ]
+}
+
+/// Check 10 for `B2L_HEAD`'s instruction rows: real, tagged by ordinal (the
+/// tag binds a head row to its twelve round rows), exactly one block mode per
+/// 64-byte half (the memory reads that bind the block are gated by those
+/// flags: a half with no mode would hash bytes no read binds), boolean `IVF`
+/// and `FINAL`, no chaining-value words under the IV, no third or fourth
+/// word under a felt half, and a boolean data-counter flag `CTR` whose row
+/// has a zero `V12` and a transition `DT < 2^32` (the head adds `V12` to the
+/// data-counter's `v12` bytes, and its carry analysis needs `DT < 2^32`), or,
+/// off it, a zero counter address and transition. `group` holds the rows from
+/// the program's row `first` on.
+fn check_b2l_rows(group: &ColumnGroup, first: usize) -> Result<(), LfmViolation> {
+    use super::blake2b_lean::head as h;
+    const CHIP: &str = "B2L_HEAD";
+    let at = |row: usize, col: usize| GoldilocksField::canonical(group.at(row, col).value());
+    flag_is_one(group, CHIP, h::MU)?;
+    for local in 0..group.real_rows {
+        let row = first + local;
+        let bad = || LfmViolation::MalformedB3lRow { row };
+        if at(local, h::TAG) != layout::b3l::tag_for_row(row) {
+            return Err(bad());
+        }
+        let iv = at(local, h::IVF);
+        if iv > 1 || at(local, h::FINAL) > 1 {
+            return Err(bad());
+        }
+        if iv == 1 && (0..4).any(|w| at(local, h::HADDR + w) != 0) {
+            return Err(bad());
+        }
+        for k in 0..2 {
+            let (lanes, felts) = (at(local, h::LANES + k), at(local, h::FELTS + k));
+            if lanes > 1 || felts > 1 || lanes + felts != 1 {
+                return Err(bad());
+            }
+            if felts == 1 && (2..4).any(|w| at(local, h::MADDR + 4 * k + w) != 0) {
+                return Err(bad());
+            }
+        }
+        let ctr_ok = match at(local, h::CTR) {
+            0 => at(local, h::CADDR) == 0 && at(local, h::DT) == 0,
+            1 => at(local, h::V12) == 0 && at(local, h::V12 + 1) == 0 && at(local, h::DT) < 1 << 32,
+            _ => false,
+        };
+        if !ctr_ok {
+            return Err(bad());
+        }
+    }
+    Ok(())
 }
 
 /// Check 10 — `B3L_HEAD`'s instruction rows: real, tagged by ordinal, one
@@ -702,6 +845,7 @@ pub(crate) struct PartitionCounts {
     /// `LEAN_CAP` rows: one a node of every cap table.
     cap: usize,
     cap_read: usize,
+    b2l: usize,
 }
 
 fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
@@ -718,6 +862,7 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
         mux: 0,
         cap: 0,
         cap_read: 0,
+        b2l: 0,
     };
     for i in instrs {
         match i {
@@ -727,6 +872,7 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
             Instr::Select { .. } => c.select += 1,
             Instr::BitDec { .. } => c.bitdec += 1,
             Instr::B3l(_) => c.b3l += 1,
+            Instr::B2l(_) => c.b2l += 1,
             Instr::Mux { .. } => c.mux += 1,
             Instr::CapTable(t) => c.cap += t.nodes.len(),
             Instr::CapRead { .. } => c.cap_read += 1,
@@ -736,4 +882,111 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
         }
     }
     c
+}
+
+/// ★ The premises witness multiplicities add ([`super::wlfm::WlfmLevers::witness_mult`],
+/// `SOUNDNESS.md` §8). With the send counts the prover's, a send SLOT (a row's
+/// send address column, the address preprocessed) can carry any count, so:
+///
+/// - **(Z) the sink**: no instruction writes address 0 (the builder reserves it,
+///   [`super::builder::LfmBuilder::with_witness_mult`]); check 2 then refuses
+///   every read of it. Padding rows and absent slots (a compression with no
+///   reversed digest, a decomposition with no halves, a cap table's rows after
+///   its first) all carry address 0, so whatever they send lands where no one
+///   reads.
+/// - **(U′) one send slot an address**: over EVERY row of every group, padding
+///   included, each nonzero address sits in at most one send slot that can
+///   carry a count. `LFM_LANES`' word slot counts on Pack rows only and its lane
+///   slots on Unpack rows only: its gates ([`super::chips::lanes::LanesConstraints`])
+///   zero the counts elsewhere, where the same columns are receive addresses.
+///
+/// Then a forged read of `a` (value `v ≠ W(a)`) is a receive token
+/// `(a, v)` that no send can match: the one slot at `a` sends `W(a)`. Refuses
+/// a program with `B2L_HEAD` rows (the 160 suite's: not under this lever).
+pub fn check_witness_mult(program: &LfmProgram) -> Result<(), LfmViolation> {
+    let mut writes = Vec::new();
+    for instr in &program.instrs {
+        writes.clear();
+        instr.writes_into(&mut writes);
+        if writes.contains(&Addr(0)) {
+            return Err(LfmViolation::SinkWritten);
+        }
+    }
+    let g = &program.groups;
+    if g.b2l.real_rows > 0 {
+        return Err(LfmViolation::GroupShapeMismatch { chip: "B2L_HEAD" });
+    }
+    let n = program.num_addrs as usize;
+    let mut seen = vec![false; n];
+    for (chip, group, slots) in send_slots(g) {
+        for row in 0..group.padded_rows {
+            for &(addr_col, gate_col) in &slots {
+                if let Some(gate) = gate_col
+                    && *group.at(row, gate) != FE::one()
+                {
+                    continue;
+                }
+                let a = GoldilocksField::canonical(group.at(row, addr_col).value());
+                if a == 0 {
+                    continue;
+                }
+                let slot = seen
+                    .get_mut(a as usize)
+                    .ok_or(LfmViolation::AddressOutOfRange { addr: a })?;
+                if *slot {
+                    return Err(LfmViolation::DoubleSendSlot { chip, row, addr: a });
+                }
+                *slot = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A chip's name, its column group and its send slots: each `(address column, gate column)`.
+pub(crate) type SendSlots<'a> = (&'static str, &'a ColumnGroup, Vec<(usize, Option<usize>)>);
+
+/// Every chip's send-address columns, each with the column that must be 1 on a
+/// row for the slot to carry a count there (`None`: every row), mirroring
+/// `chips::*::bus_interactions` (the address columns of [`mult_columns`]).
+pub(crate) fn send_slots(g: &LfmColumnGroups) -> Vec<SendSlots<'_>> {
+    use layout::{balu, bitdec, cap, cap_read, const_, hint, lanes, mux, select, xalu};
+    let all = |cols: &[usize]| cols.iter().map(|&c| (c, None)).collect::<Vec<_>>();
+    vec![
+        ("LFM_CONST", &g.const_, all(&[const_::ADDR])),
+        ("LFM_BALU", &g.balu, all(&[balu::OUT_ADDR])),
+        ("LFM_XALU", &g.xalu, all(&[xalu::OUT_ADDR])),
+        (
+            "LFM_SELECT",
+            &g.select,
+            all(&[select::OUTL_ADDR, select::OUTR_ADDR]),
+        ),
+        ("LEAN_MUX", &g.mux, all(&[mux::OUT_ADDR])),
+        ("LEAN_CAP", &g.cap, all(&[cap::H_ADDR])),
+        ("LEAN_CAP_READ", &g.cap_read, all(&[cap_read::OUT_ADDR])),
+        (
+            "LFM_BITDEC",
+            &g.bitdec,
+            all(&(0..bitdec::NUM_BITS)
+                .map(bitdec::bit_addr)
+                .chain([bitdec::HALF0_ADDR, bitdec::HALF1_ADDR])
+                .collect::<Vec<_>>()),
+        ),
+        (
+            "LFM_LANES",
+            &g.lanes,
+            std::iter::once((lanes::WORD_ADDR, Some(lanes::MODE_PACK)))
+                .chain((0..4).map(|i| (lanes::LANE_ADDR0 + i, Some(lanes::MODE_UNPACK))))
+                .collect(),
+        ),
+        ("LFM_HINT", &g.hint, all(&[hint::OUT_ADDR])),
+        (
+            "B3L_HEAD",
+            &g.b3l,
+            all(&(0..layout::b3l::DIGEST_WORDS)
+                .map(layout::b3l::oaddr)
+                .chain((0..layout::b3l::DIGEST_WORDS).map(layout::b3l::raddr))
+                .collect::<Vec<_>>()),
+        ),
+    ]
 }

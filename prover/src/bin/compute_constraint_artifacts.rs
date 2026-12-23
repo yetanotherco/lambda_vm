@@ -30,6 +30,7 @@
 
 use std::path::PathBuf;
 
+use lambda_vm_prover::tables::types::EXT_DEGREE;
 use lambda_vm_prover::test_utils::production_airs;
 use stark::constraint_ir::ConstraintArtifact;
 use stark::proof::options::GoldilocksCubicProofOptions;
@@ -58,7 +59,7 @@ fn main() {
     );
 
     for (label, air) in production_airs(&options) {
-        let artifact = ConstraintArtifact::capture(&*air);
+        let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(&*air);
         artifact
             .validate_against(&*air)
             .unwrap_or_else(|e| panic!("[{label}] artifact rejected against its own AIR: {e}"));

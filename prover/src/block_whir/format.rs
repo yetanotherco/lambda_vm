@@ -489,18 +489,6 @@ fn block_tag_prefix() -> &'static [u8] {
     MULTILINEAR_BLOCK_TAG
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test only: on this thread, a block statement is the one before the call
-    /// tables: the tag `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2` and, under the
-    /// word memory format, no call-table words after the word counts. A block
-    /// that states no call table then absorbs what a build before them
-    /// absorbs, so it proves that build's bytes (the check across builds that
-    /// the call tables changed nothing else).
-    pub(crate) static STATEMENT_BEFORE_CALL_TABLES: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
 /// The 7-round BLAKE3 base's statement tag after
 /// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3` (see [`block_statement_tag`]),
 /// before its cap height.
@@ -616,16 +604,20 @@ const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= BLOCK_MAX_TABLE_VARS);
 const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= multilinear::whir_chain::StackVars::WIDEST);
 
 /// The BLAKE3 base's GKR ladder: two tree layers a step (each step proves a
-/// tree layer against its grandchildren). Any other base argues one layer a
-/// step.
-pub const B3_BASE_GKR_DEFAULT: GkrLadder = GkrLadder::Double;
+/// tree layer against its grandchildren), every step drawing `c₂` (route 2's
+/// rule, [`GkrLadder::DoubleC2`]: one sponge position at every step's exit,
+/// whatever a bin's parity). Any other base argues one layer a step.
+pub const B3_BASE_GKR_DEFAULT: GkrLadder = GkrLadder::DoubleC2;
 
 /// The statement tag's word for a batched argue's GKR ladder: nothing for
-/// today's one-layer steps, `/L2` for two layers a step.
+/// today's one-layer steps, `/L2` for two layers a step drawing `c₂` when
+/// used, `/LC` (equal length) for two layers a step drawing `c₂` on every
+/// step. No two draw rules share a tag.
 pub fn gkr_ladder_tag_word(ladder: GkrLadder) -> &'static str {
     match ladder {
         GkrLadder::Single => "",
         GkrLadder::Double => "/L2",
+        GkrLadder::DoubleC2 => "/LC",
     }
 }
 
@@ -682,8 +674,9 @@ pub const LOCAL_LOOKUPS_TAG: &[u8] = b"/LL1";
 /// (`/G<n>`, the format's [`BlockFormat::group_polys`]), so no two BLAKE3
 /// group sizes share a tag, then its round form and cap rule (`/W<shrink>/Cq`
 /// under the WHIR round form with caps by Q: [`B3Rounds::tag_word`]); then, under any base, its argue's GKR ladder
-/// (`/L2` for two layers a step, nothing under today's:
-/// [`gkr_ladder_tag_word`]). Every block statement's prover and verifier
+/// (`/LC` for route 2's two layers a step, `/L2` for the older draw rule, nothing under
+/// today's one layer: [`gkr_ladder_tag_word`]), its local lookups (`/LL1`) and its label regime (`/CL1`,
+/// [`CLASS_LABELS_TAG`]). Every block statement's prover and verifier
 /// (and the recursion's plan) take their tag here.
 pub fn block_format_tag(format: &BlockFormat) -> Vec<u8> {
     let mut tag = block_statement_tag(&format.zf.base);
@@ -697,16 +690,16 @@ pub fn block_format_tag(format: &BlockFormat) -> Vec<u8> {
     if format.local_lookups() {
         tag.extend_from_slice(LOCAL_LOOKUPS_TAG);
     }
+    if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        tag.extend_from_slice(CLASS_LABELS_TAG);
+    }
     tag
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test only: on this thread, a statement's tag leaves its GKR ladder's
-    /// word out (the tag's mutation). Thread-local, so a test that sets it
-    /// moves no other test's statement.
-    pub(crate) static LADDER_TAG_OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
+/// The statement tag's word for the commit-label regime: `/CL1` when each group's commit-time
+/// label is its class and rank (route 2, [`crate::block_whir::ROUTE2_SLOT_GROUPS`]), nothing under
+/// positional labels. Verifier artifacts of the two regimes never share a tag.
+pub const CLASS_LABELS_TAG: &[u8] = b"/CL1";
 
 impl BlockFormat {
     /// ★ THE block format: what `cli prove` proves, `cli verify` checks and
@@ -733,29 +726,6 @@ impl BlockFormat {
         page_run_log2: BLOCK_PAGE_RUN_LOG2,
     };
 
-    /// Tests only: the process's WHIR format ([`ZfFormat::global`]) on
-    /// [`pinned`](Self::pinned)'s fields.
-    #[cfg(test)]
-    pub fn production() -> Self {
-        Self {
-            zf: *ZfFormat::global(),
-            ..Self::pinned()
-        }
-    }
-
-    /// Tests only: [`production`](Self::production) on the BLAKE3 base's
-    /// group size, round form, ladder and KECCAK_RND form.
-    #[cfg(test)]
-    pub(crate) fn base_production() -> Self {
-        Self {
-            group_polys: B3_BASE_GROUP_POLYS,
-            b3_rounds: B3Rounds::WHIR3,
-            argue: ArgueFormat::BATCHED.with_ladder(B3_BASE_GKR_DEFAULT),
-            keccak_rnd: B3_BASE_KECCAK_RND,
-            ..Self::production()
-        }
-    }
-
     /// Whether this format argues local lookups per group: KECCAK_RND's byte
     /// lookups under [`KeccakRndForm::LeanLocal`], each group that holds a
     /// KECCAK_RND table ending with its LOCAL_BYTES table
@@ -764,81 +734,6 @@ impl BlockFormat {
     /// [`KeccakRndForm::LeanLocal`]: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal
     pub fn local_lookups(&self) -> bool {
         self.keccak_rnd.byte_lookups_local()
-    }
-
-    /// Tests only: the fixtures' format before the BLAKE3 base's family:
-    /// [`ZfFormat::DEFAULT`],
-    /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean), three
-    /// polynomials a group, the one-layer ladder and the WHIR round form.
-    /// [`DEFAULT`](Self::DEFAULT) is the product's.
-    #[cfg(test)]
-    pub fn pinned() -> Self {
-        Self {
-            zf: ZfFormat::DEFAULT,
-            group_polys: BLOCK_GROUP_POLYS,
-            b3_rounds: B3Rounds::WHIR3,
-            max_groups: BLOCK_MAX_GROUPS,
-            prepared: true,
-
-            leaf_query: crate::lfm::whir_chain::LeafQuery::Lean,
-            argue: ArgueFormat::BATCHED,
-            group: GroupFold::Indexed,
-            keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Lean,
-            ecdas: crate::tables::ecdas::EcdasForm::Halves,
-            page_run_log2: BLOCK_PAGE_RUN_LOG2,
-        }
-    }
-
-    /// [`pinned`](Self::pinned) with each group's stacked polynomials opened
-    /// per `group`, the verifier's named choice.
-    #[cfg(test)]
-    pub fn pinned_with(group: GroupFold) -> Self {
-        Self {
-            group,
-            ..Self::pinned()
-        }
-    }
-
-    /// This format with KECCAK_RND's byte checks as `keccak_rnd` sends them:
-    /// a named constant the prover and
-    /// the verifier of one block both take, never read from a proof.
-    #[cfg(test)]
-    pub fn with_keccak_rnd(self, keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm) -> Self {
-        Self { keccak_rnd, ..self }
-    }
-
-    /// This format with its page tables at runs of up to `2^page_run_log2`
-    /// pages ([`Self::page_run_log2`]): a named constant the prover and the
-    /// verifier of one block both take, never read from a proof.
-    #[cfg(test)]
-    pub fn with_page_run(self, page_run_log2: u8) -> Self {
-        Self {
-            page_run_log2,
-            ..self
-        }
-    }
-
-    /// This format with its batched argue's GKR trees laid out per `pack`:
-    /// a named constant the prover and the
-    /// verifier of one block both take, never read from a proof. Production
-    /// is [`GkrPack::PRODUCTION`](multilinear::whir_chain::GkrPack::PRODUCTION);
-    /// [`GkrPack::Off`](multilinear::whir_chain::GkrPack::Off) is one tree a
-    /// table. A per-table argue has no trees to pack and is returned as it is.
-    #[cfg(test)]
-    pub fn with_pack(self, pack: multilinear::whir_chain::GkrPack) -> Self {
-        let argue = match self.argue {
-            ArgueFormat::Batched {
-                bin_log_cells,
-                ladder,
-                ..
-            } => ArgueFormat::Batched {
-                bin_log_cells,
-                pack,
-                ladder,
-            },
-            ArgueFormat::PerTable => ArgueFormat::PerTable,
-        };
-        Self { argue, ..self }
     }
 
     /// The chain's config over `shapes`: the WHIR format's, with this format's
@@ -866,7 +761,7 @@ impl BlockFormat {
             config.format.final_poly = b3_base_final();
         }
         // ★ The BLAKE3 base's round form ([`B3Rounds`]): every round's count,
-        // round 0's among them, derived for the 128-bit target over ONE union
+        // round 0's among them, derived for the build's target over ONE union
         // bound that reads no shape — the rounds of a chain over
         // [`B3_ROUND_FORM_STACK_BOUND`] variables. The frame and leaf cap the
         // height, and the chain checks the round count. So the config's format
@@ -905,3 +800,8 @@ impl BlockFormat {
         config
     }
 }
+
+#[cfg(test)]
+mod testkit;
+#[cfg(test)]
+pub(crate) use testkit::*;

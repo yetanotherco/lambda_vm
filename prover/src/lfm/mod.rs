@@ -16,6 +16,9 @@
 pub mod airs;
 pub mod b3l;
 pub mod b3l_tables;
+pub mod blake2b_lean;
+#[cfg(test)]
+mod blake2b_lean_tests;
 pub mod blake3;
 pub mod blake3_lean;
 pub mod block_node;
@@ -29,6 +32,9 @@ pub mod chips;
 #[cfg(feature = "parallel")]
 pub mod cluster_levels;
 pub mod compiler;
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+pub(crate) mod designb_host;
+pub(crate) mod designb_tier;
 pub mod device_permit;
 pub mod edsl;
 pub mod epoch;
@@ -37,6 +43,25 @@ pub mod executor;
 pub mod hash;
 pub mod instr;
 pub mod keccak_host;
+pub(crate) mod l1_admit;
+pub(crate) mod l1_catalog;
+pub(crate) mod l1_counts;
+#[cfg(test)]
+pub(crate) mod l1_descriptor;
+pub(crate) mod l1_key;
+pub(crate) mod l1_kind_records;
+#[cfg(test)]
+pub(crate) mod l1_ladder_bin;
+#[cfg(test)]
+pub(crate) mod l1_open;
+#[cfg(test)]
+pub(crate) mod l1_phase_c;
+/// The release constants today's level-1 leaf interns first.
+pub(crate) mod l1_release;
+#[cfg(test)]
+pub(crate) mod l1_routing;
+#[cfg(test)]
+pub(crate) mod l1_sponge;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;
@@ -47,23 +72,44 @@ pub mod levels;
 /// The default block proof's file (`prove`, `verify`).
 #[cfg(feature = "parallel")]
 pub mod levels_file;
+/// The batched argue as a machine leg (D-BATCH B-4a).
+#[cfg(test)]
+pub mod mask;
 pub mod merkle_cap;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.
 #[cfg(feature = "parallel")]
 pub(crate) mod pieces;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod pieces_oracle_tests;
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;
 pub mod preprocessed;
-pub mod program_budget;
+#[cfg(test)]
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
+/// The release files a design B prover loaded, by digest: what a cluster's two sides must share.
+#[cfg(feature = "parallel")]
+pub mod release_files;
+// Route 2's variable-length tails under BLAKE2b, on the data-counter head.
+/// The concrete lowering of the value-blind K / C body ([`kc_body::KcBuild`] for [`builder::LfmBuilder`]).
+pub(crate) mod kc_adapter;
+/// Design B's K / C release bundle (the digest -> bytes maps a K / C key names; shadow mode).
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+pub(crate) mod kc_bundle;
+#[cfg(test)]
+mod kc_gates_tests;
+pub mod kc_release;
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+pub(crate) mod kc_shape;
+#[cfg(test)]
+pub(crate) mod l1_b2_tails;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
@@ -75,7 +121,6 @@ pub mod verifier_key;
 #[cfg(feature = "parallel")]
 pub mod verify_stamps;
 pub mod whir_air;
-/// The batched argue as a machine leg (D-BATCH B-4a).
 pub mod whir_batch;
 #[cfg(feature = "parallel")]
 pub mod whir_block;
@@ -119,17 +164,33 @@ pub use word::{LfmWord, base_word, ext_word};
 // The algebraic `StarkHash` configurations this differential drives the host
 // with are `#[cfg(not(feature = "cuda"))]` — inexpressible under cuda, by
 // design — so the gate follows them rather than failing to compile there.
+#[cfg(all(
+    test,
+    feature = "cuda",
+    any(feature = "blake2b-256", feature = "blake2b-320")
+))]
+mod b2l_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod b3l_wlfm_tests;
 #[cfg(all(test, feature = "cuda", feature = "parallel"))]
 mod chip_records_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod chip_records_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod close160_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod closing_tests;
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) mod level_split_tests;
 
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 pub(crate) mod default_block_tests;
 #[cfg(test)]
 mod exec_identity_tests;
+#[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+pub(crate) mod file_tamper_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod last_level_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -142,7 +203,17 @@ mod level_chain_tests;
 mod levels_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod witness_mult_prove_tests;
+#[cfg(test)]
+mod witness_mult_tests;
 
+#[cfg(test)]
+mod l1_160_tests;
+#[cfg(all(test, not(feature = "blake2b-320")))]
+pub(crate) mod l1_kinds_tests;
+#[cfg(all(test, not(feature = "blake2b-320")))]
+mod l1_leverb_tests;
 #[cfg(test)]
 mod preprocessed_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -150,6 +221,7 @@ mod program_fast_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod round_form_level_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
@@ -158,12 +230,16 @@ mod two_card_levels_tests;
 #[cfg(test)]
 pub(crate) mod whir_air_tests;
 #[cfg(test)]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_b3_tests;
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(test)]
 mod whir_batch_tests;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_block_b3_tests;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_block_local_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod whir_block_tests;
@@ -175,6 +251,7 @@ mod whir_chain_tests;
 mod whir_fold_tests;
 
 #[cfg(test)]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_open_tests;
 
 #[cfg(test)]

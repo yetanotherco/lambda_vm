@@ -68,7 +68,14 @@ thread_local! {
 
 /// The mode a cap authenticated on `b` checks its openings in: the one `b`'s
 /// deriver named (`LfmBuilder::with_cap_mux`), else [`CapMux::Packed`], and [`CapMux::Packed`] in place of [`CapMux::Indexed`] in a program that is not lean.
-fn mode(b: &LfmBuilder) -> CapMux {
+///
+/// A 40-byte node (BLAKE2b-320) always takes [`CapMux::Plain`]: packing a lane pair as
+/// `lo + 2^32·hi` lets two different `u64`s that agree mod `p` compare equal, and the 160-bit
+/// build compares every `u32` lane exactly. Per opening that is `2^c − 2` rows more than the
+/// packed check (`3·(2^c − 1)` selects and three word compares against `2·(2^c − 1)` selects, a
+/// seven-row pack of the walked node and two word compares); per tree it saves the `7·2^c` rows
+/// that packed the cap's nodes.
+pub(crate) fn mode(b: &LfmBuilder) -> CapMux {
     let named = || b.cap_mux().unwrap_or(CapMux::Packed);
     #[cfg(test)]
     let chosen = CAP_MUX_OVERRIDE
@@ -77,6 +84,7 @@ fn mode(b: &LfmBuilder) -> CapMux {
     #[cfg(not(test))]
     let chosen = named();
     match chosen {
+        _ if edsl::NODE_WORDS == 3 => CapMux::Plain,
         CapMux::Indexed if !b.b3_lean() => CapMux::Packed,
         other => other,
     }
@@ -87,14 +95,7 @@ fn mode(b: &LfmBuilder) -> CapMux {
 /// the two underlying integers differ by `p`. One cap node can therefore match at most sixteen
 /// digests; the Merkle walk and its index still use unpacked values.
 pub fn pack_digest(b: &mut LfmBuilder, d: WrapDigest) -> Cell {
-    assert_eq!(d.len(), 2, "a BLAKE3 digest is two words");
-    let two32 = b.felt_const(crate::tables::types::FE::from(1u64 << 32));
-    let w0 = b.unpack(d[0]);
-    let w1 = b.unpack(d[1]);
-    let lanes = [w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]];
-    let felts: [Felt; 4] =
-        core::array::from_fn(|i| b.mul_add(lanes[2 * i + 1], two32, lanes[2 * i]));
-    b.pack_word(felts)
+    kc_body::cap::pack_digest(b, &d)
 }
 
 /// One tree's authenticated Merkle cap.
@@ -107,9 +108,13 @@ pub struct CapCells {
     /// The cap's nodes packed ([`pack_digest`]) when this cap's check is
     /// packed or indexed ([`mode`]): one word a node, the same nodes the root
     /// check read.
+    /// Never set for a 40-byte node: [`mode`] takes [`CapMux::Plain`] there.
     packed: Option<Vec<Cell>>,
     /// The lookup table of those packed nodes under [`CapMux::Indexed`].
     table: Option<super::builder::CapHandle>,
+    /// D-160-FV-LEVERS piece 2: one lookup table per word position of a three-word (40-byte) node,
+    /// each over that word of every node this cap holds ([`Self::with_word_tables`]).
+    word_tables: Option<Vec<super::builder::CapHandle>>,
 }
 
 impl CapCells {
@@ -128,6 +133,19 @@ impl CapCells {
         height: usize,
         root_lanes: &[[Felt; 4]],
     ) -> Self {
+        Self::authenticate_at_live(b, cap, height, root_lanes, None)
+    }
+
+    /// [`Self::authenticate_at`] under a liveness bit (route 2's inert-capable body): where it is
+    /// zero the root check compares the root lanes with themselves (no failure predicate). The
+    /// nodes, their packing and table are built either way.
+    pub(crate) fn authenticate_at_live(
+        b: &mut LfmBuilder,
+        cap: &[WrapDigest],
+        height: usize,
+        root_lanes: &[[Felt; 4]],
+        live: Option<Bit>,
+    ) -> Self {
         assert!(
             height >= 1 && cap.len() >= 2 && cap.len().is_power_of_two(),
             "a cap is 2^k digests at height c >= 1, got {} at height {height}",
@@ -141,7 +159,19 @@ impl CapCells {
             cap.len()
         );
         let root = edsl::wrap_merkle_tree_root(b, cap);
-        edsl::assert_digest_eq_lanes(b, root, root_lanes);
+        match live {
+            None => edsl::assert_digest_eq_lanes(b, root, root_lanes),
+            Some(bit) => {
+                // Inert: each root lane compared with itself.
+                for (cell, want) in root.iter().zip(root_lanes) {
+                    let got = b.unpack(*cell);
+                    for i in 0..4 {
+                        let (x, _) = b.select(bit, want[i].as_cell(), got[i].as_cell());
+                        b.assert_eq(Felt(x.addr()), want[i]);
+                    }
+                }
+            }
+        }
         let mode = mode(b);
         let packed: Option<Vec<Cell>> =
             (mode != CapMux::Plain).then(|| cap.iter().map(|node| pack_digest(b, *node)).collect());
@@ -157,6 +187,80 @@ impl CapCells {
             mux_bits,
             packed,
             table,
+            word_tables: None,
+        }
+    }
+
+    /// D-160-FV-LEVERS piece 2: read the node of an opening by its index from one lookup table a
+    /// word position, in place of the Plain mux (`3·(2^c − 1)` selects an opening at 40 bytes):
+    /// one index (`c − 1` `mul_add`s) and three `LEAN_CAP_READ` rows an opening, `2^c` `LEAN_CAP`
+    /// rows a table. Each table is built from this cap's own node cells (the cells the root check
+    /// hashed, or the selection of two authenticated caps), so every word it offers is a word of
+    /// an authenticated node; [`Self::verify_walked`] compares all four lanes of each of the three
+    /// words read (the tail word's two padding lanes too) with the walked node. A no-op unless the
+    /// node is three words, the program is lean and the cap is checked Plain.
+    #[cfg(test)]
+    pub(crate) fn with_word_tables(mut self, b: &mut LfmBuilder) -> Self {
+        if edsl::NODE_WORDS == 3 && b.b3_lean() && self.packed.is_none() && self.table.is_none() {
+            let tables = (0..edsl::NODE_WORDS)
+                .map(|w| {
+                    let words: Vec<Cell> = self.cap.iter().map(|node| node[w]).collect();
+                    b.cap_table(&words)
+                })
+                .collect();
+            self.word_tables = Some(tables);
+        }
+        self
+    }
+
+    /// Route 2 (D-ROUTE2-OPENINGS, the shared final body): `live`'s cap where `bit` is one,
+    /// `fallback`'s where it is zero, each node, packed word and (indexed) table entry selected
+    /// from the two authenticated caps (each bound to its root by its own builder), so every word
+    /// the result offers is an authenticated node of the selected tree. Same height and lowering.
+    #[cfg(test)]
+    pub(crate) fn select_live(
+        b: &mut LfmBuilder,
+        bit: Bit,
+        live: &CapCells,
+        fallback: &CapCells,
+    ) -> Self {
+        assert_eq!(live.height, fallback.height, "two caps of one height");
+        assert_eq!(live.cap.len(), fallback.cap.len(), "two caps of one width");
+        let cap: Vec<WrapDigest> = live
+            .cap
+            .iter()
+            .zip(&fallback.cap)
+            .map(|(l, f)| {
+                // Every word of the node (three under `blake2b-320`), in order.
+                let cells: Vec<Cell> = f
+                    .iter()
+                    .zip(l.iter())
+                    .map(|(&x, &y)| b.select(bit, x, y).0)
+                    .collect();
+                WrapDigest::from_cells(&cells)
+            })
+            .collect();
+        let packed = match (&live.packed, &fallback.packed) {
+            (Some(l), Some(f)) => Some(
+                l.iter()
+                    .zip(f)
+                    .map(|(&x, &y)| b.select(bit, y, x).0)
+                    .collect::<Vec<Cell>>(),
+            ),
+            (None, None) => None,
+            _ => panic!("two caps of one lowering"),
+        };
+        let table = match (&packed, live.table.is_some()) {
+            (Some(words), true) => Some(b.cap_table(words)),
+            _ => None,
+        };
+        Self {
+            cap,
+            height: live.height,
+            mux_bits: live.mux_bits,
+            packed,
+            table,
+            word_tables: None,
         }
     }
 
@@ -208,6 +312,36 @@ impl CapCells {
         );
         let (walk_bits, top_bits) = index_bits.split_at(walked);
         let walked = edsl::wrap_merkle_walk(b, leaf, walk_bits, siblings);
+        self.verify_walked(b, walked, top_bits);
+    }
+
+    /// The cap half of [`Self::verify_path`]: the node at the index's top bits (low first, the
+    /// cap's own mux) against a digest already walked to the cap's level.
+    pub(crate) fn verify_walked(&self, b: &mut LfmBuilder, walked: WrapDigest, top_bits: &[Bit]) {
+        if let Some(tables) = &self.word_tables {
+            // One index from the top bits (low first, the mux's order), each word read from its
+            // table and compared lane by lane with the walked node's.
+            assert_eq!(top_bits.len(), self.mux_bits, "one index bit a cap level");
+            assert_eq!(
+                walked.len(),
+                tables.len(),
+                "a walked node of the cap's width"
+            );
+            let index = match top_bits.split_last() {
+                None => b.felt_const(crate::tables::types::FE::from(0u64)),
+                Some((top, rest)) => {
+                    let two = b.felt_const(crate::tables::types::FE::from(2u64));
+                    rest.iter()
+                        .rev()
+                        .fold(top.as_felt(), |acc, bit| b.mul_add(acc, two, bit.as_felt()))
+                }
+            };
+            for (x, &table) in walked.iter().zip(tables) {
+                let node = b.cap_read_at(table, index);
+                edsl::assert_word_eq(b, *x, node);
+            }
+            return;
+        }
         if let Some(table) = self.table {
             // The walked digest against the packed node read at the index.
             let node = b.cap_read(table, top_bits);
@@ -216,7 +350,8 @@ impl CapCells {
             return;
         }
         if let Some(packed) = &self.packed {
-            // The walked digest against the packed node: one word muxed.
+            // The walked digest against the packed node: one word muxed. The mux rows come
+            // before the walked node's pack; the default programs' pinned bytes hold that order.
             let node = Self::select_words(b, packed.clone(), top_bits);
             let walked = pack_digest(b, walked);
             edsl::assert_word_eq(b, walked, node);
@@ -226,6 +361,58 @@ impl CapCells {
         for (x, y) in walked.iter().zip(node.iter()) {
             edsl::assert_word_eq(b, *x, *y);
         }
+    }
+
+    /// [`Self::verify_walked`] at a cap index the caller COMPUTED (a base felt below `2^c`, e.g.
+    /// a window of a query's bits selected by a data depth). Indexed: one `cap_read_at`; packed:
+    /// the index's low `c` bits (one `BitDec`) into the same mux. With `gate`, a gate of zero
+    /// compares the node with itself (an inert site: no failure predicate). Plain (a 40-byte node):
+    /// the gate selects lane by lane, so a live site compares every `u32` lane exactly, the tail
+    /// word's two padding lanes too (canonical zero), and an inert one compares the node with
+    /// itself.
+    #[cfg(test)]
+    pub(crate) fn verify_walked_at(
+        &self,
+        b: &mut LfmBuilder,
+        walked: WrapDigest,
+        index: Felt,
+        gate: Option<Bit>,
+    ) {
+        let node = if let Some(table) = self.table {
+            b.cap_read_at(table, index)
+        } else if let Some(packed) = &self.packed {
+            let bits = b.bit_dec(index, self.mux_bits);
+            Self::select_words(b, packed.clone(), &bits)
+        } else {
+            let bits = b.bit_dec(index, self.mux_bits);
+            let node = self.select(b, &bits);
+            assert_eq!(walked.len(), node.len(), "a walked node of the cap's width");
+            match gate {
+                None => {
+                    for (x, y) in walked.iter().zip(node.iter()) {
+                        edsl::assert_word_eq(b, *x, *y);
+                    }
+                }
+                Some(g) => {
+                    // Lane-exact: `g ? walked : node` against `node`, every lane of every word.
+                    for (x, y) in walked.iter().zip(node.iter()) {
+                        let got = b.unpack(*x);
+                        let want = b.unpack(*y);
+                        for (gl, wl) in got.iter().zip(&want) {
+                            let (c, _) = b.select(g, wl.as_cell(), gl.as_cell());
+                            b.assert_eq(Felt(c.addr()), *wl);
+                        }
+                    }
+                }
+            }
+            return;
+        };
+        let walked = pack_digest(b, walked);
+        let compared = match gate {
+            Some(g) => b.select(g, node, walked).0,
+            None => walked,
+        };
+        edsl::assert_word_eq(b, compared, node);
     }
 
     /// The packed mux: `words[index]` from the top bits, low first, one
@@ -313,4 +500,45 @@ pub fn child_path_to_cap(
     let (siblings, cap) = crypto::merkle_tree::cap::split_owner_path(path, depth, c)
         .ok_or("the owner path is the path to the cap, then the cap")?;
     Ok((siblings.to_vec(), Some(cap.to_vec())))
+}
+
+/// The pre-port emitter, kept as the stage-2 test oracle.
+#[cfg(test)]
+fn legacy_pack_digest(b: &mut LfmBuilder, d: WrapDigest) -> Cell {
+    assert_eq!(d.len(), 2, "a BLAKE3 digest is two words");
+    let two32 = b.felt_const(crate::tables::types::FE::from(1u64 << 32));
+    let w0 = b.unpack(d[0]);
+    let w1 = b.unpack(d[1]);
+    let lanes = [w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]];
+    let felts: [Felt; 4] =
+        core::array::from_fn(|i| b.mul_add(lanes[2 * i + 1], two32, lanes[2 * i]));
+    b.pack_word(felts)
+}
+
+#[cfg(test)]
+mod kc_port_tests {
+    use super::*;
+
+    /// The ported packing is the pre-port one instruction for instruction.
+    #[test]
+    fn ported_pack_digest_matches_the_legacy_one() {
+        let run = |legacy: bool| {
+            let mut b = LfmBuilder::new();
+            let d = WrapDigest::from_pair(
+                b.digest_lit([crate::tables::types::FE::from(3u64); 4])
+                    .as_cell(),
+                b.digest_lit([crate::tables::types::FE::from(5u64); 4])
+                    .as_cell(),
+            );
+            for _ in 0..2 {
+                let _ = if legacy {
+                    legacy_pack_digest(&mut b, d)
+                } else {
+                    pack_digest(&mut b, d)
+                };
+            }
+            format!("{:?}", b.instrs())
+        };
+        assert_eq!(run(true), run(false));
+    }
 }

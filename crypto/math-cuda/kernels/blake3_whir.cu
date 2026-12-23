@@ -62,9 +62,9 @@ extern "C" __global__ void b3w_leaves_ext3_coset(const uint64_t *__restrict__ co
     Blake3Chain h;
     h.init();
     for (uint64_t t = 0; t < block; ++t) {
-        const uint64_t *at = codeword + (tid + t * num_leaves) * 3;
+        const uint64_t *at = codeword + (tid + t * num_leaves) * EXT_DEGREE;
 #pragma unroll
-        for (int k = 0; k < 3; ++k) h.push_felt(at[k]);
+        for (int k = 0; k < EXT_DEGREE; ++k) h.push_felt(at[k]);
     }
     h.finalize(out + tid * 32);
 }

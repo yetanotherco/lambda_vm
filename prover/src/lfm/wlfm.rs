@@ -47,9 +47,12 @@
 //! [`wlfm_config`] derives the chain config from [`ZfFormat::DEFAULT`] and a
 //! [`WlfmRate`], never from the process's environment: both sides of a proof
 //! name the rate, and the identity folds the config it gives.
+#![allow(
+    clippy::type_complexity,
+    reason = "route-2 PoC: tuple shapes kept as written"
+)]
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
 use digest::Digest;
 use math::field::element::FieldElement;
 use math::field::traits::IsPrimeField;
@@ -57,8 +60,9 @@ use multilinear::mle::Mle;
 use multilinear::stacked_eval::StackedProof;
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
-use multilinear::whir_chain::{ArgueFormat, ChainConfig, FinalPoly};
+use multilinear::whir_chain::{ArgueFormat, ChainConfig, FinalPoly, PathForm};
 use multilinear::whir_commit::Commitment;
+use stark::lookup::{BusInteraction, Multiplicity};
 use stark::multilinear_block::{
     self, BlockCommitted, BlockPrepared, BlockPreparedCheck, Narrowing, PreparedCommitment,
 };
@@ -183,6 +187,17 @@ pub enum WlfmPrep {
     /// identity need not hash them. Only for a proof whose verifier is the
     /// host: the last level of a chain whose level 1 is digested.
     EvaluatedBound,
+    /// PoC (G2, never merged): ONE prepared stack for the whole level, every
+    /// table's prefix in table order, opened ONCE after the last group on a
+    /// closing fork of the post-roots transcript (fork index = the group
+    /// count, which no group takes) that first absorbs every table's head,
+    /// reduced point and claimed prefix values ([`closing_absorb`]). The
+    /// binding is [`Self::Stacked`]'s: the roots are derived from the program,
+    /// folded into the identity and held by a parent as constants.
+    Closing,
+    /// The host terminal. Its audited prefix stack retains its native root and
+    /// shares the main stack's opening chain. Host-only levers allowed.
+    ClosingHost,
 }
 
 impl WlfmPrep {
@@ -199,6 +214,18 @@ impl WlfmPrep {
     /// ([`Self::Digested`], [`Self::EvaluatedBound`]).
     pub const fn is_bound(self) -> bool {
         matches!(self, Self::Digested | Self::EvaluatedBound)
+    }
+
+    /// Whether the prefix is on one closing stack opened once on the closing fork
+    /// ([`Self::Closing`], [`Self::ClosingHost`]).
+    pub const fn is_closing(self) -> bool {
+        matches!(self, Self::Closing | Self::ClosingHost)
+    }
+
+    /// Whether a level of this binding is verified by the host alone, as the last of its chain, so
+    /// that its proof's shape may move with the positions ([`WlfmArtifacts::with_frontier`]).
+    fn may_send_frontiers(self) -> bool {
+        matches!(self, Self::ClosingHost | Self::EvaluatedBound)
     }
 }
 
@@ -229,6 +256,88 @@ pub struct WlfmLevers {
     /// ([`crate::zf_format::PRODUCTION_WHIR_GRIND_BITS`]). The query count
     /// follows from it by the production rule, so more bits run fewer queries.
     pub grind: Option<u8>,
+    /// Each LFM chip's table cut when not the format's ([`ChipCuts`]): route 2's
+    /// keyed per-family cuts, level by level ([`super::levels::levers_bound`]).
+    pub cuts: ChipCuts,
+    /// ★ Witness multiplicities (design B, off in today's format): every
+    /// `LfmMem` send count is the prover's committed column, settled by the
+    /// bus balance alone and never checked against the program
+    /// ([`witness_mult_columns`]). Only under [`WlfmPrep::Digested`], whose
+    /// prefix is committed with the main trace: the parent's columns digest
+    /// and the host's leave the send counts out. ⛔ Sound only with the
+    /// program's sink (address 0 never written, so never read:
+    /// `validator::check_witness_mult`) and `LFM_LANES`' gates
+    /// ([`super::chips::lanes::LanesConstraints`]); `SOUNDNESS.md` §8.
+    pub witness_mult: bool,
+}
+
+/// ★ Each LFM chip's own table cut: chip `c`'s tables at most `2^cuts[c]` rows
+/// ([`chip_chunk_rows`]), `None` the build's cut ([`WLFM_CHUNK_LOG`]). A format value
+/// both sides name (route 2's keyed per-family cuts, [`ChipCuts::route2_level`]),
+/// never a proof's; the identity folds the shape it gives (each chip's table count
+/// and every table's height). The shape builder ([`table_rows`]), the prepared
+/// columns ([`prepare_wlfm_built`]), the pieces' frame and every parent read it
+/// from the levers, so one value cuts every side alike.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ChipCuts(
+    pub(crate) [Option<u8>; super::compiler::NUM_CHIPS],
+    /// Split each LFM chip's remainder in two power-of-two tables where that saves at least
+    /// 2^[`SPLIT_MIN_SAVING_LOG`] padded rows ([`chip_chunk_rows_split`]).
+    pub(crate) bool,
+);
+
+/// The keyed chips only, `chip: log` (`ChipCuts {}` for none).
+impl std::fmt::Debug for ChipCuts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChipCuts ")?;
+        f.debug_map()
+            .entries(
+                self.0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(c, log)| log.map(|log| (c, log))),
+            )
+            .finish()?;
+        if self.1 {
+            f.write_str(" + split remainders")?;
+        }
+        Ok(())
+    }
+}
+
+impl ChipCuts {
+    /// Every chip at the build's cut.
+    pub const NONE: Self = Self([None; super::compiler::NUM_CHIPS], false);
+
+    /// Route 2's keyed cuts at chain level `index` (from 1): level 1's base and
+    /// extension ALUs and its lanes at 2^20 rows with split remainders, level 2's
+    /// extension ALU at 2^19 (the normal profile's fixed key: P1 and R3b, level 1's
+    /// XALU from T2 slice 1, its LANES and split remainders from the kinds pricing in
+    /// ROUTE2-PROTO-log); every other level and chip at the build's cut. Per-block cuts
+    /// belong to the per-tuple profiles, not built.
+    pub const fn route2_level(index: usize) -> Self {
+        use super::compiler::chip;
+        let mut cuts = [None; super::compiler::NUM_CHIPS];
+        let mut split = false;
+        match index {
+            1 => {
+                cuts[chip::BALU] = Some(20);
+                cuts[chip::XALU] = Some(20);
+                cuts[chip::LANES] = Some(20);
+                split = true;
+            }
+            2 => cuts[chip::XALU] = Some(19),
+            _ => {}
+        }
+        Self(cuts, split)
+    }
+
+    /// Chip `chip`'s cut (`None`: the fixed range group), else `default`. Never taller
+    /// than `default`: a keyed cut only cuts smaller.
+    pub(crate) fn log_for(&self, chip: Option<usize>, default: u32) -> u32 {
+        chip.and_then(|c| self.0.get(c).copied().flatten())
+            .map_or(default, |log| u32::from(log).min(default))
+    }
 }
 
 impl WlfmLevers {
@@ -241,6 +350,8 @@ impl WlfmLevers {
         shrink: None,
         argue_bin: None,
         grind: None,
+        cuts: ChipCuts::NONE,
+        witness_mult: false,
     };
 
     /// Today's format with the instruction columns bound per `prep`.
@@ -253,6 +364,8 @@ impl WlfmLevers {
             shrink: None,
             argue_bin: None,
             grind: None,
+            cuts: ChipCuts::NONE,
+            witness_mult: false,
         }
     }
 }
@@ -281,10 +394,15 @@ pub(crate) fn stated_heights_within_format(lfm_chunks: &[Vec<usize>], b3l: &B3lS
         && within(&b3l.muxes, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.caps, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.cap_reads, super::b3l_tables::MUX_CHUNK_LOG)
+        && within(b3l.b2l_rounds(), super::b3l_tables::B2L_ROUND_CHUNK_LOG)
+        && within(b3l.b2l_heads(), super::b3l_tables::CHUNK_LOG)
 }
 
 #[cfg(test)]
 mod format_height_tests;
+
+/// Design B PoC: the canonical tier rule (feature `canon-tiers`).
+pub(crate) mod canon_tiers;
 
 /// The padded rows of each table an LFM chip of `real_rows` rows (padded to
 /// `padded_rows` as one table) takes under a `2^chunk_log` cap: the one table
@@ -304,9 +422,54 @@ pub fn chip_chunk_rows(real_rows: usize, padded_rows: usize, chunk_log: u32) -> 
     out
 }
 
+/// The least padded rows a split remainder must save ([`chip_chunk_rows_split`]): 2^17 rows
+/// cost more at level 1 (about 7 ms at its measured slope) than the extra table (about 6 ms).
+pub const SPLIT_MIN_SAVING_LOG: u32 = 17;
+
+/// [`chip_chunk_rows`], then, under `split`, a remainder of `r` rows that is not a power of two
+/// cut as `2^⌊log r⌋` and the rest padded to its own power of two, when that saves at least
+/// 2^[`SPLIT_MIN_SAVING_LOG`] padded rows. Both sides derive it from the same rows and lever.
+pub fn chip_chunk_rows_split(
+    real_rows: usize,
+    padded_rows: usize,
+    chunk_log: u32,
+    split: bool,
+) -> Vec<usize> {
+    let mut out = chip_chunk_rows(real_rows, padded_rows, chunk_log);
+    if !split {
+        return out;
+    }
+    let full = real_rows >> chunk_log;
+    let rem = real_rows - (full << chunk_log);
+    if rem == 0 || rem.is_power_of_two() || out.len() != full + 1 {
+        return out;
+    }
+    let head = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+    let rest = super::layout::padded_rows(rem - head);
+    let last = *out.last().expect("a remainder table");
+    let min_saving = 1usize << SPLIT_MIN_SAVING_LOG;
+    #[cfg(test)]
+    let min_saving = test_format::split_min_saving().unwrap_or(min_saving);
+    if head + rest + min_saving.max(1) <= last {
+        out.pop();
+        out.extend([head, rest]);
+    }
+    out
+}
+
+/// Whether chip `chip`'s remainder splits under `cuts` (never the fixed range group), or a
+/// test's override.
+fn chip_split(chip: Option<usize>, cuts: &ChipCuts) -> bool {
+    #[cfg(test)]
+    if let Some(split) = test_format::split_remainders() {
+        return chip.is_some() && split;
+    }
+    chip.is_some() && cuts.1
+}
+
 /// The chunk cap a W-LFM build cuts its chips at: [`WLFM_CHUNK_LOG`], or a
 /// test's override.
-fn chunk_log() -> u32 {
+pub(crate) fn chunk_log() -> u32 {
     #[cfg(test)]
     if let Some(log) = test_format::chunk_log() {
         return log;
@@ -314,9 +477,18 @@ fn chunk_log() -> u32 {
     WLFM_CHUNK_LOG
 }
 
+/// Chip `chip`'s cut (`None`: the fixed range group) under `cut` and the levers'
+/// `cuts` ([`ChipCuts::log_for`]), or a test's per-chip override (route-2 pricing).
+fn chip_cut(chip: Option<usize>, cut: u32, cuts: &ChipCuts) -> u32 {
+    #[cfg(test)]
+    if let Some(log) = chip.and_then(test_format::chip_cut) {
+        return log;
+    }
+    cuts.log_for(chip, cut)
+}
+
 // The narrow-chips knob is a prover's choice read from the environment, so it
-// lives outside the format's functions, which read no environment
-// (`the_wlfm_format_reads_no_environment`). This module does read prover-side
+// lives outside the format's functions, which read no environment. This module does read prover-side
 // scheduling knobs (`narrow_store` and the others near the end of the file).
 pub use super::wlfm_knobs::{
     CHIP_RECORDS_ENV, LEAN_BESIDE_ENV, NARROW_CHIPS_ENV, chip_records, lean_beside, narrow_chips,
@@ -610,7 +782,10 @@ pub fn wlfm_config_levers(
         grind,
         ..
     } = *levers;
-    let host_only = matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound);
+    let host_only = matches!(
+        prep,
+        WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound | WlfmPrep::ClosingHost
+    );
     if !host_only && (shrink.is_some() || rate == WlfmRate::Eight || argue_bin.is_some()) {
         return Err("an explicit shrink or blowup 8 requires a host-verified level".into());
     }
@@ -717,7 +892,7 @@ pub fn check_wlfm_round_form(
 
 /// The AIR set's options: inert on the multilinear path (they reach only each
 /// AIR's STARK context), fixed so no caller's options move a layout.
-fn air_options() -> ProofOptions {
+pub(crate) fn air_options() -> ProofOptions {
     GoldilocksCubicProofOptions::with_blowup(2).expect("blowup 2 is valid")
 }
 
@@ -763,6 +938,12 @@ pub struct WlfmArtifacts {
     pub argue_bin: Option<u8>,
     /// The query grind's bits when not the format's (folded into `config`).
     pub grind: Option<u8>,
+    /// Each LFM chip's table cut when not the build's ([`WlfmLevers::cuts`]; the
+    /// identity folds the shape it gives, `lfm_chunks`).
+    pub cuts: ChipCuts,
+    /// Witness multiplicities ([`WlfmLevers::witness_mult`]; the identity
+    /// folds it when on).
+    pub witness_mult: bool,
 
     /// The chains' round form: `Some(shrink)` under the WHIR round form
     /// ([`wlfm_config_rounds`], folded into `config`), `None` today's. Held
@@ -882,7 +1063,9 @@ impl LeafArtifacts {
             prepared: Vec::new(),
         }
         .shaped(rounds, bound, |count| {
-            let roots = (0..count).map(|i| [i as u8; 32]).collect::<Vec<_>>();
+            let roots = (0..count)
+                .map(|i| [i as u8; multilinear::whir_hash::WHIR_DIGEST_BYTES])
+                .collect::<Vec<_>>();
             prepared.push(roots.clone());
             Ok(roots)
         })?;
@@ -920,7 +1103,10 @@ impl LeafArtifacts {
                 self.hash_chunks
             ));
         }
-        let lfm = whir_lfm_airs(&air_options());
+        // A leaf bound by evaluation is a statement-bound chain's digested level 1, never its
+        // last: under witness multiplicities as the worker built it (`levels::levers_bound`).
+        let witness_mult = bound.is_some() && super::levels::level1_witness_mult_on();
+        let lfm = whir_lfm_airs_with(&air_options(), witness_mult);
         let lean_rows = self
             .b3l
             .rounds
@@ -928,12 +1114,17 @@ impl LeafArtifacts {
             .chain(&self.b3l.heads)
             .chain(&self.b3l.muxes)
             .chain(&self.b3l.caps)
-            .chain(&self.b3l.cap_reads);
+            .chain(&self.b3l.cap_reads)
+            .chain(self.b3l.b2l_rounds())
+            .chain(self.b3l.b2l_heads());
         let rows = self.lfm_chunks.iter().flatten().chain(lean_rows);
         if self.lfm_chunks.len() != lfm.air_refs().len()
             || self.lfm_chunks.iter().any(Vec::is_empty)
             || self.b3l.is_empty()
-            || self.b3l.rounds.is_empty()
+            // Each compression family's heads come with its rounds: a frame of BLAKE2b
+            // compressions alone has no BLAKE3 rounds.
+            || self.b3l.heads.is_empty() != self.b3l.rounds.is_empty()
+            || self.b3l.b2l_heads().is_empty() != self.b3l.b2l_rounds().is_empty()
             || rows.clone().count() > 4096
             || rows.into_iter().any(|&n| {
                 !n.is_power_of_two()
@@ -966,11 +1157,12 @@ impl LeafArtifacts {
             // A leaf bound by evaluation: its columns digested by the join,
             // no prepared stack ([`super::levels::levers_bound`]'s level 1).
             levers.prep = WlfmPrep::Digested;
+            levers.cuts = super::levels::level_cuts(1);
+            levers.witness_mult = witness_mult;
         }
         let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
-        let sizes =
-            multilinear_block::block_groups(&shapes, config.format.stack, wlfm_group_polys())
-                .map_err(|e| format!("worker leaf groups: {e:?}"))?;
+        let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)
+            .map_err(|e| format!("worker leaf groups: {e}"))?;
         let mut start = 0;
         let mut stacks = Vec::new();
         for (group, &size) in sizes.iter().enumerate() {
@@ -1014,6 +1206,8 @@ impl LeafArtifacts {
             shrink: levers.shrink,
             argue_bin: levers.argue_bin,
             grind: levers.grind,
+            cuts: levers.cuts,
+            witness_mult: levers.witness_mult,
 
             rounds,
             lfm_chunks: self.lfm_chunks,
@@ -1026,7 +1220,164 @@ impl LeafArtifacts {
     }
 }
 
+/// Lane 125: a closing level's one stack from its shape alone: `(table, prefix)` for every table
+/// with instruction columns, in table order, and their layout under the level's cap.
+pub(crate) fn closing_stack_layout(
+    counts: &[usize],
+    table_num_vars: &[u8],
+    config: &ChainConfig,
+) -> Result<(Vec<(usize, usize)>, StackedLayout), String> {
+    let tables: Vec<(usize, usize)> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(t, &n)| (n != 0).then_some((t, n)))
+        .collect();
+    let prefix: Vec<_> = tables
+        .iter()
+        .map(|&(t, n)| (n, table_num_vars[t] as usize))
+        .collect();
+    let layout = stark::multilinear_table::global_layout(&prefix, config.format.stack)
+        .map_err(|e| format!("the closing stack's layout: {e:?}"))?;
+    Ok((tables, layout))
+}
+
+/// ★ Lane 125: a closing level's ([`WlfmPrep::Closing`]) shape-only artifacts from its STATED
+/// shape (each LFM chip's chunks and the lean tables' shape, from a tier file entry) under the verifier's
+/// own `rate`, `levers` and round form, and the closing stack's `roots` (a key constant): what a
+/// parent's program is emitted over. Every derived quantity (heights, counts, config, groups, the
+/// closing stack's tables, layout and domain) is computed here, never read; the identity folds
+/// the shape and the roots ([`wlfm_program_id`]), and the caller compares it with the key's record.
+pub(crate) fn closing_artifacts_from_shape(
+    lfm_chunks: Vec<Vec<usize>>,
+    b3l: B3lShape,
+    rate: WlfmRate,
+    levers: WlfmLevers,
+    rounds: Option<u8>,
+    roots: Vec<Commitment>,
+) -> Result<WlfmArtifacts, String> {
+    if !levers.prep.is_closing() {
+        return Err("a stated level shape is a closing level's".into());
+    }
+    // The AIRs below are the set without `LFM_LANES`' witness-multiplicity gates, so artifacts
+    // that said `witness_mult` would name a level these AIRs do not check. No chain kind sets the
+    // lever on a closing level (`levels::level1_witness_mult`: statement-bound, evaluated levels
+    // only); refused here so that stays true.
+    if levers.witness_mult {
+        return Err("a stated closing level takes no witness multiplicities".into());
+    }
+    if !stated_heights_within_format(&lfm_chunks, &b3l) {
+        return Err("a stated table is taller than the format's cut".into());
+    }
+    // Review R-160-KEYLOAD F3 / F4: a bounded table count, and every lean chunk a nonzero power of
+    // two (the LFM chunks are checked below), so the stated shape is the canonical one.
+    let lean = [
+        &b3l.rounds,
+        &b3l.heads,
+        &b3l.muxes,
+        &b3l.caps,
+        &b3l.cap_reads,
+    ];
+    let lean_rows = lean
+        .iter()
+        .flat_map(|l| l.iter())
+        .chain(b3l.b2l_rounds())
+        .chain(b3l.b2l_heads());
+    if lean_rows.clone().any(|&n| !n.is_power_of_two()) {
+        return Err("a stated lean chunk is not a power of two".into());
+    }
+    let tables = lfm_chunks.iter().map(Vec::len).sum::<usize>() + lean_rows.count();
+    if tables > super::l1_key::MAX_STATED_TABLES {
+        return Err(format!("the stated level has {tables} tables"));
+    }
+    let lfm = whir_lfm_airs(&air_options());
+    if lfm_chunks.len() != lfm.air_refs().len() || lfm_chunks.iter().any(Vec::is_empty) {
+        return Err("the stated level's chip chunks are not one list a chip".into());
+    }
+    let airs = WlfmAirs {
+        lfm,
+        lfm_chunks: lfm_chunks.clone(),
+        b3l: B3lAirs::new(&b3l, &air_options()),
+    };
+    let refs = airs.air_refs();
+    let table_num_vars: Vec<u8> = lfm_chunks
+        .iter()
+        .flatten()
+        .map(|&n| {
+            if n.is_power_of_two() {
+                Ok(n.trailing_zeros() as u8)
+            } else {
+                Err(format!("a stated chunk of {n} rows"))
+            }
+        })
+        .chain(b3l.table_num_vars().into_iter().map(Ok))
+        .collect::<Result<_, String>>()?;
+    if refs.len() != table_num_vars.len() {
+        return Err("the stated level's AIRs disagree with its table shapes".into());
+    }
+    let counts: Vec<_> = refs.iter().map(|a| a.num_precomputed_columns()).collect();
+    let shapes = table_shapes(&refs, &table_num_vars);
+    let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
+    let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)?;
+    let (tables, layout) = closing_stack_layout(&counts, &table_num_vars, &config)?;
+    let domain = Domain::new(layout.n_stack() + config.log_blowup)
+        .map_err(|e| format!("the closing stack's domain: {e:?}"))?;
+    let want = multilinear::stacked_eval::round0_trees(layout.num_polys(), &config).len();
+    if roots.len() != want {
+        return Err(format!(
+            "the key states {} closing roots; the closing stack has {want}",
+            roots.len()
+        ));
+    }
+    let mut a = WlfmArtifacts {
+        rate,
+        hasher: crate::hash_pin::LEVELS_HASH_SOCKET,
+        table_num_vars,
+        counts,
+        sizes: sizes.clone(),
+        config,
+        prep: levers.prep,
+        final_poly: levers.final_poly,
+        fold: levers.fold,
+        first_fold: levers.first_fold,
+        shrink: levers.shrink,
+        argue_bin: levers.argue_bin,
+        grind: levers.grind,
+        cuts: levers.cuts,
+        witness_mult: levers.witness_mult,
+        rounds,
+        lfm_chunks,
+        b3l,
+        stacks: vec![WlfmStack {
+            group: sizes.len(),
+            tables,
+            roots,
+            layout,
+            domain,
+        }],
+        evaluated: Vec::new(),
+        bound: None,
+        program_id: crate::b2h::from32([0u8; 32]),
+    };
+    a.program_id = wlfm_program_id(&a);
+    Ok(a)
+}
+
 impl WlfmArtifacts {
+    /// ★ These artifacts with their chain's openings authenticated by each tree's canonical
+    /// frontier ([`PathForm::Frontier`]): a last level of design B's release, whose proof is the
+    /// published file's ([`super::levels::last_path_form`]). Both sides stamp it where they build
+    /// that level's artifacts ([`super::levels::prepare_as_level_bound`],
+    /// [`super::levels::tier_last_artifacts`]); it is never read from a proof. The identity does
+    /// not move: the roots, the positions and every transcript call are the same, so the
+    /// statement is.
+    pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
+        if !self.prep.may_send_frontiers() {
+            return Err("only a host-verified last level sends its trees' frontiers".into());
+        }
+        self.config.format.paths = PathForm::Frontier;
+        Ok(self)
+    }
+
     /// The levers these artifacts were built under, as the verifier re-derives
     /// the config from them ([`wlfm_config_levers`]).
     pub fn levers(&self) -> WlfmLevers {
@@ -1038,6 +1389,8 @@ impl WlfmArtifacts {
             shrink: self.shrink,
             argue_bin: self.argue_bin,
             grind: self.grind,
+            cuts: self.cuts,
+            witness_mult: self.witness_mult,
         }
     }
 
@@ -1045,15 +1398,26 @@ impl WlfmArtifacts {
     /// its lean BLAKE3 tables after them.
     pub fn airs(&self) -> WlfmAirs {
         WlfmAirs {
-            lfm: whir_lfm_airs(&air_options()),
+            lfm: level_lfm_airs(self.witness_mult),
             lfm_chunks: self.lfm_chunks.clone(),
-            b3l: B3lAirs::new(&self.b3l, &air_options()),
+            b3l: B3lAirs::of_level(&self.b3l),
         }
     }
 
     /// `(main width, height)` per table.
     pub fn shapes(&self, airs: &WlfmAirs) -> Vec<(usize, usize)> {
         table_shapes(&airs.air_refs(), &self.table_num_vars)
+    }
+
+    /// `(columns its group's stack holds, height)` per table
+    /// ([`stacked_shapes`]): what the cut and every group layout read.
+    pub fn stacked_shapes(&self, airs: &WlfmAirs) -> Result<Vec<(usize, usize)>, String> {
+        stacked_shapes(self.prep, &self.shapes(airs), &self.counts)
+    }
+
+    /// Per table, the leading columns in no group's stack ([`outside_counts`]).
+    pub fn outside(&self) -> Vec<usize> {
+        outside_counts(self.prep, &self.counts)
     }
 
     /// Each group's tables, as positions.
@@ -1076,6 +1440,11 @@ impl WlfmArtifacts {
 
     /// The prepared roots in absorb order.
     pub fn derived_roots(&self) -> Vec<Commitment> {
+        // An inner closing level binds this root in its identity and opens on
+        // its closing fork. The host terminal also absorbs it with the main root.
+        if self.prep == WlfmPrep::Closing {
+            return Vec::new();
+        }
         self.stacks
             .iter()
             .flat_map(|s| s.roots.iter().copied())
@@ -1099,6 +1468,8 @@ impl WlfmArtifacts {
             shrink,
             argue_bin,
             grind,
+            cuts,
+            witness_mult,
 
             rounds,
             lfm_chunks,
@@ -1122,6 +1493,8 @@ impl WlfmArtifacts {
             shrink: *shrink,
             argue_bin: *argue_bin,
             grind: *grind,
+            cuts: *cuts,
+            witness_mult: *witness_mult,
 
             rounds: *rounds,
             lfm_chunks: lfm_chunks.clone(),
@@ -1393,6 +1766,12 @@ pub enum WlfmProving {
 /// A program's artifacts and the prover's half of its prepared stacks.
 pub struct WlfmBuild {
     pub artifacts: WlfmArtifacts,
+    /// Phase B serial (each group's openings after its argue, none beside
+    /// the next group's argue): the compression-1 final join, where an
+    /// opening beside the next argue slows that argue more than it saves
+    /// (one 5090, 3 blocks: phase B -0.08 to -0.45 s serial). The same proof
+    /// either way.
+    pub(crate) serial_phase_b: bool,
     prove_layouts: Option<Vec<TableLayout<'static, F, E>>>,
     stacks: WlfmStacks,
     /// Under the levels' split, each group's card for the level's phase-A
@@ -1446,7 +1825,7 @@ struct WlfmPrepared {
     card: Option<usize>,
     group: usize,
     tables: Vec<(usize, usize)>,
-    columns: Vec<Mle<F>>,
+    columns: std::sync::Arc<Vec<Mle<F>>>,
     roots: Vec<Commitment>,
     hold: PreparedHold,
     /// Under [`NARROW_COMMIT_ENV`], the stack's commit sent narrow
@@ -1506,7 +1885,7 @@ fn prepared_device_failed(card: Option<usize>, error: &multilinear::Error) -> St
 
 enum PreparedHold {
     Held(multilinear::stacked_eval::StackedCommitment<F>),
-    Retired(multilinear::stacked_eval::RetiredStack<F>),
+    Retired(std::sync::Arc<multilinear::stacked_eval::RetiredStack<F>>),
 }
 
 impl WlfmPrepared {
@@ -1514,7 +1893,7 @@ impl WlfmPrepared {
         WlfmPrepared {
             group: p.group,
             tables: p.tables,
-            columns: p.columns,
+            columns: std::sync::Arc::new(p.columns),
             roots: p.roots,
             hold: PreparedHold::Held(p.commitment),
             narrow: None,
@@ -1560,18 +1939,14 @@ fn commit_under(
             .map(WlfmPrepared::held)
             .collect());
     }
-    // ⛔ THE CARD, as `program_census::build_artifacts_counted` holds it for a
-    // STARK build: the prepared commits run on the device, so concurrent
+    // ⛔ THE CARD: the prepared commits run on the device, so concurrent
     // siblings serialize them. Inert unless a driver armed it. Taken once,
     // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
     if let Some(cards) = multilinear::gpu::indexed_cards()? {
+        let assignment = indexed_level_assignment(artifacts, &[], &cards)?;
         let _leases = multilinear::gpu::indexed_recursion_leases(&cards);
-        let prices = level_group_prices(artifacts);
-        let assignment =
-            stark::phase_b_split::assign_indexed(&prices, &vec![None; prices.len()], cards.len())
-                .ok_or_else(|| "cannot place prepared level stacks".to_string())?;
-        let stack_lanes: Vec<_> = stacks.iter().map(|stack| assignment[stack.group]).collect();
+        let stack_lanes: Vec<usize> = stacks.iter().map(|stack| assignment[stack.group]).collect();
         return stark::phase_b_split::commit_indexed(
             stacks,
             &cards,
@@ -1602,6 +1977,21 @@ fn commit_one(
     card: Option<usize>,
 ) -> Result<WlfmPrepared, String> {
     let group = stack.group;
+    if place == StackPlace::CardRetired
+        && let Some(retired) = stack.retired.as_ref().and_then(|slot| slot.get())
+    {
+        eprintln!("L1 PREBUILD retired stack hit for group {group}");
+        return Ok(WlfmPrepared {
+            group,
+            tables: stack.table_prefixes(),
+            columns: std::mem::take(&mut stack.columns),
+            roots: retired.roots(),
+            hold: PreparedHold::Retired(retired.clone()),
+            narrow: None,
+            packed: stack.packed.take().filter(|_| narrow_store()),
+            card: Some(card.unwrap_or(0)),
+        });
+    }
     let (commitment, packed) = stack
         .commit(config, false, narrow_commit().then(narrow_commit_staged))
         .map_err(|e| {
@@ -1621,6 +2011,10 @@ fn commit_one(
                 "group {group}: a retired prepared stack's roots moved"
             ));
         }
+        let retired = std::sync::Arc::new(retired);
+        if let Some(slot) = &stack.retired {
+            let _ = slot.set(retired.clone());
+        }
         PreparedHold::Retired(retired)
     } else {
         PreparedHold::Held(commitment)
@@ -1638,7 +2032,7 @@ fn commit_one(
     })
 }
 
-fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
+pub(crate) fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
     let shapes = artifacts.shapes(&artifacts.airs());
     artifacts
         .groups()
@@ -1654,6 +2048,54 @@ fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
             stark::phase_b_split::split_price(cells, group.len())
         })
         .collect()
+}
+
+fn indexed_level_assignment(
+    artifacts: &WlfmArtifacts,
+    pipeline: &[WlfmPrepared],
+    cards: &[usize],
+) -> Result<Vec<usize>, String> {
+    // Both closing preps: a host-verified last level (`ClosingHost`, design B change U's tier
+    // chain on the range path) carries the same closing stack after its groups.
+    if artifacts.prep.is_closing() {
+        if cards.len() != 1 {
+            return Err("a closing level (PoC) is one card's, not indexed cards'".into());
+        }
+        // The closing fork has its own slot after all trace groups.
+        return Ok(vec![0; artifacts.sizes.len() + 1]);
+    }
+    let prices = level_group_prices(artifacts);
+    let mut pins = vec![None; artifacts.sizes.len()];
+    for stack in pipeline {
+        let Some(owner) = stack.card else { continue };
+        let lane = cards.iter().position(|&card| card == owner);
+        if lane.is_none() && matches!(&stack.hold, PreparedHold::Held(_)) {
+            return Err(format!("prepared stack owner {owner} unavailable"));
+        }
+        pins[stack.group] = lane;
+    }
+    stark::phase_b_split::assign_indexed(&prices, &pins, cards.len())
+        .ok_or_else(|| "cannot place level commitments".to_string())
+}
+
+#[cfg(all(test, feature = "parallel"))]
+#[test]
+fn fixed_pair_closing_group_is_pinned_to_the_coordinator_card() {
+    let _natural = crate::lfm::wlfm::canon_tiers::natural_here();
+    let _settings = super::level_split_tests::settings();
+    let (_, build) = super::level_split_tests::closing_fixture();
+    let artifacts = &build.artifacts;
+    let closing_group = artifacts.stacks[0].group;
+    assert_eq!(closing_group, artifacts.sizes.len());
+    // LAMBDA_VM_CARDS=0 yields one logical card. Supply that topology
+    // directly so the plan can be tested without initializing CUDA.
+    let cards = [0];
+    let assignment = indexed_level_assignment(artifacts, &[], &cards).unwrap();
+    assert_eq!(
+        assignment.get(closing_group).map(|&lane| cards[lane]),
+        Some(0),
+        "the closing fork must have a coordinator card"
+    );
 }
 
 /// What a build keeps of each prepared commitment, under any hash.
@@ -1869,6 +2311,108 @@ pub fn check_coverage(
     Ok(())
 }
 
+/// [`check_coverage`] under `prep`: under [`WlfmPrep::Closing`] the one
+/// closing stack ([`check_closing_coverage`]), else the per-group rule.
+pub fn check_coverage_for(
+    prep: WlfmPrep,
+    counts: &[usize],
+    sizes: &[usize],
+    stacks: &[(usize, &[(usize, usize)])],
+) -> Result<(), String> {
+    if prep.is_closing() {
+        check_closing_coverage(counts, sizes, stacks)
+    } else {
+        check_coverage(counts, sizes, stacks)
+    }
+}
+
+/// ⛔ THE CLOSING COVERAGE RULE ([`WlfmPrep::Closing`]): exactly one stack,
+/// on the closing fork (its group is the group count, which no group takes),
+/// settling every table with preprocessed columns exactly once, over exactly
+/// its AIR's count, in increasing table order, and no other table.
+pub fn check_closing_coverage(
+    counts: &[usize],
+    sizes: &[usize],
+    stacks: &[(usize, &[(usize, usize)])],
+) -> Result<(), String> {
+    if sizes.iter().sum::<usize>() != counts.len() {
+        return Err(format!(
+            "{} groups' tables for {} tables",
+            sizes.iter().sum::<usize>(),
+            counts.len()
+        ));
+    }
+    let [(group, tables)] = stacks else {
+        return Err(format!(
+            "a closing level has one prepared stack, not {}",
+            stacks.len()
+        ));
+    };
+    if *group != sizes.len() {
+        return Err(format!(
+            "the closing stack sits at fork {group}; the closing fork is {}",
+            sizes.len()
+        ));
+    }
+    let want: Vec<(usize, usize)> = counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(t, &c)| (t, c))
+        .collect();
+    if *tables != want.as_slice() {
+        return Err(format!(
+            "the closing stack settles {tables:?}; the tables' prefixes are {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The closing fork's tag ([`WlfmPrep::Closing`]): 32 bytes, so the head
+/// (tag and table count, 40 bytes) ends on a 4-byte boundary. V2: the
+/// closing stack is the only commitment of the instruction prefix (no group's
+/// stack holds it, [`stacked_shapes`]).
+pub const CLOSING_PREFIXES_TAG: &[u8] = b"LAMBDAVM_LFM_CLOSING_PREFIX_V2/B";
+
+/// The closing fork's head: the tag and the number of tables (u64 LE).
+pub fn closing_head(tables: usize) -> Vec<u8> {
+    let mut head = Vec::with_capacity(CLOSING_PREFIXES_TAG.len() + 8);
+    head.extend_from_slice(CLOSING_PREFIXES_TAG);
+    head.extend_from_slice(&(tables as u64).to_le_bytes());
+    head
+}
+
+/// ★ The closing fork ([`WlfmPrep::Closing`]), as both sides and the
+/// in-guest leg make it: the post-roots transcript forked at index
+/// `num_groups` (no group's), then the head ([`closing_head`]) and, per
+/// table with instruction columns in table order, its head
+/// ([`digested_table_head`]), its reduced point's coordinates and its
+/// prefix's claimed values. Every claim the closing opening checks is
+/// absorbed before its first draw.
+pub fn closing_absorb(
+    post: &WlfmTranscript,
+    num_groups: usize,
+    tables: &[DigestedTable<'_>],
+) -> WlfmTranscript {
+    let mut fork = post.clone();
+    fork.append_bytes(&(num_groups as u64).to_le_bytes());
+    fork.append_bytes(&closing_head(tables.len()));
+    for table in tables {
+        fork.append_bytes(&digested_table_head(
+            table.table,
+            table.num_vars,
+            table.values.len(),
+        ));
+        for coordinate in table.point {
+            fork.append_field_element(coordinate);
+        }
+        for value in table.values {
+            fork.append_field_element(value);
+        }
+    }
+    fork
+}
+
 /// ★ Builds a program's artifacts and the prover's prepared stacks at `rate`,
 /// the prepared commits on the card where there is one: the PROVER's build.
 ///
@@ -1954,6 +2498,12 @@ pub struct WlfmPrebuild {
 }
 
 impl WlfmPrebuild {
+    /// This prebuild under [`WlfmArtifacts::with_frontier`].
+    pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
+        self.artifacts = self.artifacts.with_frontier()?;
+        Ok(self)
+    }
+
     /// The artifacts as prepared: every field but the prepared stacks' views
     /// and, under [`WlfmPrep::Stacked`], the identity, which the commit
     /// settles (under [`WlfmPrep::Evaluated`] it is final here).
@@ -2121,6 +2671,8 @@ impl WlfmPrebuild {
         let airs = self.artifacts.airs();
         let refs = airs.air_refs();
         let mut prefixes = vec![None; refs.len()];
+        // Each chip table's prefix columns, then every table packed at once (independent tables).
+        let mut todo: Vec<(usize, &str, Option<Vec<&[FieldElement<F>]>>)> = Vec::new();
         for (table, air) in refs.iter().enumerate() {
             if super::chip_records::ChipKind::of_air(air.name()).is_none() {
                 continue;
@@ -2145,12 +2697,26 @@ impl WlfmPrebuild {
                     None
                 }),
             };
-            let packed = columns
-                .ok_or_else(|| format!("{}: no prefix columns for table {table}", air.name()))
+            todo.push((table, air.name(), columns));
+        }
+        let pack = |(table, name, columns): (usize, &str, Option<Vec<&[FieldElement<F>]>>)| {
+            columns
+                .ok_or_else(|| format!("{name}: no prefix columns for table {table}"))
                 .and_then(|columns| {
                     super::chip_records::pack_prefix(&columns)
-                        .ok_or_else(|| format!("{}: a prefix not one height", air.name()))
-                })?;
+                        .ok_or_else(|| format!("{name}: a prefix not one height"))
+                })
+                .map(|packed| (table, packed))
+        };
+        #[cfg(feature = "parallel")]
+        let packed: Vec<Result<(usize, _), String>> = {
+            use rayon::prelude::*;
+            todo.into_par_iter().map(pack).collect()
+        };
+        #[cfg(not(feature = "parallel"))]
+        let packed: Vec<Result<(usize, _), String>> = todo.into_iter().map(pack).collect();
+        for r in packed {
+            let (table, packed) = r?;
             prefixes[table] = Some(std::sync::Arc::new(packed));
         }
         drop(refs);
@@ -2232,7 +2798,7 @@ impl WlfmPrebuild {
                     .iter()
                     .map(|s| (s.group, s.tables.as_slice()))
                     .collect();
-                check_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
+                check_coverage_for(artifacts.prep, &artifacts.counts, &artifacts.sizes, &plan)?;
                 artifacts.stacks = views;
                 committed
             }
@@ -2248,6 +2814,7 @@ impl WlfmPrebuild {
         let commit_cards = commit_cards.filter(|cards| committed.is_empty() && cards.contains(&1));
         Ok(WlfmBuild {
             artifacts,
+            serial_phase_b: false,
             prove_layouts,
             stacks: committed,
             commit_cards,
@@ -2356,6 +2923,8 @@ pub(crate) struct ProgramRows {
     pub(crate) real: [usize; super::compiler::NUM_CHIPS],
     pub(crate) width: [usize; super::compiler::NUM_CHIPS],
     pub(crate) greedy_lean_tail: bool,
+    /// The program's lean tail log ([`LfmProgram::lean_tail`]).
+    pub(crate) lean_tail: Option<u32>,
 }
 
 impl ProgramRows {
@@ -2366,6 +2935,7 @@ impl ProgramRows {
             real: groups.map(|g| g.real_rows),
             width: groups.map(|g| g.width),
             greedy_lean_tail: program.greedy_lean_tail,
+            lean_tail: program.lean_tail,
         }
     }
 
@@ -2401,17 +2971,26 @@ pub(crate) enum TableSource {
     /// The lean round rows `[from, from + padded)` of a program of
     /// `compressions` compressions (each row a function of the two).
     Rounds { from: usize, compressions: usize },
+    /// The `B2L_ROUND` rows `[from, from + padded)` of a program of
+    /// `compressions` BLAKE2b compressions (each row a function of the two).
+    B2lRounds { from: usize, compressions: usize },
     /// The lean byte table's fixed columns.
     Bytes,
+    /// `B2L_SPREAD`'s fixed columns.
+    Spread,
 }
 
 /// [`program_prep_groups`] and [`b3l_prep_groups`]' tables from a program's
 /// rows alone, each LFM chip's cut at `2^cut` rows ([`chip_chunk_rows`]):
-/// the tables in table order, each LFM chip's chunks, and the lean shape.
+/// the tables in table order, each LFM chip's chunks, and the lean shape. Refused when a family's
+/// chunks hold fewer rows than the program has (a stated shape that does not cover it): the rows
+/// past the last chunk would be in no table.
+#[allow(clippy::type_complexity)]
 pub(crate) fn table_rows(
     rows: &ProgramRows,
     cut: u32,
-) -> (Vec<TableRows>, Vec<Vec<usize>>, B3lShape) {
+    cuts: &ChipCuts,
+) -> Result<(Vec<TableRows>, Vec<Vec<usize>>, B3lShape), String> {
     use super::compiler::chip;
     let padded = super::layout::padded_rows;
     // The LFM chips' groups as `program_prep_groups` lists them: `(chip, first
@@ -2442,10 +3021,29 @@ pub(crate) fn table_rows(
     }
     let range = super::trace::range_group();
     lfm.push((None, range.real_rows, range.width, range.padded_rows));
+    #[cfg(test)]
+    let canon = test_format::canon_for(&rows.real);
+    let canon_lists = canon_tiers::lfm_lists(rows, cut, cuts);
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
-    for (source, real, width, padded_rows) in lfm {
-        let chunks = chip_chunk_rows(real, padded_rows, cut);
+    for (_k, (source, real, width, padded_rows)) in lfm.into_iter().enumerate() {
+        let chip = source.map(|(chip, _)| chip);
+        let chunks = chip_chunk_rows_split(
+            real,
+            padded_rows,
+            chip_cut(chip, cut, cuts),
+            chip_split(chip, cuts),
+        );
+        let chunks = canon_lists
+            .as_ref()
+            .and_then(|l| l[_k].clone())
+            .unwrap_or(chunks);
+        #[cfg(test)]
+        let chunks = canon
+            .as_ref()
+            .and_then(|p| p.lfm.get(_k).cloned().flatten())
+            .unwrap_or(chunks);
+        holds_rows("LFM group", _k, &chunks, real)?;
         let mut start = 0usize;
         for &rows in &chunks {
             let end = (start + rows).min(real.max(start));
@@ -2468,15 +3066,53 @@ pub(crate) fn table_rows(
         }
         lfm_chunks.push(chunks);
     }
-    let b3l = B3lShape::of_rows_with_tail(
+    let mut b3l = B3lShape::of_rows_with_tail(
         rows.real[chip::B3L],
+        rows.real[chip::B2L],
         rows.real[chip::MUX],
         rows.real[chip::CAP],
         rows.real[chip::CAP_READ],
         rows.greedy_lean_tail,
+        rows.lean_tail,
     );
+    canon_tiers::apply_lean(rows, &mut b3l);
+    #[cfg(test)]
+    let b3l = {
+        let mut b3l = b3l;
+        if let Some(p) = &canon {
+            let set = |field: &mut Vec<usize>, with: &Option<Vec<usize>>| {
+                if let Some(v) = with {
+                    *field = v.clone();
+                }
+            };
+            set(&mut b3l.rounds, &p.rounds);
+            set(&mut b3l.heads, &p.heads);
+            set(&mut b3l.muxes, &p.muxes);
+            set(&mut b3l.caps, &p.caps);
+            set(&mut b3l.cap_reads, &p.cap_reads);
+        }
+        b3l
+    };
+    let compressions = rows.real[chip::B3L];
+    let b2l_compressions = rows.real[chip::B2L];
+    for (k, (chunks, real)) in [
+        (&b3l.rounds[..], compressions * super::blake3_lean::ROUNDS),
+        (&b3l.heads, compressions),
+        (&b3l.muxes, rows.real[chip::MUX]),
+        (&b3l.caps, rows.real[chip::CAP]),
+        (&b3l.cap_reads, rows.real[chip::CAP_READ]),
+        (
+            b3l.b2l_rounds(),
+            b2l_compressions * super::blake2b_lean::ROUNDS,
+        ),
+        (b3l.b2l_heads(), b2l_compressions),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        holds_rows("lean family", k, chunks, real)?;
+    }
     if !b3l.is_empty() {
-        let compressions = rows.real[chip::B3L];
         let mut start = 0usize;
         for &padded_rows in &b3l.rounds {
             tables.push(TableRows {
@@ -2506,16 +3142,149 @@ pub(crate) fn table_rows(
             }
         };
         chunked(chip::B3L, &b3l.heads, &mut tables);
+        let mut start = 0usize;
+        for &padded_rows in b3l.b2l_rounds() {
+            tables.push(TableRows {
+                source: TableSource::B2lRounds {
+                    from: start,
+                    compressions: b2l_compressions,
+                },
+                width: super::blake2b_lean::round::PREP_WIDTH,
+                padded: padded_rows,
+            });
+            start += padded_rows;
+        }
+        chunked(chip::B2L, b3l.b2l_heads(), &mut tables);
         tables.push(TableRows {
             source: TableSource::Bytes,
             width: super::blake3_lean::table::PREP_WIDTH,
             padded: super::blake3_lean::table::ROWS,
         });
+        if b3l.has_spread() {
+            tables.push(TableRows {
+                source: TableSource::Spread,
+                width: super::blake2b_lean::spread::PREP_WIDTH,
+                padded: super::blake2b_lean::spread::ROWS,
+            });
+        }
         chunked(chip::MUX, &b3l.muxes, &mut tables);
         chunked(chip::CAP, &b3l.caps, &mut tables);
         chunked(chip::CAP_READ, &b3l.cap_reads, &mut tables);
     }
-    (tables, lfm_chunks, b3l)
+    Ok((tables, lfm_chunks, b3l))
+}
+
+/// Refused when family `k`'s `chunks` hold fewer rows than its `real` ones ([`table_rows`]).
+fn holds_rows(what: &str, k: usize, chunks: &[usize], real: usize) -> Result<(), String> {
+    let held: usize = chunks.iter().sum();
+    if held < real {
+        return Err(format!(
+            "{what} {k}: its tables hold {held} rows and the program has {real}: refused"
+        ));
+    }
+    Ok(())
+}
+
+/// A table's AIR kind: its source's variant, and the chip of a chip table. Every table of one
+/// kind is checked under one AIR, so its trace width is the kind's.
+fn table_kind(t: &TableRows) -> (u8, usize) {
+    match t.source {
+        TableSource::Chip { chip, .. } => (0, chip),
+        TableSource::Range { .. } => (1, 0),
+        TableSource::Rounds { .. } => (2, 0),
+        TableSource::B2lRounds { .. } => (3, 0),
+        TableSource::Bytes => (4, 0),
+        TableSource::Spread => (5, 0),
+    }
+}
+
+/// Each AIR kind's trace width, filled from one AIR set ([`wlfm_shape_facts`]).
+static KIND_WIDTHS: std::sync::Mutex<std::collections::BTreeMap<(u8, usize), usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What the canon-tiers choice reads of a level's shape: the full table shapes, the
+/// preprocessed counts, the groups and the config.
+pub(crate) struct ShapeFacts {
+    pub(crate) shapes: Vec<(usize, usize)>,
+    pub(crate) counts: Vec<usize>,
+    pub(crate) sizes: Vec<usize>,
+    pub(crate) config: ChainConfig,
+}
+
+/// Design B change U: `rows`' chunk lists (every LFM group's, in [`table_rows`]' order) and lean
+/// shape under the canonical-tier mode `m` and `cuts`: a level's tier as [`table_rows`] cuts it.
+pub(crate) fn chunks_under(
+    m: canon_tiers::Mode,
+    rows: &ProgramRows,
+    cuts: &ChipCuts,
+) -> Result<(Vec<Vec<usize>>, B3lShape), String> {
+    canon_tiers::trial(m, || {
+        let (_, lfm, b3l) = table_rows(rows, chunk_log(), cuts)?;
+        Ok((lfm, b3l))
+    })
+}
+
+/// [`wlfm_shape`]'s table shapes, counts, config and groups, without building a table's AIR:
+/// each table's trace width is its kind's ([`table_kind`]), learned once per process from an
+/// AIR set over one-row tables of the same kinds. The same arithmetic on the same rows as
+/// [`wlfm_shape`] (whose AIR check makes a table's width its AIR's preprocessed count), in a
+/// fraction of a millisecond for a level of hundreds of tables: the canon-tiers choice's.
+pub(crate) fn wlfm_shape_facts(
+    rows: &ProgramRows,
+    rate: WlfmRate,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+) -> Result<ShapeFacts, String> {
+    let cut = chunk_log();
+    let (tables, _, _) = table_rows(rows, cut, &levers.cuts)?;
+    let missing = {
+        let w = KIND_WIDTHS.lock().expect("kind widths");
+        tables.iter().any(|t| !w.contains_key(&table_kind(t)))
+    };
+    if missing {
+        // One AIR set over the same families at one row each: every kind of these tables.
+        let mut tiny = *rows;
+        for r in tiny.real.iter_mut() {
+            *r = (*r).min(1);
+        }
+        let sh = wlfm_shape(&tiny, rate, levers, rounds, cut)?;
+        let lfm = whir_lfm_airs(&air_options());
+        let airs = WlfmAirs {
+            lfm,
+            lfm_chunks: sh.lfm_chunks.clone(),
+            b3l: B3lAirs::new(&sh.b3l, &air_options()),
+        };
+        let refs = airs.air_refs();
+        let mut w = KIND_WIDTHS.lock().expect("kind widths");
+        for (air, t) in refs.iter().zip(&sh.tables) {
+            w.insert(table_kind(t), air.trace_layout().0);
+        }
+    }
+    let w = KIND_WIDTHS.lock().expect("kind widths");
+    let mut shapes = Vec::with_capacity(tables.len());
+    let mut counts = Vec::with_capacity(tables.len());
+    for t in &tables {
+        let width = *w
+            .get(&table_kind(t))
+            .ok_or_else(|| format!("no AIR kind {:?} learned", table_kind(t)))?;
+        if !t.padded.is_power_of_two() {
+            return Err(format!(
+                "{} rows, which the hypercube cannot hold",
+                t.padded
+            ));
+        }
+        shapes.push((width, t.padded.trailing_zeros() as usize));
+        counts.push(t.width);
+    }
+    drop(w);
+    let config = wlfm_config_levers(rate, levers, rounds, &shapes)?;
+    let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)?;
+    Ok(ShapeFacts {
+        shapes,
+        counts,
+        sizes,
+        config,
+    })
 }
 
 /// A W-LFM program's shape: everything [`WlfmArtifacts`] holds that is not a
@@ -2544,8 +3313,8 @@ pub(crate) fn wlfm_shape(
     rounds: Option<u8>,
     cut: u32,
 ) -> Result<WlfmShape, String> {
-    let (tables, lfm_chunks, b3l) = table_rows(rows, cut);
-    let lfm = whir_lfm_airs(&air_options());
+    let (tables, lfm_chunks, b3l) = table_rows(rows, cut, &levers.cuts)?;
+    let lfm = whir_lfm_airs_with(&air_options(), levers.witness_mult);
     let chip_count = lfm.air_refs().len();
     if chip_count != lfm_chunks.len() {
         return Err(format!(
@@ -2589,9 +3358,9 @@ pub(crate) fn wlfm_shape(
         counts.push(count);
     }
     let shapes = table_shapes(&refs, &table_num_vars);
+    // The config over the full shapes; the cut over what the groups stack.
     let config = wlfm_config_levers(rate, levers, rounds, &shapes)?;
-    let sizes = multilinear_block::block_groups(&shapes, config.format.stack, wlfm_group_polys())
-        .map_err(|e| format!("{e:?}"))?;
+    let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)?;
     let group_lists: Vec<Vec<u32>> = {
         let mut at = 0u32;
         sizes
@@ -2636,6 +3405,8 @@ pub(crate) fn prepare_wlfm_shape(
         shrink,
         argue_bin,
         grind,
+        cuts,
+        witness_mult,
     } = levers;
     if !prep.is_bound() {
         return Err(format!(
@@ -2666,6 +3437,8 @@ pub(crate) fn prepare_wlfm_shape(
         shrink,
         argue_bin,
         grind,
+        cuts,
+        witness_mult,
 
         rounds,
         lfm_chunks,
@@ -2673,7 +3446,7 @@ pub(crate) fn prepare_wlfm_shape(
         stacks: Vec::new(),
         evaluated: Vec::new(),
         bound: None,
-        program_id: [0u8; 32],
+        program_id: crate::b2h::from32([0u8; 32]),
     };
     let secs = t.elapsed().as_secs_f64();
     Ok(WlfmPrebuild {
@@ -2718,7 +3491,22 @@ pub(crate) fn prepare_wlfm_built(
         shrink,
         argue_bin,
         grind,
+        cuts,
+        witness_mult,
     } = levers;
+    // Witness multiplicities ride an evaluated binding's prefix, which the
+    // prover commits with its main trace; a stack would settle them.
+    if witness_mult && !prep.is_evaluated() {
+        return Err(format!(
+            "witness multiplicities need an evaluated binding, not {prep:?}"
+        ));
+    }
+    // ⛔ The sink and one send slot an address (`SOUNDNESS.md` §8), on the
+    // program both sides derive: without them a free count forges a read.
+    if witness_mult {
+        super::validator::check_witness_mult(program)
+            .map_err(|e| format!("not admissible under witness multiplicities: {e:?}"))?;
+    }
     // The shape from the program's rows alone ([`wlfm_shape`]): the tables,
     // their heights and counts, the config and the groups.
     let cut = chunk_log();
@@ -2741,9 +3529,25 @@ pub(crate) fn prepare_wlfm_built(
     // the group, its real rows.
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
-    for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
-        let chunks = chip_chunk_rows(group.real_rows, group.padded_rows, cut);
-        if chunks.len() == 1 {
+    if canon_tiers::CANON_TIERS {
+        assert_eq!(
+            chip_groups.len(),
+            lfm_chunks.len(),
+            "one LFM group a chunk list"
+        );
+    }
+    for (k, (group, &(chip, first))) in chip_groups.into_iter().zip(&origins).enumerate() {
+        let chunks = if canon_tiers::CANON_TIERS {
+            lfm_chunks[k].clone()
+        } else {
+            chip_chunk_rows_split(
+                group.real_rows,
+                group.padded_rows,
+                chip_cut(chip, cut, &cuts),
+                chip_split(chip, &cuts),
+            )
+        };
+        if chunks.len() == 1 && chunks[0] == group.padded_rows {
             sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
         } else {
@@ -2755,11 +3559,13 @@ pub(crate) fn prepare_wlfm_built(
                 if tiled {
                     groups.push(PrepTable {
                         group: std::sync::Arc::clone(&group),
-                        rows: start..end,
+                        rows: start.min(group.real_rows)..end.min(group.real_rows),
                         padded_rows: rows,
                     });
                 } else {
-                    let mut data = group.data[start * group.width..end * group.width].to_vec();
+                    let from = start.min(group.real_rows);
+                    let to = end.min(group.real_rows).max(from);
+                    let mut data = group.data[from * group.width..to * group.width].to_vec();
                     data.resize(rows * group.width, FieldElement::zero());
                     groups.push(PrepTable::whole(Cow::Owned(ColumnGroup {
                         width: group.width,
@@ -2797,7 +3603,13 @@ pub(crate) fn prepare_wlfm_built(
             }
             (Some(_), _) => false,
             (None, TableSource::Chip { real, .. }) => k >= lfm_tables && g.group.real_rows == real,
-            (None, TableSource::Rounds { .. } | TableSource::Bytes) => k >= lfm_tables,
+            (
+                None,
+                TableSource::Rounds { .. }
+                | TableSource::B2lRounds { .. }
+                | TableSource::Bytes
+                | TableSource::Spread,
+            ) => k >= lfm_tables,
             (None, TableSource::Range { .. }) => false,
         }
     };
@@ -2814,7 +3626,7 @@ pub(crate) fn prepare_wlfm_built(
     }
     let groups_secs = t.elapsed().as_secs_f64();
     let airs = WlfmAirs {
-        lfm: whir_lfm_airs(&air_options()),
+        lfm: whir_lfm_airs_with(&air_options(), witness_mult),
         lfm_chunks: lfm_chunks.clone(),
         b3l: B3lAirs::new(&b3l, &air_options()),
     };
@@ -2880,8 +3692,12 @@ pub(crate) fn prepare_wlfm_built(
         });
         out
     } else {
+        // Table-parallel on the caller's pool (level 1's program pool): each
+        // table's columns made as on one thread, the tables in their order.
+        // The same columns, cell for cell.
+        use rayon::prelude::*;
         groups
-            .iter()
+            .par_iter()
             .zip(&counts)
             .enumerate()
             .filter(|&(_, (_, &count))| count > 0)
@@ -2912,6 +3728,8 @@ pub(crate) fn prepare_wlfm_built(
             shrink,
             argue_bin,
             grind,
+            cuts,
+            witness_mult,
 
             rounds,
             lfm_chunks,
@@ -2919,7 +3737,7 @@ pub(crate) fn prepare_wlfm_built(
             stacks: Vec::new(),
             evaluated,
             bound: None,
-            program_id: [0u8; 32],
+            program_id: crate::b2h::from32([0u8; 32]),
         };
         // ★ The identity here, not at the commit: with no prepared stack
         // every input to it is known now, and its column digests (a hash of
@@ -2944,8 +3762,23 @@ pub(crate) fn prepare_wlfm_built(
         });
     }
     let stacks_from = std::time::Instant::now();
-    let stacks = group_stacks(columns, &group_lists).map_err(|e| format!("{e:?}"))?;
+    let stacks = if prep.is_closing() {
+        // One stack over every table, in table order, laid under the level's
+        // cap; it belongs to the closing fork (index = the group count).
+        let all: Vec<u32> = group_lists.concat();
+        let mut stacks = group_stacks(columns, &[all]).map_err(|e| format!("{e:?}"))?;
+        for stack in &mut stacks {
+            stack.group = group_lists.len();
+        }
+        stacks
+    } else {
+        group_stacks(columns, &group_lists).map_err(|e| format!("{e:?}"))?
+    };
     let stacks_secs = stacks_from.elapsed().as_secs_f64();
+    eprintln!(
+        "R2T PREP {prep:?} groups={groups_secs:.4} columns={columns_secs:.4} stacks={stacks_secs:.4} tables={}",
+        table_num_vars.len()
+    );
     let artifacts = WlfmArtifacts {
         rate,
         hasher,
@@ -2960,6 +3793,8 @@ pub(crate) fn prepare_wlfm_built(
         shrink,
         argue_bin,
         grind,
+        cuts,
+        witness_mult,
 
         rounds,
         lfm_chunks,
@@ -2967,7 +3802,7 @@ pub(crate) fn prepare_wlfm_built(
         stacks: Vec::new(),
         evaluated: Vec::new(),
         bound: None,
-        program_id: [0u8; 32],
+        program_id: crate::b2h::from32([0u8; 32]),
     };
     Ok(WlfmPrebuild {
         artifacts,
@@ -3094,10 +3929,11 @@ pub fn digested_table_head(table: usize, num_vars: u8, count: usize) -> [u8; DIG
 /// in table order ([`WlfmArtifacts::digested_tables`]), and the in-guest leg
 /// absorbs the same bytes in the same order. The BLAKE3 family's alone.
 ///
-/// ⛔ 256 bits, the whole state: the prover influences both sides of the
-/// comparison (the points in the file, and level 1's proof, hence the values
-/// the leg digests), so a wrong column is accepted only through a collision,
-/// and the digest is twice the 128-bit target.
+/// ⛔ The whole node-width state (`whir_hash::sponge_state`: 256 bits, 320
+/// under `blake2b-320`): the prover influences both sides of the comparison
+/// (the points in the file, and level 1's proof, hence the values the leg
+/// digests), so a wrong column is accepted only through a collision, and the
+/// digest is twice the security target.
 pub fn digested_columns_digest(
     program_id: &Commitment,
     tables: &[DigestedTable<'_>],
@@ -3117,11 +3953,12 @@ pub fn digested_columns_digest(
             t.append_field_element(value);
         }
     }
-    Ok(t.state())
+    Ok(multilinear::whir_hash::sponge_state(&t))
 }
 
-/// The words a parent publishes a 32-byte digest as: two words of `u32`
-/// lanes under BLAKE3 ([`super::proof_arena::commitment_words_for`]).
+/// The words a parent publishes a columns digest as: words of `u32` lanes at
+/// the node width ([`super::proof_arena::commitment_words_for`]), two for 32
+/// bytes and three for `blake2b-320`'s 40.
 pub fn digest_words(digest: &Commitment) -> Vec<LfmWord> {
     super::proof_arena::commitment_words_for(digest, super::edsl::WrapHash::Blake3)
 }
@@ -3295,23 +4132,6 @@ fn check_digested_point_shapes(
     Ok(tables)
 }
 
-/// [`check_digested`]'s comparison: each table's `values` at its point (in
-/// `tables`' order, as [`check_digested_points`] returns them), digested as
-/// the parent digests them ([`digested_columns_digest`]) and compared with
-/// the two words its parent published. Refuses a value count other than the
-/// table's column count. Tests only: the published file's verifier feeds the
-/// derived digest to the last proof instead ([`digest_of_values`]).
-#[cfg(test)]
-pub(crate) fn compare_digested(
-    a: &WlfmArtifacts,
-    tables: &[(usize, u8, usize)],
-    points: &[Vec<FieldElement<E>>],
-    values: &[Vec<FieldElement<E>>],
-    published: &[LfmWord],
-) -> Result<(), String> {
-    compare_digest_words(&digest_of_values(a, tables, points, values)?, published)
-}
-
 pub(crate) fn digest_of_values(
     a: &WlfmArtifacts,
     tables: &[(usize, u8, usize)],
@@ -3330,22 +4150,47 @@ pub(crate) fn digest_of_values(
             tables.len()
         ));
     }
+    // Under witness multiplicities each table's send counts leave the digest
+    // (the parent's leg leaves them out by the same rule, `digested_columns`).
+    let kept: Vec<Vec<FieldElement<E>>> = if a.witness_mult {
+        let airs = a.airs();
+        let refs = airs.air_refs();
+        tables
+            .iter()
+            .zip(values)
+            .map(|(&(table, _, count), values)| {
+                let air = refs
+                    .get(table)
+                    .ok_or_else(|| format!("digested table {table} has no AIR"))?;
+                let keep = digested_columns(true, air.bus_interactions(), count)?;
+                Ok(keep.iter().map(|&c| values[c]).collect())
+            })
+            .collect::<Result<_, String>>()?
+    } else {
+        Vec::new()
+    };
     let entries: Vec<DigestedTable<'_>> = tables
         .iter()
         .zip(points)
         .zip(values)
-        .map(|((&(table, num_vars, _), point), values)| DigestedTable {
-            table,
-            num_vars,
-            point,
-            values,
-        })
+        .enumerate()
+        .map(
+            |(k, ((&(table, num_vars, _), point), values))| DigestedTable {
+                table,
+                num_vars,
+                point,
+                values: if a.witness_mult { &kept[k] } else { values },
+            },
+        )
         .collect();
     let digest = digested_columns_digest(&a.program_id, &entries)?;
     Ok(digest_words(&digest))
 }
 
-fn compare_digest_words(derived: &[LfmWord], published: &[LfmWord]) -> Result<(), String> {
+pub(crate) fn compare_digest_words(
+    derived: &[LfmWord],
+    published: &[LfmWord],
+) -> Result<(), String> {
     if derived != published {
         return Err(
             "the published columns digest differs from the host's: level 1's instruction \
@@ -3357,6 +4202,109 @@ fn compare_digest_words(derived: &[LfmWord], published: &[LfmWord]) -> Result<()
         );
     }
     Ok(())
+}
+
+/// A program id is one node wide ([`crate::b2h::BindHash`]: 40 bytes under
+/// `blake2b-320`). Every byte of the statement a bound level is bound to, the
+/// tail included, moves it, as does every column digest's; the host refuses a
+/// stated id that is not the one its artifacts derive (`LeafArtifacts::into_artifacts`
+/// compares the whole id).
+#[cfg(test)]
+mod program_id_width_tests {
+    use super::*;
+    use multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+    fn artifacts(prep: WlfmPrep, bound: Commitment) -> WlfmArtifacts {
+        let rate = WlfmRate::Two;
+        WlfmArtifacts {
+            rate,
+            hasher: HasherKind::default(),
+            table_num_vars: vec![4],
+            counts: vec![1],
+            sizes: vec![1],
+            config: wlfm_config(rate, &[(4, 1)]),
+            prep,
+            final_poly: FinalPoly::Off,
+            fold: None,
+            first_fold: None,
+            shrink: None,
+            argue_bin: None,
+            grind: None,
+            rounds: None,
+            lfm_chunks: Vec::new(),
+            b3l: B3lShape::default(),
+            stacks: Vec::new(),
+            evaluated: Vec::new(),
+            bound: Some(bound),
+            program_id: [0u8; WHIR_DIGEST_BYTES],
+            cuts: ChipCuts::NONE,
+            witness_mult: false,
+        }
+    }
+
+    #[test]
+    fn a_program_id_binds_every_byte_of_its_statement() {
+        let bound: Commitment = core::array::from_fn(|i| i as u8 + 1);
+        for prep in [WlfmPrep::Digested, WlfmPrep::EvaluatedBound] {
+            let id = wlfm_program_id(&artifacts(prep, bound));
+            #[cfg(feature = "blake2b-320")]
+            assert_ne!(id[32..], [0u8; 8], "{prep:?}: the id's tail is hash output");
+            for k in 0..WHIR_DIGEST_BYTES {
+                let mut other = bound;
+                other[k] ^= 1;
+                let moved = wlfm_program_id(&artifacts(prep, other));
+                assert_ne!(moved, id, "{prep:?}: bound byte {k} moves the id");
+                #[cfg(feature = "blake2b-320")]
+                assert_ne!(
+                    moved[32..],
+                    id[32..],
+                    "{prep:?}: bound byte {k}, the id's tail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_digest_is_one_node_of_hash_output() {
+        let col = |v: u64| Mle::new(vec![FieldElement::<F>::from(v); 4]).expect("an MLE");
+        let one = column_digests(&[col(3)]);
+        let two = column_digests(&[col(4)]);
+        assert_eq!(one[0].len(), WHIR_DIGEST_BYTES);
+        assert_ne!(one[0], two[0]);
+        #[cfg(feature = "blake2b-320")]
+        {
+            assert_ne!(
+                one[0][32..],
+                [0u8; 8],
+                "a column digest's tail is hash output"
+            );
+            assert_ne!(one[0][32..], two[0][32..]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod columns_digest_width_tests {
+    use super::*;
+
+    /// A columns digest is published whole at the node width
+    /// ([`super::super::wlfm_leg::DIGEST_PUBLIC_WORDS`] words: three, all 40
+    /// bytes, under `blake2b-320`), and a change in its last byte, in the
+    /// BLAKE2b-320 tail, is refused by the host's comparison.
+    #[test]
+    fn a_columns_digest_binds_its_last_byte() {
+        let program_id: Commitment = core::array::from_fn(|i| i as u8 + 3);
+        let digest = digested_columns_digest(&program_id, &[]).expect("digests");
+        let words = digest_words(&digest);
+        assert_eq!(words.len(), super::super::wlfm_leg::DIGEST_PUBLIC_WORDS);
+        assert!(compare_digest_words(&words, &words).is_ok());
+        let mut tampered = digest;
+        *tampered.last_mut().expect("a digest has bytes") ^= 1;
+        assert!(
+            compare_digest_words(&words, &digest_words(&tampered)).is_err(),
+            "a digest's last byte is bound"
+        );
+    }
 }
 
 /// ★ The prover's own check of a digested level's proof against its program:
@@ -3431,9 +4379,16 @@ fn cap_bytes(cap: crypto::merkle_tree::cap::CapPolicy) -> [u8; 2] {
 /// the round form and the ladder existed, byte for byte: the text is today's
 /// format as its `Debug` printed it then, the retired 4-ary cap
 /// ([`RETIRED_ARITY4_CAP`]) back in its place after the argue.
+///
+/// ★ THE ONE LEVER THAT MOVES NO IDENTITY: the path form ([`PathForm`]). It says how a verifier is
+/// handed the nodes that authenticate the openings, never what is committed, sampled or absorbed:
+/// the roots, the positions and every transcript call are the same under both forms. The identity
+/// is the first thing a transcript absorbs, so folding the form in would give one statement two
+/// transcripts. Each side still holds the form as its own constant ([`WlfmArtifacts::with_frontier`]).
 pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat) -> String {
     let today = multilinear::whir_chain::ChainFormat {
         rounds: multilinear::whir_chain::RoundForm::Unset,
+        paths: PathForm::Capped,
         ..*format
     };
     let text = format!("{today:?}");
@@ -3464,7 +4419,8 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
         )
 }
 
-/// ★ The identity a parent holds for a W-LFM child: keccak over the tag, the
+/// ★ The identity a parent holds for a W-LFM child: [`crate::b2h::BindHash`]
+/// (Keccak-256; BLAKE2b-320 under `blake2b-320`, one node wide) over the tag, the
 /// machine version, the hasher and the chip set, the WHIR hash's name, the
 /// rate, every table's height and preprocessed count, the groups, every
 /// prepared stack (its group, its tables and its roots), the chain config's
@@ -3483,7 +4439,7 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
 ///   statement a verifier derives both programs from, the statement names the
 ///   programs for that verifier.
 pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
-    let mut h = Keccak256::new();
+    let mut h = crate::b2h::BindHash::new();
     h.update(WLFM_PROGRAM_TAG);
     h.update(LFM_MACHINE_VERSION.to_le_bytes());
     h.update([a.hasher.as_tag(), WLFM_CHIP_TAG]);
@@ -3568,6 +4524,11 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
             h.update((a.b3l.cap_reads.len() as u64).to_le_bytes());
         }
     }
+    // Witness multiplicities: the send counts are the prover's and LFM_LANES
+    // takes its gates. Off folds nothing, so today's identities are unchanged.
+    if a.witness_mult {
+        h.update(b"WITNESS MULT");
+    }
     // Under the evaluated binding there are no roots to fold: the columns
     // themselves, every value, one digest a column. (The stacked binding's
     // identity is unchanged.)
@@ -3586,19 +4547,37 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // ([`check_bound`] refuses a digested level bound to none).
     if a.prep == WlfmPrep::Digested {
         h.update(b"DIGESTED BOUND");
-        h.update(a.bound.unwrap_or_default());
+        h.update(
+            a.bound
+                .unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+        );
     }
     // A last level the host evaluates whose level 1 is digested: no column
     // digest either (the host evaluates every column at its point), the
     // statement instead.
     if a.prep == WlfmPrep::EvaluatedBound {
         h.update(b"EVALUATED BOUND");
-        h.update(a.bound.unwrap_or_default());
+        h.update(
+            a.bound
+                .unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+        );
     }
-    h.finalize().into()
+    // PoC (G2): the one closing stack, opened on the closing fork. "PREFIX
+    // ONCE": the closing stack is the prefix's only commitment, no group's
+    // stack holds it ([`stacked_shapes`]), so a layout from before cannot
+    // share an identity with this one even where the cut is unchanged.
+    if a.prep.is_closing() {
+        h.update(b"CLOSING PREFIX ONCE");
+    }
+    // Lane 125: a closing level the host verifies (route 2's fixed last level) never shares an
+    // identity with a closing level a parent verifies in-guest.
+    if a.prep == WlfmPrep::ClosingHost {
+        h.update(b"CLOSING HOST JOINT OPENING V1");
+    }
+    crate::b2h::bind_node(h)
 }
 
-/// Each column's Keccak-256 over its length and its values, eight
+/// Each column's [`crate::b2h::BindHash`] over its length and its values, eight
 /// little-endian canonical bytes each: the evaluated identity's leaves.
 fn column_digests(cols: &[Mle<F>]) -> Vec<Commitment> {
     let digest = |col: &Mle<F>| -> Commitment {
@@ -3608,9 +4587,7 @@ fn column_digests(cols: &[Mle<F>]) -> Vec<Commitment> {
         for v in evals {
             bytes.extend_from_slice(&F::canonical(v.value()).to_le_bytes());
         }
-        let mut h = Keccak256::new();
-        h.update(&bytes);
-        h.finalize().into()
+        crate::b2h::bind_digest(&bytes)
     };
     #[cfg(feature = "parallel")]
     {
@@ -3722,7 +4699,684 @@ pub(crate) fn prove_wlfm_traces_observed(
         return Err("a build whose prover half was let go proves no more".into());
     }
     let stacks = &build.stacks;
-    prove_traces_under(build, stacks, filled, check_prefix, proving, on_group)
+    prove_traces_under(build, stacks, filled, check_prefix, proving, on_group, None)?
+        .map(|(proof, _)| proof)
+        .ok_or_else(|| "a whole W-LFM prove returned no proof".into())
+}
+
+/// One process's side of a W-LFM level whose groups two processes prove
+/// (route 2's pair, stage 2: level 1 on both cards; the 160-bit branch's
+/// final join split, D-160-JOIN-SPLIT, is the same machinery). Each process
+/// fills the whole level, then commits and opens only its own groups under
+/// their canonical labels ([`BlockCommitted::commit_replica_groups`],
+/// [`BlockCommitted::open_replica_groups`]); the exchange carries each
+/// group's receipt (its roots and commit-time answers) and the opened parts
+/// with their per-column claims. Every group's fork is drawn from the whole
+/// front and its own label, so the assembled proof is the one-process
+/// prove's byte for byte. On a closing level ([`WlfmPrep::Closing`]) no group
+/// holds a prepared stack; the assembler opens the one closing stack after
+/// every group is placed, from the groups' claims, as the one-process prove
+/// does. The exchange only transports: [`prove_split`] places what it
+/// returns, each group once, and checks its own groups' receipts in the
+/// front.
+pub(crate) trait GroupExchange: Send {
+    /// This process's groups of the level's `groups`, ascending, each once.
+    fn own(&self, groups: usize) -> Vec<usize>;
+    /// Whether this process assembles the proof (the coordinator); the other
+    /// process sends its opened groups and proves nothing more.
+    fn assembles(&self) -> bool;
+    /// Hands over this process's receipts and returns the peer's: together
+    /// every group's, each once.
+    fn receipts(
+        &mut self,
+        own: &[(usize, Committed<E>)],
+    ) -> Result<Vec<(usize, Committed<E>)>, String>;
+    /// The contributor's opened groups, sent to the assembler under the
+    /// front's seal ([`SealedPlan::digest`]).
+    fn send_parts(&mut self, seal: &Commitment, own: OpenedGroups) -> Result<(), String>;
+    /// The assembler's wait for the peer's opened groups under the front's
+    /// seal. An error (late, refused or malformed) makes the assembler open
+    /// the peer's groups itself ([`prove_split`]).
+    fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String>;
+    /// A closing level: the contributor's claims of its groups, sent once
+    /// every one is argued, before its openings end, so that the assembler
+    /// opens the closing stack beside them. Called from a thread of the
+    /// prove's own while the openings run. The default sends none (the parts
+    /// carry the claims too).
+    fn send_claims(
+        &mut self,
+        _seal: &Commitment,
+        _claims: Vec<(usize, ColumnClaims)>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// A closing level: the assembler's wait for the contributor's early
+    /// claims, once its own groups are opened. An error (none, late or
+    /// malformed) leaves the closing opening for after the parts.
+    fn peer_claims(&mut self, _seal: &Commitment) -> Result<Vec<(usize, ColumnClaims)>, String> {
+        Err("no early claims".into())
+    }
+}
+
+pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
+
+/// One opened group as the exchange carries it: its canonical index, its
+/// parts and its per-column claims (what a closing level's closing opening
+/// reads; empty on other levels). The claims are prover data, never proof
+/// bytes: a wrong claim gives a wrong closing opening, which the assembler's
+/// check refuses before any observer sees the proof.
+pub(crate) type OpenedGroup = (usize, GroupParts<F, E>, ColumnClaims);
+
+/// Opened groups by canonical index.
+pub(crate) type OpenedGroups = Vec<OpenedGroup>;
+
+/// Committed groups by canonical index, held by their owner until opened.
+type CommittedGroups<'t> = Vec<(usize, BlockCommitted<'t, F, E>)>;
+
+/// One process's opened groups with their stamps, before the exchange.
+type OpenedHere = Vec<(
+    usize,
+    GroupParts<F, E>,
+    multilinear_block::GroupStamps,
+    ColumnClaims,
+)>;
+
+/// An assembled split level: the proof, each group's claims and each
+/// group's range of the proof's tables.
+type Assembled = (WlfmProof, Vec<ColumnClaims>, Vec<std::ops::Range<usize>>);
+
+/// `own` and `peer` placed by group: every group of `n` exactly once.
+fn place_groups<T>(
+    n: usize,
+    own: Vec<(usize, T)>,
+    peer: Vec<(usize, T)>,
+    what: &str,
+) -> Result<Vec<T>, String> {
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (g, item) in own.into_iter().chain(peer) {
+        let slot = slots
+            .get_mut(g)
+            .ok_or_else(|| format!("{what} for group {g} of {n}"))?;
+        if slot.replace(item).is_some() {
+            return Err(format!("two {what} for group {g}"));
+        }
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(g, slot)| slot.ok_or_else(|| format!("no {what} for group {g}")))
+        .collect()
+}
+
+/// The split prove's stamps: phase A, phase B and each group's (this
+/// process's groups; the peer's are left default).
+struct SplitStamps {
+    phase_a: f64,
+    phase_b: f64,
+    groups: Vec<multilinear_block::GroupStamps>,
+    /// The observer saw an assembled proof the check refused (set in [`prove_split`]).
+    restream: bool,
+}
+
+/// What [`prove_split`] needs of the level beyond its committed tables.
+struct SplitLevel<'s> {
+    artifacts: &'s WlfmArtifacts,
+    /// The level's prepared stacks (a closing level's one closing stack).
+    stacks: &'s [WlfmPrepared],
+    /// Each table's shape as [`prove_closing`] reads it.
+    shapes: &'s [(usize, usize)],
+    statement: Vec<Vec<u8>>,
+    /// The transcript after the statement, before any root.
+    transcript: &'s multilinear::whir_hash::WhirSponge,
+    public_words: &'s [(u32, LfmWord)],
+    /// The level's phase-B overlap ([`phase_b_overlap`] of its build).
+    overlap: multilinear_block::PhaseBOverlap,
+}
+
+/// [`GroupExchange`]'s prove of a level over its committed `tables`: this
+/// process's groups committed, the front exchanged and drawn, its groups
+/// opened, and (assembler) the proof assembled in group order, a closing
+/// level's closing stack opened from every group's claims, the whole proof
+/// checked, and `on_group` called on it group by group (the closing opening
+/// last), as the one-process prove calls it. A level with group-held prepared
+/// stacks, local lookups or per-table argues is refused.
+///
+/// The assembler never returns a proof with a peer's group it has not
+/// checked: when any group came from the peer, the assembled proof goes
+/// through `check` (the level's verifier) before any observer sees it, and a
+/// refused proof has the peer's groups opened here instead, from the tables
+/// this process kept. The same happens when the peer's receipts or parts do
+/// not arrive. A peer's receipt that is not this host's commit of that group
+/// (a front that drew other challenges) cannot be repaired under this front:
+/// the prove fails and the caller's fallback proves the level again.
+fn prove_split<'a>(
+    tables: Vec<CommittedTable<'a, F, E>>,
+    level: SplitLevel<'_>,
+    exchange: &mut dyn GroupExchange,
+    check: &dyn Fn(&WlfmProof) -> Result<(), String>,
+    on_group: WlfmObserver<'_>,
+) -> Result<(Option<WlfmProof>, SplitStamps), String> {
+    type T = multilinear::whir_hash::WhirSponge;
+    let SplitLevel {
+        artifacts,
+        stacks,
+        shapes,
+        statement,
+        transcript,
+        public_words,
+        overlap,
+    } = level;
+    let sizes = &artifacts.sizes;
+    let config = &artifacts.config;
+    let closing = artifacts.prep == WlfmPrep::Closing;
+    if !closing && !stacks.is_empty() {
+        return Err("a split level holds no group's prepared stack".into());
+    }
+    let n = sizes.len();
+    let own: Vec<usize> = exchange.own(n);
+    if own.is_empty() || own.windows(2).any(|w| w[0] >= w[1]) || own.iter().any(|&g| g >= n) {
+        return Err(format!(
+            "this process's groups {own:?} are not ascending groups of {n}"
+        ));
+    }
+    if config.format.argue == ArgueFormat::PerTable {
+        return Err("a split level argues batched".into());
+    }
+    let assembles = exchange.assembles();
+    let theirs: Vec<usize> = (0..n).filter(|g| own.binary_search(g).is_err()).collect();
+    let mut by_group: Vec<Option<Vec<CommittedTable<'a, F, E>>>> = Vec::with_capacity(n);
+    let mut rest = tables.into_iter();
+    for (g, &size) in sizes.iter().enumerate() {
+        let group: Vec<_> = rest.by_ref().take(size).collect();
+        // The contributor lets the peer's tables go; the assembler keeps them
+        // to open the peer's groups itself if the peer's parts fail.
+        let keep = assembles || own.binary_search(&g).is_ok();
+        by_group.push(keep.then_some(group));
+    }
+    fn commit<'t>(
+        groups: Vec<(usize, Vec<CommittedTable<'t, F, E>>)>,
+        config: &ChainConfig,
+    ) -> Result<CommittedGroups<'t>, String> {
+        let _card = super::device_permit::hold_labeled("multi_prove");
+        BlockCommitted::commit_replica_groups::<T>(
+            groups.into_iter(),
+            config,
+            crate::block_whir::tree_drop_for_chain(config),
+            crate::block_whir::BlockOptions::production().narrow,
+            None,
+        )
+        .map_err(|e| format!("{e:?}"))
+    }
+    let t_a = std::time::Instant::now();
+    let mine = own
+        .iter()
+        .map(|&g| (g, by_group[g].take().expect("own group's tables")))
+        .collect();
+    // The peer's groups' tables, taken once: to commit them here.
+    let mut take_theirs = || -> Result<Vec<(usize, Vec<CommittedTable<'a, F, E>>)>, String> {
+        theirs
+            .iter()
+            .map(|&g| {
+                by_group[g]
+                    .take()
+                    .map(|t| (g, t))
+                    .ok_or_else(|| "a peer group's tables were let go".to_string())
+            })
+            .collect()
+    };
+    let mut committed = commit(mine, config)?;
+    let receipts: Vec<(usize, Committed<E>)> = committed
+        .iter()
+        .map(|(g, block)| (*g, block.replica_receipt(Vec::new())))
+        .collect();
+    let phase_a = t_a.elapsed().as_secs_f64();
+    let mut peer_present = true;
+    let t_receipts = std::time::Instant::now();
+    let received = exchange.receipts(&receipts);
+    eprintln!(
+        "LEVEL SPLIT: own commit {phase_a:.3} s, the peer's receipts waited {:.3} s ({})",
+        t_receipts.elapsed().as_secs_f64(),
+        if received.is_ok() { "in" } else { "none" }
+    );
+    let peer = match received {
+        Ok(peer) => peer,
+        Err(error) if assembles => {
+            // No peer: every group is committed here, as one process would.
+            eprintln!(
+                "LEVEL SPLIT: no receipts from the peer; its groups {theirs:?} are proved here ({error})"
+            );
+            peer_present = false;
+            let local = commit(take_theirs()?, config)?;
+            let peer = local
+                .iter()
+                .map(|(g, block)| (*g, block.replica_receipt(Vec::new())))
+                .collect();
+            committed.extend(local);
+            committed.sort_by_key(|(g, _)| *g);
+            peer
+        }
+        Err(error) => return Err(error),
+    };
+    for (g, receipt) in &peer {
+        if !receipt.prepared_roots.is_empty() || !receipt.local_digests.is_empty() {
+            return Err(format!(
+                "the peer's receipt for group {g} carries prepared or local parts"
+            ));
+        }
+    }
+    let plan = SealedPlan {
+        statement,
+        groups: place_groups(n, receipts, peer, "receipts")?,
+        derived: Vec::new(),
+    };
+    let seal = plan.digest();
+    let (roots, answers) = plan.front();
+    let mut post = transcript.clone();
+    let challenges = multilinear_block::absorb_roots_answers_and_challenge::<E, T>(
+        &mut post,
+        &roots,
+        &[],
+        &answers,
+    );
+    // Each opened group's per-column claims, kept as the replica opens it
+    // (the one-process prove's observer keeps the same).
+    let open = |groups: CommittedGroups<'a>,
+                hook: Option<multilinear_block::ArguedHook<E>>|
+     -> Result<OpenedHere, String> {
+        let groups: CommittedGroups<'a> = match hook {
+            Some(hook) => groups
+                .into_iter()
+                .map(|(g, block)| (g, block.with_argued_hook(hook.clone())))
+                .collect(),
+            None => groups,
+        };
+        let _card = super::device_permit::hold_labeled("multi_prove");
+        let claims_of: std::sync::Mutex<Vec<(usize, ColumnClaims)>> =
+            std::sync::Mutex::new(Vec::new());
+        let keep = |opened: multilinear_block::GroupOpened<'_, F, E>| {
+            claims_of.lock().unwrap_or_else(|e| e.into_inner()).push((
+                opened.group,
+                (opened.claim_points.to_vec(), opened.claim_values.to_vec()),
+            ));
+        };
+        let opened = BlockCommitted::open_replica_groups::<T>(
+            groups,
+            config,
+            &post,
+            challenges,
+            &[],
+            None,
+            &keep,
+            None,
+            // Each group's openings beside the next group's argue, as the
+            // one-process prove of a closing level runs them (no prepared
+            // stack in the pipeline); the same bytes either way.
+            overlap,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let mut claims = claims_of.into_inner().unwrap_or_else(|e| e.into_inner());
+        opened
+            .into_iter()
+            .map(|(g, p, s)| {
+                let at = claims
+                    .iter()
+                    .position(|(c, _)| *c == g)
+                    .ok_or_else(|| format!("group {g} was opened with no claims"))?;
+                Ok((g, p, s, claims.swap_remove(at).1))
+            })
+            .collect()
+    };
+    let t_b = std::time::Instant::now();
+    let opened = if closing && !assembles {
+        // The contributor's claims leave as its last group is argued, from a
+        // thread of their own, while its openings run here.
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, ColumnClaims)>();
+        let tx = std::sync::Mutex::new(tx);
+        let hook: multilinear_block::ArguedHook<E> =
+            std::sync::Arc::new(move |g, points: &[_], values: &[_]| {
+                let _ = tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send((g, (points.to_vec(), values.to_vec())));
+            });
+        let want = own.len();
+        let exchange_ref = &mut *exchange;
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(move || -> Result<(), String> {
+                let mut claims = Vec::with_capacity(want);
+                while claims.len() < want {
+                    let claim = rx
+                        .recv()
+                        .map_err(|_| "the openings ended before every claim")?;
+                    claims.push(claim);
+                }
+                claims.sort_by_key(|(g, _)| *g);
+                exchange_ref.send_claims(&seal, claims)
+            });
+            let opened = open(committed, Some(hook));
+            match sender.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("LEVEL SPLIT: the early claims were not sent ({error})")
+                }
+                Err(_) => eprintln!("LEVEL SPLIT: the early claims' thread panicked"),
+            }
+            opened
+        })?
+    } else {
+        open(committed, None)?
+    };
+    let mut stamps = vec![multilinear_block::GroupStamps::default(); n];
+    let mut parts: OpenedGroups = Vec::with_capacity(opened.len());
+    for (g, p, s, c) in opened {
+        eprintln!(
+            "LEVEL SPLIT GROUP {g}: tables {} polys {} cells {} stacked {} commit {:.6} open {:.6}",
+            s.tables,
+            s.polys,
+            s.cells,
+            s.stacked_cells,
+            s.upload_paid + s.commit + s.retire,
+            s.upload_b + s.argue + s.encode + s.open,
+        );
+        stamps[g] = s;
+        parts.push((g, p, c));
+    }
+    if !assembles {
+        exchange.send_parts(&seal, parts)?;
+        let phase_b = t_b.elapsed().as_secs_f64();
+        return Ok((
+            None,
+            SplitStamps {
+                phase_a,
+                phase_b,
+                groups: stamps,
+                restream: false,
+            },
+        ));
+    }
+    // A closing level: the closing stack opened as soon as every group's
+    // claims are here (the contributor's early claims, sent beside its
+    // openings), so that on two cards it runs beside the peer's openings. A
+    // wrong early claim gives an opening the assembled claims do not match:
+    // it is opened again from those ([`close`]).
+    let early: Option<(
+        Vec<ColumnClaims>,
+        multilinear::stacked_eval::StackedProof<F, E>,
+    )> = if closing && peer_present {
+        let t = std::time::Instant::now();
+        let made = exchange.peer_claims(&seal).and_then(|peer| {
+                let groups: Vec<usize> = peer.iter().map(|(g, _)| *g).collect();
+                if groups != theirs {
+                    return Err(format!("early claims for groups {groups:?}, not {theirs:?}"));
+                }
+                let mine: Vec<(usize, ColumnClaims)> =
+                    parts.iter().map(|(g, _, c)| (*g, c.clone())).collect();
+                let waited = t.elapsed().as_secs_f64();
+                let all = place_groups(n, mine, peer, "claims")?;
+                let held: Vec<Option<ColumnClaims>> = all.iter().cloned().map(Some).collect();
+                let t = std::time::Instant::now();
+                let _card = super::device_permit::hold_labeled("multi_prove");
+                let opened = prove_closing(artifacts, stacks, shapes, &held, &post, None)?;
+                eprintln!(
+                    "LEVEL SPLIT: early claims waited {waited:.6} s, the closing opened early in {:.6} s",
+                    t.elapsed().as_secs_f64()
+                );
+                Ok((all, opened))
+            });
+        made.map_err(|e| eprintln!("LEVEL SPLIT: no early closing ({e})"))
+            .ok()
+    } else {
+        None
+    };
+    // The peer's groups opened here: committed again from the tables this
+    // process kept, each receipt held to the front's (a front that differs
+    // drew other challenges: no group of it is kept).
+    let mut open_theirs = || -> Result<OpenedGroups, String> {
+        let committed = commit(take_theirs()?, config)?;
+        for (g, block) in &committed {
+            if !block.replica_receipt(Vec::new()).matches(&plan.groups[*g]) {
+                return Err(format!(
+                    "the peer's receipt for group {g} is not this host's commit of it"
+                ));
+            }
+        }
+        Ok(open(committed, None)?
+            .into_iter()
+            .map(|(g, p, _, c)| (g, p, c))
+            .collect())
+    };
+    // The parts in group order into one proof (a closing level's closing
+    // opening comes after, [`close`]).
+    let assemble = |parts: OpenedGroups| -> Result<Assembled, String> {
+        let placed = place_groups(
+            n,
+            parts.into_iter().map(|(g, p, c)| (g, (p, c))).collect(),
+            Vec::new(),
+            "opened parts",
+        )?;
+        let mut proof_tables = Vec::new();
+        let mut ranges = Vec::with_capacity(n);
+        let mut columns = Vec::with_capacity(n);
+        let mut argues = Vec::with_capacity(n);
+        let mut claims = Vec::with_capacity(n);
+        for (g, (p, c)) in placed.into_iter().enumerate() {
+            if p.local.is_some() || p.prepared.is_some() {
+                return Err(format!(
+                    "group {g}'s parts carry a local argue ({}) or a prepared opening ({})",
+                    p.local.is_some(),
+                    p.prepared.is_some()
+                ));
+            }
+            // A batched argue carries no per-table proofs: each group's
+            // range is what its parts hold.
+            let start = proof_tables.len();
+            proof_tables.extend(p.tables);
+            ranges.push(start..proof_tables.len());
+            columns.push(p.opening);
+            argues.push(
+                p.argue
+                    .ok_or_else(|| format!("group {g} has no batched argue"))?,
+            );
+            claims.push(c);
+        }
+        let proof = WlfmProof {
+            proof: MultiProof {
+                roots: roots.clone(),
+                tables: proof_tables,
+                columns,
+                preprocessed: None,
+            },
+            argues,
+            prepared: Vec::new(),
+            commit_ood: answers.clone(),
+            public_words: public_words.to_vec(),
+        };
+        Ok((proof, claims, ranges))
+    };
+    // A closing level's closing stack opened from every group's claims, on
+    // the post-roots transcript, as the one-process prove opens it.
+    let close = |proof: &mut WlfmProof, claims: &[ColumnClaims]| -> Result<(), String> {
+        if !closing {
+            return Ok(());
+        }
+        if let Some((early_claims, opened)) = &early
+            && early_claims.as_slice() == claims
+        {
+            proof.prepared = vec![opened.clone()];
+            return Ok(());
+        }
+        let held: Vec<Option<ColumnClaims>> = claims.iter().cloned().map(Some).collect();
+        let _card = super::device_permit::hold_labeled("multi_prove");
+        proof.prepared = vec![prove_closing(
+            artifacts, stacks, shapes, &held, &post, None,
+        )?];
+        Ok(())
+    };
+    // The proof to the observer, group by group, then a closing level's
+    // closing opening, as the one-process prove calls it.
+    let emit = |(proof, claims, ranges): &Assembled| -> Result<(), String> {
+        for (g, range) in ranges.iter().enumerate() {
+            on_group(multilinear_block::GroupOpened {
+                group: g,
+                roots: &proof.proof.roots,
+                commit_ood: &proof.commit_ood,
+                argue: Some(&proof.argues[g]),
+                local: None,
+                tables: &proof.proof.tables[range.clone()],
+                opening: &proof.proof.columns[g],
+                prepared: None,
+                claim_points: &claims[g].0,
+                claim_values: &claims[g].1,
+            });
+        }
+        if closing {
+            let [opened] = proof.prepared.as_slice() else {
+                return Err("a closing level's proof has one closing opening".into());
+            };
+            on_group(closing_view(
+                artifacts,
+                &proof.proof,
+                &proof.commit_ood,
+                opened,
+            ));
+        }
+        Ok(())
+    };
+    // A proof back into this process's own opened groups (a refused
+    // assembly keeps them and opens only the peer's here).
+    let own_of = |(proof, claims, ranges): Assembled| -> OpenedGroups {
+        let WlfmProof {
+            proof: MultiProof {
+                tables, columns, ..
+            },
+            argues,
+            ..
+        } = proof;
+        let mut tables = tables.into_iter();
+        let mut out = Vec::new();
+        for (g, ((opening, argue), c)) in columns.into_iter().zip(argues).zip(claims).enumerate() {
+            let group: Vec<_> = tables.by_ref().take(ranges[g].len()).collect();
+            if own.binary_search(&g).is_ok() {
+                out.push((
+                    g,
+                    GroupParts {
+                        tables: group,
+                        argue: Some(argue),
+                        local: None,
+                        opening,
+                        prepared: None,
+                    },
+                    c,
+                ));
+            }
+        }
+        out
+    };
+    // The peer's parts are placed only when they are exactly its groups,
+    // each well formed; the assembled proof is then checked whole.
+    let well_formed = |peer: &OpenedGroups| -> Result<(), String> {
+        let groups: Vec<usize> = peer.iter().map(|(g, _, _)| *g).collect();
+        if groups != theirs {
+            return Err(format!("the peer sent groups {groups:?}, not {theirs:?}"));
+        }
+        if peer
+            .iter()
+            .any(|(_, p, _)| p.argue.is_none() || p.local.is_some() || p.prepared.is_some())
+        {
+            return Err("the peer's parts are not a split level's".into());
+        }
+        Ok(())
+    };
+    // Only parts from the peer need the check. It runs SPECULATIVELY: the
+    // observer sees the assembled proof first and the check runs beside its
+    // consumers (level 2's streamed execution); a refusal repairs the proof
+    // here (the peer's groups opened from the tables kept) and reports
+    // `restream`: the caller discards what it built from the refused pieces.
+    let mut restream = false;
+    let assembled = if peer_present {
+        let peer = exchange
+            .peer_parts(&seal)
+            .and_then(|peer| well_formed(&peer).map(|()| peer));
+        match peer {
+            Ok(peer) => {
+                let mut all = parts;
+                all.extend(peer);
+                // Placing is structural (the peer's groups were checked to be
+                // exactly its own); the closing opening and the check are
+                // where a wrong part shows.
+                let (mut proof, claims, ranges) = assemble(all)?;
+                let t = std::time::Instant::now();
+                let closed = close(&mut proof, &claims);
+                let close_secs = t.elapsed().as_secs_f64();
+                let assembled = (proof, claims, ranges);
+                let t = std::time::Instant::now();
+                let mut emitted = false;
+                let checked = closed.and_then(|()| {
+                    emitted = true;
+                    emit(&assembled)?;
+                    check(&assembled.0)
+                });
+                eprintln!(
+                    "LEVEL SPLIT: the assembled proof (closing {closing}) closed in {close_secs:.6} s, emitted and checked in {:.6} s: {}",
+                    t.elapsed().as_secs_f64(),
+                    if checked.is_ok() { "ok" } else { "refused" }
+                );
+                match checked {
+                    Ok(()) => {
+                        let phase_b = t_b.elapsed().as_secs_f64();
+                        return Ok((
+                            Some(assembled.0),
+                            SplitStamps {
+                                phase_a,
+                                phase_b,
+                                groups: stamps,
+                                restream: false,
+                            },
+                        ));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "LEVEL SPLIT: the peer's groups {theirs:?} are opened here ({error})"
+                        );
+                        // Emitted unless the closing itself failed.
+                        restream = emitted;
+                        let mut all = own_of(assembled);
+                        all.extend(open_theirs()?);
+                        let (mut proof, claims, ranges) = assemble(all)?;
+                        close(&mut proof, &claims)?;
+                        (proof, claims, ranges)
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("LEVEL SPLIT: the peer's groups {theirs:?} are opened here ({error})");
+                let mut all = parts;
+                all.extend(open_theirs()?);
+                let (mut proof, claims, ranges) = assemble(all)?;
+                close(&mut proof, &claims)?;
+                (proof, claims, ranges)
+            }
+        }
+    } else {
+        let (mut proof, claims, ranges) = assemble(parts)?;
+        close(&mut proof, &claims)?;
+        (proof, claims, ranges)
+    };
+    let phase_b = t_b.elapsed().as_secs_f64();
+    // A proof made here alone: emitted now, unless the observer already saw
+    // a refused one (the caller restreams from the proof returned).
+    if !restream {
+        emit(&assembled)?;
+    }
+    Ok((
+        Some(assembled.0),
+        SplitStamps {
+            phase_a,
+            phase_b,
+            groups: stamps,
+            restream,
+        },
+    ))
 }
 
 /// Phase B's overlap for a prove over `stacks`: each group's openings beside
@@ -3732,8 +5386,8 @@ pub(crate) fn prove_wlfm_traces_observed(
 /// argue and the opening held 23.9 of 25.09 GiB and the revive's encode was
 /// refused. Alone, a group's openings have the argue's room too. The same
 /// proof either way (the overlap moves no byte).
-fn phase_b_overlap(stacks: &[WlfmPrepared]) -> multilinear_block::PhaseBOverlap {
-    if any_retired(stacks) {
+fn phase_b_overlap(build: &WlfmBuild, stacks: &[WlfmPrepared]) -> multilinear_block::PhaseBOverlap {
+    if build.serial_phase_b || any_retired(stacks) {
         multilinear_block::PhaseBOverlap::Off
     } else {
         multilinear_block::PhaseBOverlap::On
@@ -3813,8 +5467,14 @@ fn prove_traces_under(
     check_prefix: bool,
     proving: WlfmProving,
     on_group: WlfmObserver<'_>,
-) -> Result<WlfmProof, String> {
+    split: Option<&mut dyn GroupExchange>,
+) -> Result<Option<(WlfmProof, bool)>, String> {
     let artifacts = &build.artifacts;
+    // PoC (G2): a closing level's one stack is opened after the last group,
+    // so the group pipeline runs as with no prepared stack at all.
+    let closing = artifacts.prep == WlfmPrep::Closing;
+    let joint = artifacts.prep == WlfmPrep::ClosingHost;
+    let pipeline: &[WlfmPrepared] = if closing || joint { &[] } else { stacks };
     let mut filled = filled;
     let t_prep = std::time::Instant::now();
     let mut parts = [0f64; 6];
@@ -4041,9 +5701,96 @@ fn prove_traces_under(
             host.1 += bytes;
         }
     }
+    // A closing level: each table's instruction prefix is in no group's
+    // stack ([`stacked_shapes`], the verifier's rule too); the closing stack
+    // holds it once. Nowhere else does a table leave a column out.
+    let outside = artifacts.outside();
+    if !outside.is_empty() {
+        if outside.len() != tables.len() {
+            return Err(format!(
+                "{} tables and {} closing prefixes",
+                tables.len(),
+                outside.len()
+            ));
+        }
+        tables = tables
+            .into_iter()
+            .zip(&outside)
+            .enumerate()
+            .map(|(t, (table, &count))| {
+                table
+                    .with_outside_prefix(count)
+                    .map_err(|e| format!("table {t}: {e:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    }
     parts[5] -= narrow.0;
     let prep_secs =
         t_prep.elapsed().as_secs_f64() - prefix_pack - if prep_parallel { 0.0 } else { narrow.0 };
+    if let Some(exchange) = split {
+        if joint {
+            return Err("a terminal joint opening runs on its local prover".into());
+        }
+        let mut transcript = multilinear::whir_hash::whir_sponge();
+        absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
+        let mut statement: Vec<Vec<u8>> =
+            statement_head_for(&artifacts.program_id, public_words.len()).into();
+        statement.extend(public_words.iter().map(|(_, w)| word_bytes(w).to_vec()));
+        let check = |proof: &WlfmProof| {
+            #[cfg(test)]
+            if SPLIT_CHECK_SKIPPED_FOR_TEST.with(std::cell::Cell::get) {
+                return Ok(());
+            }
+            verify_wlfm(artifacts, proof, &proof.public_words)
+        };
+        let (proved, split) = prove_split(
+            tables,
+            SplitLevel {
+                artifacts,
+                stacks,
+                shapes: &shapes,
+                statement,
+                transcript: &transcript,
+                public_words: &public_words,
+                overlap: phase_b_overlap(build, &[]),
+            },
+            exchange,
+            &check,
+            on_group,
+        )?;
+        eprintln!(
+            "LEVEL SPLIT PROVE prep {:?} groups {} phase_a {:.3} phase_b {:.3} assembled {} restream {}",
+            artifacts.prep,
+            artifacts.sizes.len(),
+            split.phase_a,
+            split.phase_b,
+            proved.is_some(),
+            split.restream
+        );
+        LAST_WLFM_STAMPS.with(|c| {
+            *c.borrow_mut() = Some(WlfmStamps {
+                prep: prep_secs,
+                prep_parallel,
+                prep_parts: parts,
+                narrow_pack: narrow.0,
+                narrow_tables: narrow.1,
+                narrow_cells: narrow.2,
+                narrow_bytes: narrow.3,
+                records_tables: records_held.0,
+                records_cells: records_held.1,
+                records_bytes: records_held.2,
+                records_prefix_pack: prefix_pack,
+                host_tables: host.0,
+                host_bytes: host.1,
+                phase_a: split.phase_a,
+                phase_b: split.phase_b,
+                groups: split.groups,
+                card_budget: 0,
+                card_reserved_at_start: 0,
+            })
+        });
+        return Ok(proved.map(|proof| (proof, split.restream)));
+    }
     let waited_before = super::device_permit::waited_secs();
     let t_held = std::time::Instant::now();
     // ⛔ THE CARD, for the prove's device phases: the permit the STARK prover
@@ -4054,6 +5801,17 @@ fn prove_traces_under(
     let t_a = std::time::Instant::now();
     let config = &artifacts.config;
     let mut transcript = multilinear::whir_hash::whir_sponge();
+    // Closing chain piece 3 (test only): a FORGED statement, the claimed word `k` one more than
+    // the cell the trace published, absorbed and claimed as if honest (a prover lying about its
+    // words; only the bus closure against the words' public balance refuses it).
+    #[cfg(test)]
+    let public_words = {
+        let mut words = public_words;
+        if let Some(k) = FORGE_PUBLIC_WORD_FOR_TEST.with(std::cell::Cell::get) {
+            words[k].1[0] += FieldElement::<GoldilocksField>::one();
+        }
+        words
+    };
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
     let indexed = multilinear::gpu::indexed_cards()?;
     let _leases = indexed
@@ -4089,24 +5847,42 @@ fn prove_traces_under(
             (
                 crate::block_whir::tree_drop_for_chain(config),
                 options.narrow,
-                options.upload_ahead && uploads_beside(stacks),
+                options.upload_ahead && uploads_beside(pipeline),
             )
         }
     };
     let mut owners = None;
-    let block = if let Some(cards) = &indexed {
-        let prices = level_group_prices(artifacts);
-        let mut pins = vec![None; artifacts.sizes.len()];
-        for stack in stacks {
-            let Some(owner) = stack.card else { continue };
-            let lane = cards.iter().position(|&card| card == owner);
-            if lane.is_none() && matches!(&stack.hold, PreparedHold::Held(_)) {
-                return Err(format!("prepared stack owner {owner} unavailable"));
-            }
-            pins[stack.group] = lane;
+    let block = if joint {
+        let [stack] = stacks else {
+            return Err("a terminal joint opening needs a fixed stack".into());
+        };
+        let [fixed] = stack.roots.as_slice() else {
+            return Err("a terminal joint opening needs one fixed root".into());
+        };
+        if artifacts.sizes.len() != 1 {
+            return Err("a terminal joint opening needs one carried group".into());
         }
-        let assignment = stark::phase_b_split::assign_indexed(&prices, &pins, cards.len())
-            .ok_or_else(|| "cannot place level commitments".to_string())?;
+        let commit = || {
+            BlockCommitted::commit_joint_terminal::<WlfmTranscript>(
+                tables,
+                fixed,
+                config,
+                tree_drop,
+                commit_narrow,
+            )
+        };
+        if let Some(cards) = &indexed {
+            let card = stack
+                .card
+                .filter(|card| cards.contains(card))
+                .unwrap_or(cards[0]);
+            owners = Some(vec![card]);
+            multilinear::gpu::in_indexed_card(card, commit)
+        } else {
+            commit()
+        }
+    } else if let Some(cards) = &indexed {
+        let assignment = indexed_level_assignment(artifacts, pipeline, cards)?;
         owners = Some(
             assignment
                 .iter()
@@ -4120,7 +5896,7 @@ fn prove_traces_under(
             tree_drop,
             commit_narrow,
             cards,
-            &assignment,
+            &assignment[..artifacts.sizes.len()],
         )
     } else if let Some(lanes) = &lanes {
         // Legacy levels use the same phase-A lanes as their prepared stacks
@@ -4150,8 +5926,8 @@ fn prove_traces_under(
     if matches!(proving, WlfmProving::Streamed) {
         if indexed.is_some() {
             block = block
-                .with_phase_b_overlap(phase_b_overlap(stacks))
-                .with_phase_b_upload_beside(uploads_beside(stacks));
+                .with_phase_b_overlap(phase_b_overlap(build, pipeline))
+                .with_phase_b_upload_beside(uploads_beside(pipeline));
         }
         block = block
             .with_phase_b_overlap_planned(overlap_planned())
@@ -4174,25 +5950,28 @@ fn prove_traces_under(
     let t_b = std::time::Instant::now();
     let block = if lanes.is_some() {
         block
-            .with_phase_b_overlap(phase_b_overlap(stacks))
-            .with_phase_b_upload_beside(uploads_beside(stacks))
+            .with_phase_b_overlap(phase_b_overlap(build, pipeline))
+            .with_phase_b_upload_beside(uploads_beside(pipeline))
     } else {
         block
     };
-    let borrowed: Vec<Vec<&multilinear::mle::Mle<F>>> = stacks
+    let open_stacks = if joint { stacks } else { pipeline };
+    let borrowed: Vec<Vec<&multilinear::mle::Mle<F>>> = open_stacks
         .iter()
         .map(|p| multilinear::stacking::borrow(&p.columns))
         .collect();
-    let openings: Vec<BlockPrepared<'_, F>> = stacks
+    let openings: Vec<BlockPrepared<'_, F>> = open_stacks
         .iter()
         .zip(&borrowed)
         .map(|(p, columns)| {
             let commitment = p.commitment();
+            let group = if joint { 0 } else { p.group };
             let card = owners
                 .as_ref()
-                .map_or_else(|| p.card.unwrap_or(0), |cards| cards[p.group]);
+                .map_or_else(|| p.card.unwrap_or(0), |cards| cards[group]);
             BlockPrepared {
-                group: p.group,
+                joint_prefix: joint,
+                group,
                 tables: p.tables.clone(),
                 commitment,
                 columns,
@@ -4202,6 +5981,19 @@ fn prove_traces_under(
         })
         .collect();
     let order: Vec<usize> = (0..artifacts.sizes.len()).collect();
+    // A closing level keeps each group's per-column claims as it is opened.
+    let claims_of: std::sync::Mutex<Vec<Option<ColumnClaims>>> =
+        std::sync::Mutex::new(vec![None; artifacts.sizes.len()]);
+    let observe = |opened: multilinear_block::GroupOpened<'_, F, E>| {
+        if closing {
+            let mut held = claims_of.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = held.get_mut(opened.group) {
+                *slot = Some((opened.claim_points.to_vec(), opened.claim_values.to_vec()));
+            }
+        }
+        on_group(opened)
+    };
+    let on_group: WlfmObserver<'_> = &observe;
     let (proof, argues, prepared, group_stamps, commit_ood, _) = match proving {
         WlfmProving::Held => multilinear_block::block_prove_on_forks_observed::<
             F,
@@ -4233,7 +6025,42 @@ fn prove_traces_under(
         }
     }
     .map_err(|e| format!("{e:?}"))?;
+    let prepared = if closing {
+        let claims = std::mem::take(&mut *claims_of.lock().unwrap_or_else(|e| e.into_inner()));
+        let card = owners
+            .as_ref()
+            .and_then(|cards| cards.get(artifacts.sizes.len()).copied());
+        let opened = prove_closing(artifacts, stacks, &shapes, &claims, &transcript, card)?;
+        // The closing opening reaches a streamed parent as one more piece.
+        on_group(closing_view(artifacts, &proof, &commit_ood, &opened));
+        vec![opened]
+    } else {
+        prepared
+    };
     let phase_b = t_b.elapsed().as_secs_f64();
+    // PoC (G2): each group's phase-B seconds, to split a level's cost.
+    for (g, st) in group_stamps.iter().enumerate() {
+        eprintln!(
+            "G2 GROUP prep {:?} groups {} g {g}: tables {} polys {} cells {} stacked {} argue {:.3} encode {:.3} open {:.3} revive {:.3} b {:.3}..{:.3}",
+            artifacts.prep,
+            artifacts.sizes.len(),
+            st.tables,
+            st.polys,
+            st.cells,
+            st.stacked_cells,
+            st.argue,
+            st.encode,
+            st.open,
+            st.prepared_revive,
+            st.start_b,
+            st.end_b,
+        );
+    }
+    eprintln!(
+        "G2 PROVE prep {:?} groups {} phase_a {phase_a:.3} phase_b {phase_b:.3}",
+        artifacts.prep,
+        artifacts.sizes.len()
+    );
     LAST_WLFM_STAMPS.with(|c| {
         *c.borrow_mut() = Some(WlfmStamps {
             prep: prep_secs,
@@ -4265,13 +6092,172 @@ fn prove_traces_under(
         permit_wait,
         exec: exec_split,
     });
-    Ok(WlfmProof {
-        proof,
-        argues,
-        prepared,
+    Ok(Some((
+        WlfmProof {
+            proof,
+            argues,
+            prepared,
+            commit_ood,
+            public_words,
+        },
+        false,
+    )))
+}
+
+/// One group's per-column claims as its argue settled them: each committed
+/// column's point and value, in the group's column order.
+pub(crate) type ColumnClaims = (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>);
+
+/// The prover's half of [`WlfmPrep::Closing`]: the one closing stack opened
+/// at every table's reduced point on the closing fork of `post` (the
+/// transcript after the roots block), every claim absorbed first
+/// ([`closing_absorb`]). A retired stack is revived here, once, when no group
+/// is on the card.
+fn prove_closing(
+    artifacts: &WlfmArtifacts,
+    stacks: &[WlfmPrepared],
+    shapes: &[(usize, usize)],
+    claims: &[Option<ColumnClaims>],
+    post: &WlfmTranscript,
+    card: Option<usize>,
+) -> Result<multilinear::stacked_eval::StackedProof<F, E>, String> {
+    let [stack] = stacks else {
+        return Err(format!(
+            "a closing level has one prepared stack, not {}",
+            stacks.len()
+        ));
+    };
+    let open = || prove_closing_stack(artifacts, stack, shapes, claims, post);
+    // On the split path the prepared commitment already carries its card.
+    let card = card.or_else(|| stack.card.filter(|_| multilinear::gpu::has_indexed_cards()));
+    match card {
+        Some(card) => multilinear::gpu::in_indexed_card(card, open),
+        None => open(),
+    }
+}
+
+fn prove_closing_stack(
+    artifacts: &WlfmArtifacts,
+    stack: &WlfmPrepared,
+    shapes: &[(usize, usize)],
+    claims: &[Option<ColumnClaims>],
+    post: &WlfmTranscript,
+) -> Result<multilinear::stacked_eval::StackedProof<F, E>, String> {
+    let t = std::time::Instant::now();
+    let mut per_table: Vec<Option<(&[FieldElement<E>], &[FieldElement<E>])>> =
+        vec![None; artifacts.counts.len()];
+    for (g, group) in artifacts.groups().iter().enumerate() {
+        let (points, values) = claims
+            .get(g)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("group {g} was never opened"))?;
+        if points.len() != values.len() {
+            return Err(format!(
+                "group {g}: {} points for {} values",
+                points.len(),
+                values.len()
+            ));
+        }
+        let mut first = 0usize;
+        for &table in group {
+            let width = shapes[table].0;
+            if width == 0 || first + width > values.len() {
+                return Err(format!(
+                    "group {g}: table {table}'s {width} columns past the claims"
+                ));
+            }
+            per_table[table] = Some((points[first].as_slice(), &values[first..first + width]));
+            first += width;
+        }
+        if first != values.len() {
+            return Err(format!(
+                "group {g}: its tables' {first} columns for {} claims",
+                values.len()
+            ));
+        }
+    }
+    let tables = closing_claims(artifacts, |t| per_table.get(t).copied().flatten())?;
+    let absorbed = t.elapsed().as_secs_f64();
+    let mut fork = closing_absorb(post, artifacts.sizes.len(), &tables);
+    let (points, values) = closing_columns(&tables);
+    let columns = multilinear::stacking::borrow(&stack.columns);
+    let config = &artifacts.config;
+    let t_revive = std::time::Instant::now();
+    // A retired stack's columns go up once, narrow (its packed bytes when the
+    // commit kept them), for its revive and its opening both.
+    let store = match &stack.hold {
+        PreparedHold::Retired(_) => match &stack.packed {
+            Some(p) if p.fits(&columns) => multilinear::gpu::upload_packed_store(p),
+            _ => multilinear::gpu::upload_store_columns_narrow(&columns),
+        }
+        .map(|(store, _)| store),
+        PreparedHold::Held(_) => None,
+    };
+    let stored = store.is_some();
+    let revived;
+    let commitment = match &stack.hold {
+        PreparedHold::Held(c) => c,
+        PreparedHold::Retired(r) => {
+            revived = r
+                .as_ref()
+                .clone()
+                .revive(
+                    &columns,
+                    store
+                        .as_ref()
+                        .map(|s| (s, multilinear::stacked_eval::ColumnsAt::From(0))),
+                    config,
+                )
+                .map_err(|e| format!("the closing stack's revive: {e:?}"))?;
+            &revived
+        }
+    };
+    let revive = t_revive.elapsed().as_secs_f64();
+    let t_open = std::time::Instant::now();
+    let proof = multilinear::stacked_eval::prove::<F, E, WlfmTranscript, _>(
+        commitment,
+        &columns,
+        store.as_ref().map(|s| (s, 0)),
+        &multilinear::stacked_eval::Claimed::PerColumn(&points),
+        &values,
+        config,
+        &mut fork,
+    )
+    .map_err(|e| format!("the closing opening: {e:?}"))?;
+    eprintln!(
+        "G2 CLOSING: tables {} columns {} polys {} held {} store {stored} claims {:.3} revive {:.3} open {:.3} total {:.3}",
+        tables.len(),
+        columns.len(),
+        stack.layout().num_polys(),
+        matches!(stack.hold, PreparedHold::Held(_)),
+        absorbed,
+        revive,
+        t_open.elapsed().as_secs_f64(),
+        t.elapsed().as_secs_f64(),
+    );
+    Ok(proof)
+}
+
+/// The closing opening as one more observed piece ([`WlfmPrep::Closing`]):
+/// group index = the group count, its opening the closing one.
+fn closing_view<'a>(
+    artifacts: &WlfmArtifacts,
+    proof: &'a MultiProof<F, E>,
+    commit_ood: &'a [FieldElement<E>],
+    opened: &'a multilinear::stacked_eval::StackedProof<F, E>,
+) -> multilinear_block::GroupOpened<'a, F, E> {
+    multilinear_block::GroupOpened {
+        group: artifacts.sizes.len(),
+        roots: &proof.roots,
         commit_ood,
-        public_words,
-    })
+        argue: None,
+        local: None,
+        tables: &[],
+        opening: opened,
+        prepared: Some(opened),
+        claim_points: &[],
+        claim_values: &[],
+    }
 }
 
 /// `program` executed over `arenas` and its traces filled for `hasher` with
@@ -4344,18 +6330,28 @@ fn verifier_frame_as(
         }
     }
     let shapes = artifacts.shapes(airs);
-    if wlfm_config_levers(
+    let mut config = wlfm_config_levers(
         artifacts.rate,
         &artifacts.levers(),
         artifacts.rounds,
         &shapes,
-    )? != artifacts.config
-    {
+    )?;
+    // The one word of the config that is no lever's: the caller's stamp on a last level
+    // ([`WlfmArtifacts::with_frontier`]).
+    if artifacts.prep.may_send_frontiers() {
+        config.format.paths = artifacts.config.format.paths;
+    }
+    if config != artifacts.config {
         return Err("the artifacts' config is not their rate's over their shapes".into());
     }
-    let sizes =
-        multilinear_block::block_groups(&shapes, artifacts.config.format.stack, wlfm_group_polys())
-            .map_err(|e| format!("{e:?}"))?;
+    // The cut and the groups' layouts over what each group stacks; the
+    // config above and the frame's returned shapes are the full ones.
+    let sizes = group_sizes(
+        artifacts.prep,
+        &shapes,
+        &artifacts.counts,
+        artifacts.config.format.stack,
+    )?;
     if sizes != artifacts.sizes {
         return Err("the artifacts' groups are not their shapes'".into());
     }
@@ -4372,6 +6368,12 @@ fn verifier_frame_as(
             }
             check_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
         }
+        WlfmPrep::Closing | WlfmPrep::ClosingHost => {
+            if !artifacts.evaluated.is_empty() {
+                return Err("closing artifacts carry evaluated columns".into());
+            }
+            check_closing_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
+        }
         WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
             if !artifacts.stacks.is_empty() {
                 return Err("evaluated artifacts carry prepared stacks".into());
@@ -4385,10 +6387,18 @@ fn verifier_frame_as(
             }
         }
     }
+    let stacked = stacked_shapes(artifacts.prep, &shapes, &artifacts.counts)?;
     let (layouts, domains) =
-        stacks(&shapes, &artifacts.sizes, &artifacts.config).map_err(|e| format!("{e:?}"))?;
+        stacks(&stacked, &artifacts.sizes, &artifacts.config).map_err(|e| format!("{e:?}"))?;
     check_wlfm_round_form(artifacts, &layouts)?;
     Ok((shapes, layouts, domains))
+}
+
+/// Tests only (F4): the verifier frame's refusals of `artifacts` (its counts, config, cut,
+/// coverage and layouts), with no proof.
+#[cfg(test)]
+pub(crate) fn check_verifier_frame(artifacts: &WlfmArtifacts) -> Result<(), String> {
+    verifier_frame_as(artifacts, &artifacts.airs(), false).map(|_| ())
 }
 
 /// ★ Verifies a W-LFM proof against the program's artifacts and the CLAIMED
@@ -4432,24 +6442,41 @@ pub(crate) fn verify_wlfm_with(
         .map(|(air, &(width, num_vars))| layout_of(*air, width, num_vars))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{e:?}"))?;
+    // Under witness multiplicities each table's send counts are the
+    // argument's: the native check leaves them free, as the digest does
+    // ([`digested_columns`]).
+    let free: Vec<Vec<usize>> = if artifacts.witness_mult {
+        table_layouts
+            .iter()
+            .zip(&artifacts.counts)
+            .map(|(layout, &count)| witness_mult_columns(layout.interactions(), count))
+            .collect::<Result<_, _>>()?
+    } else {
+        vec![Vec::new(); table_layouts.len()]
+    };
     let statements: Vec<TableStatement<'_, F, E>> = table_layouts
         .iter()
         .zip(&artifacts.counts)
         .enumerate()
         .map(|(t, (layout, &count))| match artifacts.prep {
             WlfmPrep::Stacked => layout.statement_with_prepared_prefix(count),
+            // The closing opening settles the prefix after the groups: the
+            // argue fixes no column, and each table's claim is kept.
+            WlfmPrep::Closing | WlfmPrep::ClosingHost => layout.statement(),
             // The verifier's own columns: their count is the AIR's
             // (`check_evaluated`), and each is checked at the table's point.
             WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
-                layout.statement_with_preprocessed(&artifacts.evaluated[t])
+                layout.statement_with_preprocessed_free(&artifacts.evaluated[t], &free[t])
             }
         })
         .collect();
+    let joint = artifacts.prep == WlfmPrep::ClosingHost;
     let checks_of: Vec<BlockPreparedCheck<'_, F>> = artifacts
         .stacks
         .iter()
         .map(|s| BlockPreparedCheck {
-            group: s.group,
+            joint_prefix: joint,
+            group: if joint { 0 } else { s.group },
             tables: s.tables.clone(),
             roots: &s.roots,
             layout: &s.layout,
@@ -4457,6 +6484,52 @@ pub(crate) fn verify_wlfm_with(
         })
         .collect();
     let derived = artifacts.derived_roots();
+    if artifacts.prep.is_closing() {
+        // Review R-G2 L1: every closing table's prefix is its first `count` columns.
+        for (t, _, count) in artifacts.digested_tables() {
+            check_closing_prefix(t, &table_layouts[t], count)?;
+        }
+        if joint {
+            if !proof.prepared.is_empty() || checks_of.len() != 1 {
+                return Err("a joint terminal must open its prefix inside the main chain".into());
+            }
+            return verify_block_under(
+                artifacts,
+                proof,
+                claimed,
+                &derived,
+                &checks_of,
+                &statements,
+                &layouts,
+                &domains,
+                checks,
+                &mut |_, _| {},
+                closing_follows_here(),
+            )
+            .map(|_| ());
+        }
+        let checks_of: Vec<BlockPreparedCheck<'_, F>> = Vec::new();
+        let mut seen: Vec<Option<multilinear::claim_reduce::ReducedClaim<E>>> =
+            vec![None; statements.len()];
+        let post = verify_block_under(
+            artifacts,
+            proof,
+            claimed,
+            &derived,
+            &checks_of,
+            &statements,
+            &layouts,
+            &domains,
+            checks,
+            &mut |t, reduced| {
+                if let Some(slot) = seen.get_mut(t) {
+                    *slot = Some(reduced.clone());
+                }
+            },
+            closing_follows_here(),
+        )?;
+        return verify_closing(artifacts, proof, &post, &seen);
+    }
     verify_block_under(
         artifacts,
         proof,
@@ -4468,7 +6541,193 @@ pub(crate) fn verify_wlfm_with(
         &domains,
         checks,
         &mut |_, _| {},
+        false,
     )
+    .map(|_| ())
+}
+
+/// The closing branch of [`verify_wlfm_with`] runs the closing check after the block check:
+/// `true`; tests only, a caller that would skip it ([`CLOSING_CHECK_SKIPPED_FOR_TEST`]).
+fn closing_follows_here() -> bool {
+    #[cfg(test)]
+    if CLOSING_CHECK_SKIPPED_FOR_TEST.with(std::cell::Cell::get) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Review R-G2 L2's refusal test: on this thread the closing branch tells the block check that
+    /// no closing check follows (as a future caller that skipped it would).
+    pub(crate) static CLOSING_CHECK_SKIPPED_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Tests only (review R-G2 L4: no test switch in the production check): probes of the closing
+/// check, which claimed prefix value a verify changes ([`poc_closing_probe`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosingTamper {
+    None,
+    /// The first table's first prefix value, changed before the closing
+    /// absorb: absorbed and checked changed (a prefix column the program
+    /// does not have).
+    BeforeAbsorb,
+    /// The same value changed after the absorb: the transcript holds the
+    /// settled value, the opening is checked against another.
+    AfterAbsorb,
+    /// The first table's first reduced-point coordinate changed on the
+    /// verifier's copy before the absorb: absorbed and checked changed.
+    PointBeforeAbsorb,
+    /// The same coordinate changed in the absorb only; the opening is checked
+    /// at the settled point. Refused only because the closing absorb binds the
+    /// points (`stacked_eval::verify` absorbs values, not points).
+    PointInAbsorbOnly,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLOSING_TAMPER: std::cell::Cell<ClosingTamper> =
+        const { std::cell::Cell::new(ClosingTamper::None) };
+}
+
+/// Tests only: `proof` verified natively against `artifacts` with the closing
+/// check's claims changed per `tamper`; `Ok` is acceptance.
+#[cfg(test)]
+pub fn poc_closing_probe(
+    artifacts: &WlfmArtifacts,
+    proof: &WlfmProof,
+    tamper: ClosingTamper,
+) -> Result<(), String> {
+    CLOSING_TAMPER.with(|c| c.set(tamper));
+    let out = verify_wlfm(artifacts, proof, &proof.public_words);
+    CLOSING_TAMPER.with(|c| c.set(ClosingTamper::None));
+    out
+}
+
+/// The closing opening's claims ([`WlfmPrep::Closing`]): per table with
+/// instruction columns, in table order, its point and its first `count`
+/// committed columns' values, from each table's `(point, column values)`.
+fn closing_claims<'a>(
+    artifacts: &WlfmArtifacts,
+    claim_of: impl Fn(usize) -> Option<(&'a [FieldElement<E>], &'a [FieldElement<E>])>,
+) -> Result<Vec<DigestedTable<'a>>, String> {
+    artifacts
+        .digested_tables()
+        .into_iter()
+        .map(|(t, num_vars, count)| {
+            let (point, values) =
+                claim_of(t).ok_or_else(|| format!("no reduced claim for table {t}"))?;
+            if point.len() != num_vars as usize || values.len() < count {
+                return Err(format!(
+                    "table {t}: a claim of {} coordinates and {} values for 2^{num_vars} rows \
+                     and {count} prefix columns",
+                    point.len(),
+                    values.len()
+                ));
+            }
+            Ok(DigestedTable {
+                table: t,
+                num_vars,
+                point,
+                values: &values[..count],
+            })
+        })
+        .collect()
+}
+
+/// The closing stack's per-column claims: each prefix column at its table's
+/// point, in stack order.
+fn closing_columns(
+    tables: &[DigestedTable<'_>],
+) -> (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>) {
+    let mut points = Vec::new();
+    let mut values = Vec::new();
+    for table in tables {
+        for value in table.values {
+            points.push(table.point.to_vec());
+            values.push(*value);
+        }
+    }
+    (points, values)
+}
+
+/// ★ THE CLOSING CHECK ([`WlfmPrep::Closing`]): the one closing opening
+/// against the derived roots, on the closing fork of `post` (the transcript
+/// after the roots block), every table's claim absorbed first.
+fn verify_closing(
+    artifacts: &WlfmArtifacts,
+    proof: &WlfmProof,
+    post: &WlfmTranscript,
+    seen: &[Option<multilinear::claim_reduce::ReducedClaim<E>>],
+) -> Result<(), String> {
+    let [stack] = artifacts.stacks.as_slice() else {
+        return Err("a closing level has one prepared stack".into());
+    };
+    let [opening] = proof.prepared.as_slice() else {
+        return Err(format!(
+            "a closing proof carries one prepared opening, not {}",
+            proof.prepared.len()
+        ));
+    };
+    let tables = closing_claims(artifacts, |t| {
+        seen.get(t)
+            .and_then(Option::as_ref)
+            .map(|r| (r.point.as_slice(), r.column_values.as_slice()))
+    })?;
+    // Tests only ([`poc_closing_probe`]): one prefix value changed before
+    // the absorb (absorbed and checked) or after it (checked only); one point
+    // coordinate changed before the absorb, or in the absorb only.
+    #[cfg(test)]
+    let tamper = CLOSING_TAMPER.with(std::cell::Cell::get);
+    #[cfg(test)]
+    let honest_columns =
+        (tamper == ClosingTamper::PointInAbsorbOnly).then(|| closing_columns(&tables));
+    #[cfg(not(test))]
+    let honest_columns: Option<(Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>)> = None;
+    #[cfg(test)]
+    let tampered: Vec<FieldElement<E>>;
+    #[cfg(test)]
+    let mut tables = tables;
+    #[cfg(test)]
+    match tamper {
+        ClosingTamper::BeforeAbsorb => {
+            let mut t = tables[0].values.to_vec();
+            t[0] = &t[0] + FieldElement::<E>::one();
+            tampered = t;
+            tables[0].values = &tampered;
+        }
+        ClosingTamper::PointBeforeAbsorb | ClosingTamper::PointInAbsorbOnly => {
+            let mut t = tables[0].point.to_vec();
+            t[0] = &t[0] + FieldElement::<E>::one();
+            tampered = t;
+            tables[0].point = &tampered;
+        }
+        ClosingTamper::None | ClosingTamper::AfterAbsorb => {}
+    }
+    let mut fork = closing_absorb(post, artifacts.sizes.len(), &tables);
+    #[cfg_attr(not(test), allow(unused_mut))]
+    #[cfg_attr(
+        not(test),
+        allow(clippy::unnecessary_literal_unwrap, reason = "None off test builds")
+    )]
+    let (points, mut values) = honest_columns.unwrap_or_else(|| closing_columns(&tables));
+    #[cfg(test)]
+    if tamper == ClosingTamper::AfterAbsorb {
+        values[0] = &values[0] + FieldElement::<E>::one();
+    }
+    multilinear::stacked_eval::verify::<F, E, WlfmTranscript>(
+        opening,
+        &stack.layout,
+        &stack.roots,
+        &multilinear::stacked_eval::Claimed::PerColumn(&points),
+        &values,
+        &stack.domain,
+        &artifacts.config,
+        &mut fork,
+    )
+    .map_err(|e| format!("the closing opening: {e:?}"))
 }
 
 /// One table's reduced claim: its point and its prefix's claimed values.
@@ -4525,7 +6784,9 @@ pub fn wlfm_reduced_claims(
                 *slot = Some(reduced.clone());
             }
         },
-    )?;
+        false,
+    )
+    .map(|_| ())?;
     artifacts
         .digested_tables()
         .into_iter()
@@ -4573,6 +6834,88 @@ pub fn prefix_targets(layout: &TableLayout<'_, F, E>, count: usize) -> Result<Ve
         .collect()
 }
 
+/// ★ The prefix columns of a table that are WITNESS send counts under
+/// [`WlfmLevers::witness_mult`]: each prefix column (`< count`) that is the
+/// whole multiplicity of an `LfmMem` send (`Multiplicity::Column`), in column
+/// order. ⛔ A column that any other interaction reads (a receive's gate, a
+/// token's value, another bus) is refused: freeing it would free more than a
+/// send count.
+pub fn witness_mult_columns(
+    interactions: &[BusInteraction],
+    count: usize,
+) -> Result<Vec<usize>, String> {
+    let mem = u64::from(crate::tables::types::BusId::LfmMem);
+    let is_count = |i: &BusInteraction| {
+        i.bus_id == mem
+            && i.is_sender
+            && matches!(i.multiplicity, Multiplicity::Column(c) if c < count)
+    };
+    let mut free: Vec<usize> = interactions
+        .iter()
+        .filter(|i| is_count(i))
+        .filter_map(|i| match i.multiplicity {
+            Multiplicity::Column(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    free.sort_unstable();
+    free.dedup();
+    for i in interactions {
+        // A count's own send reads its count as its multiplicity alone.
+        let reads: Vec<usize> = if is_count(i) {
+            BusInteraction {
+                multiplicity: Multiplicity::One,
+                ..i.clone()
+            }
+            .columns_read()
+        } else {
+            i.columns_read()
+        };
+        if let Some(c) = reads.iter().find(|c| free.contains(c)) {
+            return Err(format!(
+                "prefix column {c} is a send count and is read elsewhere on the bus"
+            ));
+        }
+    }
+    Ok(free)
+}
+
+/// The prefix columns a digested table's columns digest takes, in column
+/// order: all `count` of them, or under [`WlfmLevers::witness_mult`] all but
+/// its send counts ([`witness_mult_columns`]). One rule for the host's
+/// digest ([`digest_of_values`]) and the parent's in-guest absorb
+/// (`wlfm_leg`).
+pub fn digested_columns(
+    witness_mult: bool,
+    interactions: &[BusInteraction],
+    count: usize,
+) -> Result<Vec<usize>, String> {
+    if !witness_mult {
+        return Ok((0..count).collect());
+    }
+    let free = witness_mult_columns(interactions, count)?;
+    Ok((0..count).filter(|c| !free.contains(c)).collect())
+}
+
+/// Review R-G2 L1: a closing table's claim takes its first `count` committed columns as its
+/// prefix ([`closing_claims`], the leg's closing entries), which is right only when each
+/// preprocessed column `c` is read at column `c` ([`prefix_targets`] = `0..count`); refused by
+/// name otherwise (a layout that stopped committing the preprocessed columns first).
+pub fn check_closing_prefix(
+    table: usize,
+    layout: &TableLayout<'_, F, E>,
+    count: usize,
+) -> Result<(), String> {
+    let targets = prefix_targets(layout, count)?;
+    if targets.iter().copied().eq(0..count) {
+        Ok(())
+    } else {
+        Err(format!(
+            "table {table}: a closing prefix read at columns {targets:?}, not the first {count}"
+        ))
+    }
+}
+
 /// [`verify_wlfm_with`]'s block check: the
 /// statement under its tag, the balance the claimed words owe, then the block
 /// verifier.
@@ -4588,7 +6931,21 @@ fn verify_block_under(
     domains: &[Domain<F>],
     checks: VerifierChecks,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
-) -> Result<(), String> {
+    closing_follows: bool,
+) -> Result<WlfmTranscript, String> {
+    // Review R-G2 L2: a closing level's statements fix no prefix column (`layout.statement()`);
+    // its prefix is checked only by the closing opening after this ([`verify_closing`]). A caller
+    // that does not run it is refused here, by name.
+    if artifacts.prep.is_closing() && !closing_follows {
+        return Err(
+            "a closing level reached the block check without its closing check: refused".into(),
+        );
+    }
+    if artifacts.prep == WlfmPrep::ClosingHost
+        && !matches!(checks_of, [prefix] if prefix.joint_prefix)
+    {
+        return Err("the terminal block check needs its fixed-prefix opening".into());
+    }
     let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, claimed);
     // What the tables owe: the `LfmPublic` balance of the claimed words, at the
@@ -4605,11 +6962,12 @@ fn verify_block_under(
     let alpha: FieldElement<E> = probe.sample_field_element();
     let expected = super::proof::expected_public_balance(claimed, &z, &alpha)
         .ok_or("a public word's fingerprint is zero")?;
+    let closing = artifacts.prep == WlfmPrep::Closing;
     multilinear_block::block_verify_observed::<F, E, multilinear::whir_hash::WhirSponge>(
         &proof.proof,
         &proof.commit_ood,
         &proof.argues,
-        &proof.prepared,
+        if closing { &[] } else { &proof.prepared },
         checks_of,
         statements,
         layouts,
@@ -4620,9 +6978,14 @@ fn verify_block_under(
         &mut transcript,
         checks,
         None,
+        None,
+        // The closing level's prefix counts, the verifier's own (its AIRs'),
+        // behind the `closing_follows` refusal above: none elsewhere.
+        &artifacts.outside(),
         observe,
     )
-    .map_err(|e| format!("{e:?}"))
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(transcript)
 }
 
 // ============================ the AIR set helpers ===========================
@@ -4641,6 +7004,33 @@ fn verify_block_under(
 /// on this path (it only reaches the STARK context of each AIR).
 pub fn whir_lfm_airs(options: &ProofOptions) -> LfmAirs {
     LfmAirs::new(&[[0u8; 32]; NUM_LFM_CHIPS], options)
+}
+
+/// [`whir_lfm_airs`] with `LFM_LANES`' witness-multiplicity gates on when
+/// `witness_mult` ([`WlfmLevers::witness_mult`]).
+pub fn whir_lfm_airs_with(options: &ProofOptions, witness_mult: bool) -> LfmAirs {
+    LfmAirs::new_with(&[[0u8; 32]; NUM_LFM_CHIPS], options, witness_mult)
+}
+
+/// [`whir_lfm_airs_with`] under [`air_options`]: both are constants of the build, so the set is
+/// made once a process for each `witness_mult`, its constraint programs captured, and cloned
+/// (the clones share them).
+pub(crate) fn level_lfm_airs(witness_mult: bool) -> LfmAirs {
+    static MADE: [std::sync::OnceLock<LfmAirs>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    // A test's dropped gates are its thread's alone, so never the process's.
+    #[cfg(test)]
+    if super::chips::lanes::test_gate::dropped() {
+        return whir_lfm_airs_with(&air_options(), witness_mult);
+    }
+    MADE[usize::from(witness_mult)]
+        .get_or_init(|| {
+            let airs = whir_lfm_airs_with(&air_options(), witness_mult);
+            for air in airs.air_refs() {
+                let _ = air.constraint_program();
+            }
+            airs
+        })
+        .clone()
 }
 
 /// Each table's preprocessed prefix as the program commits it, in
@@ -4696,6 +7086,7 @@ thread_local! {
 /// Tests only: [`overlap_planned`] forced on this thread (`None` restores the
 /// default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_planned_for_test(on: Option<bool>) {
     OVERLAP_PLANNED_FOR_TEST.with(|c| c.set(on));
 }
@@ -4715,6 +7106,7 @@ pub fn overlap_planned() -> bool {
 /// Tests only: this thread's streamed W-LFM proves take `faults` in phase B
 /// (the default, none, restores them).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_faults_for_test(faults: multilinear_block::OverlapFaults) {
     OVERLAP_FAULTS_FOR_TEST.with(|c| c.set(faults));
 }
@@ -4735,6 +7127,7 @@ std::thread_local! {
 /// (`LAMBDA_VM_TWO_CARD_LEVELS`) does over two cards: the split's schedule,
 /// forks and assembly without a second card (`false` restores today's).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_levels_split_on_host_for_test(on: bool) {
     LEVELS_SPLIT_ON_HOST_FOR_TEST.with(|c| c.set(on));
 }
@@ -4752,6 +7145,7 @@ thread_local! {
 /// Tests only: [`upload_once`] forced on this thread (`None` restores the
 /// default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_upload_once_for_test(on: Option<bool>) {
     UPLOAD_ONCE_FOR_TEST.with(|c| c.set(on));
 }
@@ -4779,6 +7173,7 @@ thread_local! {
 /// Tests only: [`overlap_resident`] forced on this thread (`None` restores
 /// the default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_resident_for_test(on: Option<bool>) {
     OVERLAP_RESIDENT_FOR_TEST.with(|c| c.set(on));
 }
@@ -4817,6 +7212,7 @@ thread_local! {
 /// Tests only: [`narrow_store`] forced on this thread (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_narrow_store_for_test(on: Option<bool>) {
     NARROW_STORE_FOR_TEST.with(|c| c.set(on));
 }
@@ -4888,6 +7284,7 @@ thread_local! {
 /// Tests only: [`narrow_commit_staged`] forced on this thread (`None`
 /// restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_narrow_commit_staged_for_test(on: Option<bool>) {
     NARROW_COMMIT_STAGED_FOR_TEST.with(|c| c.set(on));
 }
@@ -4900,6 +7297,7 @@ thread_local! {
 /// Tests only: [`narrow_commit`] forced on this thread (`None` restores the
 /// knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_narrow_commit_for_test(on: Option<bool>) {
     NARROW_COMMIT_FOR_TEST.with(|c| c.set(on));
 }
@@ -4921,6 +7319,7 @@ thread_local! {
 /// Tests only: [`overlap_next_columns`] forced on this thread (`None`
 /// restores the default).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_overlap_next_columns_for_test(on: Option<bool>) {
     OVERLAP_NEXT_COLUMNS_FOR_TEST.with(|c| c.set(on));
 }
@@ -5033,6 +7432,7 @@ static BUILDER_WHOLE_POOL_FOR_TEST: std::sync::atomic::AtomicU8 =
 /// Tests only: [`builder_whole_pool`] forced for the whole process (`None`
 /// restores the knob).
 #[doc(hidden)]
+#[cfg(test)]
 pub fn set_builder_whole_pool_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
@@ -5309,6 +7709,117 @@ pub fn table_shapes(airs: &[DynLfmAir<'_>], table_num_vars: &[u8]) -> Vec<(usize
         .collect()
 }
 
+/// ★ THE ONE RULE for what a group's stack holds of each table: every
+/// table's `(columns its group's stack holds, height in variables)`.
+///
+/// On a closing level ([`WlfmPrep::Closing`]) a table's instruction prefix,
+/// its AIR's leading `count` columns, is in no group's stack: the closing
+/// stack holds it once, and the closing opening settles it at the argue's
+/// point. Its group's stack holds columns `count..width`, so the shape is
+/// `(width - count, height)`. Everywhere else it is the full shape.
+///
+/// The group cut, every group's layout (prover, verifier frame, the leg's
+/// child frame) and the plan print read these; the level's config (rate,
+/// queries, round form, stack cap) stays sized over the FULL shapes, and the
+/// argue reads every column. Refuses a length mismatch and, on a closing
+/// level, a table whose prefix is its whole width: it must keep a column in
+/// its group.
+pub fn stacked_shapes(
+    prep: WlfmPrep,
+    shapes: &[(usize, usize)],
+    counts: &[usize],
+) -> Result<Vec<(usize, usize)>, String> {
+    if !prep.is_closing() {
+        return Ok(shapes.to_vec());
+    }
+    if shapes.len() != counts.len() {
+        return Err(format!(
+            "{} table shapes and {} closing prefixes",
+            shapes.len(),
+            counts.len()
+        ));
+    }
+    shapes
+        .iter()
+        .zip(counts)
+        .enumerate()
+        .map(|(t, (&(width, num_vars), &count))| {
+            if count >= width {
+                Err(format!(
+                    "table {t}: its closing prefix of {count} columns is its whole width \
+                     {width}: refused (a table keeps a column in its group)"
+                ))
+            } else {
+                Ok((width - count, num_vars))
+            }
+        })
+        .collect()
+}
+
+/// ★ Under the 160-bit suite (`blake2b-320`), a closing level's groups are cut on BOTH shapes
+/// (PoC, lane 121): a group closes when its stacked shapes pass [`wlfm_group_polys`] polynomials
+/// (today's rule) or its FULL shapes pass that plus [`CLOSING_FULL_SLACK_POLYS`]. A closing group
+/// stacks only its columns past the instruction prefix, but its argue holds every column on the
+/// card: cut on the stacked shapes alone, the 160 leaf's group 0 held twice its stacked cells
+/// (1.03 G of 0.50 G) and the B2L rounds' GKR trees beside it were refused and built on the host
+/// (26427147: level 1 in 117 s against 4.6 s). Cut on the full shapes alone, every upper closing
+/// level split too (26427147's level 3: two groups, level 4 at 368 M cells). Elsewhere (and in the
+/// default build) the cut is [`stacked_shapes`]' alone. Every layout still reads
+/// [`stacked_shapes`]; only the cut moves.
+pub const CLOSING_CUT_FULL: bool = cfg!(feature = "blake2b-320");
+
+/// The full shapes' slack over [`wlfm_group_polys`] in a 160 closing cut ([`CLOSING_CUT_FULL`]).
+pub const CLOSING_FULL_SLACK_POLYS: usize = 1;
+
+/// A level's group sizes ([`CLOSING_CUT_FULL`]): the prover's build, the worker leaf, the
+/// artifacts' check and so the verifier's frame all cut here.
+pub fn group_sizes(
+    prep: WlfmPrep,
+    shapes: &[(usize, usize)],
+    counts: &[usize],
+    cap: multilinear::whir_chain::StackVars,
+) -> Result<Vec<usize>, String> {
+    let stacked = stacked_shapes(prep, shapes, counts)?;
+    let max = wlfm_group_polys();
+    #[cfg(test)]
+    if let Some(sizes) = test_format::canon_sizes(&stacked) {
+        return Ok(sizes);
+    }
+    if !(CLOSING_CUT_FULL && prep.is_closing()) {
+        return multilinear_block::block_groups(&stacked, cap, max).map_err(|e| format!("{e:?}"));
+    }
+    let polys = |s: &[(usize, usize)]| -> Result<usize, String> {
+        stark::multilinear_table::global_layout(s, cap)
+            .map(|l| l.num_polys())
+            .map_err(|e| format!("{e:?}"))
+    };
+    let mut sizes = Vec::new();
+    let mut start = 0usize;
+    for end in 1..=shapes.len() {
+        let over = polys(&stacked[start..end])? > max
+            || polys(&shapes[start..end])? > max + CLOSING_FULL_SLACK_POLYS;
+        if over && end - start > 1 {
+            sizes.push(end - 1 - start);
+            start = end - 1;
+        }
+    }
+    if start < shapes.len() {
+        sizes.push(shapes.len() - start);
+    }
+    Ok(sizes)
+}
+
+/// Per table, the leading columns in no group's stack (the block path's
+/// `outside` counts): the AIRs' preprocessed counts on a closing level, none
+/// (empty) elsewhere. The complement of [`stacked_shapes`]' kept range.
+pub fn outside_counts(prep: WlfmPrep, counts: &[usize]) -> Vec<usize> {
+    if prep.is_closing() {
+        counts.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 /// A TEST-ONLY override of every W-LFM config on this thread: grinding off
 /// (a laptop CPU's grind is most of a small proof's time) and, where asked, a
 /// smaller query count (so a parent over a child is small enough to prove on a
@@ -5317,3 +7828,20 @@ pub fn table_shapes(airs: &[DynLfmAir<'_>], table_num_vars: &[u8]) -> Vec<(usize
 /// production build can reach it.
 #[cfg(test)]
 pub(crate) mod test_format;
+
+#[cfg(test)]
+thread_local! {
+    /// Route 2 pair stage 2 (mutant): on this thread a split level's
+    /// assembler skips its check of the assembled proof, so a peer's wrong
+    /// part or claim reaches the bytes (the check's load-bearing test).
+    pub(crate) static SPLIT_CHECK_SKIPPED_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Closing chain piece 3: on this thread the prover claims and absorbs public word `k` one
+    /// more than its trace published (a forged statement).
+    pub(crate) static FORGE_PUBLIC_WORD_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}

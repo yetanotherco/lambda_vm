@@ -5,6 +5,25 @@ edition = "2024"
 license.workspace = true
 
 [features]
+# PoC (Design B): the canonical tier layout of every level program (src/lfm/wlfm/canon_tiers.rs).
+canon-tiers = []
+# Design B, the release format: level 1 in page order version 3 (items: a group's piece calls by
+# template), levels 2 on bound by tier key (src/lfm/designb_tier.rs: the level-1 identity a public
+# word, levels 2 on closing stacks from the release key). Under BLAKE3 only; `canon-tiers` alone is
+# the 160-bit suite's (with `blake2b-320`).
+designb-v3 = ["canon-tiers"]
+# PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
+blake2b-256 = ["stark/blake2b-256", "multilinear/blake2b-256", "crypto/blake2b-256"]
+blake2b-320 = ["stark/blake2b-320", "multilinear/blake2b-320", "crypto/blake2b-320"]
+# PoC: derive every WHIR chain's queries for a 160-bit target.
+security-160 = []
+# PoC: route 2's slot groups and governance under the 160-bit suite (with `blake2b-320`). Off: a
+# 160-bit build keeps its own grouping and no statement is route 2's.
+route2-160 = ["blake2b-320"]
+# PoC: the challenge field is the quartic Goldilocks extension Fp[v]/(v^4 - 7)
+# (`Degree4GoldilocksExtensionField`) instead of the cubic. Base WHIR proof on
+# the host only; the recursion VM still speaks the cubic.
+ext4 = ["multilinear/ext4", "stark/ext4"]
 default = ["parallel"]
 parallel = [
     "stark/parallel",
@@ -34,9 +53,13 @@ hash-metrics = ["crypto/hash-metrics"]
 # so a release binary, an integration test or a guest built with this feature is
 # still production (a compile-time assertion in `security_posture`).
 test-security = []
+# Scratch CPU proof of concept.
+tiled-p2 = ["stark/tiled-p2"]
 
 [dependencies]
 stark = { path = "../crypto/stark" }
+# Design B's K / C group body, value-blind by construction (no features, no dependencies).
+kc-body = { path = "kc-body" }
 # The multilinear argument: the WHIR proving path (`multilinear_prove`).
 multilinear = { path = "../crypto/multilinear" }
 crypto = { path = "../crypto/crypto" }
@@ -53,9 +76,11 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"], optional = true }
 tikv-jemalloc-sys = { version = "0.6", default-features = false, optional = true }
 log = "0.4"
 digest = "0.10.7"
-# Standard BLAKE3 for verifier cache keys, also used by tests as an external
-# reference for the seven-round LFM and LFM_HASH socket implementations.
-blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
+# Standard BLAKE3 for verifier cache keys and the design B verifier's structural
+# stream digest, also used by tests as an external reference for the seven-round
+# LFM and LFM_HASH socket implementations. Not "pure": the crate's AVX-512 / AVX2
+# assembly hashes about twice as fast as its Rust intrinsics (same digests).
+blake3 = { version = "1.8.5", default-features = false, features = ["std"] }
 # pointer_width_64: 32-bit rel-ptrs cap an archive at ~2 GiB, which large
 # continuation proofs exceed. Keep in sync across all proof-format crates.
 rkyv = { version = "0.8.10", default-features = false, features = ["alloc", "bytecheck", "aligned", "pointer_width_64"] }
@@ -74,6 +99,8 @@ num-integer = "0.1.46"
 num-traits = "0.2.19"
 # Test-only reference and fixture ELF digests.
 sha2 = { version = "0.10", default-features = false }
+# Test-only: the lean BLAKE2b tables' known answers (`lfm::blake2b_lean_tests`).
+blake2 = { version = "0.10.6", default-features = false }
 # Test-only: proof round-trip and diagnostic tests.
 serde_json = "1.0"
 rkyv = { version = "0.8.10", default-features = false, features = [
@@ -98,3 +125,5 @@ stark = { path = "../crypto/stark", features = ["test-utils", "test-faults"] }
 # cubin when nvcc is absent, so this compiles on CPU-only hosts too.
 math-cuda = { path = "../crypto/math-cuda", features = ["test-faults"] }
 
+[build-dependencies]
+blake3 = { version = "1.8.5", default-features = false, features = ["std"] }

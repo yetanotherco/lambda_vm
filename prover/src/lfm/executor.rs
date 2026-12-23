@@ -2,11 +2,13 @@
 //! per-chip witness values. The preprocessed program supplies addresses, selectors and
 //! multiplicities. Check duplicate writes and early reads independently of compiler admission.
 
+use std::mem::MaybeUninit;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use math::field::traits::IsPrimeField;
 
-use crate::tables::types::{FE, FEE, GoldilocksField};
+use crate::tables::types::{EXT_DEGREE, FE, FEE, GoldilocksField};
 
 use super::b3l::B3lValues;
 use super::compiler::{LfmColumnGroups, LfmProgram};
@@ -49,6 +51,14 @@ pub enum LfmExecError {
     },
     /// A cap read's handle names no cap table executed before it (`tag`).
     NoCapTable(u64),
+    /// An `Instr::B2l` names a digest length other than the build's
+    /// (`b3l_tables::b2l_outlen`), the one `B2L_HEAD`'s IV constraint enforces.
+    B2lOffSuiteLength(u8),
+    /// An `Instr::B2l` counter word that is not `(base_lo, base_hi, 0, 0)` with `u32` lanes, or
+    /// whose count plus the transition (`< 2^32`) is not a `u64`: `B2L_HEAD` has no such row.
+    B2lBadCounter {
+        addr: u64,
+    },
     /// A cap read's index has no node in its table: the lookup has no row to
     /// match, so the program would be unprovable.
     CapIndexOutOfRange {
@@ -73,10 +83,10 @@ pub struct BaluRow {
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct XaluRow {
-    pub a: [FE; 3],
-    pub b: [FE; 3],
-    pub c: [FE; 3],
-    pub out: [FE; 3],
+    pub a: [FE; EXT_DEGREE],
+    pub b: [FE; EXT_DEGREE],
+    pub c: [FE; EXT_DEGREE],
+    pub out: [FE; EXT_DEGREE],
 }
 
 #[repr(C)]
@@ -97,10 +107,10 @@ const _: () = {
     assert!(offset_of!(BaluRow, b) == 8);
     assert!(offset_of!(BaluRow, c) == 16);
     assert!(offset_of!(BaluRow, out) == 24);
-    assert!(size_of::<XaluRow>() == 12 * 8 && align_of::<XaluRow>() == 8);
-    assert!(offset_of!(XaluRow, b) == 3 * 8);
-    assert!(offset_of!(XaluRow, c) == 6 * 8);
-    assert!(offset_of!(XaluRow, out) == 9 * 8);
+    assert!(size_of::<XaluRow>() == 4 * EXT_DEGREE * 8 && align_of::<XaluRow>() == 8);
+    assert!(offset_of!(XaluRow, b) == EXT_DEGREE * 8);
+    assert!(offset_of!(XaluRow, c) == 2 * EXT_DEGREE * 8);
+    assert!(offset_of!(XaluRow, out) == 3 * EXT_DEGREE * 8);
     assert!(size_of::<SelectRow>() == 17 * 8 && align_of::<SelectRow>() == 8);
     assert!(offset_of!(SelectRow, in_l) == 8);
     assert!(offset_of!(SelectRow, in_r) == 5 * 8);
@@ -155,25 +165,39 @@ pub struct LfmRecords {
     /// tables in program order. The reads' counts are the fill's.
     pub cap: Vec<LfmWord>,
     pub cap_read: Vec<CapReadRow>,
+    /// One `B2L_HEAD` row: a BLAKE2b compression's chaining value, block and byte counter.
+    pub b2l: Vec<super::blake2b_lean::B2lValues>,
+    /// Design B: the executor wrote every paged chip's records at its paged row (the program's
+    /// inverse page order), so only PUBLIC is left to gather.
+    pub(crate) paged_rows: bool,
+    /// Design B: the page order `LFM_BITDEC`'s folded values are gathered by (set when its
+    /// records were left in emission order).
+    pub(crate) bitdec_page: Option<Arc<super::compiler::PageOrder>>,
 }
 
 impl LfmRecords {
     /// Reserve each chip's exact witness length from `ColumnGroup::real_rows`. Each instruction of
     /// that chip contributes one record.
     fn with_capacity(groups: &LfmColumnGroups) -> Self {
+        fn records<T>(rows: usize) -> Vec<T> {
+            Vec::with_capacity(rows)
+        }
         LfmRecords {
             num_consts: 0,
-            balu: Vec::with_capacity(groups.balu.real_rows),
-            xalu: Vec::with_capacity(groups.xalu.real_rows),
-            select: Vec::with_capacity(groups.select.real_rows),
-            bitdec: Vec::with_capacity(groups.bitdec.real_rows),
-            lanes: Vec::with_capacity(groups.lanes.real_rows),
-            hint: Vec::with_capacity(groups.hint.real_rows),
-            public: Vec::with_capacity(groups.public.real_rows),
-            b3l: Vec::with_capacity(groups.b3l.real_rows),
-            mux: Vec::with_capacity(groups.mux.real_rows),
-            cap: Vec::with_capacity(groups.cap.real_rows),
-            cap_read: Vec::with_capacity(groups.cap_read.real_rows),
+            balu: records(groups.balu.real_rows),
+            xalu: records(groups.xalu.real_rows),
+            select: records(groups.select.real_rows),
+            bitdec: records(groups.bitdec.real_rows),
+            lanes: records(groups.lanes.real_rows),
+            hint: records(groups.hint.real_rows),
+            public: records(groups.public.real_rows),
+            b3l: records(groups.b3l.real_rows),
+            mux: records(groups.mux.real_rows),
+            cap: records(groups.cap.real_rows),
+            cap_read: records(groups.cap_read.real_rows),
+            b2l: records(groups.b2l.real_rows),
+            paged_rows: false,
+            bitdec_page: None,
         }
     }
 }
@@ -214,7 +238,7 @@ impl LfmRecords {
             )+};
         }
         commit!(
-            balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read
+            balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read, b2l
         );
     }
 
@@ -227,11 +251,31 @@ impl LfmRecords {
             + groups.b3l.real_rows * size_of::<B3lValues>()
             + groups.mux.real_rows * size_of::<MuxRow>()
             + groups.cap_read.real_rows * size_of::<CapReadRow>()
+            + groups.b2l.real_rows * size_of::<super::blake2b_lean::B2lValues>()
             + (groups.lanes.real_rows
                 + groups.hint.real_rows
                 + groups.public.real_rows
                 + groups.cap.real_rows)
                 * size_of::<LfmWord>()
+    }
+}
+
+/// Design B lever (b): `program`'s inverse page order, when it is a paged program whose records
+/// the executor writes at their paged rows. Owned by the program, so every wave of one execution
+/// sees the same one.
+#[inline]
+fn paged_inv_of(program: &LfmProgram) -> Option<&[Vec<u32>]> {
+    program.page.as_deref().and_then(|p| p.inv.as_deref())
+}
+
+#[inline]
+fn paged_slot(inv: &[Vec<u32>], instr: &Instr, slot: u32) -> u32 {
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    return super::designb_host::paged_slot(inv, instr, slot);
+    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    {
+        let _ = (inv, instr);
+        slot
     }
 }
 
@@ -295,7 +339,7 @@ impl Sink {
 /// an error before its value is read.
 #[derive(Debug)]
 pub struct WriteOnceMemory {
-    words: Vec<LfmWord>,
+    words: Box<[MaybeUninit<LfmWord>]>,
     /// Bit `i % 64` of word `i / 64` is "address `i` has been written".
     written: Vec<u64>,
 }
@@ -303,7 +347,7 @@ pub struct WriteOnceMemory {
 impl WriteOnceMemory {
     fn new(num_addrs: usize) -> Self {
         WriteOnceMemory {
-            words: vec![[FE::zero(); 4]; num_addrs],
+            words: Box::new_uninit_slice(num_addrs),
             written: vec![0u64; num_addrs.div_ceil(64)],
         }
     }
@@ -317,16 +361,17 @@ impl WriteOnceMemory {
     #[inline]
     fn read(&self, addr: Addr) -> Result<LfmWord, LfmExecError> {
         let i = addr.0 as usize;
-        let Some(&w) = self.words.get(i) else {
-            return Err(LfmExecError::ReadBeforeWrite(addr.0));
-        };
-        // `written` is sized `words.len().div_ceil(64)`, so the index is in
-        // range here; `get` rather than `[]` keeps a would-be panic an error.
+        let word = self
+            .words
+            .get(i)
+            .ok_or(LfmExecError::ReadBeforeWrite(addr.0))?;
         let bits = self.written.get(i >> 6).copied().unwrap_or(0);
         if (bits >> (i & 63)) & 1 == 0 {
             return Err(LfmExecError::ReadBeforeWrite(addr.0));
         }
-        Ok(w)
+        // SAFETY: write initializes the slot before publishing its bit. The
+        // parallel hash workers can only read this memory through a shared borrow.
+        Ok(unsafe { *word.assume_init_ref() })
     }
 
     #[inline]
@@ -344,8 +389,8 @@ impl WriteOnceMemory {
         if *bits & mask != 0 {
             return Err(LfmExecError::DoubleWrite(addr.0));
         }
+        slot.write(w);
         *bits |= mask;
-        *slot = w;
         Ok(())
     }
 }
@@ -482,6 +527,74 @@ fn b3l_compute(
     Ok((values, digest))
 }
 
+/// A lean BLAKE2b compression's values: its chaining value (the parameter-block IV under the IV)
+/// and its block, every `u32` lane read checked below `2^32`.
+fn b2l_compute(
+    memory: &WriteOnceMemory,
+    op: &super::instr::B2lOperands,
+) -> Result<super::blake2b_lean::B2lValues, LfmExecError> {
+    use super::instr::{B2lCv, B2lHalf};
+    if usize::from(op.outlen) != super::b3l_tables::b2l_outlen() {
+        return Err(LfmExecError::B2lOffSuiteLength(op.outlen));
+    }
+    let u32_word = |cell: Addr| -> Result<[u32; 4], LfmExecError> {
+        let w = memory.read(cell)?;
+        let mut out = [0u32; 4];
+        for (lane, value) in w.iter().enumerate() {
+            out[lane] = super::b3l::lane_u32(value)
+                .ok_or(LfmExecError::NotU32Half { addr: cell.0, lane })?;
+        }
+        Ok(out)
+    };
+    let h = match &op.cv {
+        B2lCv::Iv => super::blake2b_lean::param_iv(usize::from(op.outlen)),
+        B2lCv::Words(ws) => {
+            let mut lanes = [0u32; 16];
+            for (j, cell) in ws.iter().enumerate() {
+                lanes[4 * j..4 * j + 4].copy_from_slice(&u32_word(*cell)?);
+            }
+            core::array::from_fn(|i| u64::from(lanes[2 * i]) | (u64::from(lanes[2 * i + 1]) << 32))
+        }
+    };
+    let mut block = [0u8; super::blake2b_lean::BLOCK_BYTES];
+    for (k, half) in op.halves.iter().enumerate() {
+        let bytes = &mut block[64 * k..64 * k + 64];
+        match half {
+            B2lHalf::Lanes(ws) => {
+                for (j, cell) in ws.iter().enumerate() {
+                    for (l, x) in u32_word(*cell)?.into_iter().enumerate() {
+                        let at = 16 * j + 4 * l;
+                        bytes[at..at + 4].copy_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+            B2lHalf::Felts(ws) => {
+                let (a, b) = (memory.read(ws[0])?, memory.read(ws[1])?);
+                let felts: [FE; 8] = core::array::from_fn(|f| if f < 4 { a[f] } else { b[f - 4] });
+                bytes.copy_from_slice(&super::b3l::felt_block(&felts));
+            }
+        }
+    }
+    let t = match op.ctr {
+        None => op.t,
+        Some(cell) => {
+            let bad = LfmExecError::B2lBadCounter { addr: cell.0 };
+            let w = memory.read(cell)?;
+            if w[2] != FE::zero() || w[3] != FE::zero() || op.t >= 1 << 32 {
+                return Err(bad);
+            }
+            let (lo, hi) = (super::b3l::lane_u32(&w[0]), super::b3l::lane_u32(&w[1]));
+            let (Some(lo), Some(hi)) = (lo, hi) else {
+                return Err(bad);
+            };
+            (u64::from(lo) | (u64::from(hi) << 32))
+                .checked_add(op.t)
+                .ok_or(bad)?
+        }
+    };
+    Ok(super::blake2b_lean::B2lValues { h, block, t })
+}
+
 /// A lean BLAKE3 compression's writes: the digest's two words, and the
 /// reversed digest's when the row has them.
 fn b3l_apply(
@@ -592,17 +705,19 @@ fn step(
                     ExtOp::MulAdd => &ae * &be + &ce,
                     ExtOp::MulBase => {
                         let bb = bv_base.ok_or(LfmExecError::Internal("mulbase"))?;
-                        let [a0, a1, a2] = *ae.value();
-                        FEE::new([&a0 * &bb, &a1 * &bb, &a2 * &bb])
+                        FEE::new(ae.value().map(|a| a * bb))
                     }
                 };
                 m.write(*out, ext_word(&oe))?;
-                let lanes = |e: &FEE| -> [FE; 3] { *e.value() };
+                let lanes = |e: &FEE| -> [FE; EXT_DEGREE] { *e.value() };
                 sink.put(
                     &mut records.xalu,
                     XaluRow {
                         a: lanes(&ae),
-                        b: bv_base.map_or_else(|| lanes(&be), |bb| [bb, FE::zero(), FE::zero()]),
+                        b: bv_base.map_or_else(
+                            || lanes(&be),
+                            |bb| core::array::from_fn(|i| if i == 0 { bb } else { FE::zero() }),
+                        ),
                         c: lanes(&ce),
                         out: lanes(&oe),
                     },
@@ -706,6 +821,11 @@ fn step(
                     .and_then(|i| table.get(i))
                     .copied()
                     .ok_or(LfmExecError::CapIndexOutOfRange { tag: t, index: i })?;
+                #[cfg(test)]
+                let (tag, at, word) = match test_cap_answer::get(out.0) {
+                    Some(f) => (f.tag.unwrap_or(tag), f.index.unwrap_or(at), f.word),
+                    None => (tag, at, word),
+                };
                 m.write(*out, word)?;
                 sink.put(
                     &mut records.cap_read,
@@ -759,6 +879,23 @@ fn step(
                 let (values, digest) = b3l_compute(&m.memory, op)?;
                 b3l_apply(&mut m.memory, op, &digest)?;
                 sink.put(&mut records.b3l, values);
+            }
+            Instr::B2l(op) => {
+                let values = b2l_compute(&m.memory, op)?;
+                let out = values.output(op.last);
+                for (cell, word) in op.outs.iter().zip(super::blake2b_lean::out_words(&out)) {
+                    m.memory.write(*cell, word)?;
+                }
+                if let Some((cell, _)) = op.tail {
+                    m.memory.write(cell, super::blake2b_lean::tail_word(&out))?;
+                }
+                if let Some(rev) = &op.rev {
+                    let words = super::blake2b_lean::reversed_words(&out);
+                    for (cell, word) in rev.outs.iter().zip(words) {
+                        m.memory.write(*cell, word)?;
+                    }
+                }
+                sink.put(&mut records.b2l, values);
             }
             Instr::Hint {
                 arena, index, out, ..
@@ -1067,7 +1204,7 @@ pub struct ArenaPiece {
 /// for their own inputs.
 pub struct StreamedExecution<'p, 'a> {
     program: &'p LfmProgram,
-    levels: LevelSchedule,
+    levels: Arc<LevelSchedule>,
     need: Vec<u64>,
     /// Each arena's group (empty for a pieced execution).
     group_of: Vec<usize>,
@@ -1089,7 +1226,7 @@ pub struct StreamedExecution<'p, 'a> {
     /// groups they wait for ([`WaveBuckets`]): a wave walks the buckets its
     /// landing completes, not the whole program. `None`: every wave filters
     /// every instruction.
-    buckets: Option<WaveBuckets>,
+    buckets: Option<Arc<WaveBuckets>>,
 }
 
 /// Group instructions by required arena mask as positions in each level. Merge the newly ready
@@ -1246,12 +1383,13 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         let groups = group_of.iter().fold(0u64, |a, &g| a | (1u64 << g));
         Self::start(
             program,
-            need,
+            Arc::new(need),
             group_of,
             Vec::new(),
             groups,
             false,
             false,
+            None,
             None,
             false,
             false,
@@ -1284,7 +1422,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         lean_tap: bool,
         bucketed: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, false, false)
+        Self::pieced_with(program, pieces, lean_tap, bucketed, false, false, None)
     }
 
     /// Optionally build the level schedule alongside the arena dependency pass. The fast setup must
@@ -1296,7 +1434,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         bucketed: bool,
         setup_fast: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, false)
+        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, false, None)
     }
 
     /// Optionally execute a wave in program order instead of by hash levels. In both cases a wave
@@ -1309,7 +1447,27 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, in_order)
+        Self::pieced_with(
+            program, pieces, lean_tap, bucketed, setup_fast, in_order, None,
+        )
+    }
+
+    /// [`Self::new_pieced_in_order`] with its setup (the need pass and the schedule) already made
+    /// beside the program's compile ([`pieced_setup`]): the same need and schedule, so the same
+    /// execution; made here as before when it is absent or was made for other pieces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_pieced_in_order_beside(
+        program: &'p LfmProgram,
+        pieces: Vec<ArenaPiece>,
+        lean_tap: bool,
+        bucketed: bool,
+        setup_fast: bool,
+        in_order: bool,
+        beside: Option<PiecedSetup>,
+    ) -> Result<Self, LfmExecError> {
+        Self::pieced_with(
+            program, pieces, lean_tap, bucketed, setup_fast, in_order, beside,
+        )
     }
 
     /// [`Self::new_pieced`] with, when `lean_tap`, a copy of every lean BLAKE3
@@ -1321,7 +1479,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         pieces: Vec<ArenaPiece>,
         lean_tap: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, false, false, false)
+        Self::pieced_with(program, pieces, lean_tap, false, false, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1332,6 +1490,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         bucketed: bool,
         setup_fast: bool,
         in_order: bool,
+        beside: Option<PiecedSetup>,
     ) -> Result<Self, LfmExecError> {
         let schema = &program.arena_schema.lens;
         let mut sorted = pieces.clone();
@@ -1387,14 +1546,29 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 _ => 0,
             }
         };
-        let (need, need_pass, prebuilt) = if setup_fast {
+        let beside = beside.filter(|b| b.pieces == pieces && b.need.len() == program.instrs.len());
+        let (need, need_pass, prebuilt, in_order_buckets) = if let Some(b) = beside {
+            let schedule = b.schedule.finish_shared(program);
+            let buckets = (bucketed && in_order && setup_fast).then(|| {
+                Arc::clone(
+                    b.in_order_buckets
+                        .get_or_init(|| Arc::new(WaveBuckets::build_in_order(&b.need, true))),
+                )
+            });
+            (
+                b.need,
+                b.need_pass,
+                Some((schedule, b.schedule_secs)),
+                buckets,
+            )
+        } else if setup_fast {
             // The schedule on a thread of its own, beside the need pass: both
             // read the program and nothing else.
             std::thread::scope(|scope| {
                 let schedule = scope.spawn(|| {
                     let t = Instant::now();
                     let levels = exec_schedule::build_with_merge(program, 1);
-                    (levels, t.elapsed().as_secs_f64())
+                    (Arc::new(levels), t.elapsed().as_secs_f64())
                 });
                 let t = Instant::now();
                 let need = Self::need_of_pieced(program, group_at);
@@ -1402,12 +1576,12 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 let prebuilt = schedule
                     .join()
                     .map_err(|_| LfmExecError::Internal("the schedule's thread panicked"))?;
-                Ok::<_, LfmExecError>((need, need_pass, Some(prebuilt)))
+                Ok::<_, LfmExecError>((Arc::new(need), need_pass, Some(prebuilt), None))
             })?
         } else {
             let t = Instant::now();
             let need = Self::need_of_pieced(program, group_at);
-            (need, t.elapsed().as_secs_f64(), None)
+            (Arc::new(need), t.elapsed().as_secs_f64(), None, None)
         };
         let mut streamed = Self::start(
             program,
@@ -1418,6 +1592,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             lean_tap,
             bucketed,
             prebuilt,
+            in_order_buckets,
             setup_fast,
             in_order,
         )?;
@@ -1453,10 +1628,82 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     }
 
     fn forward(program: &LfmProgram, hint: impl Fn(&Instr) -> u64) -> Vec<u64> {
-        let mut addr_need = vec![0u64; program.num_addrs as usize];
-        let mut need = vec![0u64; program.instrs.len()];
+        forward_on(&program.instrs, program.num_addrs, hint)
+    }
+}
+
+/// A pieced execution's setup made before its program's columns are compiled, from the
+/// instructions alone ([`pieced_setup`]): each instruction's groups (the need pass) and the level
+/// schedule, for [`StreamedExecution::new_pieced_in_order_beside`]. The resident cache shares
+/// these immutable buffers and the in-order buckets with each proof.
+#[derive(Clone)]
+pub struct PiecedSetup {
+    pieces: Vec<ArenaPiece>,
+    need: Arc<Vec<u64>>,
+    need_pass: f64,
+    schedule: exec_schedule::ScheduleBeside,
+    schedule_secs: f64,
+    in_order_buckets: Arc<OnceLock<Arc<WaveBuckets>>>,
+}
+
+/// [`StreamedExecution`]'s pieced setup (the schedule on a thread of its own beside the need
+/// pass, as `setup_fast` makes it) over `instrs` and `num_addrs`: what the compile leaves of
+/// them unchanged after its first pass (it writes multiplicities only).
+pub fn pieced_setup(instrs: &[Instr], num_addrs: u64, pieces: Vec<ArenaPiece>) -> PiecedSetup {
+    let mut sorted = pieces.clone();
+    sorted.sort_by_key(|p| (p.arena, p.start));
+    let arenas = sorted
+        .iter()
+        .map(|p| p.arena as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut by_arena: Vec<Vec<(u32, u32, usize)>> = vec![Vec::new(); arenas];
+    for p in &sorted {
+        by_arena[p.arena as usize].push((p.start, p.len, p.group));
+    }
+    let group_at = |arena: ArenaId, index: u32| -> u64 {
+        let Some(ps) = by_arena.get(arena as usize) else {
+            return 0;
+        };
+        let at = ps.partition_point(|&(start, _, _)| start <= index);
+        match at.checked_sub(1).and_then(|i| ps.get(i)) {
+            Some(&(start, len, g)) if index - start < len && g < 64 => 1u64 << g,
+            _ => 0,
+        }
+    };
+    std::thread::scope(|scope| {
+        let schedule = scope.spawn(|| {
+            let t = Instant::now();
+            let levels = exec_schedule::build_on(instrs, num_addrs, 1);
+            (levels, t.elapsed().as_secs_f64())
+        });
+        let t = Instant::now();
+        let need = forward_on(instrs, num_addrs, |instr| match instr {
+            Instr::Hint { arena, index, .. } => group_at(*arena, *index),
+            _ => 0,
+        });
+        let need_pass = t.elapsed().as_secs_f64();
+        let (schedule, schedule_secs) = schedule
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        PiecedSetup {
+            pieces,
+            need: Arc::new(need),
+            need_pass,
+            schedule,
+            schedule_secs,
+            in_order_buckets: Arc::default(),
+        }
+    })
+}
+
+/// [`StreamedExecution::forward`] over `instrs` and `num_addrs`.
+fn forward_on(instrs: &[Instr], num_addrs: u64, hint: impl Fn(&Instr) -> u64) -> Vec<u64> {
+    {
+        let mut addr_need = vec![0u64; num_addrs as usize];
+        let mut need = vec![0u64; instrs.len()];
         let mut scratch: Vec<Addr> = Vec::with_capacity(32);
-        for (i, instr) in program.instrs.iter().enumerate() {
+        for (i, instr) in instrs.iter().enumerate() {
             scratch.clear();
             instr.reads_into(&mut scratch);
             let n = scratch
@@ -1475,17 +1722,20 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         }
         need
     }
+}
 
+impl<'p, 'a> StreamedExecution<'p, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn start(
         program: &'p LfmProgram,
-        need: Vec<u64>,
+        need: Arc<Vec<u64>>,
         group_of: Vec<usize>,
         pieces: Vec<ArenaPiece>,
         groups: u64,
         lean_tap: bool,
         bucketed: bool,
-        prebuilt: Option<(LevelSchedule, f64)>,
+        prebuilt: Option<(Arc<LevelSchedule>, f64)>,
+        in_order_buckets: Option<Arc<WaveBuckets>>,
         cached_buckets: bool,
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
@@ -1496,20 +1746,26 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             None => {
                 let levels = exec_schedule::build_with_merge(program, 1);
                 let secs = t.elapsed().as_secs_f64();
-                (levels, secs)
+                (Arc::new(levels), secs)
             }
         };
         let t_buckets = Instant::now();
         let buckets = bucketed.then(|| {
-            if in_order {
-                WaveBuckets::build_in_order(&need, cached_buckets)
-            } else {
-                WaveBuckets::build(&levels, &need, cached_buckets)
-            }
+            in_order_buckets.unwrap_or_else(|| {
+                Arc::new(if in_order {
+                    WaveBuckets::build_in_order(&need, cached_buckets)
+                } else {
+                    WaveBuckets::build(&levels, &need, cached_buckets)
+                })
+            })
         });
         let bucket_build = t_buckets.elapsed().as_secs_f64();
         // Bucketed, the waves read the buckets' sets, never `need` again.
-        let need = if bucketed { Vec::new() } else { need };
+        let need = if bucketed {
+            Vec::new()
+        } else {
+            Arc::unwrap_or_clone(need)
+        };
         let mut split = ExecSplit {
             depth_pass: schedule_secs,
             levels: levels.levels(),
@@ -1622,7 +1878,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     /// Runs the instructions whose groups have all landed and had not all
     /// landed `before` (every instruction that reads no arena, at `None`).
     fn wave(&mut self, before: Option<u64>) -> Result<(), LfmExecError> {
-        if self.buckets.as_ref().is_some_and(WaveBuckets::in_order) {
+        if self.buckets.as_deref().is_some_and(WaveBuckets::in_order) {
             return self.wave_in_order(before);
         }
         if self.buckets.is_some() {
@@ -1738,6 +1994,8 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             return Err(LfmExecError::Internal("an in-order wave without buckets"));
         };
         let picked = b.picked(self.landed, before);
+        let inv = paged_inv_of(self.program);
+        self.records.paged_rows |= inv.is_some();
         let mut heads = vec![0usize; picked.len()];
         let (mut ran, mut hashes) = (0usize, 0usize);
         let t = Instant::now();
@@ -1759,17 +2017,23 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             if best == usize::MAX {
                 break;
             }
-            let run = &b.order[picked[best]];
-            while let Some(&i) = run.get(heads[best]) {
-                if i >= limit {
-                    break;
-                }
-                heads[best] += 1;
+            let remaining = &b.order[picked[best]][heads[best]..];
+            let end = if limit == u32::MAX {
+                remaining.len()
+            } else {
+                remaining.partition_point(|&i| i < limit)
+            };
+            heads[best] += end;
+            for &i in &remaining[..end] {
                 let i = i as usize;
                 #[cfg(test)]
                 wave_trace::note_index(i);
                 let instr = &self.program.instrs[i];
                 let slot = self.levels.record_row(i);
+                let slot_p = match &inv {
+                    Some(inv) => paged_slot(inv, instr, slot),
+                    None => slot,
+                };
                 match instr {
                     Instr::B3l(_) => {
                         let out = hash_one(&self.m.memory, instr)?;
@@ -1788,7 +2052,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                         &mut self.records,
                         &mut self.public_words,
                         instr,
-                        Sink::Slot(slot),
+                        Sink::Slot(slot_p),
                     )?,
                 }
                 ran += 1;
@@ -2018,15 +2282,17 @@ fn run_level(
     // topological order, so that is enough.
     let t = Instant::now();
     ran += others.len();
+    let inv = paged_inv_of(program);
+    records.paged_rows |= inv.is_some();
     for &i in others {
         let i = i as usize;
-        step(
-            m,
-            records,
-            public_words,
-            &program.instrs[i],
-            Sink::Slot(levels.record_row(i)),
-        )?;
+        let instr = &program.instrs[i];
+        let slot = levels.record_row(i);
+        let slot = match &inv {
+            Some(inv) => paged_slot(inv, instr, slot),
+            None => slot,
+        };
+        step(m, records, public_words, instr, Sink::Slot(slot))?;
     }
     split.residue += t.elapsed().as_secs_f64();
     Ok(ran)
@@ -2184,6 +2450,46 @@ fn zero_over_zero() -> FE {
 /// A test's record of what each level's share of each wave ran, in the order
 /// it ran: `(hash rows, other instructions)` per non-empty level, across the
 /// waves of this thread while recording ([`wave_trace::record`]).
+/// A TEST-ONLY forged answer to a cap read: the read writing cell `out` writes `word` (and records
+/// `tag` / `index` when given) instead of the table's node, so everything downstream executes on the
+/// forged word and only the proof's cap lookup and memory buses stand between the forger and it.
+/// Per thread (cap reads run on the caller under every schedule); restored when the guard drops.
+#[cfg(test)]
+pub(crate) mod test_cap_answer {
+    use std::cell::RefCell;
+
+    use crate::lfm::word::LfmWord;
+    use crate::tables::types::FE;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Forged {
+        pub(crate) tag: Option<FE>,
+        pub(crate) index: Option<FE>,
+        pub(crate) word: LfmWord,
+    }
+
+    std::thread_local! {
+        static ANSWERS: RefCell<Vec<(u64, Forged)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) struct Override(Vec<(u64, Forged)>);
+
+    impl Drop for Override {
+        fn drop(&mut self) {
+            ANSWERS.with(|a| *a.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+
+    /// The reads writing these cells answered as given, until the guard drops.
+    pub(crate) fn set(answers: Vec<(u64, Forged)>) -> Override {
+        Override(ANSWERS.with(|a| a.replace(answers)))
+    }
+
+    pub(super) fn get(out: u64) -> Option<Forged> {
+        ANSWERS.with(|a| a.borrow().iter().find(|(o, _)| *o == out).map(|(_, f)| *f))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod wave_trace {
     use std::cell::RefCell;

@@ -10,6 +10,8 @@
 //! Each retained layer used by a sumcheck is visited once, top down, so the
 //! rounds can fold it where it lies.
 
+use crate::{EXT_BYTES, EXT_DEGREE};
+
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
@@ -81,7 +83,11 @@ impl InputLayer {
         num_vars: usize,
     ) -> Self {
         assert_eq!(p.len(), q.len(), "a layer's halves span one cube");
-        assert_eq!(p.len(), (1usize << num_vars) * 3, "the cube is the layer");
+        assert_eq!(
+            p.len(),
+            (1usize << num_vars) * EXT_DEGREE,
+            "the cube is the layer"
+        );
         Self {
             stream,
             p: Arc::new(p),
@@ -119,8 +125,11 @@ impl DeviceFractionTree {
     /// `p` and `q` are interleaved ext3 over the same cube.
     pub fn build(p: &[u64], q: &[u64]) -> Result<Self> {
         assert_eq!(p.len(), q.len(), "a layer's halves span one cube");
-        assert!(p.len().is_multiple_of(3), "three u64 per ext3 element");
-        let elements = p.len() / 3;
+        assert!(
+            p.len().is_multiple_of(EXT_DEGREE),
+            "three u64 per ext3 element"
+        );
+        let elements = p.len() / EXT_DEGREE;
         assert!(elements.is_power_of_two(), "the cube is a power of two");
 
         let be = backend()?;
@@ -161,8 +170,11 @@ impl DeviceFractionTree {
         room: Option<crate::device::DeviceReservation>,
     ) -> Result<Self> {
         assert_eq!(p.len(), q.len(), "a layer's halves span one cube");
-        assert!(p.len().is_multiple_of(3), "three u64 per ext3 element");
-        let elements = p.len() / 3;
+        assert!(
+            p.len().is_multiple_of(EXT_DEGREE),
+            "three u64 per ext3 element"
+        );
+        let elements = p.len() / EXT_DEGREE;
         assert!(elements.is_power_of_two(), "the cube is a power of two");
 
         let be = backend()?;
@@ -212,7 +224,7 @@ impl DeviceFractionTree {
         num_vars: usize,
     ) -> Result<Self> {
         assert_eq!(p.len(), q.len(), "a layer's halves span one cube");
-        assert_eq!(p.len(), real * 3, "three u64 per ext3 element");
+        assert_eq!(p.len(), real * EXT_DEGREE, "three u64 per ext3 element");
         let full = 1usize << num_vars;
         assert!(real <= full, "the real fractions fit the cube");
         assert!(
@@ -273,7 +285,7 @@ impl DeviceFractionTree {
     ) -> Result<Self> {
         let full = 1usize.checked_shl(num_vars as u32).ok_or_else(invalid)?;
         let rounded_up = real <= full && real > full / 2;
-        if p.len() != real * 3 || q.len() != real * 3 || !rounded_up {
+        if p.len() != real * EXT_DEGREE || q.len() != real * EXT_DEGREE || !rounded_up {
             return Err(invalid());
         }
         let be = backend()?;
@@ -332,17 +344,20 @@ impl DeviceFractionTree {
     }
 
     /// The output fraction `(p, q)`, the one the bus balance is read off.
-    pub fn output(&self) -> Result<([u64; 3], [u64; 3])> {
+    pub fn output(&self) -> Result<([u64; EXT_DEGREE], [u64; EXT_DEGREE])> {
         let top = self
             .layers
             .first()
             .and_then(Option::as_ref)
             .or(self.input.as_ref())
             .expect("a tree has a top");
-        let p = crate::readback::clone_dtoh(&self.stream, &top.p.slice(0..3))?;
-        let q = crate::readback::clone_dtoh(&self.stream, &top.q.slice(0..3))?;
+        let p = crate::readback::clone_dtoh(&self.stream, &top.p.slice(0..EXT_DEGREE))?;
+        let q = crate::readback::clone_dtoh(&self.stream, &top.q.slice(0..EXT_DEGREE))?;
         self.stream.synchronize()?;
-        Ok(([p[0], p[1], p[2]], [q[0], q[1], q[2]]))
+        Ok((
+            p[..EXT_DEGREE].try_into().unwrap(),
+            q[..EXT_DEGREE].try_into().unwrap(),
+        ))
     }
 
     /// A level's halves back on the host, interleaved ext3.
@@ -479,8 +494,8 @@ fn skip_middle() -> bool {
 unsafe fn alloc_halves(stream: &Arc<CudaStream>, cells: usize) -> Result<Halves> {
     unsafe {
         Ok((
-            crate::device::alloc_or_trim::<u64>(stream, cells * 3)?,
-            crate::device::alloc_or_trim::<u64>(stream, cells * 3)?,
+            crate::device::alloc_or_trim::<u64>(stream, cells * EXT_DEGREE)?,
+            crate::device::alloc_or_trim::<u64>(stream, cells * EXT_DEGREE)?,
         ))
     }
 }
@@ -625,7 +640,11 @@ pub fn sumcheck_over_layer(
 ) -> Result<SumcheckSession> {
     assert!(num_vars > 0, "the output layer has nothing to bind");
     let half_vars = num_vars - 1;
-    assert_eq!(point.len(), half_vars * 3, "the point spans the halves");
+    assert_eq!(
+        point.len(),
+        half_vars * EXT_DEGREE,
+        "the point spans the halves"
+    );
 
     let half = 1usize << half_vars;
     let eq = Arc::new(crate::sumcheck::eq_table_ext3(stream, point, half)?);
@@ -633,7 +652,7 @@ pub fn sumcheck_over_layer(
         let (eq_at, _eq_guard) = eq.device_ptr(stream);
         let (p_at, _p_guard) = p.device_ptr(stream);
         let (q_at, _q_guard) = q.device_ptr(stream);
-        let stride = (half * 3 * 8) as u64;
+        let stride = (half * EXT_DEGREE * 8) as u64;
         vec![eq_at, p_at, p_at + stride, q_at, q_at + stride]
     };
 
@@ -665,7 +684,7 @@ pub fn carried_bytes(full: usize) -> u64 {
     } else {
         full
     };
-    (full + above) as u64 * 48
+    (full + above) as u64 * 2 * EXT_BYTES as u64
 }
 
 /// What a tree built by [`DeviceFractionTree::from_padded_input`] holds at
@@ -679,7 +698,7 @@ pub fn padded_peak_bytes(real: usize, full: usize) -> u64 {
     } else {
         full / 2
     };
-    (real + first).max(full) as u64 * 48
+    (real + first).max(full) as u64 * 2 * EXT_BYTES as u64
 }
 
 /// What a tree built by [`DeviceFractionTree::from_truncated_input`] holds at
@@ -692,7 +711,7 @@ pub fn truncated_peak_bytes(real: usize, full: usize) -> u64 {
     } else {
         full
     };
-    (real + above).max(full) as u64 * 48
+    (real + above).max(full) as u64 * 2 * EXT_BYTES as u64
 }
 
 /// The run of an upper half's cells a layer kept without its padding still
@@ -767,9 +786,13 @@ impl GruenLayer {
     ) -> Result<Self> {
         assert!(num_vars > 0, "the output layer has nothing to bind");
         let m = num_vars - 1;
-        assert_eq!(point.len(), m * 3, "the point spans the halves");
+        assert_eq!(point.len(), m * EXT_DEGREE, "the point spans the halves");
         let half = 1usize << m;
-        if p.len() != real * 3 || q.len() != real * 3 || real <= half || real > 2 * half {
+        if p.len() != real * EXT_DEGREE
+            || q.len() != real * EXT_DEGREE
+            || real <= half
+            || real > 2 * half
+        {
             return Err(invalid());
         }
         let low = low.min(m);
@@ -778,7 +801,7 @@ impl GruenLayer {
         let be = backend()?;
         let cells = (1usize << low) + (1usize << rounds) - 1;
         // SAFETY: the kernel writes every cell.
-        let mut eq = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * 3) }?;
+        let mut eq = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * EXT_DEGREE) }?;
         let point_dev = crate::device::htod_or_trim(
             stream,
             if point.is_empty() { &[0u64][..] } else { point },
@@ -799,9 +822,12 @@ impl GruenLayer {
                 })?;
         }
         let partials = unsafe {
-            crate::device::alloc_or_trim::<u64>(stream, 3 * GRUEN_MAX_GRID as usize * 3)
+            crate::device::alloc_or_trim::<u64>(
+                stream,
+                EXT_DEGREE * GRUEN_MAX_GRID as usize * EXT_DEGREE,
+            )
         }?;
-        let sums = crate::device::alloc_zeros_or_trim::<u64>(stream, 3 * 3)?;
+        let sums = crate::device::alloc_zeros_or_trim::<u64>(stream, EXT_DEGREE * EXT_DEGREE)?;
         let p_at = {
             let (at, _guard) = p.device_ptr(stream);
             at
@@ -858,8 +884,8 @@ impl GruenLayer {
     /// and every round but the first has one.
     pub fn round(
         &mut self,
-        fold_by: Option<&[u64; 3]>,
-        lambda: &[u64; 3],
+        fold_by: Option<&[u64; EXT_DEGREE]>,
+        lambda: &[u64; EXT_DEGREE],
         want_h0: bool,
     ) -> Result<Vec<u64>> {
         let rows = self.round_enqueue(fold_by, lambda, want_h0)?;
@@ -872,8 +898,8 @@ impl GruenLayer {
     /// reads.
     pub fn round_enqueue(
         &mut self,
-        fold_by: Option<&[u64; 3]>,
-        lambda: &[u64; 3],
+        fold_by: Option<&[u64; EXT_DEGREE]>,
+        lambda: &[u64; EXT_DEGREE],
         want_h0: bool,
     ) -> Result<u32> {
         assert!(self.done < self.rounds, "every card round has run");
@@ -887,14 +913,14 @@ impl GruenLayer {
         let quarter = 1u64 << (m - self.done - 1);
         let (grid, block) = gruen_shape(quarter);
         let rows = if want_h0 { 3u32 } else { 2 };
-        let s = fold_by.copied().unwrap_or([0; 3]);
+        let s = fold_by.copied().unwrap_or([0; EXT_DEGREE]);
         let fold = u32::from(fold_by.is_some());
         let at =
             (1usize << self.low) + (1usize << self.rounds) - (1usize << (self.rounds - self.done));
-        let e_lo = self.eq.slice(0..(1usize << self.low) * 3);
+        let e_lo = self.eq.slice(0..(1usize << self.low) * EXT_DEGREE);
         let e_hi = self
             .eq
-            .slice(at * 3..(at + (1usize << (self.rounds - 1 - self.done))) * 3);
+            .slice(at * EXT_DEGREE..(at + (1usize << (self.rounds - 1 - self.done))) * EXT_DEGREE);
         let half = self.half as u64;
         let low = self.low as u32;
         let want = u32::from(want_h0);
@@ -915,7 +941,7 @@ impl GruenLayer {
             shared_mem_bytes: if self.slot.is_some() {
                 crate::round_slot::shared_bytes(block)
             } else {
-                block * 3 * 8
+                block * (crate::EXT_BYTES as u32)
             },
         };
         // Today's second launch, unless the slot's last block does its work.
@@ -928,17 +954,14 @@ impl GruenLayer {
                 .arg(&self.q_at)
                 .arg(&half)
                 .arg(&quarter)
-                .arg(&fold)
-                .arg(&s[0])
-                .arg(&s[1])
-                .arg(&s[2])
-                .arg(&lambda[0])
-                .arg(&lambda[1])
-                .arg(&lambda[2])
-                .arg(&e_hi)
-                .arg(&e_lo)
-                .arg(&low)
-                .arg(&want);
+                .arg(&fold);
+            for limb in &s[..] {
+                launch.arg(limb);
+            }
+            for limb in &lambda[..] {
+                launch.arg(limb);
+            }
+            launch.arg(&e_hi).arg(&e_lo).arg(&low).arg(&want);
             if stored < cube {
                 launch.arg(&stored);
             }
@@ -958,7 +981,7 @@ impl GruenLayer {
                     .launch(LaunchConfig {
                         grid_dim: (rows, 1, 1),
                         block_dim: (reduce_block, 1, 1),
-                        shared_mem_bytes: reduce_block * 3 * 8,
+                        shared_mem_bytes: reduce_block * (crate::EXT_BYTES as u32),
                     })?;
             }
         }
@@ -971,8 +994,10 @@ impl GruenLayer {
     /// them, three u64 each.
     pub fn round_collect(&self, rows: u32) -> Result<Vec<u64>> {
         let today = || -> Result<Vec<u64>> {
-            let sums =
-                crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows as usize * 3))?;
+            let sums = crate::readback::clone_dtoh(
+                &self.stream,
+                &self.sums.slice(0..rows as usize * EXT_DEGREE),
+            )?;
             self.stream.synchronize()?;
             Ok(sums)
         };
@@ -986,7 +1011,7 @@ impl GruenLayer {
     /// (`fold_by`, `None` for a layer that ran no card round), over `2^L`
     /// cells, laid end to end — `p_lo, p_hi, q_lo, q_hi`, three u64 a cell.
     /// Also left in place, where a [`shadow`](Self::shadow) reads them.
-    pub fn finish(&mut self, fold_by: Option<&[u64; 3]>) -> Result<Vec<u64>> {
+    pub fn finish(&mut self, fold_by: Option<&[u64; EXT_DEGREE]>) -> Result<Vec<u64>> {
         assert_eq!(self.done, self.rounds, "the card's rounds are done");
         assert_eq!(
             fold_by.is_some(),
@@ -996,9 +1021,10 @@ impl GruenLayer {
         let be = backend()?;
         let cells = 1u64 << self.low;
         // SAFETY: the kernel writes every cell.
-        let mut out =
-            unsafe { crate::device::alloc_or_trim::<u64>(&self.stream, 4 * cells as usize * 3) }?;
-        let s = fold_by.copied().unwrap_or([0; 3]);
+        let mut out = unsafe {
+            crate::device::alloc_or_trim::<u64>(&self.stream, 4 * cells as usize * EXT_DEGREE)
+        }?;
+        let s = fold_by.copied().unwrap_or([0; EXT_DEGREE]);
         let fold = u32::from(fold_by.is_some());
         let half = self.half as u64;
         let stored = self.stored as u64;
@@ -1016,10 +1042,10 @@ impl GruenLayer {
                 .arg(&self.q_at)
                 .arg(&half)
                 .arg(&cells)
-                .arg(&fold)
-                .arg(&s[0])
-                .arg(&s[1])
-                .arg(&s[2]);
+                .arg(&fold);
+            for limb in &s[..] {
+                launch.arg(limb);
+            }
             if stored < cube {
                 launch.arg(&stored);
             }
@@ -1061,7 +1087,7 @@ impl GruenLayer {
             let (at, _guard) = eq.device_ptr(&self.stream);
             at
         };
-        let stride = (self.half * 3 * 8) as u64;
+        let stride = (self.half * EXT_DEGREE * 8) as u64;
         let addresses = vec![
             eq_at,
             self.p_at,
@@ -1084,7 +1110,7 @@ impl GruenLayer {
     /// Bytes [`shadow`](Self::shadow) allocates: the `eq` table and today's
     /// round scratch.
     pub fn shadow_bytes(&self, num_slots: usize) -> u64 {
-        self.half as u64 * 24 + SumcheckSession::scratch_bytes(self.half, num_slots)
+        self.half as u64 * (EXT_BYTES as u64) + SumcheckSession::scratch_bytes(self.half, num_slots)
     }
 }
 
@@ -1189,11 +1215,15 @@ impl Gruen2Layer {
             return Err(invalid());
         }
         let m = num_vars - 2;
-        if point.len() != m * 3 {
+        if point.len() != m * EXT_DEGREE {
             return Err(invalid());
         }
         let stride = 1usize << m;
-        if p.len() != real * 3 || q.len() != real * 3 || real <= 2 * stride || real > 4 * stride {
+        if p.len() != real * EXT_DEGREE
+            || q.len() != real * EXT_DEGREE
+            || real <= 2 * stride
+            || real > 4 * stride
+        {
             return Err(invalid());
         }
         let low = low.min(m);
@@ -1202,7 +1232,7 @@ impl Gruen2Layer {
         let be = backend()?;
         let cells = (1usize << low) + (1usize << rounds) - 1;
         // SAFETY: the kernel writes every cell.
-        let mut eq = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * 3) }?;
+        let mut eq = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * EXT_DEGREE) }?;
         let point_dev = crate::device::htod_or_trim(
             stream,
             if point.is_empty() { &[0u64][..] } else { point },
@@ -1223,9 +1253,12 @@ impl Gruen2Layer {
                 })?;
         }
         let partials = unsafe {
-            crate::device::alloc_or_trim::<u64>(stream, GRUEN2_ROWS * GRUEN_MAX_GRID as usize * 3)
+            crate::device::alloc_or_trim::<u64>(
+                stream,
+                GRUEN2_ROWS * GRUEN_MAX_GRID as usize * EXT_DEGREE,
+            )
         }?;
-        let sums = crate::device::alloc_zeros_or_trim::<u64>(stream, GRUEN2_ROWS * 3)?;
+        let sums = crate::device::alloc_zeros_or_trim::<u64>(stream, GRUEN2_ROWS * EXT_DEGREE)?;
         let p_at = {
             let (at, _guard) = p.device_ptr(stream);
             at
@@ -1283,9 +1316,9 @@ impl Gruen2Layer {
     /// `half_lambda` is `λ/2`, which the round takes, and `lambda` the `H(0)` pass's.
     pub fn round(
         &mut self,
-        fold_by: Option<&[u64; 3]>,
-        lambda: &[u64; 3],
-        half_lambda: &[u64; 3],
+        fold_by: Option<&[u64; EXT_DEGREE]>,
+        lambda: &[u64; EXT_DEGREE],
+        half_lambda: &[u64; EXT_DEGREE],
         want_h0: bool,
     ) -> Result<Vec<u64>> {
         let rows = self.round_enqueue(fold_by, lambda, half_lambda, want_h0)?;
@@ -1296,9 +1329,9 @@ impl Gruen2Layer {
     /// [`round_collect`](Self::round_collect) reads.
     pub fn round_enqueue(
         &mut self,
-        fold_by: Option<&[u64; 3]>,
-        lambda: &[u64; 3],
-        half_lambda: &[u64; 3],
+        fold_by: Option<&[u64; EXT_DEGREE]>,
+        lambda: &[u64; EXT_DEGREE],
+        half_lambda: &[u64; EXT_DEGREE],
         want_h0: bool,
     ) -> Result<u32> {
         assert!(self.done < self.rounds, "every card round has run");
@@ -1312,14 +1345,14 @@ impl Gruen2Layer {
         let quarter = 1u64 << (m - self.done - 1);
         let (grid, block) = gruen2_shape(quarter);
         let rows = if want_h0 { 5u32 } else { 4 };
-        let s = fold_by.copied().unwrap_or([0; 3]);
+        let s = fold_by.copied().unwrap_or([0; EXT_DEGREE]);
         let fold = u32::from(fold_by.is_some());
         let at =
             (1usize << self.low) + (1usize << self.rounds) - (1usize << (self.rounds - self.done));
-        let e_lo = self.eq.slice(0..(1usize << self.low) * 3);
+        let e_lo = self.eq.slice(0..(1usize << self.low) * EXT_DEGREE);
         let e_hi = self
             .eq
-            .slice(at * 3..(at + (1usize << (self.rounds - 1 - self.done))) * 3);
+            .slice(at * EXT_DEGREE..(at + (1usize << (self.rounds - 1 - self.done))) * EXT_DEGREE);
         let stride = self.stride as u64;
         let low = self.low as u32;
         let [stored2, stored3] = self.stored.map(|run| run as u64);
@@ -1352,13 +1385,14 @@ impl Gruen2Layer {
                 .arg(&self.q_at)
                 .arg(&stride)
                 .arg(&quarter)
-                .arg(&fold)
-                .arg(&s[0])
-                .arg(&s[1])
-                .arg(&s[2])
-                .arg(&half_lambda[0])
-                .arg(&half_lambda[1])
-                .arg(&half_lambda[2])
+                .arg(&fold);
+            for limb in &s[..] {
+                launch.arg(limb);
+            }
+            for limb in &half_lambda[..] {
+                launch.arg(limb);
+            }
+            launch
                 .arg(&e_hi)
                 .arg(&e_lo)
                 .arg(&low)
@@ -1387,15 +1421,16 @@ impl Gruen2Layer {
                 &be.gkr2_round_h0
             };
             unsafe {
-                self.stream
-                    .launch_builder(kernel)
+                let mut launch = self.stream.launch_builder(kernel);
+                launch
                     .arg(&self.p_at)
                     .arg(&self.q_at)
                     .arg(&stride)
-                    .arg(&quarter)
-                    .arg(&lambda[0])
-                    .arg(&lambda[1])
-                    .arg(&lambda[2])
+                    .arg(&quarter);
+                for limb in &lambda[..] {
+                    launch.arg(limb);
+                }
+                launch
                     .arg(&e_hi)
                     .arg(&e_lo)
                     .arg(&low)
@@ -1405,7 +1440,7 @@ impl Gruen2Layer {
                     .launch(LaunchConfig {
                         grid_dim: (grid, 1, 1),
                         block_dim: (block, 1, 1),
-                        shared_mem_bytes: (block / 32).max(1) * 3 * 8,
+                        shared_mem_bytes: (block / 32).max(1) * EXT_BYTES as u32,
                     })?;
             }
         }
@@ -1421,7 +1456,7 @@ impl Gruen2Layer {
                     .launch(LaunchConfig {
                         grid_dim: (rows, 1, 1),
                         block_dim: (reduce_block, 1, 1),
-                        shared_mem_bytes: reduce_block * 3 * 8,
+                        shared_mem_bytes: reduce_block * (crate::EXT_BYTES as u32),
                     })?;
             }
         }
@@ -1433,8 +1468,10 @@ impl Gruen2Layer {
     /// The sums a [`round_enqueue`](Self::round_enqueue) queued, `rows` of them, three u64 each.
     pub fn round_collect(&self, rows: u32) -> Result<Vec<u64>> {
         let today = || -> Result<Vec<u64>> {
-            let sums =
-                crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows as usize * 3))?;
+            let sums = crate::readback::clone_dtoh(
+                &self.stream,
+                &self.sums.slice(0..rows as usize * EXT_DEGREE),
+            )?;
             self.stream.synchronize()?;
             Ok(sums)
         };
@@ -1448,7 +1485,7 @@ impl Gruen2Layer {
     /// a layer that ran no card round), over `2^L` cells each, laid end to end in the order a step
     /// sends its two halves — `h₀`'s `p_lo, p_hi, q_lo, q_hi` (quarters 0 and 2), then `h₁`'s
     /// (quarters 1 and 3) — three u64 a cell.
-    pub fn finish(&mut self, fold_by: Option<&[u64; 3]>) -> Result<Vec<u64>> {
+    pub fn finish(&mut self, fold_by: Option<&[u64; EXT_DEGREE]>) -> Result<Vec<u64>> {
         assert_eq!(self.done, self.rounds, "the card's rounds are done");
         assert_eq!(
             fold_by.is_some(),
@@ -1458,9 +1495,10 @@ impl Gruen2Layer {
         let be = backend()?;
         let cells = 1u64 << self.low;
         // SAFETY: the kernel writes every cell.
-        let mut out =
-            unsafe { crate::device::alloc_or_trim::<u64>(&self.stream, 8 * cells as usize * 3) }?;
-        let s = fold_by.copied().unwrap_or([0; 3]);
+        let mut out = unsafe {
+            crate::device::alloc_or_trim::<u64>(&self.stream, 8 * cells as usize * EXT_DEGREE)
+        }?;
+        let s = fold_by.copied().unwrap_or([0; EXT_DEGREE]);
         let fold = u32::from(fold_by.is_some());
         let stride = self.stride as u64;
         let [stored2, stored3] = self.stored.map(|run| run as u64);
@@ -1482,10 +1520,10 @@ impl Gruen2Layer {
                 .arg(&self.q_at)
                 .arg(&stride)
                 .arg(&cells)
-                .arg(&fold)
-                .arg(&s[0])
-                .arg(&s[1])
-                .arg(&s[2]);
+                .arg(&fold);
+            for limb in &s[..] {
+                launch.arg(limb);
+            }
             if real {
                 launch.arg(&stored2).arg(&stored3);
             }
@@ -1502,10 +1540,10 @@ impl Gruen2Layer {
 #[doc(hidden)]
 pub fn gkr2_ext3_mul_check(a: &[u64], b: &[u64]) -> Result<(Vec<u64>, Vec<u64>)> {
     assert_eq!(a.len(), b.len(), "pairs");
-    assert_eq!(a.len() % 3, 0, "three limbs a value");
+    assert_eq!(a.len() % EXT_DEGREE, 0, "three limbs a value");
     let be = backend()?;
     let stream = be.next_stream();
-    let n = (a.len() / 3) as u64;
+    let n = (a.len() / EXT_DEGREE) as u64;
     let (da, db) = (
         crate::device::htod_or_trim(&stream, a)?,
         crate::device::htod_or_trim(&stream, b)?,
@@ -1545,7 +1583,7 @@ fn gruen2_shape(quarter: u64) -> (u32, u32) {
 /// The shared memory a two-layer round takes at `block` lanes: each lane's four row sums
 /// (`12·block` u64), then the reduction's `4·warps·3`.
 fn gruen2_shared(block: u32) -> u32 {
-    (12 * block + 12 * (block / 32).max(1)) * 8
+    4 * (block + (block / 32).max(1)) * EXT_BYTES as u32
 }
 
 impl DeviceFractionTree {
@@ -1610,8 +1648,16 @@ impl InputPlan {
         let interactions = side_start.len() / 2;
         let count = *side_start.last().expect("the end") as usize;
         assert_eq!(terms.len(), 2 * count, "two u64 a term");
-        assert_eq!(coeffs.len(), 3 * count, "an ext3 coefficient a term");
-        assert_eq!(constants.len(), 6 * interactions, "an ext3 constant a side");
+        assert_eq!(
+            coeffs.len(),
+            EXT_DEGREE * count,
+            "an ext3 coefficient a term"
+        );
+        assert_eq!(
+            constants.len(),
+            2 * EXT_DEGREE * interactions,
+            "one extension constant per side"
+        );
         // An allocation to point at when a table's sides have no terms.
         let or_one = |v: &[u64]| if v.is_empty() { vec![0u64] } else { v.to_vec() };
         Ok(Self {
@@ -1648,8 +1694,8 @@ pub fn input_from_columns(
     };
     let cells = slots * rows;
     // SAFETY: the kernel writes every cell of both.
-    let mut p = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * 3) }?;
-    let mut q = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * 3) }?;
+    let mut p = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * EXT_DEGREE) }?;
+    let mut q = unsafe { crate::device::alloc_or_trim::<u64>(stream, cells * EXT_DEGREE) }?;
     let rows_arg = rows as u64;
     let interactions_arg = interactions as u64;
     let slots_arg = slots as u64;
