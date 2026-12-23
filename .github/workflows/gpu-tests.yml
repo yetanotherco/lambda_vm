@@ -64,14 +64,16 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v4
 
-      - name: Compare the merge group with its base
+      # Against main's tip, not merge_group.base_sha: that is the entry ahead in the queue, so a Lean
+      # PR behind a Rust one would skip the suite while its group carries both.
+      - name: Compare the merge group with main
         id: diff
         env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
         run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
           # --no-renames: a file moved into a Lean directory also lists the path it left.
-          files=$(git diff --name-only --no-renames "$BASE_SHA" HEAD)
+          files=$(git diff --name-only --no-renames FETCH_HEAD HEAD)
           echo "$files"
           lean_only=false
           if [ -n "$files" ] && ! grep -qvE '^(formal|formal-riscv|sail-riscv-lean)/' <<< "$files"; then
