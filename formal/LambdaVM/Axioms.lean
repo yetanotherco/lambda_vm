@@ -58,9 +58,44 @@ soundness theorem or global row theorem.
 -- `guarantees_iff`.
 #print axioms LambdaVM.Bitwise.isB20Table
 #print axioms LambdaVM.Bitwise.msb8Table
--- `KeccakRc.table` is in the same position as `msb8Table`: a static table no modelled
--- chip pulls yet, so nothing else reaches it and a `sorry` in it would pass unseen.
+-- `KeccakRc.table` is pulled by KECCAK_ROUND, whose `circuit` reaches it below; the line is
+-- kept so the table stays covered if that chip ever stops pulling it.
 #print axioms LambdaVM.KeccakRc.table
+
+-- LOCAL_BYTES. No constraints and no `circuit`, like KECCAK_RC: four preprocessed
+-- columns and three receivers. The two tables are what the model asserts, and KECCAK_ROUND's
+-- `circuit` reaches both, but a line each keeps them covered if it ever stops pulling them.
+#print axioms LambdaVM.LocalBytes.localAreBytesTable
+#print axioms LambdaVM.LocalBytes.localByteAluTable
+
+-- KECCAK_ROUND. `circuit` carries soundness and completeness, so it reaches `main`, `RowSpec`,
+-- `Honest` and the arithmetic those run through -- most of `KeccakRoundCore` included. The
+-- lines that follow are the pieces it does **not** reach: the two π inverses and the table
+-- check, which hold the index functions to `cols::pi_src_cols`; `rhoPi_piDst`, which ties the
+-- chip's π to the reference's; and `laneIdx_inj`, `wireToLane_inj` and the two that tie
+-- `laneIdx` and `wireToLane` to `Buses/Keccak.lean`'s indexings, which are about the push order
+-- rather than the row. Without a line each, a `sorry` in them would pass the check, since
+-- this chip is in no ensemble and nothing else uses them. `cxzLeft_byte_of_theta` is no longer
+-- one of them -- now that the model is `LeanLocal`, soundness runs through it, which is the
+-- whole point of that form -- but its line stays, the way `KeccakRc.table`'s does, so it keeps
+-- its own cover if the proof ever stops reaching it.
+#print axioms LambdaVM.KECCAK_ROUND.circuit
+#print axioms LambdaVM.KeccakRoundCore.rho_two_steps
+#print axioms LambdaVM.KeccakRoundCore.rhoPi_piDst
+#print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine_one
+#print axioms LambdaVM.KeccakRoundCore.cxzLeft_byte_of_theta
+#print axioms LambdaVM.KeccakRoundCore.piSrc_leftInverse
+#print axioms LambdaVM.KeccakRoundCore.piSrc_rightInverse
+#print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_eq_table
+#print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_lt
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_inj
+#print axioms LambdaVM.KECCAK_ROUND.cxzIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.cxzRightIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.wireToLane_inj
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_eq_stateCol
+#print axioms LambdaVM.KECCAK_ROUND.wireToLane_statePos
+#print axioms LambdaVM.Keccak.statePos_eq_stateCol_iff
 
 -- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
 #print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le
