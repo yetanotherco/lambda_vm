@@ -1,9 +1,9 @@
 //! Layout v3 (one-card file version 44, design W's 45; 23 is retired and refused by name): a K / C
 //! group's CLOSED items, read from its release macro
 //! record (design B M1 step 1). A record's items (leaves per repeat, repeats) are made the first
-//! time a group takes it, once a process ([`ClosedLib::get`]), from the record alone, never from a
-//! block's values: the top level of desc1t's greedy
-//! period search (`sched2_desc.rs` `compress`) over the record's leaves in recipe form, where a
+//! time a group takes it, once a process for each source of them (the search, or the K / C bundle
+//! that ships them: [`ClosedLib::get_from`]), from the record alone, never from a block's values:
+//! the top level of desc1t's greedy period search (`sched2_desc.rs` `compress`) over the record's leaves in recipe form, where a
 //! leaf's class is its body and its words' recipe kinds, an argument cell (`Carried` /
 //! `Answer`), a label-affine value (`Aff`) is in the class by identity, and a literal lane
 //! (`Slot`) makes its leaf a class of its own. So only `Own` / `B3` / `B2` / `FrontEnd` / `Val`
@@ -935,8 +935,8 @@ type RecOf = dyn Fn(&str) -> Option<Result<Arc<GroupRec>, String>> + Send + Sync
 type Slot = OnceLock<Result<Arc<KcClosed>, String>>;
 type Source = Option<([u8; 32], bool)>;
 
-/// What a library closed so far: records, items, and the milliseconds of finding the items, of
-/// checking them against their records (CPU) and of the classes' reductions (wall).
+/// What a library closed so far: records (one closed from two sources counts twice), items, and
+/// the milliseconds of finding the items, of checking them against their records (CPU) and of the classes' reductions (wall).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Made {
     pub(crate) records: usize,
@@ -959,8 +959,10 @@ impl ClosedLib {
     }
 
     /// ★ The closed items of the release macro of key `key` (`None`: no such macro), made from its
-    /// record and checked against it ([`check`]) by the first caller while any other waits, then the same for all; a record that fails is refused to every caller. The first caller does
-    /// all of it on its own thread: work handed to the pool could be a caller waiting on this one.
+    /// record by the search and checked against it ([`check`]) by the first caller while any other
+    /// waits, then the same for every caller of the search; a record that fails is refused to each of
+    /// them. The first caller does all of it on its own thread: work handed to the pool could be a
+    /// caller waiting on this one.
     pub(crate) fn get(&self, key: &str) -> Result<Option<Arc<KcClosed>>, String> {
         self.get_from(key, None)
     }
@@ -1085,9 +1087,8 @@ impl ClosedLib {
     }
 
     /// ★ The release's check of the K / C bundle's shipped items (`b`'s section (e)) against
-    /// every release macro of `keys`: each record searched afresh here ([`close`]; never the
-    /// library's items, which a verify in this process may have taken from the bundle) and
-    /// checked ([`check`]); the bundle must hold, for exactly these keys, the encoding of those
+    /// every release macro of `keys`: each record searched afresh here ([`close`]; the check
+    /// rests on nothing the process closed before) and checked ([`check`]); the bundle must hold, for exactly these keys, the encoding of those
     /// very items ([`encode`]), and each shipped entry must decode for its record, pass the
     /// checks a verify runs on it ([`check`], [`exact`]) and be the search's items, item for item.
     /// Returns how many.
@@ -1107,8 +1108,7 @@ impl ClosedLib {
         keys.into_par_iter()
             .map(|k| {
                 let named = |e: String| format!("macro {k}: {e}");
-                // A fresh search of the record, never the library's items (a verify in this
-                // process may have taken the shipped ones).
+                // A fresh search of the record, not the library's items.
                 let rec = (self.rec_of)(k)
                     .ok_or_else(|| named("no record".into()))?
                     .map_err(named)?;
@@ -1701,8 +1701,8 @@ mod tests {
         let mut sec = std::collections::BTreeMap::new();
         sec.insert(crate::lfm::kc_bundle::closed_digest("k"), encode(&alt));
         let b = bundle_of(&sec);
-        let took = lib.get_from("k", Some(&b)).expect("taken").expect("held");
-        assert_eq!(took.items.len(), 4);
+        let took = lib.get_checked("k", Some(&b), false);
+        assert_eq!(took.expect("taken").expect("held").items.len(), 4);
         let e = lib
             .check_shipped(["k"].into_iter(), &b)
             .expect_err("refused");

@@ -513,10 +513,10 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
 
 /// One body's bytes ([`parse_rom`]'s layout), stored under id `h` (body `b` of the index): refuses
 /// a truncated or overlong body, a chip whose cells are not rows times width, a cell whose word is
-/// past the body's words, value words that start past them, a constant that is not below the
-/// field's modulus (each constant has one encoding), and a body that is not its id's template
-/// ([`super::body_id`]). Every length is checked against the bytes left before anything is reserved
-/// for it, and no sum or product of lengths can wrap.
+/// past the body's words, value words that start past them, more words than its cells can name, a
+/// constant that is not below the field's modulus (each constant has one encoding), and a body that
+/// is not its id's template ([`super::body_id`]). Every length is checked against the bytes left
+/// before anything is reserved for it, and no sum or product of lengths can wrap.
 fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
     /// The Goldilocks modulus.
     const P: u64 = 0xffff_ffff_0000_0001;
@@ -540,7 +540,7 @@ fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
     let n_instrs = u32_(take(4)?);
     let n_words = u32_(take(4)?);
     let val0 = u32_(take(4)?);
-    // The value words start among the body's words ([`Facts::of`] makes room by `val0`).
+    // The value words start among the body's words.
     if val0 > n_words {
         return Err(format!(
             "body {b} ({h:032x}): its value words start at {val0} of {n_words}"
@@ -587,6 +587,14 @@ fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
             cst[c].push(FE::from(v));
             word[c].push(w);
         }
+    }
+    // Every word from the first outside one up is some cell's ([`super::derive`]), so a body holds
+    // no more of them than cells ([`Facts::of`] makes room by the words).
+    let cells: usize = word.iter().map(Vec::len).sum();
+    if n_words as usize > super::W_EXT0 as usize + cells {
+        return Err(format!(
+            "body {b} ({h:032x}): {n_words} words for {cells} cells"
+        ));
     }
     if at != d.len() {
         return Err(format!(
@@ -2958,8 +2966,8 @@ mod tests {
     /// by name, another magic, a truncated or overlong file, an index digest that differs from its
     /// header, ids out of order or twice, a body whose bytes are not its index digest's, a body
     /// under an id that is not its template's, a cell past the body's words, value words that
-    /// start past them, a body with bytes past its end. Each body's own rules are checked whatever
-    /// its place.
+    /// start past them, more words than cells to name them, a body with bytes past its end. Each
+    /// body's own rules are checked whatever its place.
     #[test]
     fn rom_reader_refuses_malformed_keys() {
         let (a, b) = (body(&[(0, 0), (1, 0)], 3), body(&[(0, 3), (5, NONE)], 4));
@@ -3012,6 +3020,12 @@ mod tests {
         assert_eq!(body_id(&past), ia);
         let e = refused(&rom_raw(&[(ia, body_bytes(&past))]));
         assert!(e.contains("value words start at 4 of 3"), "{e}");
+        // More words than the three fixed ones and one a cell: 5 of two cells read, 6 do not.
+        let mut many = body(&[(0, 0), (1, 0)], 5);
+        parse_rom(&rom_file([(ia, &many)].into_iter())).expect("a word a cell");
+        (many.n_words, many.val0) = (6, 6);
+        let e = refused(&rom_raw(&[(ia, body_bytes(&many))]));
+        assert!(e.contains("6 words for 2 cells"), "{e}");
         // A body with a byte past its end.
         let mut extra = body_bytes(&a);
         extra.push(0);

@@ -162,7 +162,8 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// verifier's and `elf`'s and pins the ROM, the release macros and the bundle this process
 /// loaded, the bundle was made for the key's release, and `prover_bundle`, the bundle the
 /// prover's build reads, equals this build's in every byte but the stamp
-/// ([`super::kc_bundle::same_after_the_stamp`]).
+/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds every
+/// record closed already, counts none as closed from the bundle and fails.
 pub fn kc_release_gate(
     elf: &[u8],
     key: &VerifierKey,
@@ -259,6 +260,9 @@ pub fn kc_release_gate(
             uncovered += u;
             visits.push((name.clone(), m));
         }
+        let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
+        let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
+        let mut lines = gate_verdict(&records, &visits, uncovered)?;
         // The verifies ran on closed items decoded from the bundle, as a release verify does.
         let taken = lib.made().shipped - taken;
         if taken == 0 {
@@ -266,9 +270,6 @@ pub fn kc_release_gate(
                 "KC RELEASE GATE: FAIL: no verify closed a record from the K / C bundle".into(),
             );
         }
-        let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
-        let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
-        let mut lines = gate_verdict(&records, &visits, uncovered)?;
         let templates = b.pieces.as_ref().map_or_else(Vec::new, |p| p.labels());
         // Every template that holds leaves stamped a call under the full emission, or the gate
         // fails: the walks' tally is the only thing that compares a template's leaves with its
