@@ -667,8 +667,9 @@ pub fn shrink<T>(list: &mut Vec<T>) -> u64 {
     back
 }
 
-/// What the arenas hold of the pool and no allocation does (resident in
-/// jemalloc's figures, and no purge returns it: the hooks refuse every one).
+/// What the arenas hold and no allocation does: free memory of the pool, and
+/// what they took past it. Both are resident in jemalloc's figures. A purge
+/// returns only the pages outside the pool ([`hook_purge_forced`]).
 /// A reading of the allocator's resident bytes takes it off as the host's
 /// readings take [`unused_bytes`] off. 0 without a pool, after
 /// [`retire_netting`], or where jemalloc keeps no figures.
@@ -1458,7 +1459,7 @@ mod tests {
         };
         let arena = arena_of(first);
         give(first, bytes);
-        // The hooks refuse every purge: the pages stay locked and mapped.
+        // The hooks refuse to purge the pool: its pages stay locked and mapped.
         let name = std::ffi::CString::new(format!("arena.{arena}.purge")).expect("a name");
         // SAFETY: a control that takes no value.
         let rc = unsafe {
@@ -1537,8 +1538,11 @@ mod tests {
         };
         assert!(every(pooled, 0xab), "the pool's pages stay");
         assert!(every(overflow, 0), "the overflow's pages went back");
-        // The addresses serve the next request.
+        // The same extent serves the next request, and its pages can be
+        // written again. (jemalloc moves a large allocation's start by a
+        // random offset inside the extent's first page.)
         let again = take(PIECE + 1);
+        assert_eq!(again as usize / PAGE, overflow as usize / PAGE);
         assert!(every(again, 0xab));
         // SAFETY: `again` came from `take`.
         unsafe { jem::sdallocx(again.cast(), PIECE + 1, flags) };
