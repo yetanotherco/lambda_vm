@@ -499,10 +499,10 @@ fn bus_bytes_digest(
 #[derive(Default)]
 struct KcEntryCache {
     irs: std::collections::HashMap<(usize, String, usize, usize), KeyDigest>,
-    buses: std::collections::HashMap<([u8; 32], usize, String, usize, usize), KeyDigest>,
-    fixed: std::collections::HashMap<([u8; 32], usize, String, usize, usize), KeyDigest>,
+    buses: std::collections::HashMap<(KeyDigest, usize, String, usize, usize), KeyDigest>,
+    fixed: std::collections::HashMap<(KeyDigest, usize, String, usize, usize), KeyDigest>,
     classes: std::collections::HashMap<
-        [u8; 32],
+        KeyDigest,
         std::collections::HashMap<ClassSrc, std::sync::Arc<KcClassBuses>>,
     >,
     lanes: std::collections::HashMap<

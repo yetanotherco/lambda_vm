@@ -330,7 +330,7 @@ pub struct LfmBuilder {
     /// [`Self::closed_pool_digest`] of the index as [`Self::index_closed_pool`] built it (read only
     /// while the index is held).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-    closed_digest: [u8; 32],
+    closed_digest: Option<super::verifier_key::KeyDigest>,
     /// The body crate's pieces ([`kc_piece`]): `None` runs every piece's body as today.
     #[cfg(any(test, feature = "canon-tiers"))]
     pieces: Option<Box<kc_piece::PieceLib>>,
@@ -1075,18 +1075,19 @@ impl LfmBuilder {
         self.index_closed_pool();
     }
 
-    /// The closed pool's identity while it is indexed ([`Self::closed_words`]): BLAKE3 of its
+    /// The closed pool's identity while it is indexed ([`Self::closed_words`]): the key suite's digest of its
     /// first address and its word at every address from there (the whole pool, word by address);
     /// `None` without an index (an open pool, a sparse one, or one changed after the close).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-    pub(crate) fn closed_pool_digest(&self) -> Option<[u8; 32]> {
-        (self.pool_closed && !self.closed_words.is_empty()).then_some(self.closed_digest)
+    pub(crate) fn closed_pool_digest(&self) -> Option<super::verifier_key::KeyDigest> {
+        self.closed_digest
+            .filter(|_| self.pool_closed && !self.closed_words.is_empty())
     }
 
-    /// The index's digest ([`Self::closed_pool_digest`]): BLAKE3 of its first address, its length
+    /// The index's digest ([`Self::closed_pool_digest`]): the key suite's of its first address, its length
     /// and its word at every address, taken once when the index is built.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-    fn closed_index_digest(lo: u64, words: &[[u64; 4]]) -> [u8; 32] {
+    fn closed_index_digest(lo: u64, words: &[[u64; 4]]) -> super::verifier_key::KeyDigest {
         let mut bytes = Vec::with_capacity(24 + 32 * words.len());
         bytes.extend_from_slice(b"KCPOOL01");
         bytes.extend_from_slice(&lo.to_le_bytes());
@@ -1096,7 +1097,7 @@ impl LfmBuilder {
                 bytes.extend_from_slice(&lane.to_le_bytes());
             }
         }
-        *blake3::hash(&bytes).as_bytes()
+        super::verifier_key::key_digest(&bytes)
     }
 
     /// [`Self::closed_words`] from the pool: every word at its address, when the addresses are
@@ -1124,7 +1125,7 @@ impl LfmBuilder {
         }
         #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
         {
-            self.closed_digest = Self::closed_index_digest(lo, &words);
+            self.closed_digest = Some(Self::closed_index_digest(lo, &words));
         }
         self.closed_words = words;
         self.closed_lo = lo;
