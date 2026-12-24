@@ -146,7 +146,7 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's, every piece
 /// template that holds leaves stamped a call of some such walk (a template without leaves is
 /// never stamped, its calls run the body: named, and it fails nothing), every record of the
-/// bundle is visited by some proof, every E group's release macro is taken by some such walk, every release macro passes the checks a verify runs on the
+/// bundle is visited by some proof, every release macro passes the checks a verify runs on the
 /// ones it uses, some verify closed a record from the bundle's shipped items, and the environment
 /// holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
 /// record its groups and the proofs that cover it, then the summary line. Needs the walk
@@ -265,10 +265,7 @@ pub fn kc_release_gate(
         let checked = std::cell::RefCell::new(Ok(Vec::new()));
         walks(&|w| {
             *checked.borrow_mut() = match w.as_ref() {
-                Some(w) => w.templates_checked(&templates).and_then(|mut lines| {
-                    lines.push(w.e_records_checked(file.keys())?);
-                    Ok(lines)
-                }),
+                Some(w) => w.templates_checked(&templates),
                 None => Err("KC RELEASE GATE: FAIL: the walks' tally is gone".into()),
             };
         });

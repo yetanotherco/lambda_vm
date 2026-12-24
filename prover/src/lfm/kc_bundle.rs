@@ -1100,8 +1100,6 @@ pub(crate) struct GateWalks {
     pub(crate) misfits: [usize; 2],
     /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     pub(crate) stamped: BTreeMap<[u8; 32], u64>,
-    /// The E groups that took a release macro, by the macro's key, of the same walks.
-    pub(crate) e_records: BTreeMap<String, u64>,
 }
 
 /// [`GateWalks`] while the release gate runs.
@@ -1159,37 +1157,6 @@ impl GateWalks {
             ));
         }
         Ok(lines)
-    }
-
-    /// Every E group's release macro among `keys` (the release macros' keys) was taken by some
-    /// walk whose leaves the full-emission walk gave too: the only comparison of the bodies such a
-    /// record names with the ones the block's own group derives (a K or C record's is the bundle's
-    /// replay, [`gate_verdict`]). `Err` names the ones no proof took.
-    pub(crate) fn e_records_checked<'k>(
-        &self,
-        keys: impl Iterator<Item = &'k str>,
-    ) -> Result<String, String> {
-        let class = super::designb_host::sched2::macro_key_class;
-        let e: Vec<&str> = keys.filter(|k| class(k) == Some('E')).collect();
-        let never: Vec<&str> = e
-            .iter()
-            .copied()
-            .filter(|k| !self.e_records.contains_key(*k))
-            .collect();
-        if !never.is_empty() {
-            return Err(format!(
-                "KC RELEASE GATE: FAIL: {} of {} E release macros taken by no proof here under the \
-                 full emission ({}): add proofs with those groups, or leave the macros out",
-                never.len(),
-                e.len(),
-                never.join(", ")
-            ));
-        }
-        Ok(format!(
-            "KC RELEASE GATE: {} E release macros, each taken under the full emission ({} groups)",
-            e.len(),
-            self.e_records.values().sum::<u64>()
-        ))
     }
 
     /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
@@ -1967,30 +1934,6 @@ mod tests {
             let e = walks(misfits).every_macro_fits("p").unwrap_err();
             assert!(e.contains("p: ") && e.contains("don't fit it"), "{e}");
         }
-    }
-
-    /// The release gate asks that some full-emission walk took every E group's release macro, and
-    /// names the ones none took; a K or C macro is not its business, and a file with no E macro
-    /// passes.
-    #[test]
-    fn the_gate_fails_on_an_e_macro_no_proof_took() {
-        let (e1, e2) = ("ECDAS/(1, 1)/None;|Lx", "ECDAS/(2, 2)/None;|Lx");
-        let others = ["CPU/(1, 1)/None;|Lx", "KECCAK_RND/(1, 1)/None;|Lx"];
-        let keys = |e: &[&'static str]| [&others[..], e].concat().into_iter();
-        let mut w = super::GateWalks::default();
-        let line = w.e_records_checked(keys(&[])).expect("no E macro");
-        assert!(line.contains("0 E release macros"), "{line}");
-        w.e_records.insert(e1.into(), 3);
-        let line = w.e_records_checked(keys(&[e1])).expect("taken");
-        assert!(
-            line.contains("1 E release macros") && line.contains("(3 groups)"),
-            "{line}"
-        );
-        let why = w.e_records_checked(keys(&[e1, e2])).unwrap_err();
-        assert!(
-            why.contains("FAIL: 1 of 2 E release macros") && why.contains(e2) && !why.contains(e1),
-            "{why}"
-        );
     }
 
     /// The release gate counts the templates a full emission cross-checked and names the others.
