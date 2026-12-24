@@ -417,8 +417,10 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
 pub(crate) enum MemoState {
     /// A lean memo's first recording: its digest (label aside) and label, nothing held.
     Seen(u128, u64),
-    /// A confirmed record written to the release memo file ([`Disk::Write`]), nothing held.
-    Stored,
+    /// A confirmed record written to the release memo file ([`Disk::Write`]): its digest (label
+    /// aside), nothing held. A later recording that differs takes it out again
+    /// ([`MemoStore::forget`]), so what a sweep keeps does not follow the order it ran in.
+    Stored(u128),
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
     Inconsistent,
@@ -3218,7 +3220,7 @@ fn walk_parts(
                                     match ctx.disk {
                                         Disk::Write(store) => {
                                             store.append(key, &norm).map_err(|e| e.to_string())?;
-                                            m.insert(key.clone(), MemoState::Stored);
+                                            m.insert(key.clone(), MemoState::Stored(d));
                                         }
                                         _ => {
                                             m.insert(
@@ -3229,8 +3231,8 @@ fn walk_parts(
                                     }
                                     gst.confirmed_now += 1;
                                 }
-                                Some(MemoState::Stored) => {
-                                    m.insert(key.clone(), MemoState::Stored);
+                                Some(MemoState::Stored(d0)) if d0 == d => {
+                                    m.insert(key.clone(), MemoState::Stored(d));
                                 }
                                 Some(MemoState::Confirmed(c)) => {
                                     let c = if c.label_fixed
@@ -3259,7 +3261,11 @@ fn walk_parts(
                                             key.split('|').next().unwrap_or("")
                                         );
                                     }
-                                    let _ = prev;
+                                    if let (MemoState::Stored(_), Disk::Write(store)) =
+                                        (&prev, ctx.disk)
+                                    {
+                                        store.forget(key);
+                                    }
                                     m.insert(key.clone(), MemoState::Inconsistent);
                                     gst.inconsistent += 1;
                                 }
@@ -3298,8 +3304,8 @@ fn walk_parts(
                                 m.insert(key.clone(), MemoState::Inconsistent);
                                 gst.inconsistent += 1;
                             }
-                            Some(MemoState::Stored) => {
-                                m.insert(key.clone(), MemoState::Stored);
+                            Some(MemoState::Stored(d)) => {
+                                m.insert(key.clone(), MemoState::Stored(d));
                             }
                             Some(MemoState::Confirmed(c)) => {
                                 // A label-fixed record met another label: fit from the two.
@@ -4484,6 +4490,11 @@ impl MemoStore {
         g.1 += b.len() as u64;
         g.2.push((key.to_string(), at, b.len() as u64));
         Ok(())
+    }
+    /// Leaves `key`'s record out of the index (its bytes stay in the file, unread).
+    fn forget(&self, key: &str) {
+        self.counted.lock().unwrap().0 -= 1;
+        self.inner.lock().unwrap().2.retain(|(k, ..)| k != key);
     }
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
@@ -6916,7 +6927,7 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -7376,6 +7387,9 @@ mod tests {
                 &k[k.len().saturating_sub(48)..]
             );
             r.slots.clear();
+            // Nothing reads a macro's label (the walk takes the group's own), and which statement's
+            // the sweep kept follows its threads: left out, so two recordings give one file.
+            (r.label, r.label_fixed) = (0, false);
             recs.push((k.clone(), r));
         }
         // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1-all` / `1-<classes>`: every record's
@@ -7637,7 +7651,7 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -7659,16 +7673,16 @@ mod tests {
         let back = MemoIndex::open(&out).expect("read the memo index back");
         let stored = m
             .iter()
-            .filter(|(_, v)| matches!(v, MemoState::Stored))
+            .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
             .count();
         let first = m
             .iter()
-            .find(|(_, v)| matches!(v, MemoState::Stored))
+            .find(|(_, v)| matches!(v, MemoState::Stored(_)))
             .map(|(k, _)| k.clone());
         let same = back.len() == saved
             && stored == all_records
             && m.iter()
-                .filter(|(_, v)| matches!(v, MemoState::Stored))
+                .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
                 .filter(|(k, _)| store.writes(k))
                 .all(|(k, _)| back.has(k))
             && first
