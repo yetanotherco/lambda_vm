@@ -1099,16 +1099,19 @@ fn cmd_prove_cluster_series(
     let mut coordinator =
         cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
             .map_err(|e| format!("cluster: {e}"))?;
-    prove_cluster_blocks(&mut coordinator, blocks, &total, stdin)
+    prove_cluster_blocks(&mut coordinator, blocks, &total, || {
+        flush_series_line(stdin)
+    })
 }
 
 /// Every block of the series to the coordinator, in order; a block it refuses
-/// is FAILED and the series goes on.
+/// is FAILED and the series goes on. `flush` sends a block's line out, before
+/// the coordinator's purge.
 fn prove_cluster_blocks(
     coordinator: &mut impl SeriesCoordinator,
     blocks: SeriesBlocks<'_>,
     total: &str,
-    stdin: bool,
+    flush: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let series = Instant::now();
     let mut count = 0;
@@ -1121,7 +1124,7 @@ fn prove_cluster_blocks(
             Err(unnamed) => {
                 print_unnamed_block(index, total, unnamed);
                 failed += 1;
-                flush_series_line(stdin)?;
+                flush()?;
                 continue;
             }
         };
@@ -1157,7 +1160,7 @@ fn prove_cluster_blocks(
                 failed += 1;
             }
         }
-        flush_series_line(stdin)?;
+        flush()?;
         coordinator.purge();
     }
     println!(
@@ -2185,25 +2188,30 @@ mod tests {
     }
 
     /// The cluster series hands every block to the coordinator once, whatever
-    /// its input's size (the size says little about the block's cycles); a
-    /// block it refuses is counted, and the series goes on and ends in error.
+    /// its input's size (the size says little about the block's cycles), and
+    /// sends each block's line out before the purge; a block it refuses is
+    /// counted, and the series goes on and ends in error.
     #[test]
     fn the_cluster_series_sends_every_block_to_the_coordinator() {
-        #[derive(Default)]
-        struct Fake {
-            asked: Vec<(PathBuf, PathBuf)>,
-            purges: usize,
+        use std::cell::RefCell;
+        #[derive(Debug, PartialEq)]
+        enum Did {
+            Prove(PathBuf, PathBuf),
+            Flush,
+            Purge,
         }
-        impl SeriesCoordinator for Fake {
+        struct Fake<'a>(&'a RefCell<Vec<Did>>);
+        impl SeriesCoordinator for Fake<'_> {
             fn prove(&mut self, input: &Path, output: &Path) -> Result<(f64, u64), String> {
-                self.asked.push((input.to_owned(), output.to_owned()));
-                match self.asked.len() {
-                    2 => Err("refused".into()),
-                    _ => Ok((1.0, 1)),
+                let mut did = self.0.borrow_mut();
+                did.push(Did::Prove(input.to_owned(), output.to_owned()));
+                if input.ends_with("large.bin") {
+                    return Err("refused".into());
                 }
+                Ok((1.0, 1))
             }
             fn purge(&mut self) {
-                self.purges += 1;
+                self.0.borrow_mut().push(Did::Purge);
             }
         }
         let dir = tempfile::tempdir().unwrap();
@@ -2214,12 +2222,18 @@ mod tests {
             File::create(&input).unwrap().set_len(bytes).unwrap();
             list += &format!("{}\n", input.display());
         }
-        let expected = series_outputs(&list, dir.path()).unwrap();
-        let mut fake = Fake::default();
+        let expected: Vec<Did> = series_outputs(&list, dir.path())
+            .unwrap()
+            .into_iter()
+            .flat_map(|(input, output)| [Did::Prove(input, output), Did::Flush, Did::Purge])
+            .collect();
+        let did = RefCell::new(Vec::new());
         let blocks = series_lines(list.as_bytes(), dir.path());
-        let ended = prove_cluster_blocks(&mut fake, blocks, "?", false);
-        assert_eq!(fake.asked, expected);
-        assert_eq!(fake.purges, sizes.len());
+        let ended = prove_cluster_blocks(&mut Fake(&did), blocks, "?", || {
+            did.borrow_mut().push(Did::Flush);
+            Ok(())
+        });
+        assert_eq!(did.into_inner(), expected);
         assert_eq!(ended.unwrap_err(), "1 block(s) failed");
     }
 
