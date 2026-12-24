@@ -3640,10 +3640,9 @@ mod tcp {
         let every = |word: usize| cuts.iter().all(|&cut| cut == word);
         let windows = if every(AUTO[0]) {
             "auto".to_string()
-        } else if every(STAGED[0]) {
-            let weights = STAGED_WEIGHTS
-                .with(|w| w.borrow().clone())
-                .expect("staged weights set");
+        } else if every(STAGED[0])
+            && let Some(weights) = STAGED_WEIGHTS.with(|w| w.borrow().clone())
+        {
             let file = std::env::temp_dir().join(format!(
                 "lv-cut-weights-{}-{}",
                 std::process::id(),
@@ -3654,6 +3653,8 @@ mod tcp {
             ));
             fs::write(&file, weights.to_text()).unwrap();
             format!("staged\ncut-weights {}", file.display())
+        } else if every(STAGED[0]) {
+            "staged".to_string()
         } else {
             cuts.iter()
                 .map(usize::to_string)
@@ -4083,8 +4084,8 @@ mod tcp {
 
     /// One worker under `windows auto` ([`proof_of`]).
     const AUTO: &[usize] = &[usize::MAX];
-    /// `windows staged`, its weights [`STAGED_WEIGHTS`] in a file both
-    /// processes' topologies name.
+    /// `windows staged`: the built-in weights, or [`STAGED_WEIGHTS`] when set,
+    /// in a file both processes' topologies name.
     const STAGED: &[usize] = &[usize::MAX - 1];
 
     thread_local! {
@@ -4187,8 +4188,8 @@ mod tcp {
     /// its own cut and labels its groups as leaf 0 from the placed cuts. The
     /// attempt ends without an error (no fallback in the topology) and the
     /// block is proved as one range: the file of the one-process reference at
-    /// those cuts and of the block proved on one card with no cut at all,
-    /// byte for byte, and the public verifier accepts it.
+    /// those cuts and of the driver the one-card command calls, byte for byte,
+    /// and the public verifier accepts it.
     #[test]
     #[ignore = "three prover processes and the serial range reference"]
     fn a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines() {
@@ -4204,7 +4205,25 @@ mod tcp {
         wide.max_rows.cpu = 512;
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = executor::elf::Elf::load(&elf).unwrap();
-        let one_card = prove_range_compression_reference(&elf, &[], &wide, &[], PROFILE).unwrap();
+        // As `prove_blake3_block_compression`, under this test's windows.
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let one_card = levels::prove_block_levels_routed(
+            elf.as_slice().into(),
+            &[],
+            &crate::lfm::proof::block_base_options_under(&format.zf),
+            &format,
+            &wide,
+            PROFILE.stop(),
+            true,
+            true,
+            false,
+            PROFILE.last(),
+            true,
+        )
+        .unwrap();
+        #[cfg(not(feature = "blake2b-320"))]
+        crate::lfm::designb_host::join_v3_checks().unwrap();
+        let one_card = compression_file(&one_card, PROFILE).unwrap();
         for workers in [1, 2] {
             for staged in [false, true] {
                 let case = format!("{workers} workers, staged {staged}");
@@ -4219,18 +4238,12 @@ mod tcp {
                     rule_cuts(&program, &[], 1 << 8, workers, &rule, &Stop::UNBOUNDED).unwrap();
                 assert_eq!(cuts, (1..=workers).collect::<Vec<_>>(), "{case}");
                 let words = vec![if staged { STAGED[0] } else { AUTO[0] }; workers];
-                if staged {
-                    STAGED_WEIGHTS.with(|w| {
-                        *w.borrow_mut() = Some(crate::block_whir::cluster::cut::Staged::fitted())
-                    });
-                }
-                let actual = proof_of("test_commit_split", &wide, &words, None, false);
-                STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
-                let actual = actual.unwrap_or_else(|error| panic!("{case}: {error}"));
+                let actual = proof_of("test_commit_split", &wide, &words, None, false)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
                 let groups = actual.statement.groups.len();
                 let map = shipped_map(&actual.file, groups);
                 assert!(map.is_none(), "{case}: one leaf, no map");
-                assert_eq!(actual.file, one_card.file, "{case}: the one-card file");
+                assert_eq!(actual.file, one_card, "{case}: the one-card file");
                 let expected =
                     prove_range_compression_reference(&elf, &[], &wide, &cuts, PROFILE).unwrap();
                 assert_eq!(actual.file, expected.file, "{case}");

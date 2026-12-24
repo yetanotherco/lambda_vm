@@ -802,6 +802,7 @@ CLUSTER_SMOKE_TESTS := two_leaf_tcp_matches_one_process_reference \
 test-cluster-cuda-smoke: compile-programs-asm
 	@set -eu; \
 	export LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
+	export LAMBDA_VM_PINNED_POOL_GIB="$${LAMBDA_VM_PINNED_POOL_GIB:-$(CLUSTER_PROCESS_POOL_GIB)}"; \
 	for test in $(CLUSTER_SMOKE_TESTS); do \
 	    $(GPU_TEST_TIMEOUT) cargo nextest run --release -p lambda-vm-prover --lib --features cuda,test-security \
 	        --run-ignored ignored-only --no-tests=fail --test-threads=1 \
