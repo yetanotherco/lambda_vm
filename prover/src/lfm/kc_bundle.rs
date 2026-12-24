@@ -22,7 +22,7 @@
 //! [`super::builder::kc_piece::PieceRelease`] (its modes, level 1's order, the replayable
 //! templates by key digest, the hint keys), parsed strictly. Then (format version 4) section (e), the
 //! release macros' closed items (layout v3): a u32 count and its entries in strictly increasing
-//! digest order, each a macro key's digest ([`closed_digest`]), u32 length, and that record's closed
+//! digest order, each a macro key's digest ([`closed_digest`], the key suite's width), u32 length, and that record's closed
 //! items in their shipped form ([`super::designb_host::sched2::kcclose::encode`]); kept as bytes and
 //! decoded at a record's first use, where the verifier holds them to the record with the same check
 //! as items it searched itself. Pinned with the rest of the file by the version-7 key's bit 4.
@@ -47,16 +47,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::kc_shape::{AffId, KC_SHAPE_DOMAIN};
-use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, key_digest, key_hex};
+use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, KeyHasher, key_digest, key_hex};
 
 /// A process map's lookup by digest (the decoded arm's source outside a bundle).
 type Lookup<'a, T> = &'a dyn Fn(&[u8; 32]) -> Option<Arc<T>>;
 
-/// A section's entries as parsed: each digest and its bytes.
-type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
+/// A section's entries as parsed: each digest (`N` bytes) and its bytes.
+type Entries<'a, const N: usize> = Vec<([u8; N], &'a [u8])>;
 
-/// The bundle's magic and its format version: 3, and under `blake2b-320` 3 with 160 in its third
-/// byte (its ELF, ROM and macros ids are the 160-bit key suite's 40-byte digests), so a bundle of
+/// The bundle's magic and its format version: 4, and under `blake2b-320` 4 with 160 in its third
+/// byte (its ELF, ROM and macros ids and section (e)'s digests are the 160-bit key suite's, 40
+/// bytes), so a bundle of
 /// one key suite is refused by the other's build by name.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
 pub(crate) const KC_BUNDLE_VERSION: u32 = if cfg!(feature = "blake2b-320") {
@@ -142,16 +143,17 @@ pub(crate) struct KcBundle {
     pub(crate) pieces: Option<super::builder::kc_piece::PieceRelease>,
     pub(crate) pieces_len: usize,
     /// Section (e): each release macro's closed items, shipped form, by the key's digest.
-    pub(crate) closed: HashMap<[u8; 32], Vec<u8>>,
+    pub(crate) closed: HashMap<KeyDigest, Vec<u8>>,
     pub(crate) file_digest: KeyDigest,
 }
 
-/// A release macro key's digest in section (e): BLAKE3 over a domain string and the key.
-pub(crate) fn closed_digest(key: &str) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+/// A release macro key's digest in section (e): the key suite's hash over a domain string and the
+/// key.
+pub(crate) fn closed_digest(key: &str) -> KeyDigest {
+    let mut h = KeyHasher::new();
     h.update(b"design-b kc closed items v1\0");
     h.update(key.as_bytes());
-    *h.finalize().as_bytes()
+    h.finalize()
 }
 
 impl KcBundle {
@@ -377,7 +379,7 @@ pub(crate) fn write_bundle_with(
     rows: &BTreeMap<[u8; 32], Vec<u8>>,
     records: &BTreeMap<[u8; 32], Vec<u8>>,
     pieces: &[u8],
-    closed: &BTreeMap<[u8; 32], Vec<u8>>,
+    closed: &BTreeMap<KeyDigest, Vec<u8>>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(KC_BUNDLE_MAGIC);
@@ -388,7 +390,7 @@ pub(crate) fn write_bundle_with(
     for id in [&ids.elf[..], &ids.shape_table, &ids.rom, &ids.macros] {
         out.extend_from_slice(id);
     }
-    let section = |out: &mut Vec<u8>, section: &BTreeMap<[u8; 32], Vec<u8>>| {
+    fn section<const N: usize>(out: &mut Vec<u8>, section: &BTreeMap<[u8; N], Vec<u8>>) {
         let n = u32::try_from(section.len()).expect("a bundle section's count fits");
         out.extend_from_slice(&n.to_le_bytes());
         for (digest, bytes) in section {
@@ -397,7 +399,7 @@ pub(crate) fn write_bundle_with(
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(bytes);
         }
-    };
+    }
     for s in [buses, rows, records] {
         section(&mut out, s);
     }
@@ -427,11 +429,14 @@ impl<'a> Rd<'a> {
     fn u32(&mut self, what: &str) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4, what)?.try_into().unwrap()))
     }
+    fn digest<const N: usize>(&mut self, what: &str) -> Result<[u8; N], String> {
+        Ok(self.take(N, what)?.try_into().unwrap())
+    }
     fn d32(&mut self, what: &str) -> Result<[u8; 32], String> {
-        Ok(self.take(32, what)?.try_into().unwrap())
+        self.digest(what)
     }
     fn dkey(&mut self, what: &str) -> Result<KeyDigest, String> {
-        Ok(self.take(KEY_DIGEST_BYTES, what)?.try_into().unwrap())
+        self.digest(what)
     }
 }
 
@@ -450,9 +455,10 @@ impl KcBundle {
         let version = r.u32("version")?;
         if version != KC_BUNDLE_VERSION {
             return Err(format!(
-                "a K / C bundle of format version {version} ({}; this build reads version \
-                 {KC_BUNDLE_VERSION}, {})",
+                "a K / C bundle of format version {} ({}; this build reads version {}, {})",
+                version & 0xffff,
                 version_suite(version),
+                KC_BUNDLE_VERSION & 0xffff,
                 version_suite(KC_BUNDLE_VERSION)
             ));
         }
@@ -475,12 +481,16 @@ impl KcBundle {
             macros: r.dkey("macros id")?,
         };
         // `hashed`: an entry's digest is its bytes' (sections (a), (b)); a record's is its key's,
-        // and so is a closed items entry's.
-        fn section<'b>(r: &mut Rd<'b>, name: &str, hashed: bool) -> Result<Entries<'b>, String> {
+        // and so is a closed items entry's (of the key suite's width, the others' 32 bytes).
+        fn section<'b, const N: usize>(
+            r: &mut Rd<'b>,
+            name: &str,
+            hashed: bool,
+        ) -> Result<Entries<'b, N>, String> {
             let n = r.u32(name)? as usize;
-            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n.min(1 << 20));
+            let mut out: Entries<'b, N> = Vec::with_capacity(n.min(1 << 20));
             for _ in 0..n {
-                let digest = r.d32(name)?;
+                let digest = r.digest::<N>(name)?;
                 let len = r.u32(name)? as usize;
                 let body = r.take(len, name)?;
                 if let Some((last, _)) = out.last()
@@ -491,7 +501,7 @@ impl KcBundle {
                         hex(&digest)
                     ));
                 }
-                if hashed && entry_digest(body) != digest {
+                if hashed && entry_digest(body)[..] != digest[..] {
                     return Err(format!(
                         "a K / C bundle entry of its {name} is not its digest's ({})",
                         hex(&digest)
@@ -506,7 +516,7 @@ impl KcBundle {
         let record_entries = section(&mut r, "records", false)?;
         let pieces_len = r.u32("piece library length")? as usize;
         let pieces_bytes = r.take(pieces_len, "piece library")?;
-        let closed: HashMap<[u8; 32], Vec<u8>> = section(&mut r, "closed items", false)?
+        let closed: HashMap<KeyDigest, Vec<u8>> = section(&mut r, "closed items", false)?
             .into_iter()
             .map(|(d, b)| (d, b.to_vec()))
             .collect();
@@ -720,13 +730,13 @@ pub(crate) struct Collect {
     /// ([`set_collected_pieces`]); empty: none.
     pub(crate) pieces: Vec<u8>,
     /// Section (e): the release macros' closed items ([`set_collected_closed`]); empty: none.
-    pub(crate) closed: BTreeMap<[u8; 32], Vec<u8>>,
+    pub(crate) closed: BTreeMap<KeyDigest, Vec<u8>>,
 }
 
 /// Hands the generation section (e) (the release macros' closed items, each searched and checked,
 /// [`super::designb_host::sched2::kcclose::ClosedLib::shipped_section`]).
 #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
-pub(crate) fn set_collected_closed(closed: BTreeMap<[u8; 32], Vec<u8>>) -> Result<(), String> {
+pub(crate) fn set_collected_closed(closed: BTreeMap<KeyDigest, Vec<u8>>) -> Result<(), String> {
     COLLECT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

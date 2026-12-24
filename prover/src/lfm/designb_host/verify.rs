@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 use rayon::prelude::*;
 
 use super::super::pieces::{LevelFrame, fixed_sums};
-use super::super::verifier_key::KeyDigest;
+use super::super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, KeyHasher, key_digest};
 use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
 use super::{Body, Entry, NONE, NUM_CHIPS, Page, RomMap, compiler};
 use crate::tables::types::{FE, FEE};
@@ -68,7 +68,7 @@ fn macros_as_read() -> Result<Option<&'static ReadMacros>, String> {
 /// The header digest of the release macros [`MACROS_ENV`] names (checked against the file, its
 /// header not parsed); `None` when the variable is unset.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn release_macros_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn release_macros_digest() -> Result<Option<KeyDigest>, String> {
     Ok(macros_as_read()?.map(|(_, d, _)| *d))
 }
 
@@ -441,38 +441,53 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
 /// A ROM file as the release build writes it (`DBROM003`, little endian): the magic, the ROM's
 /// index digest ([`rom_index`]: what the verifier key's ROM pin holds), the body count, the index
 /// (per body, in strictly increasing id order: its template id (u128), its byte length (u64) and
-/// the BLAKE3 of its bytes), then the bodies in index order, each its label, instruction count,
+/// the key suite's digest of its bytes, [`key_digest`]), then the bodies in index order, each its label, instruction count,
 /// word count, first value word, and per chip its rows, width and cells (a canonical u64 constant
 /// and a u32 word each). `DBROM002` (one digest over every body, recomputed in full on every load)
 /// is refused by name.
-pub(crate) const ROM_MAGIC: &[u8; 8] = b"DBROM003";
+///
+/// The magic states the digests' width. The 128-bit suite's file is `DBROM003` (32 bytes, BLAKE3);
+/// under `blake2b-320` it is `DBROM3`, a zero byte and the width, 40 (BLAKE2b-320), so a file of one
+/// key suite is refused by the other's build by name.
+pub(crate) const ROM_MAGIC: &[u8; 8] = if cfg!(feature = "blake2b-320") {
+    ROM_MAGIC_160
+} else {
+    ROM_MAGIC_128
+};
+const ROM_MAGIC_128: &[u8; 8] = b"DBROM003";
+const ROM_MAGIC_160: &[u8; 8] = b"DBROM3\0\x28";
 
 /// Bytes of one index entry: id, length, digest.
-const ROM_ENTRY: usize = 16 + 8 + 32;
+const ROM_ENTRY: usize = 16 + 8 + KEY_DIGEST_BYTES;
+
+/// Where the header's body count lies (after the magic and the index digest) and where the index
+/// starts.
+const ROM_COUNT: usize = 8 + KEY_DIGEST_BYTES;
+const ROM_TOP: usize = ROM_COUNT + 8;
 
 /// A `DBROM003` file's index as read: each body's id, byte range and digest, and the index digest
 /// recomputed over the index and this build's format constants.
 pub(crate) struct RomIndex {
-    pub(crate) digest: [u8; 32],
-    pub(crate) bodies: Vec<(u128, std::ops::Range<usize>, [u8; 32])>,
+    pub(crate) digest: KeyDigest,
+    pub(crate) bodies: Vec<(u128, std::ops::Range<usize>, KeyDigest)>,
 }
 
-/// ★ The index of a `DBROM003` file and its digest, BLAKE3 over a domain string, the body count,
-/// the index bytes, and the format constants a key carries (the canonical tier rule's digest and
+/// ★ The index of a `DBROM003` file and its digest, the key suite's hash over a domain string, the
+/// body count, the index bytes, and the format constants a key carries (the canonical tier rule's digest and
 /// the release constant list, as `DBROM002`'s digest hashed them): so a ROM made under other
 /// constants has another digest. Refuses another magic (`DBROM002` by name), a truncated index, a
 /// header digest that is not the one recomputed, ids not strictly increasing, and body lengths
 /// that do not tile the rest of the file exactly. Looks at no body's bytes.
 pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
     let digest = index_pin(d)?;
-    let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
-    let n = u64::from_le_bytes(d[40..48].try_into().expect("8 bytes"));
+    let want: KeyDigest = d[8..ROM_COUNT].try_into().expect("a digest's bytes");
+    let n = u64::from_le_bytes(d[ROM_COUNT..ROM_TOP].try_into().expect("8 bytes"));
     let index_len = n as usize * ROM_ENTRY;
-    let index = &d[48..48 + index_len];
+    let index = &d[ROM_TOP..ROM_TOP + index_len];
     if digest != want {
         return Err("the ROM index digest differs from its header".into());
     }
-    let mut at = 48 + index_len;
+    let mut at = ROM_TOP + index_len;
     let mut bodies = Vec::with_capacity(index_len / ROM_ENTRY);
     for (b, e) in index.chunks_exact(ROM_ENTRY).enumerate() {
         let h = u128::from_le_bytes(e[..16].try_into().expect("16 bytes"));
@@ -490,7 +505,7 @@ pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
             .and_then(|l| at.checked_add(l))
             .filter(|&end| end <= d.len())
             .ok_or_else(|| format!("body {b} ({h:032x}): {len} bytes past the file's end"))?;
-        bodies.push((h, at..end, e[24..].try_into().expect("32 bytes")));
+        bodies.push((h, at..end, e[24..].try_into().expect("a digest's bytes")));
         at = end;
     }
     if at != d.len() {
@@ -503,8 +518,8 @@ pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
 /// ([`index_digest`]) as the header's count delimits them, with nothing else read (no id, length or
 /// body looked at), so the pin is checked before any structure of the file is parsed
 /// ([`pin_then_parse`]); [`rom_index`] then parses the index of a pinned file. Refuses another magic
-/// (`DBROM002` by name) and an index past the file's end.
-pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
+/// (`DBROM002` and the other key suite's file by name) and an index past the file's end.
+pub(crate) fn index_pin(d: &[u8]) -> Result<KeyDigest, String> {
     let magic = d.get(..8).ok_or("truncated at byte 0")?;
     if magic == b"DBROM002" {
         return Err(
@@ -513,19 +528,25 @@ pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
                 .into(),
         );
     }
+    if magic != ROM_MAGIC && (magic == ROM_MAGIC_128 || magic == ROM_MAGIC_160) {
+        return Err(format!(
+            "a DBROM003 file of {}-byte digests: this verifier's suite takes {KEY_DIGEST_BYTES}",
+            if magic == ROM_MAGIC_160 { 40 } else { 32 }
+        ));
+    }
     if magic != ROM_MAGIC {
         return Err("not a DBROM003 file".into());
     }
     let n = u64::from_le_bytes(
-        d.get(40..48)
-            .ok_or("truncated at byte 40")?
+        d.get(ROM_COUNT..ROM_TOP)
+            .ok_or_else(|| format!("truncated at byte {ROM_COUNT}"))?
             .try_into()
             .expect("8 bytes"),
     );
     let index = usize::try_from(n)
         .ok()
         .and_then(|n| n.checked_mul(ROM_ENTRY))
-        .and_then(|l| d.get(48..48usize.checked_add(l)?))
+        .and_then(|l| d.get(ROM_TOP..ROM_TOP.checked_add(l)?))
         .ok_or_else(|| format!("an index of {n} bodies past the file's end"))?;
     Ok(index_digest(n, index))
 }
@@ -542,7 +563,7 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
         .enumerate()
         .map(|(b, (h, range, digest))| {
             let bytes = &d[range.clone()];
-            if blake3::hash(bytes).as_bytes() != digest {
+            if key_digest(bytes) != *digest {
                 return Err(format!(
                     "body {b} ({h:032x}): its bytes are not its index digest's"
                 ));
@@ -694,7 +715,7 @@ pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Ve
     for (h, bytes) in &all {
         index.extend_from_slice(&h.to_le_bytes());
         index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        index.extend_from_slice(blake3::hash(bytes).as_bytes());
+        index.extend_from_slice(&key_digest(bytes));
     }
     rom_file_of(&index, all.iter().map(|x| x.1.as_slice()))
 }
@@ -703,19 +724,19 @@ pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Ve
 fn rom_file_of<'a>(index: &[u8], bodies: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let n = (index.len() / ROM_ENTRY) as u64;
     let mut v = ROM_MAGIC.to_vec();
-    v.extend_from_slice(&[0; 32]);
+    v.extend_from_slice(&[0; KEY_DIGEST_BYTES]);
     v.extend_from_slice(&n.to_le_bytes());
     v.extend_from_slice(index);
     for b in bodies {
         v.extend_from_slice(b);
     }
-    v[8..40].copy_from_slice(&index_digest(n, index));
+    v[8..ROM_COUNT].copy_from_slice(&index_digest(n, index));
     v
 }
 
 /// [`rom_index`]'s digest of an index of `n` bodies.
-fn index_digest(n: u64, index: &[u8]) -> [u8; 32] {
-    let mut hs = blake3::Hasher::new();
+fn index_digest(n: u64, index: &[u8]) -> KeyDigest {
+    let mut hs = KeyHasher::new();
     hs.update(b"design-b release rom v3");
     hs.update(&n.to_le_bytes());
     hs.update(index);
@@ -727,7 +748,7 @@ fn index_digest(n: u64, index: &[u8]) -> [u8; 32] {
             hs.update(&super::canon(x).to_le_bytes());
         }
     }
-    *hs.finalize().as_bytes()
+    hs.finalize()
 }
 
 /// [`Facts`] by template digest (probed only).
@@ -2606,7 +2627,6 @@ pub(crate) fn level1_values(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::verifier_key::{KEY_DIGEST_BYTES, key_digest};
     use super::super::body_id;
     use super::*;
 
@@ -3037,7 +3057,7 @@ mod tests {
         for (h, bytes) in bodies {
             index.extend_from_slice(&h.to_le_bytes());
             index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            index.extend_from_slice(blake3::hash(bytes).as_bytes());
+            index.extend_from_slice(&key_digest(bytes));
         }
         rom_file_of(&index, bodies.iter().map(|b| b.1.as_slice()))
     }
@@ -3068,6 +3088,18 @@ mod tests {
         let mut two = good.clone();
         two[..8].copy_from_slice(b"DBROM002");
         assert!(refused(&two).contains("a DBROM002 file"));
+        // The other key suite's file, by its digests' width.
+        let (other, width) = if ROM_MAGIC == ROM_MAGIC_160 {
+            (ROM_MAGIC_128, 32)
+        } else {
+            (ROM_MAGIC_160, 40)
+        };
+        two[..8].copy_from_slice(other);
+        let e = refused(&two);
+        assert!(
+            e.contains(&format!("a DBROM003 file of {width}-byte digests")),
+            "{e}"
+        );
         let mut magic = good.clone();
         magic[7] = b'9';
         assert!(refused(&magic).contains("not a DBROM003 file"));
@@ -3153,7 +3185,7 @@ mod tests {
         assert!(refused(&rom_raw(&[(0, long)])).contains("truncated"));
         // An index of more bodies than the file holds is refused before room is made for it.
         let mut many = rom_file([(ia, &a)].into_iter());
-        many[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        many[ROM_COUNT..ROM_TOP].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(refused(&many).contains("past the file's end"));
     }
 

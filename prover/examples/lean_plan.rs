@@ -41,35 +41,47 @@ fn main() {
 }
 
 /// `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design B level-1
-/// ROM file (`LAMBDA_DESIGNB_KEY`, a version-6 key; its other pins kept).
+/// ROM file's index digest (`LAMBDA_DESIGNB_KEY`, `DBROM003`, a version-6 key; its other pins kept).
 fn rompin(args: &[String]) {
     let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
         &std::fs::read(&args[2]).expect("the key reads"),
     )
     .expect("a verifier key");
     let rom = std::fs::read(&args[3]).expect("the ROM file reads");
-    pinned(
-        "ROMPIN rom",
+    let pin =
+        lambda_vm_prover::lfm::kc_release::designb_rom_pin(&rom).expect("a DBROM003 ROM file");
+    pinned_as(
+        "ROMPIN rom index digest",
         &args[4],
-        vk.with_designb_rom(key_digest(&rom)),
-        &rom,
+        vk.with_designb_rom(pin),
+        &pin,
     );
 }
 
-/// Writes the pinned key `vk` to `out` and prints `what`, the pin (the key suite's digest of
-/// `file`), the key's size and the key's own digest in that suite.
+/// [`pinned_as`] with the key suite's digest of `file` as the pin.
 fn pinned(
     what: &str,
     out: &str,
     vk: lambda_vm_prover::lfm::verifier_key::VerifierKey,
     file: &[u8],
 ) {
+    pinned_as(what, out, vk, &key_digest(file));
+}
+
+/// Writes the pinned key `vk` to `out` and prints `what`, the pin, the key's size and the key's own
+/// digest in the key suite.
+fn pinned_as(
+    what: &str,
+    out: &str,
+    vk: lambda_vm_prover::lfm::verifier_key::VerifierKey,
+    pin: &[u8],
+) {
     use lambda_vm_prover::lfm::verifier_key::key_hex;
     let bytes = vk.to_bytes();
     std::fs::write(out, &bytes).expect("the key writes");
     println!(
         "{what} {} -> key {} bytes, digest {}",
-        key_hex(&key_digest(file)),
+        key_hex(pin),
         bytes.len(),
         key_hex(&key_digest(&bytes))
     );

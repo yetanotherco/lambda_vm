@@ -283,11 +283,12 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   a body reads by a fixed address is a release constant; everything else it
   reads from outside is a word of its leaf. The rows are the compiler's, so
   (U′) holds inside the body by the layout above. The file (`DBROM003`)
-  starts with an index: per body its id, length and BLAKE3. The verifier key
-  pins the index digest (over a domain string, the index and the format
-  constants: the canonical tier rule and the release constant list), and the
-  verifier hashes the index against that pin before it parses anything
-  (`verify::index_pin`). It then requires the bodies to tile the file, holds
+  starts with an index: per body its id, length and digest in the key suite
+  (BLAKE3, 32 bytes; BLAKE2b-320, 40 bytes, under `blake2b-320`, whose magic
+  states that width). The verifier key pins the index digest (over a domain
+  string, the index and the format constants: the canonical tier rule and the
+  release constant list), and the verifier hashes the index against that pin
+  before it parses anything (`verify::index_pin`). It then requires the bodies to tile the file, holds
   each body to its index digest and checks it on its own: lengths, cells =
   rows x width, word bounds, canonical constants, and the body stored under
   its own template id (`verify::parse_rom`). The release writer checks the

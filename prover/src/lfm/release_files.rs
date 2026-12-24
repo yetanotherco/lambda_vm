@@ -262,7 +262,7 @@ const MOST_MACHINES: usize = 16;
 /// Parses the header of the release macros given, if any: a file cut short stops a process at its
 /// start, not at its first block.
 fn parse_macros() -> Result<(), String> {
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     super::designb_host::verify::release_macros()?;
     Ok(())
 }
