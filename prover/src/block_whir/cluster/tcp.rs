@@ -9,7 +9,7 @@ use super::{super::*, Owned, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
     cluster_levels::{self, BuiltJoin, LeafArena, LeafInput, LeafMap, LeafPrebuild},
-    last_level::{LastLevel, ProofCompression},
+    last_level::ProofCompression,
     levels::level_rounds,
     merkle_cap::CapMux,
     release_files::ReleaseFiles,
@@ -1577,20 +1577,25 @@ enum Slot {
     Committed(Receipt),
 }
 
-/// The statement, its leaf map, the join's (or one leaf's) proof and each
-/// leaf's points (none for one leaf), with a retained join level when opted in.
+/// The statement, its leaf map, the join's proof and each leaf's points, with
+/// a retained join level when opted in.
 type RangeLevels = (
     OwnedBlockStatement,
-    Option<LeafMap>,
+    LeafMap,
     WlfmProof,
     cluster_levels::JoinPoints,
     Option<cluster_levels::JoinLevel>,
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
-/// What a range attempt proved: today's range levels.
+/// How a range attempt ended.
 pub(crate) enum RangeOutcome {
+    /// Two or more machines had groups: the range levels, proved.
     Levels(Box<RangeLevels>),
+    /// The coordinator owned every group (the block halted before any worker's
+    /// range began). No level is proved and the workers have finished; the
+    /// caller proves the block as one range.
+    OneRange,
 }
 
 type OpenedLevels = (
@@ -1781,7 +1786,7 @@ fn prove_as<'a>(
     format: &BlockFormat,
     stamps: &mut BlockStamps,
     own_commits: impl FnOnce() -> Result<Owned<'a>, Error>,
-) -> Result<Option<RangeLevels>, Error> {
+) -> Result<RangeOutcome, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
     let Coordinator {
@@ -2127,6 +2132,10 @@ fn prove_as<'a>(
         Ok::<_, Error>(())
     })?;
     let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
+    let Some(map) = map else {
+        finish_one_range(coordinator, &owners, deadline)?;
+        return Ok(RangeOutcome::OneRange);
+    };
     let derive_plan = || {
         let plan = cluster_levels::cluster_plan_from(
             program,
@@ -2134,7 +2143,7 @@ fn prove_as<'a>(
             format,
             statement,
             Some(prepared_roots.as_slice()).into(),
-            map.as_ref(),
+            Some(&map),
         )
         .map_err(fail)?;
         mark_plan_done(clock);
@@ -2150,14 +2159,47 @@ fn prove_as<'a>(
         open_local,
         &mut join_level,
     )?;
-    Ok(Some((
+    Ok(RangeOutcome::Levels(Box::new((
         statement.to_owned(),
         map,
         proof,
         points,
         join_level,
         wrap_plan,
-    )))
+    ))))
+}
+
+/// Ends, after Bind, an attempt whose groups are all the coordinator's. Its
+/// groups were committed under range labels, which a plan without a leaf map
+/// does not derive, so no leaf can be proved over them: the block is proved
+/// again as one range. A worker without groups opens nothing and only
+/// reports the end of its openings; any leaf frame from it is refused.
+fn finish_one_range(
+    coordinator: &Coordinator<'_>,
+    owners: &[usize],
+    deadline: Instant,
+) -> Result<(), Error> {
+    if owners != [coordinator.peers.len()] {
+        return Err(fail("the terminal machine has no leaf"));
+    }
+    Phase {
+        name: "leaf",
+        reply: Kind::Leaf,
+        end: Kind::OpenedAll,
+        duration: coordinator.topology.open,
+        peers: &coordinator.peers,
+        attempt: coordinator.attempt,
+    }
+    .run_until(
+        deadline,
+        coordinator.clock,
+        |_, _, _| Ok(()),
+        |_, _, _, _| Err(wire::invalid("unexpected worker leaf")),
+    )
+    .map_err(peer_io)?;
+    finish_peers(coordinator);
+    coordinator.clock.mark("one-range");
+    Ok(())
 }
 
 fn finish_peers(coordinator: &Coordinator<'_>) {
@@ -2579,7 +2621,6 @@ fn open_levels(
         .position(|&id| id == local)
         .ok_or_else(|| fail("the terminal machine has no leaf"))?;
     let mut received_artifacts = vec![None; coordinator.peers.len()];
-    let last = LastLevel::pinned();
     let join_format = cluster_levels::JoinFormat::compression(coordinator.compression);
     let phase = Phase {
         name: "leaf",
@@ -2589,114 +2630,99 @@ fn open_levels(
         peers: &coordinator.peers,
         attempt: coordinator.attempt,
     };
-    let closed = owners.len() == 1;
     let (free_tx, free_rx) = mpsc::channel();
     let mut piece_bytes = vec![0usize; coordinator.peers.len()];
     let mut streamed_proofs = vec![None; coordinator.peers.len()];
-    let (plan, closed_proof, built_join) = std::thread::scope(|scope| {
+    let (plan, built_join) = std::thread::scope(|scope| {
         let (artifacts_tx, artifacts_rx) = mpsc::channel();
-        let artifacts_tx = (!closed).then_some(artifacts_tx);
         let local_artifacts = artifacts_tx.clone();
         let (proof_tx, proof_rx) = mpsc::channel();
-        let proof_tx = (!closed).then_some(proof_tx);
         let local_proofs = proof_tx.clone();
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
         let w = cluster_levels::w_on();
         let (bits_tx, bits_rx) = mpsc::channel();
-        let join = (!closed).then(|| {
-            scope.spawn(move || {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if w {
-                        return build_w_join(
-                            artifacts_rx,
-                            owners,
-                            local_leaf,
-                            local,
-                            coordinator.compression,
-                            clock,
-                            proof_rx,
-                            free_rx,
-                            bits_rx,
-                        );
-                    }
-                    build_join_from_artifacts(
+        let join = scope.spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if w {
+                    return build_w_join(
                         artifacts_rx,
                         owners,
                         local_leaf,
                         local,
-                        join_format,
+                        coordinator.compression,
                         clock,
                         proof_rx,
                         free_rx,
-                    )
-                    .map(|built| JoinOut::Built(Box::new(built)))
-                }))
-                .unwrap_or_else(|_| Err(fail("join build thread panicked")))
-            })
+                        bits_rx,
+                    );
+                }
+                build_join_from_artifacts(
+                    artifacts_rx,
+                    owners,
+                    local_leaf,
+                    local,
+                    join_format,
+                    clock,
+                    proof_rx,
+                    free_rx,
+                )
+                .map(|built| JoinOut::Built(Box::new(built)))
+            }))
+            .unwrap_or_else(|_| Err(fail("join build thread panicked")))
         });
         let local_proof = scope.spawn(move || {
             let (plan, _, pre, arena) = with_settings(Some(coordinator.settings()), || {
                 range_leaf_inputs(|| Ok((derive_plan()?, local_leaf)), open_local, bind, clock)
             })?;
-            let proof = if closed {
-                cluster_levels::prove_closed_leaf(&plan, pre, last, clock, |level| {
-                    arena.prove(level, clock)
-                })
-                .map(Some)
-                .map_err(fail)
-            } else {
-                let tx = local_proofs.expect("the join's proof sender");
-                let own_sink = |index, words: Vec<_>| {
-                    let bytes = std::mem::size_of_val(words.as_slice());
-                    clock.mark_with(
-                        format_args!("leaf-piece-handoff-local-{index}"),
-                        format_args!(" leaf={local_leaf} bytes={bytes}"),
-                    );
-                    let _ = tx.send(cluster_levels::JoinInput::Piece(local_leaf, index, words));
-                };
-                let proved = cluster_levels::prove_leaf_with_artifacts(
-                    &plan,
-                    local_leaf,
-                    pre,
-                    arena,
-                    clock,
-                    |child| {
-                        if w {
-                            let _ = bits_tx.send(cluster_levels::WPlanBits::of(&plan));
-                        }
-                        if let Some(tx) = local_artifacts.as_ref() {
-                            clock.mark("leaf-artifacts-local");
-                            let artifact = JoinArtifact::Local(
-                                Box::new(child.clone()),
-                                plan.child_layout(),
-                                level_rounds(&plan),
-                                leaf_group_counts(&plan, owners.len()),
-                                cluster_levels::cluster_bounds(&plan)?,
-                            );
-                            clock.mark_with(
-                                "leaf-artifacts-handoff-local",
-                                format_args!(" leaf={local_leaf}"),
-                            );
-                            tx.send(artifact)
-                                .map_err(|_| "join artifact receiver stopped")?;
-                        }
-                        Ok(())
-                    },
-                    &own_sink,
-                );
-                let _ = free_tx.send(());
-                let (_, proof) = proved.map_err(fail)?;
-                clock.mark("leaf-received-local");
+            let own_sink = |index, words: Vec<_>| {
+                let bytes = std::mem::size_of_val(words.as_slice());
                 clock.mark_with(
-                    "leaf-proof-handoff-local",
-                    format_args!(" leaf={local_leaf}"),
+                    format_args!("leaf-piece-handoff-local-{index}"),
+                    format_args!(" leaf={local_leaf} bytes={bytes}"),
                 );
-                let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, proof));
-                Ok(None)
-            }?;
+                let _ =
+                    local_proofs.send(cluster_levels::JoinInput::Piece(local_leaf, index, words));
+            };
+            let proved = cluster_levels::prove_leaf_with_artifacts(
+                &plan,
+                local_leaf,
+                pre,
+                arena,
+                clock,
+                |child| {
+                    if w {
+                        let _ = bits_tx.send(cluster_levels::WPlanBits::of(&plan));
+                    }
+                    clock.mark("leaf-artifacts-local");
+                    let artifact = JoinArtifact::Local(
+                        Box::new(child.clone()),
+                        plan.child_layout(),
+                        level_rounds(&plan),
+                        leaf_group_counts(&plan, owners.len()),
+                        cluster_levels::cluster_bounds(&plan)?,
+                    );
+                    clock.mark_with(
+                        "leaf-artifacts-handoff-local",
+                        format_args!(" leaf={local_leaf}"),
+                    );
+                    local_artifacts
+                        .send(artifact)
+                        .map_err(|_| "join artifact receiver stopped")?;
+                    Ok(())
+                },
+                &own_sink,
+            );
+            let _ = free_tx.send(());
+            let (_, proof) = proved.map_err(fail)?;
+            clock.mark("leaf-received-local");
+            clock.mark_with(
+                "leaf-proof-handoff-local",
+                format_args!(" leaf={local_leaf}"),
+            );
+            let _ = local_proofs.send(cluster_levels::JoinInput::Proof(local_leaf, proof));
             clock.mark("wait-leaf-relay");
-            Ok::<_, Error>((plan, proof))
+            Ok::<_, Error>(plan)
         });
         let relayed = phase
             .run_until(
@@ -2716,9 +2742,6 @@ fn open_levels(
                         );
                     };
                     if kind == Kind::LeafPiece {
-                        let tx = proof_tx
-                            .as_ref()
-                            .ok_or_else(|| wire::invalid("unexpected leaf piece"))?;
                         let Some(artifact_bytes) = received_artifacts[id] else {
                             return Err(wire::invalid("leaf piece arrived before its artifacts"));
                         };
@@ -2744,7 +2767,7 @@ fn open_levels(
                             " target=lander leaf={leaf} piece={}",
                             reply.index
                         ));
-                        let _ = tx.send(cluster_levels::JoinInput::Piece(
+                        let _ = proof_tx.send(cluster_levels::JoinInput::Piece(
                             leaf,
                             reply.index as usize,
                             words,
@@ -2752,9 +2775,6 @@ fn open_levels(
                         return Ok(());
                     }
                     if kind == Kind::LeafArtifacts {
-                        let tx = artifacts_tx
-                            .as_ref()
-                            .ok_or_else(|| wire::invalid("unexpected early leaf artifacts"))?;
                         let reply: LeafArtifactsReply = wire::decode(bytes)?;
                         take_leaf_reply(
                             &mut received_artifacts,
@@ -2766,13 +2786,11 @@ fn open_levels(
                         )?;
                         clock.mark(format_args!("leaf-artifacts-received-W{id}"));
                         handoff(format_args!(" target=artifacts"));
-                        tx.send(JoinArtifact::Worker(id, reply.artifacts))
+                        artifacts_tx
+                            .send(JoinArtifact::Worker(id, reply.artifacts))
                             .map_err(|_| wire::invalid("join artifact receiver stopped"))?;
                         return Ok(());
                     }
-                    let tx = proof_tx
-                        .as_ref()
-                        .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
                     let Some(artifact_bytes) = received_artifacts[id] else {
                         return Err(wire::invalid("leaf proof arrived before its artifacts"));
                     };
@@ -2788,7 +2806,7 @@ fn open_levels(
                             .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
                         clock.mark(format_args!("w-wrap-received-W{id}"));
                         handoff(format_args!(" target=w-join leaf={leaf}"));
-                        let _ = tx.send(cluster_levels::JoinInput::Proof(
+                        let _ = proof_tx.send(cluster_levels::JoinInput::Proof(
                             cluster_levels::W_WRAP_TAG + leaf,
                             reply.proof,
                         ));
@@ -2813,7 +2831,7 @@ fn open_levels(
                         .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
                     clock.mark(format_args!("leaf-received-W{id}"));
                     handoff(format_args!(" target=lander leaf={leaf}"));
-                    let _ = tx.send(cluster_levels::JoinInput::Proof(leaf, proof));
+                    let _ = proof_tx.send(cluster_levels::JoinInput::Proof(leaf, proof));
                     Ok(())
                 },
             )
@@ -2821,9 +2839,7 @@ fn open_levels(
         drop(artifacts_tx);
         drop(proof_tx);
         let relayed = relayed.and_then(|()| {
-            if !closed {
-                leaves_in_order(owners, local_leaf, (), &mut streamed_proofs, |_, ()| Ok(()))?;
-            }
+            leaves_in_order(owners, local_leaf, (), &mut streamed_proofs, |_, ()| Ok(()))?;
             Ok(())
         });
         // Join both threads by hand on every path: the scope panics on exit if
@@ -2833,12 +2849,10 @@ fn open_levels(
             .join()
             .map_err(|_| fail("coordinator leaf thread panicked"))
             .and_then(|local| local);
-        let (plan, local) = match relayed.and(local) {
-            Ok(local) => local,
+        let plan = match relayed.and(local) {
+            Ok(plan) => plan,
             Err(error) => {
-                if let Some(join) = join {
-                    let _ = join.join();
-                }
+                let _ = join.join();
                 return Err(error);
             }
         };
@@ -2847,17 +2861,11 @@ fn open_levels(
         // running, and before proving the join or checking the file.
         finish_peers(coordinator);
         let join = join
-            .map(|join| {
-                join.join()
-                    .map_err(|_| fail("join build thread panicked"))?
-            })
-            .transpose()?;
-        Ok::<_, Error>((plan, local, join))
+            .join()
+            .map_err(|_| fail("join build thread panicked"))??;
+        Ok::<_, Error>((plan, join))
     })?;
-    if let Some(proof) = closed_proof {
-        return Ok((proof, cluster_levels::JoinPoints::ready(Vec::new()), None));
-    }
-    match built_join.ok_or_else(|| fail("missing early join"))? {
+    match built_join {
         JoinOut::Built(built) => built
             .prove_streamed(clock, retained)
             .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
@@ -5077,8 +5085,7 @@ fn prove_ranges_with(
             stamps,
             join_commits,
         )
-        .and_then(|proof| proof.ok_or_else(|| fail("range levels: no proof")))
-        .map(|proof| (RangeOutcome::Levels(Box::new(proof)), cycles))
+        .map(|outcome| (outcome, cycles))
         .map_err(stop)
     })
 }
@@ -6503,8 +6510,7 @@ mod repeat_tests {
                 None,
             )
             .unwrap();
-            let RangeOutcome::Levels(proof) = proof;
-            assert!(proof.1.is_some(), "two leaves");
+            assert!(matches!(proof, RangeOutcome::Levels(_)), "two leaves");
         };
         std::thread::scope(|scope| {
             let worker =

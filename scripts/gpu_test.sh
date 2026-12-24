@@ -8,7 +8,7 @@
 #   3. production-posture coverage       (make test-prover-comprehensive-cuda)
 #   4. cross-posture proof rejection     (make test-cross-posture-cuda)
 #   5. fixed-seed proof identities      (make test-prover-identities-cuda)
-#   6. a cluster range over TCP         (make test-cluster-cuda-smoke)
+#   6. cluster ranges, one-window blocks (make test-cluster-cuda-smoke)
 #   7. multilinear device parity         (make test-multilinear-cuda)
 #
 # Runs on the rented Vast box from the gpu-tests.yml merge-queue workflow. All groups
@@ -143,7 +143,7 @@ CARGO_TARGET_DIR="$build_root/gpu-suite" run test-prover-cuda  # Group 2: prover
 run test-prover-comprehensive-cuda  # Group 3: production proof
 run test-cross-posture-cuda         # Group 4: production refusal of TEST proofs
 CUDA_IDENTITY_LISTS=.config/cuda-merge-identity-tests.txt run test-prover-identities-cuda
-run test-cluster-cuda-smoke          # Group 6: one range across TCP
+run test-cluster-cuda-smoke          # Group 6: ranges over TCP, one-window blocks
 CARGO_TARGET_DIR="$build_root/gpu-multilinear" run test-multilinear-cuda  # Group 7
 
 if [ "$fail" -ne 0 ]; then
