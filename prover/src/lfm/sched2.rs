@@ -7346,10 +7346,11 @@ mod tests {
     /// A release recording holds the level-1 program of its build's posture: under `test-security`
     /// (fewer queries) it would be another, smaller program's, so it is refused.
     fn refuse_the_test_posture() {
-        assert!(
-            !cfg!(feature = "test-security"),
-            "a release recording in a test-security build: refused (build without that feature)"
-        );
+        if cfg!(feature = "test-security") {
+            panic!(
+                "a release recording in a test-security build: refused (build without that feature)"
+            );
+        }
     }
 
     /// A test-security build refuses to record or write the release macros, before it reads
