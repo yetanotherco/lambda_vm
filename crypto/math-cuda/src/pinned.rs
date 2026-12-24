@@ -23,11 +23,11 @@
 //! The arenas' hooks carve each extent from the pool, or take it from
 //! jemalloc's default hooks once the pool is spent. They never decommit or
 //! unmap an extent, and never merge two extents that lie in different pieces
-//! of the pool (each piece is locked apart). A purge returns the pages of a
-//! free extent the default hooks made and keeps its addresses for reuse; it
-//! never touches the pool's. They allocate nothing and lock nothing (their
-//! bookkeeping is atomics in statics), so jemalloc is never re-entered and no
-//! driver call waits on them.
+//! of the pool (each piece is locked apart). A purge asks the default hooks to
+//! return the pages of a free extent they made (they can refuse) and keeps its
+//! addresses for reuse; it never touches the pool's. They allocate nothing and
+//! lock nothing (their bookkeeping is atomics in statics), so jemalloc is never
+//! re-entered and no driver call waits on them.
 //!
 //! A copy from or into page-locked memory returns before the DMA ends, where
 //! one through pageable memory returns after it. The buffers made here are
@@ -1244,7 +1244,7 @@ unsafe extern "C" fn hook_alloc(
 
 /// Kept: no extent's addresses go back to the system while the process lives
 /// (jemalloc retains them and reuses them). The pages of an extent outside
-/// the pool do, at a purge ([`hook_purge_forced`]).
+/// the pool can, at a purge ([`hook_purge_forced`]).
 unsafe extern "C" fn hook_dalloc(
     _hooks: *mut jem::extent_hooks_t,
     _addr: *mut c_void,
@@ -1261,9 +1261,10 @@ fn in_pool(at: usize, len: usize) -> bool {
     at < base + POOL_LEN.load(Ordering::Relaxed) && base < at + len
 }
 
-/// Returns a free extent's pages through the default hooks, which leave its
-/// addresses mapped and reading as zeros. Refused (`true`) for the pool: the
-/// card keeps the pages it locked, and the addresses must stay theirs.
+/// Asks the default hooks to return a free extent's pages; where they do, its
+/// addresses stay mapped and read as zeros, and their refusal (`true`) is
+/// passed on. Always refused for the pool: the card keeps the pages it locked,
+/// and the addresses must stay theirs.
 unsafe extern "C" fn hook_purge_forced(
     _hooks: *mut jem::extent_hooks_t,
     addr: *mut c_void,

@@ -1085,8 +1085,8 @@ fn cmd_prove_cluster_series(
     verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
-    // Read here only to refuse a bad value before the first block: the join
-    // reads it for each block.
+    // Read here only to refuse a bad value before the first block: the proving
+    // path reads the setting when it needs it.
     prover::lfm::last_level::wrap_stream_setting()?;
     let key = read_verifier_key(verifier_key)?;
     // Read once, within the cluster's limit.
