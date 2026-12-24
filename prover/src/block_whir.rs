@@ -6662,6 +6662,7 @@ impl PackPlan {
 
     /// [`Packer::place`]'s decisions for a table of `key` and `shape`
     /// (`sends_local`: it has local sends).
+    #[cfg(test)]
     fn place(&mut self, key: Key, shape: (usize, usize), sends_local: bool) -> Result<(), Error> {
         self.place_kind(key, shape, sends_local, None)
     }
@@ -6785,7 +6786,8 @@ pub(crate) fn estimate_groups(
     tables: &mut Vec<crate::tables::trace_builder::estimate::TableShape>,
     streamed: Vec<(StreamTable, usize)>,
     page_configs: &[crate::tables::page::PageConfig],
-) -> Result<usize, Error> {
+    slots: bool,
+) -> Result<Vec<Vec<u32>>, Error> {
     use crate::tables::{local_bytes, trace_builder::estimate::TableShape};
     use stark::traits::AIR;
 
@@ -6801,6 +6803,9 @@ pub(crate) fn estimate_groups(
         format.local_lookups(),
         true,
     );
+    if slots {
+        plan = plan.with_slot();
+    }
     let indices: std::collections::HashMap<_, _> = tables
         .iter()
         .enumerate()
@@ -6812,10 +6817,11 @@ pub(crate) fn estimate_groups(
         let i = *indices
             .get(name.as_str())
             .ok_or_else(|| Error::Prover(format!("missing streamed table {name}")))?;
-        plan.place(
+        plan.place_kind(
             Key::Streamed(table, chunk),
             shapes[i],
             format.local_lookups() && table == StreamTable::KeccakRnd,
+            Some(stream_base(table)),
         )?;
         placed[i] = true;
     }
@@ -6842,10 +6848,11 @@ pub(crate) fn estimate_groups(
         if i == prepared[0] {
             plan.reserve_prepared(&prepared_shapes)?;
         }
-        plan.place(
+        plan.place_kind(
             Key::Air(i),
             shapes[i],
             format.local_lookups() && is_keccak_rnd(i),
+            Some(&slot_plan::kind_of(&tables[i].name)),
         )?;
     }
     let keys = plan.finish()?;
@@ -6871,12 +6878,32 @@ pub(crate) fn estimate_groups(
             group: 0,
         });
     }
+    // The slot plan's groups in the order the statement lists them ([`early_statement`]).
+    let groups = if slots {
+        let labelled: Vec<Vec<(String, usize, usize)>> = groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|&i| {
+                        let t = &tables[i as usize];
+                        let vars = t.padded_rows.trailing_zeros() as usize;
+                        (slot_plan::kind_of(&t.name), t.main, vars)
+                    })
+                    .collect()
+            })
+            .collect();
+        let labels = slot_plan::labels_of_groups(&labelled, stack).map_err(Error::Prover)?;
+        slot_plan::stated_groups(&groups, &slot_plan::canonical_order(&labels), base)
+    } else {
+        groups
+    };
     for (group, indices) in groups.iter().enumerate() {
         for &i in indices {
             tables[i as usize].group = group;
         }
     }
-    Ok(groups.len())
+    Ok(groups)
 }
 
 /// Each group's tables as indices into the block's tables: a streamed
