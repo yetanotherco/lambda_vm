@@ -897,7 +897,7 @@ mod tests {
         // No worker listens at the topology's address: the refusal comes before one is asked.
         fs::write(
             &topology,
-            "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 -\n",
+            "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 -\nwindows auto\n",
         )
         .unwrap();
         let runs = NonZeroUsize::MIN;
