@@ -60,7 +60,7 @@ pub fn kc_bundle_of_proofs(
         let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
         let line = format!(
             "KCBUNDLE proofs {} release macros checked {macros} bus decisions {} fixed-row lists {} \
-             closed items of {} macros ({} bytes) bytes {} blake3 {} source {}\n\
+             closed items of {} macros ({} bytes) bytes {} digest {} source {}\n\
              {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
              keys; the bundle parsed in {parse_ms:.1} ms",
             proofs.len(),
@@ -285,7 +285,7 @@ pub fn kc_release_gate(
             format!(
                 "KC RELEASE GATE: the prover's bundle (digest {}) equals the verifier's (digest \
                  {}) after the stamp",
-                blake3::hash(prover_bundle).to_hex(),
+                super::kc_bundle::hex(&super::verifier_key::key_digest(prover_bundle)),
                 super::kc_bundle::hex(&own.file_digest)
             ),
         );
