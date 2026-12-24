@@ -772,6 +772,32 @@ impl BitwiseHistogram {
         self.merge(other);
     }
 
+    /// Every one of `others` merged ([`Self::merge`]), in one pass over the
+    /// cells in chunks at once (on the pool the caller runs on): each chunk
+    /// adds the sources in order, so the same sums as merging them one by one.
+    pub(crate) fn merge_all_in_chunks(&mut self, others: &[&BitwiseHistogram]) {
+        #[cfg(feature = "parallel")]
+        {
+            const CHUNK: usize = 1 << 16;
+            self.counters
+                .par_chunks_mut(CHUNK)
+                .enumerate()
+                .for_each(|(i, mine)| {
+                    let at = i * CHUNK;
+                    for other in others {
+                        let theirs = &other.counters[at..at + mine.len()];
+                        for (a, b) in mine.iter_mut().zip(theirs) {
+                            *a += *b;
+                        }
+                    }
+                });
+        }
+        #[cfg(not(feature = "parallel"))]
+        for other in others {
+            self.merge(other);
+        }
+    }
+
     /// Every row's precomputed columns and multiplicities, rows in order.
     fn fill_row_order(&self, table: &mut impl VmTable) {
         self.fill_rows(table, 0..NUM_ROWS);
@@ -1219,5 +1245,36 @@ mod kept_tests {
         });
         let made = preprocessed_columns();
         assert!(a == made && b == made, "the kept columns are the made ones");
+    }
+}
+
+#[cfg(test)]
+mod merge_all_tests {
+    use super::*;
+
+    /// Merging several histograms in one chunked pass gives the counts of
+    /// merging them one after another, every cell (the chunk edges and the
+    /// last cell included).
+    #[test]
+    fn merging_all_at_once_is_merging_one_by_one() {
+        let filled = |seed: u64| {
+            let mut h = BitwiseHistogram::new();
+            let mut x = seed;
+            for cell in h.counters.iter_mut() {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *cell = x >> 40;
+            }
+            h
+        };
+        let others = [filled(1), filled(2), filled(3)];
+        let mut one_by_one = filled(4);
+        for other in &others {
+            one_by_one.merge(other);
+        }
+        let mut at_once = filled(4);
+        at_once.merge_all_in_chunks(&others.iter().collect::<Vec<_>>());
+        assert!(one_by_one.counters == at_once.counters);
     }
 }
