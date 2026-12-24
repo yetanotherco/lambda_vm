@@ -1229,7 +1229,7 @@ fn kc_key_holds_the_table_irs() {
         {
             for d in digests {
                 assert!(
-                    key.as_bytes().windows(32).any(|w| w == d),
+                    key.as_bytes().windows(d.len()).any(|w| w == d),
                     "group {g}: a table's DAG digest is not in its key"
                 );
             }

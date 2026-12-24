@@ -249,7 +249,7 @@ pub fn kc_release_gate(
             visits.push((name.clone(), m));
         }
         let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
-        let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
+        let records: Vec<super::verifier_key::KeyDigest> = b.records.keys().copied().collect();
         let mut lines = gate_verdict(&records, &visits, uncovered)?;
         // The verifies ran on closed items decoded from the bundle, as a release verify does.
         let taken = lib.made().shipped - taken;

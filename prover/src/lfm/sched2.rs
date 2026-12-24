@@ -1345,7 +1345,7 @@ pub(crate) struct Stats {
     /// Under [`KcWalk::Replay`]: K / C groups taken from their bundle record (nothing emitted).
     pub(crate) kc_replayed: usize,
     /// The bundle record (by key digest) each replayed, or (shadow) equal, K / C group used.
-    pub(crate) kc_hits: Vec<[u8; 32]>,
+    pub(crate) kc_hits: Vec<KeyDigest>,
     /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
     /// (the second, warm run), with it, with its encoding but no hash, with no instruction
     /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
@@ -2111,11 +2111,11 @@ fn expand_runs(
     }
 }
 
-/// The release prologue's digest: BLAKE3 over a domain tag, the constant count, then each
+/// The release prologue's digest: the key suite's over a domain tag, the constant count, then each
 /// release constant's address and canonical lanes, in program order (the K / C key's pin of the
 /// prologue every pooled request resolves against).
 #[cfg(test)]
-pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
+pub(crate) fn prologue_digest(instrs: &[Instr]) -> KeyDigest {
     let consts: Vec<(u64, [u64; 4])> = instrs
         .iter()
         .filter_map(|ins| match ins {
@@ -2131,8 +2131,8 @@ pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
 /// [`prologue_digest`] over the release constants as `(address, canonical lanes)`, in program
 /// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]).
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> KeyDigest {
+    let mut h = crate::lfm::verifier_key::KeyHasher::new();
     h.update(b"KCPROLOG");
     h.update(&(consts.len() as u64).to_le_bytes());
     for (addr, value) in consts {
@@ -2142,7 +2142,7 @@ pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
             h.update(&v.to_le_bytes());
         }
     }
-    *h.finalize().as_bytes()
+    h.finalize()
 }
 
 /// What a group's capture produced: its literal lanes, its structural stream digest, its address
@@ -2277,7 +2277,7 @@ pub(crate) fn kc_replay(
     front: &super::super::whir_block::LeafFront,
     g: usize,
     b: &LfmBuilder,
-    prologue: &[u8; 32],
+    prologue: &KeyDigest,
 ) -> Result<Option<KcReplayed>, String> {
     use super::super::whir_block::kc::KcVerdict;
     // Review R-KCREPLAY-RO F5 / C2: the replay is verifier-only. Its bundle comes from the walk's
@@ -2307,7 +2307,7 @@ pub(crate) fn kc_replay(
 /// A replayed K / C group: its key's digest, its record, its literal lanes.
 #[cfg(feature = "parallel")]
 pub(crate) type KcReplayed = (
-    [u8; 32],
+    KeyDigest,
     &'static super::super::kc_bundle::KcRecord,
     Vec<u64>,
 );
@@ -2373,7 +2373,7 @@ fn kc_collect_record(
     args: &Args,
     front_end: u64,
     absolute: &Arc<[bool]>,
-    prologue: &[u8; 32],
+    prologue: &KeyDigest,
     (cap, stream, addrs, outs): CaptureOut<'_>,
 ) -> Result<(), String> {
     use super::super::kc_bundle::{COLLECT, DecodeFrom, FirstGroup, GenRec};
@@ -2799,7 +2799,7 @@ fn walk_parts(
                 let mut spare = ctx.scratch.lock().unwrap().pop();
                 // The release prologue's digest (the K / C classifier's), once a worker.
                 #[cfg(feature = "parallel")]
-                let mut kc_prologue: Option<[u8; 32]> = None;
+                let mut kc_prologue: Option<KeyDigest> = None;
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     if i >= groups.len() {

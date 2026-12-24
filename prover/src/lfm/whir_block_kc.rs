@@ -9,7 +9,7 @@
 //! table or the AIRs); each table's kind, shape and route; the stack layout; the tree, answer and
 //! digest counts and the ladder cap; the local classes (members, argue plan, every class bus's
 //! decisions by digest); every own bus's decisions by digest ([`kc_shape::put_shape`]'s bytes,
-//! BLAKE3); the fork's entry transcript
+//! the key suite's hash); the fork's entry transcript
 //! structure ([`super::super::whir_transcript::WhirTranscript::kc_shape`]); the release
 //! prologue's digest; each table's constraint DAG digest; and the body's inputs from the format
 //! and the frame ([`super::KcConfigIn`]).
@@ -20,6 +20,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::super::kc_shape::{self, AffId, KcFacts, KcShape, KeyR, KeyW, RouteTag};
+use super::super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest};
 use super::super::whir_bus::{KeyAffine, KeyShape};
 use super::*;
 
@@ -373,9 +374,9 @@ fn put_table_in<T: kc_body::argue::TableIn<FEE>>(w: &mut KeyW, t: &T) {
     }
 }
 
-/// A table's constraint DAG digest: BLAKE3 of [`put_table_in`]'s bytes (the key holds the digest,
-/// not the DAG: a K group's DAG runs to thousands of steps).
-pub(crate) fn table_in_digest<T: kc_body::argue::TableIn<FEE>>(t: &T) -> [u8; 32] {
+/// A table's constraint DAG digest: the key suite's of [`put_table_in`]'s bytes (the key holds the
+/// digest, not the DAG: a K group's DAG runs to thousands of steps).
+pub(crate) fn table_in_digest<T: kc_body::argue::TableIn<FEE>>(t: &T) -> KeyDigest {
     let mut w = KeyW::new();
     put_table_in(&mut w, t);
     w.finish().digest()
@@ -452,22 +453,22 @@ fn put_row_list(w: &mut KeyW, rs: &[Option<u64>]) {
 /// ★ Item 3: the decoded arm's map from a table's fixed-rows digest ([`fixed_rows_digest`]) to the
 /// rows it names, filled wherever a digest is taken (a process).
 static KC_FIXED_ROWS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<[u8; 32], std::sync::Arc<Vec<Option<u64>>>>>,
+    std::sync::Mutex<std::collections::HashMap<KeyDigest, std::sync::Arc<Vec<Option<u64>>>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// ★ Item 3: the decoded arm's map from a table's bus-decisions digest ([`bus_bytes_digest`]) to
 /// the decision bytes it names (tag 8's form of one bus), filled wherever a digest is taken.
 static KC_BUS_BYTES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<[u8; 32], std::sync::Arc<Vec<u8>>>>,
+    std::sync::Mutex<std::collections::HashMap<KeyDigest, std::sync::Arc<Vec<u8>>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// A table's own bus decisions (its interaction count, then each [`kc_shape::put_shape`] on the
-/// closed prologue `pool`) as the key names them: BLAKE3 of those bytes. The digest and the bytes
-/// go into [`KC_BUS_BYTES`].
+/// closed prologue `pool`) as the key names them: the key suite's digest of those
+/// bytes. The digest and the bytes go into [`KC_BUS_BYTES`].
 fn bus_bytes_digest(
     bus: &[stark::multilinear_logup::InteractionShape<crate::tables::types::GoldilocksExtension>],
     pool: &dyn Fn(&[u64; 4]) -> Option<u64>,
-) -> [u8; 32] {
+) -> KeyDigest {
     let mut w = KeyW::new();
     w.usize(bus.len());
     for s in bus {
@@ -497,9 +498,9 @@ fn bus_bytes_digest(
 /// ([`kc_shape::affine_lanes`], set 0, kept at table 0; a function of the bus alone).
 #[derive(Default)]
 struct KcEntryCache {
-    irs: std::collections::HashMap<(usize, String, usize, usize), [u8; 32]>,
-    buses: std::collections::HashMap<([u8; 32], usize, String, usize, usize), [u8; 32]>,
-    fixed: std::collections::HashMap<([u8; 32], usize, String, usize, usize), [u8; 32]>,
+    irs: std::collections::HashMap<(usize, String, usize, usize), KeyDigest>,
+    buses: std::collections::HashMap<([u8; 32], usize, String, usize, usize), KeyDigest>,
+    fixed: std::collections::HashMap<([u8; 32], usize, String, usize, usize), KeyDigest>,
     classes: std::collections::HashMap<
         [u8; 32],
         std::collections::HashMap<ClassSrc, std::sync::Arc<KcClassBuses>>,
@@ -514,7 +515,7 @@ struct KcEntryCache {
 /// digest ([`bus_bytes_digest`]; the global class's buses, then the local class's) and their
 /// literal lanes ([`kc_shape::affine_lanes`], sets 1 and 2, in that order).
 struct KcClassBuses {
-    digests: Vec<[u8; 32]>,
+    digests: Vec<KeyDigest>,
     lanes: Vec<(AffId, [u64; 4])>,
 }
 
@@ -537,9 +538,9 @@ static KC_ENTRY_CACHE: std::sync::LazyLock<std::sync::Mutex<KcEntryCache>> =
     std::sync::LazyLock::new(Default::default);
 
 /// A table's fixed rows (its DAG constants' rows, [`super::KcRows::fixed`]) as the key names them:
-/// BLAKE3 of their list ([`put_row_list`] under tag 14). The digest and its rows go into
-/// [`KC_FIXED_ROWS`].
-pub(crate) fn fixed_rows_digest(rows: &[Option<u64>]) -> [u8; 32] {
+/// the key suite's digest of their list ([`put_row_list`] under tag 14). The digest and its rows
+/// go into [`KC_FIXED_ROWS`].
+pub(crate) fn fixed_rows_digest(rows: &[Option<u64>]) -> KeyDigest {
     let mut w = KeyW::new();
     w.tag(14);
     put_row_list(&mut w, rows);
@@ -557,12 +558,12 @@ pub(crate) fn fixed_rows_digest(rows: &[Option<u64>]) -> [u8; 32] {
 /// rows, each list its count, then each row a presence byte and the row.
 #[cfg(test)]
 pub(crate) fn put_rows(w: &mut KeyW, rows: &super::KcRows) {
-    let fixed: Vec<[u8; 32]> = rows.fixed.iter().map(|r| fixed_rows_digest(r)).collect();
+    let fixed: Vec<KeyDigest> = rows.fixed.iter().map(|r| fixed_rows_digest(r)).collect();
     put_rows_keyed(w, &fixed, rows);
 }
 
 /// [`put_rows`] with the tables' fixed-rows digests given (`fixed`; `rows.fixed` unread).
-pub(crate) fn put_rows_keyed(w: &mut KeyW, fixed: &[[u8; 32]], rows: &super::KcRows) {
+pub(crate) fn put_rows_keyed(w: &mut KeyW, fixed: &[KeyDigest], rows: &super::KcRows) {
     let list = put_row_list;
     w.usize(fixed.len());
     for digest in fixed {
@@ -603,7 +604,7 @@ pub(crate) fn decode_rows(section: &[u8]) -> Option<super::KcRows> {
     let n = r.usize()?;
     let fixed = (0..n)
         .map(|_| {
-            let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
+            let digest: KeyDigest = r.bytes()?.try_into().ok()?;
             let rows = super::super::kc_bundle::fixed_rows(&digest, &|d| {
                 KC_FIXED_ROWS
                     .lock()
@@ -760,7 +761,7 @@ fn get_affine(r: &mut KeyR<'_>) -> Option<KeyAffine> {
 /// One bus by its decisions' digest ([`bus_bytes_digest`]): the bytes [`KC_BUS_BYTES`] holds for
 /// it, decoded; a digest no classifier took is refused.
 fn get_bus_by_digest(r: &mut KeyR<'_>) -> Option<Vec<KeyShape>> {
-    let digest: [u8; 32] = r.bytes()?.try_into().ok()?;
+    let digest: KeyDigest = r.bytes()?.try_into().ok()?;
     let bytes = super::super::kc_bundle::bus_bytes(&digest, &|d| {
         KC_BUS_BYTES
             .lock()
@@ -939,7 +940,7 @@ pub(crate) struct KcEntry {
     pub(crate) appends: Vec<(u8, usize)>,
     pub(crate) buf: Option<Vec<bool>>,
     pub(crate) flags: [bool; 3],
-    pub(crate) prologue: [u8; 32],
+    pub(crate) prologue: KeyDigest,
 }
 
 /// The entry transcript's structure (tag 9's payload) from `r`.
@@ -977,7 +978,7 @@ pub(crate) fn decode_entry(key: &[u8]) -> Option<KcEntry> {
     if r.tag()? != 10 {
         return None;
     }
-    let prologue: [u8; 32] = r.bytes()?.try_into().ok()?;
+    let prologue: KeyDigest = r.bytes()?.try_into().ok()?;
     // The DAG digests (tag 12) follow.
     (r.tag()? == 12).then_some(KcEntry {
         segment_len,
@@ -1003,7 +1004,7 @@ pub(crate) fn entry_transcript_of(
 }
 
 /// A key's tables' DAG digests ([`KcShape::irs_section`]), decoded (`None` when malformed).
-pub(crate) fn decode_irs(section: &[u8]) -> Option<Vec<[u8; 32]>> {
+pub(crate) fn decode_irs(section: &[u8]) -> Option<Vec<KeyDigest>> {
     let mut r = KeyR::new(section);
     if r.tag()? != 12 {
         return None;
@@ -1011,7 +1012,7 @@ pub(crate) fn decode_irs(section: &[u8]) -> Option<Vec<[u8; 32]>> {
     let n = r.usize()?;
     let irs = (0..n)
         .map(|_| r.bytes()?.try_into().ok())
-        .collect::<Option<Vec<[u8; 32]>>>()?;
+        .collect::<Option<Vec<KeyDigest>>>()?;
     r.done().then_some(irs)
 }
 
@@ -1023,7 +1024,7 @@ pub(crate) struct KcDecodedIn {
     pub(crate) label: u64,
     pub(crate) head: KcHead,
     pub(crate) buses: KcBusesIn,
-    pub(crate) irs: Vec<[u8; 32]>,
+    pub(crate) irs: Vec<KeyDigest>,
     pub(crate) rows: super::KcRows,
     pub(crate) config: super::KcConfigIn,
 }
@@ -1074,7 +1075,7 @@ impl WhirBlockPlan {
         front: &LeafFront,
         g: usize,
         b: &LfmBuilder,
-        prologue: &[u8; 32],
+        prologue: &KeyDigest,
     ) -> Result<KcVerdict, String> {
         let class = crate::block_whir::slot_plan::frame_class(&self.frame, g);
         let facts = self.kc_facts(front, g, b, class)?;
@@ -1339,7 +1340,7 @@ impl WhirBlockPlan {
         }
         // Each table's fixed rows by digest: an entry's on this pool from the cache, else taken
         // from the pool (as `KcRows::of` takes them) and digested.
-        let fixed: Vec<[u8; 32]> = {
+        let fixed: Vec<KeyDigest> = {
             let mut cache = KC_ENTRY_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1453,7 +1454,9 @@ impl WhirBlockPlan {
         let _ = b.seal();
         let mut out = Vec::new();
         for g in 0..self.groups.len() {
-            if let KcVerdict::Eligible(call) = self.kc_classify(&front, g, &b, &[0; 32])? {
+            if let KcVerdict::Eligible(call) =
+                self.kc_classify(&front, g, &b, &[0; KEY_DIGEST_BYTES])?
+            {
                 out.push((g, call.shape));
             }
         }
@@ -1510,7 +1513,9 @@ impl WhirBlockPlan {
         let _ = b.seal();
         let mut out = Vec::new();
         for g in 0..self.groups.len() {
-            if let KcVerdict::Eligible(call) = self.kc_classify(&front, g, &b, &[0; 32])? {
+            if let KcVerdict::Eligible(call) =
+                self.kc_classify(&front, g, &b, &[0; KEY_DIGEST_BYTES])?
+            {
                 out.push((g, call.shape, call.lanes));
             }
         }
@@ -1521,7 +1526,7 @@ impl WhirBlockPlan {
     /// digest ([`table_in_digest`]) from the shapes the body takes.
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
-    pub(crate) fn kc_keys_with_irs(&self) -> Result<Vec<(usize, KcShape, Vec<[u8; 32]>)>, String> {
+    pub(crate) fn kc_keys_with_irs(&self) -> Result<Vec<(usize, KcShape, Vec<KeyDigest>)>, String> {
         let refs = self.frame.airs.air_refs();
         self.kc_keys()?
             .into_iter()

@@ -307,6 +307,13 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   already written. A template is checked when the bundle is loaded
   (`sched2::stamp::load`): it may read only its arguments and the release
   addresses its body names.
+- *Records of the K / C bundle* (section (c)): the verifier writes a K or C
+  group's structural key from its own plan and takes the record stored under
+  the key's digest; the record gives the group's literal constants. The key
+  names its buses, its tables' constraint DAGs, their fixed rows and the
+  release prologue by digest too. All of these are the key suite's digests
+  (BLAKE3, 32 bytes; BLAKE2b-320, 40 bytes, under `blake2b-320`), so taking
+  another group's record needs a collision in that hash.
 - *Closed items of a K / C record* (layout v3's items, each a run of leaves
   repeated with an affine step) are the period search's result over the
   record's leaves (`sched2::kcclose::close`). The K / C bundle ships them

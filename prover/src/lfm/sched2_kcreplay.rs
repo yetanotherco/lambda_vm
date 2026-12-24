@@ -21,6 +21,7 @@
 
 use super::super::super::super::builder::kc_piece::{PieceLib, PieceMode};
 use super::super::super::super::kc_shape::{AffId, KcShape};
+use super::super::super::super::verifier_key::KeyDigest;
 use super::super::super::super::whir_block::kc::KcVerdict;
 use super::*;
 
@@ -648,7 +649,7 @@ fn kcreplay() {
         cap_st: [usize; 3],
         /// Stage 1: the release prologue's digest, each group's classifier key (K / C admitted
         /// groups) and the walk's admitted / not-admitted counts.
-        prologue: [u8; 32],
+        prologue: KeyDigest,
         kc: Vec<Option<KcShape>>,
         kc_walk: [usize; 2],
     }

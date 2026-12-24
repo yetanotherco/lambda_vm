@@ -29,6 +29,7 @@ use stark::multilinear_logup::InteractionShape;
 
 use crate::tables::types::{FEE, GoldilocksExtension};
 
+use super::verifier_key::{KeyDigest, key_digest};
 use super::word::ext_word;
 
 type Aff = Affine<GoldilocksExtension>;
@@ -182,9 +183,10 @@ impl KcShape {
         let (_, rows) = self.section_before(config, 13)?;
         self.section_before(rows, 12).map(|(s, _)| s)
     }
-    /// BLAKE3 of the key (a report and a name; equality is on the bytes).
-    pub(crate) fn digest(&self) -> [u8; 32] {
-        *blake3::hash(&self.0).as_bytes()
+    /// The key suite's digest of the key: what the K / C bundle finds its record by, and, of a
+    /// part written on its own (a bus, a table's DAG, its fixed rows), what the key names it by.
+    pub(crate) fn digest(&self) -> KeyDigest {
+        key_digest(&self.0)
     }
 }
 
