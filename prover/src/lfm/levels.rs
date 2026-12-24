@@ -619,6 +619,16 @@ fn w_leaf_cover(
     }
 }
 
+/// Why the last level with no covering entry was refused ([`cover_in`]), for the driver's words: the
+/// threads that wait for that level's tier unwind, and their panic would be all it reports.
+static UNCOVERED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn uncovered() -> std::sync::MutexGuard<'static, Option<String>> {
+    UNCOVERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// [`tier_cover`]'s rule on `file` for the level named `what`.
 fn cover_in(
     file: &super::designb_tier::TierFile,
@@ -689,12 +699,14 @@ fn cover_in(
         rounds,
     };
     let entry = file.cover(&needs).ok_or_else(|| {
-        format!(
+        let why = format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \
              ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)
-        )
+        );
+        *uncovered() = Some(why.clone());
+        why
     })?;
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
     // The BLAKE2b suites' shape has two more fields (empty here).
@@ -6851,6 +6863,7 @@ pub(crate) fn prove_levels_with_base<T>(
 ) -> Result<LevelsOver<T>, String> {
     use super::executor::StreamedExecution;
     use super::word::LfmWord;
+    *uncovered() = None;
 
     let LevelsSteps {
         stop,
@@ -7596,7 +7609,11 @@ pub(crate) fn prove_levels_with_base<T>(
         emit_split,
         landing,
         (plan_split, compile_split),
-    ) = level1.map_err(|_| "level 1's thread panicked")??;
+    ) = level1.map_err(|_| {
+        uncovered()
+            .take()
+            .unwrap_or_else(|| "level 1's thread panicked".into())
+    })??;
     times.landing = landing;
     times.plan_split = plan_split.unwrap_or_default();
     times.compile_split = compile_split.unwrap_or_default();
