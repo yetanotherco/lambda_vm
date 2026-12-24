@@ -1000,35 +1000,6 @@ pub(crate) fn premises_entries(
     Ok(one_by_one)
 }
 
-/// Level 1's schedule: per leaf, in program order, its template id (the ROM key) and its words.
-pub(crate) struct LeafSchedule {
-    pub(crate) ids: Vec<u128>,
-    /// Leaf `i`'s words are `words[off[i]..off[i + 1]]`.
-    pub(crate) words: Vec<u64>,
-    pub(crate) off: Vec<u32>,
-}
-
-impl LeafSchedule {
-    pub(crate) fn words(&self, i: usize) -> &[u64] {
-        &self.words[self.off[i] as usize..self.off[i + 1] as usize]
-    }
-
-    /// One leaf a `(template id, words)`, in program order.
-    pub(crate) fn of(per: Vec<(u128, Vec<u64>)>) -> Self {
-        let mut s = LeafSchedule {
-            ids: Vec::with_capacity(per.len()),
-            words: Vec::new(),
-            off: vec![0],
-        };
-        for (h, w) in per {
-            s.ids.push(h);
-            s.words.extend_from_slice(&w);
-            s.off.push(s.words.len() as u32);
-        }
-        s
-    }
-}
-
 /// Level 1's schedule as the prover pages it (page order version 2 without the walk, layout v3 under it): its leaves'
 /// affine runs in program order, none crossing a unit edge, those outside the units EXACTLY each
 /// stretch's ([`super::affine_runs_v2`]), never one word a leaf; the units (the groups of the
@@ -1101,61 +1072,11 @@ impl EntrySchedule {
         }
         Ok(totals)
     }
-
-    /// A leaf-by-leaf schedule's entries: every leaf's word count against its template's, then
-    /// the affine runs of each stretch and each unit (`units`, leaf ranges).
-    #[cfg_attr(feature = "canon-tiers", allow(dead_code))]
-    pub(crate) fn of_leaves(
-        key: &ReleaseKey,
-        s: &LeafSchedule,
-        units: Vec<(usize, usize)>,
-    ) -> Result<Self, String> {
-        let mut last: Option<(u128, u32)> = None;
-        for (i, h) in s.ids.iter().enumerate() {
-            let n = match last {
-                Some((lh, n)) if lh == *h => n,
-                _ => {
-                    let n = key.rom.get(h).map(|b| b.n_words).ok_or_else(|| {
-                        format!(
-                            "design B verify: level 1 leaf {i} has template {h:032x}, which the \
-                             release key {} does not hold: refused",
-                            key.path
-                        )
-                    })?;
-                    last = Some((*h, n));
-                    n
-                }
-            };
-            if s.words(i).len() != n as usize {
-                return Err(format!(
-                    "design B verify: level 1 leaf {i} has {} words; its template {h:032x} has {n}",
-                    s.words(i).len()
-                ));
-            }
-        }
-        let per: Vec<(u128, &[u64])> = (0..s.ids.len())
-            .into_par_iter()
-            .with_min_len(1 << 12)
-            .map(|i| (s.ids[i], s.words(i)))
-            .collect();
-        Ok(EntrySchedule {
-            entries: super::affine_runs_v2(&per, |p| p.0, |p| p.1, &units)?,
-            leaves: s.ids.len(),
-            units,
-            #[cfg(feature = "canon-tiers")]
-            v2: None,
-            #[cfg(feature = "canon-tiers")]
-            v3: None,
-            #[cfg(feature = "canon-tiers")]
-            lazy: OnceLock::new(),
-        })
-    }
 }
 
 /// ★ THE schedule source of the verifier: program `of` of `plan` (the closed block, or a
-/// two-card range leaf) by the walk ([`walk_schedule`]: under `canon-tiers`, where the walk is
-/// built), else by the stand-in (the program emitted and cut by the prover's own leaf cut, each
-/// leaf's template derived). A template the key lacks is refused by name either way. `kc` is the
+/// two-card range leaf) by the walk ([`walk_schedule`]). A build without the walk (no
+/// `canon-tiers`) refuses. A template the key lacks is refused by name. `kc` is the
 /// verify entry's [`KcPin`] (none: a walk with no K / C bundle).
 pub(crate) fn level1_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
@@ -1169,17 +1090,11 @@ pub(crate) fn level1_schedule(
     }
     #[cfg(not(feature = "canon-tiers"))]
     {
-        use super::super::whir_block::PartsOf;
-        let _ = kc;
-        let (leaves, units) = match of {
-            PartsOf::Closed => standin_schedule(plan, key)?,
-            PartsOf::Leaf(leaf) => {
-                let (instrs, num_addrs, marks) =
-                    super::super::cluster_levels::range_leaf_source(plan, leaf)?;
-                schedule_of_instrs(instrs, num_addrs, &marks, key)?
-            }
-        };
-        EntrySchedule::of_leaves(key, &leaves, units)
+        let _ = (plan, of, key, kc);
+        Err(
+            "design B verify: this build has no level-1 walk (build with designb-v3): refused"
+                .into(),
+        )
     }
 }
 
@@ -1650,57 +1565,6 @@ fn walk_on(
         v3,
         lazy: OnceLock::new(),
     })
-}
-
-#[cfg_attr(feature = "canon-tiers", allow(dead_code))]
-fn standin_schedule(
-    plan: &super::super::whir_block::WhirBlockPlan,
-    key: &ReleaseKey,
-) -> Result<(LeafSchedule, Vec<(usize, usize)>), String> {
-    let (instrs, num_addrs, marks) = plan.closed_block_source_marked()?;
-    schedule_of_instrs(instrs, num_addrs, &marks, key)
-}
-
-/// The stand-in's second half, also a two-card range leaf's: `instrs` (with their census marks)
-/// cut by the prover's leaf cut, each leaf's template derived and looked up in the key; the
-/// units by the prover's rule ([`super::unit_ranges`]).
-#[cfg_attr(feature = "canon-tiers", allow(dead_code))]
-pub(crate) fn schedule_of_instrs(
-    instrs: Vec<super::Instr>,
-    num_addrs: u64,
-    marks: &[(usize, &'static str, bool)],
-    key: &ReleaseKey,
-) -> Result<(LeafSchedule, Vec<(usize, usize)>), String> {
-    let (leaves, absolute) = super::leaf_cut(&instrs, marks, num_addrs)?;
-    let units = super::unit_ranges(&leaves, marks)?;
-    let mask = super::mult_mask();
-    let mut per: Vec<(u128, Vec<u64>)> = leaves
-        .par_iter()
-        .with_min_len(64)
-        .map(|&(lo, hi)| {
-            let (h, words, _) = super::derive(&instrs[lo..hi], 0, 0, &absolute, &mask, "leaf");
-            (h, words)
-        })
-        .collect();
-    // Each leaf's B3L / B2L row bases: the rows the leaves before it hold, by the key's bodies.
-    let (mut b3, mut b2) = (0u64, 0u64);
-    for (i, (h, words)) in per.iter_mut().enumerate() {
-        let body = key.rom.get(h).ok_or_else(|| {
-            let (lo, hi) = leaves[i];
-            format!(
-                "design B verify: level 1 leaf {i} (instructions {lo}..{hi}: {}) has template \
-                 {h:032x}, which the release key {} does not hold: refused",
-                super::kinds(&instrs[lo..hi]),
-                key.path
-            )
-        })?;
-        words[1] = b3;
-        words[2] = b2;
-        b3 += u64::from(body.rows[compiler::chip::B3L]);
-        b2 += u64::from(body.rows[compiler::chip::B2L]);
-    }
-    std::thread::spawn(move || drop((instrs, leaves, absolute)));
-    Ok((LeafSchedule::of(per), units))
 }
 
 /// Places `p` (chip coordinates) in the tables `tabs` (`(from, padded)` in row order), cut in

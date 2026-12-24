@@ -1488,8 +1488,12 @@ fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String>
     path.map(|path| {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("Failed to read verifier key {}: {e}", path.display()))?;
-        VerifierKey::from_bytes(&bytes)
-            .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))
+        let key = VerifierKey::from_bytes(&bytes)
+            .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))?;
+        // Before the proof is read: its version alone would refuse it, naming no key.
+        key.check_build()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(key)
     })
     .transpose()
 }

@@ -177,3 +177,82 @@ pub(super) fn b3l_values_by_rows(
         })
         .collect()
 }
+
+/// Level 1's schedule: per leaf, in program order, its template id (the ROM key) and its words.
+pub(crate) struct LeafSchedule {
+    pub(crate) ids: Vec<u128>,
+    /// Leaf `i`'s words are `words[off[i]..off[i + 1]]`.
+    pub(crate) words: Vec<u64>,
+    pub(crate) off: Vec<u32>,
+}
+
+impl LeafSchedule {
+    pub(crate) fn words(&self, i: usize) -> &[u64] {
+        &self.words[self.off[i] as usize..self.off[i + 1] as usize]
+    }
+
+    /// One leaf a `(template id, words)`, in program order.
+    pub(crate) fn of(per: Vec<(u128, Vec<u64>)>) -> Self {
+        let mut s = LeafSchedule {
+            ids: Vec::with_capacity(per.len()),
+            words: Vec::new(),
+            off: vec![0],
+        };
+        for (h, w) in per {
+            s.ids.push(h);
+            s.words.extend_from_slice(&w);
+            s.off.push(s.words.len() as u32);
+        }
+        s
+    }
+}
+
+impl EntrySchedule {
+    /// A leaf-by-leaf schedule's entries: every leaf's word count against its template's, then
+    /// the affine runs of each stretch and each unit (`units`, leaf ranges).
+    pub(crate) fn of_leaves(
+        key: &ReleaseKey,
+        s: &LeafSchedule,
+        units: Vec<(usize, usize)>,
+    ) -> Result<Self, String> {
+        let mut last: Option<(u128, u32)> = None;
+        for (i, h) in s.ids.iter().enumerate() {
+            let n = match last {
+                Some((lh, n)) if lh == *h => n,
+                _ => {
+                    let n = key.rom.get(h).map(|b| b.n_words).ok_or_else(|| {
+                        format!(
+                            "design B verify: level 1 leaf {i} has template {h:032x}, which the \
+                             release key {} does not hold: refused",
+                            key.path
+                        )
+                    })?;
+                    last = Some((*h, n));
+                    n
+                }
+            };
+            if s.words(i).len() != n as usize {
+                return Err(format!(
+                    "design B verify: level 1 leaf {i} has {} words; its template {h:032x} has {n}",
+                    s.words(i).len()
+                ));
+            }
+        }
+        let per: Vec<(u128, &[u64])> = (0..s.ids.len())
+            .into_par_iter()
+            .with_min_len(1 << 12)
+            .map(|i| (s.ids[i], s.words(i)))
+            .collect();
+        Ok(EntrySchedule {
+            entries: super::super::affine_runs_v2(&per, |p| p.0, |p| p.1, &units)?,
+            leaves: s.ids.len(),
+            units,
+            #[cfg(feature = "canon-tiers")]
+            v2: None,
+            #[cfg(feature = "canon-tiers")]
+            v3: None,
+            #[cfg(feature = "canon-tiers")]
+            lazy: OnceLock::new(),
+        })
+    }
+}

@@ -1244,3 +1244,66 @@ impl Body {
         self.cst.iter().map(|c| c.len()).sum()
     }
 }
+
+/// An instruction kind histogram of `seg` (a diagnostic of new bodies).
+pub(super) fn kinds(seg: &[Instr]) -> String {
+    let mut h: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    for i in seg {
+        let k = match i {
+            Instr::Const { .. } => "const",
+            Instr::BaseAlu { .. } => "balu",
+            Instr::ExtAlu { .. } => "xalu",
+            Instr::Select { .. } => "sel",
+            Instr::Mux { .. } => "mux",
+            Instr::CapTable(_) => "cap",
+            Instr::CapRead { .. } => "capr",
+            Instr::BitDec { .. } => "bitdec",
+            Instr::Hint { .. } => "hint",
+            Instr::Pack { .. } => "pack",
+            Instr::Unpack { .. } => "unpack",
+            Instr::B3l(_) => "b3l",
+            Instr::B2l(_) => "b2l",
+            Instr::Public { .. } => "pub",
+        };
+        *h.entry(k).or_default() += 1;
+    }
+    h.iter()
+        .map(|(k, n)| format!("{k}{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// [`affine_runs`] of each stretch between the units and of each unit on its own (leaf indices of
+/// the whole program): no entry crosses a unit edge, and those outside the units are EXACTLY each
+/// stretch's affine runs, as [`page_order_v2`] pages them.
+pub(crate) fn affine_runs_v2<T: Sync>(
+    per: &[T],
+    class: impl Fn(&T) -> u128 + Sync + Copy,
+    words: impl Fn(&T) -> &[u64] + Sync + Copy,
+    units: &[(usize, usize)],
+) -> Result<Vec<Entry>, String> {
+    let mut cuts: Vec<(usize, usize)> = Vec::with_capacity(2 * units.len() + 1);
+    let mut at = 0usize;
+    for &(lo, hi) in units {
+        if lo < at || hi < lo || hi > per.len() {
+            return Err(format!(
+                "a unit ({lo}..{hi}) is not after the leaves before it"
+            ));
+        }
+        cuts.push((at, lo));
+        cuts.push((lo, hi));
+        at = hi;
+    }
+    cuts.push((at, per.len()));
+    let parts: Vec<Vec<Entry>> = cuts
+        .par_iter()
+        .map(|&(lo, hi)| {
+            let mut es = affine_runs(&per[lo..hi], class, words);
+            for e in &mut es {
+                e.first_seg += lo;
+            }
+            es
+        })
+        .collect();
+    Ok(parts.concat())
+}

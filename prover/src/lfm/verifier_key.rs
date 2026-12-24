@@ -518,6 +518,31 @@ impl VerifierKey {
         Ok(())
     }
 
+    /// Refuses, by name, a key that pins design B release files in a build without design B: it
+    /// reads none of those files and verifies the general format only, so it would refuse the
+    /// release's proofs later, for another reason.
+    pub fn check_build(&self) -> Result<(), String> {
+        let pins = [
+            ("the release macros", self.designb_macros),
+            ("a tier file", self.designb_tiers),
+            ("a range tier file", self.designb_range_tiers),
+            ("the level-1 ROM", self.designb_rom),
+            ("a K / C bundle", self.designb_kc_bundle),
+        ];
+        let named: Vec<&str> = pins
+            .iter()
+            .filter_map(|&(what, pin)| pin.map(|_| what))
+            .collect();
+        if cfg!(feature = "canon-tiers") || named.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "a design B verifier key (it pins {}): this build verifies the general format only; \
+             build the cli with its default features (designb-v3): refused",
+            named.join(", ")
+        ))
+    }
+
     pub(super) fn roots(&self, digest: &blake3::Hash) -> Option<&[Commitment]> {
         self.entries.get(digest.as_bytes()).map(Vec::as_slice)
     }
@@ -580,6 +605,7 @@ impl VerifierKey {
         range: bool,
     ) -> Result<&'a [u8], String> {
         self.check(elf)?;
+        self.check_build()?;
         file.verify_prepared(elf, compression, range, self.read_mode())?;
         Ok(&file.statement.public_output)
     }
@@ -594,6 +620,7 @@ impl VerifierKey {
         chain_config_hash: Option<ChainConfigHash>,
     ) -> Result<EthrexOutput, String> {
         self.check(elf)?;
+        self.check_build()?;
         let output = EthrexOutput::decode(&file.statement.public_output)?;
         output.check_chain_config(chain_config_hash)?;
         file.verify_prepared(elf, compression, range, self.read_mode())?;
@@ -730,6 +757,38 @@ pub(super) fn check_default_proof(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build without design B refuses a key that pins any design B release file, by name, from both
+    /// verify entries and before it reads the proof; a key that pins none is not refused for it.
+    #[cfg(all(
+        feature = "parallel",
+        not(feature = "canon-tiers"),
+        not(feature = "blake2b-320")
+    ))]
+    #[test]
+    fn a_build_without_design_b_refuses_a_design_b_key_by_name() {
+        let elf = include_bytes!("testdata/basic-program.elf");
+        let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
+        let (level, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
+        let key = || VerifierKey::new(elf);
+        assert_eq!(key().check_build(), Ok(()));
+        for (what, pinned) in [
+            ("the release macros", key().with_designb_macros([1; 32])),
+            ("a tier file", key().with_designb_tiers([2; 32])),
+            ("a range tier file", key().with_designb_range_tiers([3; 32])),
+            ("the level-1 ROM", key().with_designb_rom([4; 32])),
+            ("a K / C bundle", key().with_designb_kc_bundle([5; 32])),
+        ] {
+            let want = format!(
+                "a design B verifier key (it pins {what}): this build verifies the general format \
+                 only; build the cli with its default features (designb-v3): refused"
+            );
+            let why = pinned.verify(elf, &file, level, false).unwrap_err();
+            assert_eq!(why, want);
+            let why = pinned.verify_ethrex(elf, &file, level, false, None);
+            assert_eq!(why.err(), Some(want));
+        }
+    }
 
     /// A key round-trips its roots whole at the build's node width: several
     /// distinct roots whose every byte, the tail of a 40-byte node included,

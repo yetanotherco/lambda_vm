@@ -60,6 +60,7 @@ thread_local! {
 }
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
+#[cfg(any(test, feature = "canon-tiers"))]
 const W_B2: u32 = 2;
 const W_EXT0: u32 = 3;
 const L0: u64 = 1 << 40;
@@ -69,9 +70,12 @@ const SPAN: u64 = 1 << 24;
 /// as words. In the relocated copies its lane `j` of slot `k` holds `VB + 4k + j` (copy a) and
 /// `VB + 4k + j + VMOVE` (copy b), so its cells move by `VMOVE`.
 const VB: u64 = 1 << 50;
+#[cfg(any(test, feature = "canon-tiers"))]
 const VMOVE: u64 = 16;
 /// Rule 1 on (the default); the census turns it off to compare.
+#[cfg(any(test, feature = "canon-tiers"))]
 static VALUE_SLOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[cfg(any(test, feature = "canon-tiers"))]
 fn value_slots() -> bool {
     VALUE_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -79,34 +83,6 @@ fn value_slots() -> bool {
 /// `i128`), so the field equation the evaluator extends a run with (`base + stride·q`) holds too.
 fn aff(a: u64, b: u64, d: i64, q: i64) -> bool {
     b as i128 - a as i128 == d as i128 * q as i128
-}
-
-/// An instruction kind histogram of `seg` (a diagnostic of new bodies).
-fn kinds(seg: &[Instr]) -> String {
-    let mut h: std::collections::BTreeMap<&'static str, usize> = Default::default();
-    for i in seg {
-        let k = match i {
-            Instr::Const { .. } => "const",
-            Instr::BaseAlu { .. } => "balu",
-            Instr::ExtAlu { .. } => "xalu",
-            Instr::Select { .. } => "sel",
-            Instr::Mux { .. } => "mux",
-            Instr::CapTable(_) => "cap",
-            Instr::CapRead { .. } => "capr",
-            Instr::BitDec { .. } => "bitdec",
-            Instr::Hint { .. } => "hint",
-            Instr::Pack { .. } => "pack",
-            Instr::Unpack { .. } => "unpack",
-            Instr::B3l(_) => "b3l",
-            Instr::B2l(_) => "b2l",
-            Instr::Public { .. } => "pub",
-        };
-        *h.entry(k).or_default() += 1;
-    }
-    h.iter()
-        .map(|(k, n)| format!("{k}{n}"))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 fn canon(x: &FE) -> u64 {
@@ -428,6 +404,7 @@ fn relocate(
 /// an instruction's unused operands also hold 0 and are not reads), and every read either has
 /// its writer earlier in the body or is a declared argument (an outside word or an absolute
 /// release constant; a read of a cell the body writes later has no writer the body can name).
+#[cfg(any(test, feature = "canon-tiers"))]
 pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
     let mut writer: HashMap<u64, usize> = HashMap::new();
     let mut tmp = Vec::new();
@@ -467,6 +444,7 @@ pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
 }
 
 /// A segment's body template, digest and words.
+#[cfg(any(test, feature = "canon-tiers"))]
 #[allow(clippy::too_many_arguments)]
 fn derive(
     seg: &[Instr],
@@ -943,41 +921,6 @@ pub(crate) fn page_order_v3(
             Ok(order)
         })
         .collect()
-}
-
-/// [`affine_runs`] of each stretch between the units and of each unit on its own (leaf indices of
-/// the whole program): no entry crosses a unit edge, and those outside the units are EXACTLY each
-/// stretch's affine runs, as [`page_order_v2`] pages them.
-pub(crate) fn affine_runs_v2<T: Sync>(
-    per: &[T],
-    class: impl Fn(&T) -> u128 + Sync + Copy,
-    words: impl Fn(&T) -> &[u64] + Sync + Copy,
-    units: &[(usize, usize)],
-) -> Result<Vec<Entry>, String> {
-    let mut cuts: Vec<(usize, usize)> = Vec::with_capacity(2 * units.len() + 1);
-    let mut at = 0usize;
-    for &(lo, hi) in units {
-        if lo < at || hi < lo || hi > per.len() {
-            return Err(format!(
-                "a unit ({lo}..{hi}) is not after the leaves before it"
-            ));
-        }
-        cuts.push((at, lo));
-        cuts.push((lo, hi));
-        at = hi;
-    }
-    cuts.push((at, per.len()));
-    let parts: Vec<Vec<Entry>> = cuts
-        .par_iter()
-        .map(|&(lo, hi)| {
-            let mut es = affine_runs(&per[lo..hi], class, words);
-            for e in &mut es {
-                e.first_seg += lo;
-            }
-            es
-        })
-        .collect();
-    Ok(parts.concat())
 }
 
 /// ★ Version 2's pages as ENTRY pages (the verifier's flat path, any schedule): `entries` are
