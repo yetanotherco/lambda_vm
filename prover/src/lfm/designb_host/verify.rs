@@ -845,6 +845,7 @@ pub(crate) fn covers(progs: &[Prog], lo: u64, hi: u64) -> bool {
 /// ([`super::sched2::units::check_premises_v2`]: a record's own structure once, each instance at
 /// its interface), the front's and the tail's entries here.
 pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<usize, String> {
+    let key = sched.bodies(key);
     #[cfg(feature = "canon-tiers")]
     if let Some(v) = &sched.v2 {
         return super::sched2::units::check_premises_v2(key, v);
@@ -1161,9 +1162,17 @@ pub(crate) struct EntrySchedule {
     pub(crate) v3: Option<super::sched2::items::V3>,
     #[cfg(feature = "canon-tiers")]
     pub(crate) lazy: OnceLock<Result<Vec<Entry>, String>>,
+    /// The release key with the templates its ROM lacks that this schedule's walk derived itself
+    /// ([`super::sched2::EntryWalk::local`]); `None`: the ROM holds every template.
+    pub(crate) local: Option<Box<ReleaseKey>>,
 }
 
 impl EntrySchedule {
+    /// The bodies this schedule is read with: `key`'s, and the ones its own walk derived.
+    fn bodies<'k>(&'k self, key: &'k ReleaseKey) -> &'k ReleaseKey {
+        self.local.as_deref().unwrap_or(key)
+    }
+
     /// The schedule's entries: as made, or under the walk's units made from the walk once.
     pub(crate) fn entries(&self) -> Result<&[Entry], String> {
         #[cfg(feature = "canon-tiers")]
@@ -1262,6 +1271,7 @@ impl EntrySchedule {
             v3: None,
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
+            local: None,
         })
     }
 }
@@ -1519,6 +1529,10 @@ impl Drop for TrimUnlessAccepted<'_> {
 #[cfg(any(test, feature = "canon-tiers"))]
 const DMAP_CAP: usize = 1 << 16;
 
+/// The most bodies the walks keep that no release ROM holds: a guest's own number in the hundreds.
+#[cfg(any(test, feature = "canon-tiers"))]
+const LOCAL_CAP: usize = 1 << 12;
+
 /// Trim the walk's process caches. `refused`: `rom` keeps only the `release` ids and `dmap` is
 /// cleared. Otherwise `dmap` is cleared when it holds more than `cap` buckets. Both are caches: an
 /// entry dropped is derived again, and the release ids stay.
@@ -1540,7 +1554,9 @@ fn trim_walk_caches(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // A poisoned map gets the refused trim too, whatever `refused` says: what the panicking walk
     // left in it is not trusted.
-    if refused || rom.is_poisoned() || dmap.is_poisoned() {
+    // Past [`LOCAL_CAP`] derived bodies both maps start again too: a shape names a body of `rom`.
+    let full = rom_g.len() > release.len() + LOCAL_CAP;
+    if refused || full || rom.is_poisoned() || dmap.is_poisoned() {
         rom_g.retain(|h, _| release.contains(h));
         dmap_g.clear();
         // Both maps are back to their clean state (release ids only, no shapes) and both guards
@@ -1631,8 +1647,22 @@ fn walk_on(
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
     let with_units = Some((&key.rom, &key.facts, &state.preps));
-    let ws =
+    let mut ws =
         sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
+    // The templates the ROM lacks and the walk derived itself, beside the ROM's for this schedule.
+    let local = ws.local.take().map(|(rom, facts)| {
+        eprintln!(
+            "DBV LOCAL BODIES: {} templates the release key does not hold, derived by this walk",
+            rom.len() - key.rom.len()
+        );
+        Box::new(ReleaseKey {
+            rom,
+            facts,
+            file_digest: key.file_digest,
+            path: key.path.clone(),
+        })
+    });
+    let bodies = local.as_deref().unwrap_or(key);
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
@@ -1732,8 +1762,8 @@ fn walk_on(
     }
     if let Some(h) = ws.missing.first() {
         return Err(format!(
-            "design B verify: level 1 has {} templates the release key {} does not hold \
-             (first {h:032x}): refused",
+            "design B verify: level 1 has {} templates named by a release macro or a piece \
+             template that the release key {} does not hold (first {h:032x}): refused",
             ws.missing.len(),
             key.path
         ));
@@ -1752,7 +1782,7 @@ fn walk_on(
     let shipped = kc.bundle();
     #[cfg(not(feature = "parallel"))]
     let shipped = None;
-    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &key.rom, workers, shipped)
+    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &bodies.rom, workers, shipped)
         .map_err(|e| format!("design B verify: {e}"))?;
     eprintln!("DBV L1 V3: {line}");
     let v3 = Some(v3);
@@ -1763,6 +1793,7 @@ fn walk_on(
         v2: ws.v2,
         v3,
         lazy: OnceLock::new(),
+        local,
     })
 }
 
@@ -2279,6 +2310,7 @@ pub(crate) fn level1_values(
     points: &[Vec<FEE>],
 ) -> Result<(Vec<Vec<FEE>>, Stamps), String> {
     use compiler::chip;
+    let key = sched.bodies(key);
     let mut stamps = Stamps::default();
     let t = std::time::Instant::now();
     // Under the walk's units (page order v2 evaluated from the records) no leaf of a unit is an
@@ -2815,6 +2847,7 @@ mod tests {
             v3: None,
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
+            local: None,
         }
     }
 

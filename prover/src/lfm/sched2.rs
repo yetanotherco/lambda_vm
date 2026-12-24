@@ -3984,13 +3984,55 @@ fn entries_equal(a: &[Entry], b: &[Entry]) -> Result<(), String> {
 pub(crate) struct EntryWalk {
     pub(crate) entries: Vec<Entry>,
     pub(crate) leaves: usize,
-    /// Template ids the release ROM lacks (closure misses), distinct, in id order.
+    /// Template ids neither the release ROM holds nor this walk may take from its own derivation
+    /// ([`local_bodies`]), distinct, in id order.
     pub(crate) missing: Vec<u128>,
+    /// The ROM and its facts with the templates the ROM lacks that this walk emitted and derived
+    /// itself; `None` when the ROM holds every template.
+    pub(crate) local: Option<(RomMap, FactsMap)>,
     /// The units of page order version 2: each group's leaves (the non-empty ones).
     pub(crate) units: Vec<(usize, usize)>,
     /// The units as records at their interfaces ([`units::v2_of`]), when asked and no template
     /// is missing.
     pub(crate) v2: Option<units::V2>,
+}
+
+/// ★ The bodies of the templates `lacking` the release ROM (`rom`, `facts`) that this walk emitted:
+/// each one the body the walk's own emitter gave and [`derive_leaf`] checked and kept under its id,
+/// which is what a ROM's copy stands for. The ROM and the facts with them, and the ids still
+/// missing. An id that a macro record or a piece template NAMES was not emitted here, so it is
+/// never taken from the walk's bodies, whatever else derived it: it stays missing, and refused.
+fn local_bodies(
+    ctx: &Ctx<'_>,
+    parts: &WalkParts,
+    lacking: Vec<u128>,
+    (rom, facts): (&RomMap, &FactsMap),
+) -> (Option<(RomMap, FactsMap)>, Vec<u128>) {
+    if lacking.is_empty() {
+        return (None, lacking);
+    }
+    let mut named: IdMap<u128, ()> = IdMap::default();
+    for g in &parts.groups {
+        if g.cap.is_some() {
+            named.extend(g.rec.runs.iter().map(|r| (r.body, ())));
+        }
+        for c in &g.calls {
+            named.extend(c.info.rec.runs.iter().map(|r| (r.body, ())));
+        }
+    }
+    let held = ctx.rom.lock().unwrap();
+    let (mut rom, mut facts) = (rom.clone(), facts.clone());
+    let mut missing = Vec::new();
+    for h in lacking {
+        match held.get(&h) {
+            Some(Some(body)) if !named.contains_key(&h) => {
+                facts.insert(h, super::verify::Facts::of(body));
+                rom.insert(h, Arc::clone(body));
+            }
+            _ => missing.push(h),
+        }
+    }
+    (Some((rom, facts)), missing)
 }
 
 /// The units of page order version 2 of a walk: each group's leaves, the non-empty ones.
@@ -4154,8 +4196,13 @@ pub(crate) fn schedule_entries(
     }
     let units = units_of_parts(&parts);
     let t = Instant::now();
+    let (local, missing) = match units_with {
+        Some((rom, facts, _)) => local_bodies(ctx, &parts, missing, (rom, facts)),
+        None => (None, missing),
+    };
     let v2 = match units_with {
         Some((rom, facts, cache)) if missing.is_empty() => {
+            let (rom, facts) = local.as_ref().map_or((rom, facts), |(r, f)| (r, f));
             let paged = super::L1_ORDER_VERSION != 3;
             let mut v = units::v2_of(&parts, rom, facts, cache, paged)?;
             v.parts = Some(parts);
@@ -4172,6 +4219,7 @@ pub(crate) fn schedule_entries(
         entries,
         leaves,
         missing,
+        local,
         units,
         v2,
     })
