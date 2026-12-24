@@ -100,12 +100,6 @@ impl Red {
     }
 }
 
-#[cfg(test)]
-/// The reduction of every template from its items (in this block).
-pub(crate) fn reductions(items: &mut [It], tmpls: &[impl AsRef<Tmpl>]) -> Vec<Red> {
-    reductions_but(items, tmpls, &[])
-}
-
 /// [`reductions`] but for the templates `made` gives with their reduction (their items' reduced
 /// lanes held already).
 fn reductions_but(
@@ -216,13 +210,6 @@ fn reductions_but(
     reds
 }
 
-#[cfg(test)]
-/// A template piece at its low point: the constant per column, one sum per (lane, column).
-pub(crate) struct TSums {
-    pub(crate) s0: Vec<FEE>,
-    pub(crate) pairs: Vec<(u32, u32, FEE)>,
-}
-
 /// The sums of a (lane x `w` + column) map, by lane then column.
 fn by_lane(m: IdMap<u64, FEE>, w: usize) -> Vec<(u32, u32, FEE)> {
     let mut v: Vec<(u64, FEE)> = m.into_iter().collect();
@@ -231,60 +218,6 @@ fn by_lane(m: IdMap<u64, FEE>, w: usize) -> Vec<(u32, u32, FEE)> {
     v.into_iter()
         .map(|(k, x)| ((k / w) as u32, (k % w) as u32, x))
         .collect()
-}
-
-#[cfg(test)]
-/// Template `t`'s piece (`start`, `d`) of chip `c` at `eqd` (the low `d` coordinates' eq table).
-pub(crate) fn tmpl_sums(
-    t: &Tmpl,
-    rom: &RomMap,
-    c: usize,
-    start: usize,
-    d: usize,
-    eqd: &[FEE],
-    w: usize,
-) -> TSums {
-    let mut s0 = vec![FEE::zero(); w];
-    // (lane, column) as one dense number.
-    let mut pairs: IdMap<u64, FEE> = IdMap::default();
-    let end = start + (1usize << d);
-    // The leaf holding `start`.
-    let mut l = t.first.partition_point(|f| (f[c] as usize) <= start) - 1;
-    let mut row = start;
-    while row < end {
-        let b = &rom[&t.bodies[l]];
-        let f0 = t.first[l][c] as usize;
-        let r = b.rows[c] as usize;
-        let hi = (f0 + r).min(end);
-        let wo = t.woff[l] as usize;
-        while row < hi {
-            let rr = row - f0;
-            let e = &eqd[row - start];
-            for col in 0..w {
-                let k = rr * w + col;
-                let v = &b.cst[c][k];
-                let wd = b.word[c][k];
-                if wd != NONE {
-                    let li = wo + wd as usize;
-                    *pairs
-                        .entry(u64::from(t.lane[li]) * w as u64 + col as u64)
-                        .or_insert_with(FEE::zero) += *e;
-                    let off = t.cst_off[li];
-                    if off != 0 {
-                        s0[col] += &(v + &fe_i64(off)) * e;
-                        continue;
-                    }
-                }
-                if *v != FE::zero() {
-                    s0[col] += v * e;
-                }
-            }
-            row += 1;
-        }
-        l += 1;
-    }
-    let pairs = by_lane(pairs, w);
-    TSums { s0, pairs }
 }
 
 /// A template piece's sums under its reduction: the constant and the folded delta per column, one
@@ -2059,6 +1992,12 @@ pub(crate) fn join_prover_checks() -> Result<(), String> {
 pub(crate) fn forget_prover_checks() {
     drop(std::mem::take(&mut *checks()));
 }
+
+#[cfg(test)]
+#[path = "sched2_items_testkit.rs"]
+mod testkit;
+#[cfg(test)]
+pub(crate) use testkit::*;
 
 #[cfg(test)]
 pub(crate) mod tests {

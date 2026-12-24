@@ -2226,9 +2226,15 @@ mod tests {
             vec![
                 ("lfm/sched2.rs".to_string(), "full_emission".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
-                ("lfm/sched2.rs".to_string(), "schedule_of_v2_of".to_string()),
-                ("lfm/sched2.rs".to_string(), "schedule_plan".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
+                (
+                    "lfm/sched2_testkit.rs".to_string(),
+                    "schedule_of_v2_of".to_string(),
+                ),
+                (
+                    "lfm/sched2_testkit.rs".to_string(),
+                    "schedule_plan".to_string(),
+                ),
             ]
         );
         // The full check's second walk takes no record, replay or stamp.
