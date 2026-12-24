@@ -903,18 +903,17 @@ thread_local! {
 }
 
 /// The release shape table of `elf` ([`ShapeTable::from_release`]), built once a process for
-/// each ELF (by its BLAKE3 digest) and kept: design B's key-path verifier reads it in its plan
-/// ([`PreparedRootsFrom::VerifierLean`]) and its walk.
+/// each ELF and kept with the ELF's bytes, which a call's are compared with: design B's key-path
+/// verifier reads it in its plan ([`PreparedRootsFrom::VerifierLean`]) and its walk.
 pub(crate) fn release_table(elf: &[u8]) -> Result<&'static ShapeTable, String> {
-    type Held = Vec<([u8; 32], &'static ShapeTable)>;
+    type Held = Vec<(Box<[u8]>, &'static ShapeTable)>;
     static TABLES: std::sync::Mutex<Held> = std::sync::Mutex::new(Vec::new());
-    let id = *blake3::hash(elf).as_bytes();
     let mut held = TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, table)) = held.iter().find(|(d, _)| *d == id) {
+    if let Some((_, table)) = held.iter().find(|(bytes, _)| **bytes == *elf) {
         return Ok(table);
     }
     let table: &'static ShapeTable = Box::leak(Box::new(ShapeTable::from_release(elf)?));
-    held.push((id, table));
+    held.push((elf.into(), table));
     Ok(table)
 }
 
@@ -3374,6 +3373,18 @@ mod tests {
         // The compare sees another block's plan, and the same block's on two cards.
         assert!(!compare_verifier_plans(&plans[0], &plans[1]).is_empty());
         assert!(!compare_verifier_plans(&plans[0], &plans[2]).is_empty());
+    }
+
+    /// The kept shape table is taken for the same ELF bytes only: a copy of them finds it, the
+    /// ELF with one byte more has its own.
+    #[test]
+    fn the_release_table_is_kept_by_the_elfs_bytes() {
+        let table = release_table(ELF).expect("the release table");
+        let copy = ELF.to_vec();
+        assert!(std::ptr::eq(table, release_table(&copy).expect("kept")));
+        let longer = [ELF, &[0]].concat();
+        let other = release_table(&longer).expect("its own table");
+        assert!(!std::ptr::eq(table, other));
     }
 
     /// ★ Over two blocks that differ in every per-block input, each table's own AIR is its release
