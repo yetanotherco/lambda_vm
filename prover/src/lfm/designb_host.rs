@@ -477,20 +477,6 @@ impl H2 {
     }
 }
 
-/// `b`'s id recomputed from its template ([`derive`] hashes the same rows and cells): what a
-/// ROM's stored id must equal.
-pub(crate) fn body_id(b: &Body) -> u128 {
-    let mut h = H2::new();
-    for c in 0..NUM_CHIPS {
-        h.u(b.rows[c] as u64);
-        for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
-            h.u(canon(x));
-            h.u(*w as u64);
-        }
-    }
-    h.fin()
-}
-
 /// Where `held` differs from `derived` as a template, `None` when it does not: the first value
 /// word and the word count, then per chip what [`body_id`] hashes (the rows, each cell's canonical
 /// constant and word, the cell counts included) and the width. The label, the instruction count
@@ -534,6 +520,20 @@ pub(crate) fn template_difference(held: &Body, derived: &Body) -> Option<String>
         }
     }
     None
+}
+
+/// `b`'s id recomputed from its template ([`derive`] hashes the same rows and cells): what a
+/// ROM's stored id must equal.
+pub(crate) fn body_id(b: &Body) -> u128 {
+    let mut h = H2::new();
+    for c in 0..NUM_CHIPS {
+        h.u(b.rows[c] as u64);
+        for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
+            h.u(canon(x));
+            h.u(*w as u64);
+        }
+    }
+    h.fin()
 }
 
 /// Positional ROM: bodies ordered by (instructions, template bytes); one blake3 digest over
