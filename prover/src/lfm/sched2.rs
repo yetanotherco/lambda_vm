@@ -1349,6 +1349,9 @@ pub(crate) struct Stats {
     pub(crate) kc_replayed: usize,
     /// The bundle record (by key digest) each replayed, or (shadow) equal, K / C group used.
     pub(crate) kc_hits: Vec<KeyDigest>,
+    /// The keys of the E groups' release macros the walk took, one a group (the release gate's
+    /// tally, [`super::super::kc_bundle::GateWalks::e_records`]).
+    pub(crate) e_hits: Vec<String>,
     /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
     /// (the second, warm run), with it, with its encoding but no hash, with no instruction
     /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
@@ -3022,6 +3025,9 @@ fn walk_parts(
                             match capture_fits(&rec, addrs, &outs, cap.len(), stream.as_ref()) {
                                 Ok(()) => {
                                     gst.captured += 1;
+                                    if macro_key_class(key) == Some('E') {
+                                        gst.e_hits.push(key.clone());
+                                    }
                                     // kcsound stage 3: under a pinned bundle (the shadow arm, or
                                     // a replay that fell back here) the bundle's replay must
                                     // reproduce capture when the key has a record, else the
@@ -3358,6 +3364,7 @@ fn walk_parts(
         st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
         st.kc_replayed += gst.kc_replayed;
         st.kc_hits.extend(gst.kc_hits.iter().copied());
+        st.e_hits.extend(gst.e_hits.iter().cloned());
         st.v3_calls += gst.v3_calls;
         st.stamped += gst.stamped;
         st.stamped_leaves += gst.stamped_leaves;
@@ -4185,6 +4192,9 @@ pub(crate) fn schedule_entries(
             for c in parts.groups.iter().flat_map(|g| &g.calls) {
                 *w.stamped.entry(c.info.digest).or_default() += 1;
             }
+            for key in &st.e_hits {
+                *w.e_records.entry(key.clone()).or_default() += 1;
+            }
         });
     }
     let units = units_of_parts(&parts);
@@ -4556,7 +4566,7 @@ impl MemoIndex {
 /// The class of a stored macro's key ([`WhirBlockPlan::s2_group_key`]) by its table families: `K`
 /// (KECCAK_RND and LOCAL_BYTES tables only), `C` (CPU tables only) or `E` (ECDAS tables only);
 /// `None` otherwise.
-fn macro_key_class(key: &str) -> Option<char> {
+pub(crate) fn macro_key_class(key: &str) -> Option<char> {
     let fams: Vec<&str> = key
         .split('|')
         .next()
