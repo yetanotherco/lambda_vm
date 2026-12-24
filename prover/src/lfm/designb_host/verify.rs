@@ -7,9 +7,8 @@
 //!   [`KEY_ENV`] names. A leaf whose template the key does not hold is refused by name.
 //! * The schedule ([`level1_schedule`]): per leaf of level 1, its template id and its words
 //!   (write base, B3L base, B2L base, outside words, value slots). ONE function: the walk
-//!   (`sched2`) in every `canon-tiers` build (which `designb-v3` implies); only without
-//!   `canon-tiers`, the stand-in, which emits the program and cuts it with the prover's own leaf
-//!   cut ([`super::leaf_cut`]).
+//!   (`sched2`), in every `canon-tiers` build (which `designb-v3` implies). A build without it
+//!   refuses.
 //! * The layout is the prover's: the same affine runs ([`super::affine_runs`]) and pages
 //!   ([`super::layout`]) as [`super::order_fast_full`], B3L in emission order
 //!   ([`super::B3L_PAGED`]).
@@ -2069,8 +2068,8 @@ pub(crate) fn level1_values(
     };
     stamps.checks = t.elapsed().as_secs_f64();
     stamps.runs = stamps.checks;
-    // Under the walk, layout v3's items' pages; else (the stand-in schedule of a build without
-    // the walk) the entries' pages in page order version 2 through each unit's inner layout
+    // Under the walk, layout v3's items' pages; else (a schedule with no items, the tests') the
+    // entries' pages in page order version 2 through each unit's inner layout
     // ([`super::layout_v2_entries`]).
     let t = std::time::Instant::now();
     let unit_pages: Option<Vec<Vec<Page>>> = v3_items.as_ref().map(|items| {
