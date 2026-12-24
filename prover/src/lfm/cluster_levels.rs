@@ -34,7 +34,7 @@ use super::{
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
-        wlfm_leg_builder,
+        wlfm_leg_arena, wlfm_leg_builder,
     },
 };
 use crate::{
@@ -645,8 +645,8 @@ impl LeafArena {
     /// [`Self::prove`], handing `sink` the join's leg arena over this leaf in
     /// pieces as the prove opens its groups: the front (index 0) once its
     /// roots and answers exist, then group `g`'s words (index `g + 1`). The
-    /// same words as the leg arena of the proof
-    /// ([`super::wlfm_leg::wlfm_leg_arena`]), and the same proof.
+    /// same words as the leg arena of the proof ([`wlfm_leg_arena`]), and the
+    /// same proof.
     fn prove_in_pieces(
         self,
         level: &Level,
