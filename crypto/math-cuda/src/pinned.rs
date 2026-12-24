@@ -1010,18 +1010,7 @@ fn make_arenas() -> Option<Arenas> {
                 (&raw mut limit).cast(),
                 std::mem::size_of::<usize>(),
             );
-            // No decay: free pages go back only at an explicit purge.
-            for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
-                let name = std::ffi::CString::new(format!("arena.{id}.{knob}")).ok()?;
-                let mut never: isize = -1;
-                let _ = jem::mallctl(
-                    name.as_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    (&raw mut never).cast(),
-                    std::mem::size_of::<isize>(),
-                );
-            }
+            never_decay(*id);
         }
         let mut ids = [0u32; ARENAS];
         ids.copy_from_slice(&made[..ARENAS]);
@@ -1030,6 +1019,26 @@ fn make_arenas() -> Option<Arenas> {
             logs: made[ARENAS],
             tcache_max,
         })
+    }
+}
+
+/// No decay in `arena`: its free pages go back only at an explicit purge.
+fn never_decay(arena: u32) {
+    for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
+        let Ok(name) = std::ffi::CString::new(format!("arena.{arena}.{knob}")) else {
+            return;
+        };
+        let mut never: isize = -1;
+        // SAFETY: the control takes an `ssize_t`; the name is NUL-terminated.
+        let _ = unsafe {
+            jem::mallctl(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (&raw mut never).cast(),
+                std::mem::size_of::<isize>(),
+            )
+        };
     }
 }
 
@@ -1544,8 +1553,12 @@ mod tests {
         give(again, bytes);
     }
 
-    /// An arena of the test's own, so no other test takes what it frees. A
-    /// request larger than a piece never fits the pool: it overflows.
+    /// An arena of the test's own, with no decay as the pool's have none, so
+    /// no other test takes what it frees and only the explicit purge can
+    /// return it. A request larger than a piece never fits the pool: it
+    /// overflows. What is freed is looked at by address (`mincore`), never
+    /// read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_purge_returns_the_overflow_and_leaves_the_pool() {
         let _ = on();
@@ -1563,6 +1576,7 @@ mod tests {
             )
         };
         assert_eq!(rc, 0, "arenas.create");
+        never_decay(arena);
         let flags = jem::MALLOCX_ARENA(arena as usize) | jem::MALLOCX_TCACHE_NONE;
         let written = 16 << 20;
         let take = |bytes: usize| {
@@ -1577,36 +1591,41 @@ mod tests {
         let (pooled, overflow) = (take(written), take(PIECE + 1));
         assert!(is_pinned(pooled, written));
         assert!(!in_pool(overflow as usize, PIECE + 1));
-        let name = std::ffi::CString::new(format!("arena.{arena}.purge")).expect("a name");
-        // SAFETY: both came from `take`; the purge takes no value.
+        // The whole pages written, by address: how many bytes, and how many
+        // of them are resident.
+        let pages = |ptr: *mut u8| {
+            let (from, to) = (ptr.addr().next_multiple_of(PAGE), ptr.addr() + written);
+            (from, to / PAGE * PAGE - from)
+        };
+        let (pool_pages, overflow_pages) = (pages(pooled), pages(overflow));
+        let resident = |(at, len): (usize, usize)| resident_of(at, len) as usize;
+        // SAFETY: both came from `take`.
         unsafe {
             jem::sdallocx(pooled.cast(), written, flags);
             jem::sdallocx(overflow.cast(), PIECE + 1, flags);
-            let rc = jem::mallctl(
+        }
+        assert_eq!(resident(pool_pages), pool_pages.1, "freed, still held");
+        assert_eq!(resident(overflow_pages), overflow_pages.1, "and here");
+        let name = std::ffi::CString::new(format!("arena.{arena}.purge")).expect("a name");
+        // SAFETY: a control that takes no value.
+        let rc = unsafe {
+            jem::mallctl(
                 name.as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 0,
-            );
-            assert_eq!(rc, 0, "arena purge");
-        }
-        // A returned page reads as zeros, a kept one as it was written.
-        let every = |ptr: *mut u8, byte: u8| {
-            (0..written).step_by(PAGE).all(|at| {
-                // SAFETY: the hooks unmap nothing, and only this test uses
-                // the arena.
-                unsafe { ptr.add(at).read_volatile() == byte }
-            })
+            )
         };
-        assert!(every(pooled, 0xab), "the pool's pages stay");
-        assert!(every(overflow, 0), "the overflow's pages went back");
+        assert_eq!(rc, 0, "arena purge");
+        assert_eq!(resident(pool_pages), pool_pages.1, "the pool's pages stay");
+        assert_eq!(resident(overflow_pages), 0, "the overflow's went back");
         // The same extent serves the next request, and its pages can be
         // written again. (jemalloc moves a large allocation's start by a
         // random offset inside the extent's first page.)
         let again = take(PIECE + 1);
-        assert_eq!(again as usize / PAGE, overflow as usize / PAGE);
-        assert!(every(again, 0xab));
+        assert_eq!(again.addr() / PAGE, overflow.addr() / PAGE);
+        assert_eq!(resident(pages(again)), pages(again).1);
         // SAFETY: `again` came from `take`.
         unsafe { jem::sdallocx(again.cast(), PIECE + 1, flags) };
     }
