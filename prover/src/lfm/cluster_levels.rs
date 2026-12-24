@@ -635,14 +635,7 @@ pub(crate) enum LeafArena {
 }
 
 impl LeafArena {
-    pub(crate) fn prove(self, level: &Level, clock: Clock) -> Result<WlfmProof, String> {
-        match self {
-            Self::Whole(arena) => prove_level_staged(level, &arena, clock, "leaf"),
-            Self::Streamed(filled) => prove_filled_level(level, *filled, clock, "leaf"),
-        }
-    }
-
-    /// [`Self::prove`], handing `sink` the join's leg arena over this leaf in
+    /// Proves the leaf, handing `sink` the join's leg arena over this leaf in
     /// pieces as the prove opens its groups: the front (index 0) once its
     /// roots and answers exist, then group `g`'s words (index `g + 1`). The
     /// same words as the leg arena of the proof ([`wlfm_leg_arena`]), and the
