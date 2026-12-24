@@ -20,9 +20,7 @@
 //! * Check: equal to the MLE of the real program's rows placed by the same layout, at a random
 //!   point per chip; four faults refused (a body cell, a repeat count, a page base, a context word).
 
-// Test-only measurement tool: lint relaxations for its analysis code.
 #![allow(
-    dead_code,
     clippy::needless_range_loop,
     clippy::type_complexity,
     clippy::too_many_arguments,
@@ -30,11 +28,14 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(test, feature = "canon-tiers"))]
+use std::sync::Mutex;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
+#[cfg(test)]
 use super::builder::census_hook as hook;
 use super::compiler::{self, NUM_CHIPS};
 use super::instr::{Addr, B2lCv, B2lHalf, B3lBlock, B3lCv, Instr};
@@ -79,11 +80,13 @@ fn value_slots() -> bool {
 fn aff(a: u64, b: u64, d: i64, q: i64) -> bool {
     b as i128 - a as i128 == d as i128 * q as i128
 }
+#[cfg(test)]
 const CHIP_NAMES: [&str; NUM_CHIPS] = [
     "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX", "CAP",
     "CAP_READ", "B2L",
 ];
 
+#[cfg(test)]
 /// A gap's label: its scope's, then the sibling scope it follows (`^` at the start).
 fn gap_label(parent: &'static str, prev: &'static str) -> &'static str {
     static NAMES: Mutex<Option<HashMap<(&'static str, &'static str), &'static str>>> =
@@ -144,14 +147,19 @@ pub(crate) struct Body {
     n_words: u32,
     /// The first value-slot word (rule 1); `n_words` when the body has none.
     val0: u32,
+    /// Its instructions and the scope it was cut from (diagnostics of the test harnesses).
+    #[cfg(test)]
     pub(crate) n_instrs: u32,
+    #[cfg(test)]
     pub(crate) label: &'static str,
     /// Per chip, its cells that are not zero, made at first use ([`Body::cells_of`]).
+    #[cfg(any(test, feature = "canon-tiers"))]
     nz: [std::sync::OnceLock<NzCells>; NUM_CHIPS],
 }
 
 /// A body's cells of one chip that are not a zero constant: row `r`'s are `at[r]..at[r + 1]`, each
 /// its column, its constant and its word (`NONE`: none).
+#[cfg(any(test, feature = "canon-tiers"))]
 #[derive(Default)]
 pub(crate) struct NzCells {
     pub(crate) at: Vec<u32>,
@@ -160,6 +168,7 @@ pub(crate) struct NzCells {
 
 impl Body {
     /// Chip `c`'s cells that are not a zero constant.
+    #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) fn cells_of(&self, c: usize) -> &NzCells {
         self.nz[c].get_or_init(|| {
             let (n, w) = (self.rows[c] as usize, self.width[c]);
@@ -181,6 +190,7 @@ impl Body {
         })
     }
 
+    #[cfg(test)]
     /// A body known by its rows per chip only (the prover's page order reads nothing else).
     pub(crate) fn rows_only(rows: [u32; NUM_CHIPS]) -> Self {
         Self {
@@ -190,22 +200,18 @@ impl Body {
             word: Default::default(),
             n_words: 0,
             val0: 0,
+            #[cfg(test)]
             n_instrs: 0,
+            #[cfg(test)]
             label: "",
+            #[cfg(any(test, feature = "canon-tiers"))]
             nz: Default::default(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn cells(&self) -> usize {
         self.cst.iter().map(|c| c.len()).sum()
-    }
-
-    /// A body's size line (a census report): instructions, words, value slots, rows per chip.
-    pub(crate) fn describe(&self) -> String {
-        format!(
-            "#{} words {} (values from {}) rows {:?}",
-            self.n_instrs, self.n_words, self.val0, self.rows
-        )
     }
 }
 
@@ -221,6 +227,7 @@ pub(crate) struct Entry {
     stride: Vec<i64>,
 }
 
+#[cfg(test)]
 pub(crate) struct Schedule {
     entries: Vec<Entry>,
     /// Rows per chip (the program's).
@@ -229,7 +236,9 @@ pub(crate) struct Schedule {
     pub(crate) seg_body: Vec<u128>,
 }
 
+#[cfg(any(test, feature = "canon-tiers"))]
 pub(crate) type Rom = Mutex<HashMap<u128, Option<Arc<Body>>>>;
+#[cfg(test)]
 /// Scopes larger than this are always cut (never one body).
 const NODE_CAP: usize = 2_000_000;
 
@@ -250,6 +259,7 @@ pub(crate) fn mult_mask() -> [Vec<bool>; NUM_CHIPS] {
     mask
 }
 
+#[cfg(test)]
 fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
     match instr {
         Instr::Const { out, .. } | Instr::Hint { out, .. } => f(out),
@@ -491,6 +501,7 @@ pub(crate) fn body_id(b: &Body) -> u128 {
     h.fin()
 }
 
+#[cfg(test)]
 /// Positional ROM: bodies ordered by (instructions, template bytes); one blake3 digest over
 /// every body in that order: its position, the id it is stored under and its cells, then the
 /// format constants a key carries (the canonical tier rule's, the release constant list). Also
@@ -667,6 +678,7 @@ pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 /// The schedule's segments tile the program: they start at instruction 0 and follow each other,
 /// and their own write ranges (`[least, greatest]` address written) are disjoint, so two bodies
 /// placed at their write bases never write one cell.
@@ -816,13 +828,17 @@ fn derive(
         word,
         n_words: words.len() as u32,
         val0: w_val0,
+        #[cfg(test)]
         n_instrs: seg.len() as u32,
+        #[cfg(test)]
         label,
+        #[cfg(any(test, feature = "canon-tiers"))]
         nz: Default::default(),
     };
     (h.fin(), words, body)
 }
 
+#[cfg(test)]
 pub(crate) struct Derived {
     pub(crate) sched: Schedule,
     pub(crate) instrs: Vec<Instr>,
@@ -1115,6 +1131,7 @@ pub(crate) fn prep_dump(
     )
 }
 
+#[cfg(test)]
 fn release_mark(marks: &[(usize, &'static str, bool)]) -> Result<usize, String> {
     Ok(marks
         .iter()
@@ -1123,62 +1140,10 @@ fn release_mark(marks: &[(usize, &'static str, bool)]) -> Result<usize, String> 
         .ok_or("no release mark")?)
 }
 
-/// [`schedule_of`] over an emitted level-1 stream and its census marks (the paged prover).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn schedule_from(
-    instrs: Vec<Instr>,
-    marks: Vec<(usize, &'static str, bool)>,
-    plan_s: f64,
-    emit_s: f64,
-    rom: &Rom,
-    mask: &[Vec<bool>; NUM_CHIPS],
-    hier: bool,
-) -> Result<Derived, String> {
-    let release_pos = release_mark(&marks)?;
-    schedule_of_program_notes(
-        instrs,
-        &marks,
-        release_pos,
-        (plan_s, emit_s),
-        rom,
-        mask,
-        hier,
-        &[],
-    )
-}
-
+#[cfg(test)]
 /// The schedule of an emitted program `instrs` cut by its census `marks`: the constants written
-/// before `release_pos` are absolute (part of a body), every other outside read is a word. Level 1
-/// passes its release mark; the upper levels (L2 / L3 legs) pass 0.
-pub(crate) fn schedule_of_program(
-    instrs: Vec<Instr>,
-    marks: &[(usize, &'static str, bool)],
-    release_pos: usize,
-    (plan_s, emit_s): (f64, f64),
-    rom: &Rom,
-    mask: &[Vec<bool>; NUM_CHIPS],
-    hier: bool,
-) -> Result<Derived, String> {
-    let notes = hook::NOTES.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    LAST_NOTES.with(|l| {
-        let mut v: Vec<String> = notes.iter().map(|n| n.1.clone()).collect();
-        v.sort();
-        v.dedup();
-        *l.borrow_mut() = v;
-    });
-    schedule_of_program_notes(
-        instrs,
-        marks,
-        release_pos,
-        (plan_s, emit_s),
-        rom,
-        mask,
-        hier,
-        &notes,
-    )
-}
-
-/// [`schedule_of_program`] with the census notes of the emission (a report only).
+/// before `release_pos` are absolute (part of a body), every other outside read is a word.
+/// `notes`: the emission's census notes (a report only).
 #[allow(clippy::too_many_arguments)]
 fn schedule_of_program_notes(
     instrs: Vec<Instr>,
@@ -1654,6 +1619,7 @@ fn bits_desc(r: usize) -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
+#[cfg(test)]
 /// Every chip's pages, largest first (each page aligned to its size).
 fn layout(entries: &[Entry], rom: &RomMap) -> Vec<Vec<Page>> {
     let bodies: Vec<&Body> = entries.iter().map(|e| &*rom[&e.body]).collect();
@@ -1957,6 +1923,7 @@ pub(crate) fn page_order_v2<T: Sync>(
 /// covering every leaf (checked, with every repeat's rows); an item's repeats hold consecutive
 /// leaves of one template, so its emission rows are contiguous and a page's rows are its first
 /// row + (q0 + q) x rows per repeat + start + r ([`layout_items`]).
+#[cfg(feature = "canon-tiers")]
 pub(crate) fn page_order_v3(
     items: &[(usize, usize, [u64; NUM_CHIPS], u32)],
     seg_rows: &[[u32; NUM_CHIPS]],
@@ -2232,10 +2199,12 @@ pub(crate) fn layout_v2_entries(
         .collect()
 }
 
+#[cfg(test)]
 fn log2_ceil(n: usize) -> usize {
     n.max(2).next_power_of_two().trailing_zeros() as usize
 }
 
+#[cfg(test)]
 fn random_point(n: usize, seed: u64) -> Vec<FEE> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut next = move || {
@@ -2401,6 +2370,7 @@ fn eval_chip(
         )
 }
 
+#[cfg(test)]
 /// The reference: the real program's rows of chip `c`, placed by the true layout, at `r`.
 fn reference_chip(
     c: usize,
@@ -2450,6 +2420,7 @@ fn reference_chip(
         )
 }
 
+#[cfg(test)]
 /// Piece 5 (the prover's side of the paged level 1): each chip's row order, `order[c][i]` = the
 /// emission-order row the layout places at row `i` (pages instance-major, as `reference_chip` reads
 /// them). Real rows only; padding rows stay where they are.
@@ -2511,48 +2482,7 @@ pub(crate) fn page_order(
         .collect()
 }
 
-/// [`page_order`] with each segment's rows per chip given (no body lookups), each chip's segment
-/// starts made inside its own task.
-pub(crate) fn page_order_rows(
-    entries: &[Entry],
-    pages: &[Vec<Page>],
-    seg_rows: &[[u32; NUM_CHIPS]],
-) -> Vec<Vec<u32>> {
-    (0..NUM_CHIPS)
-        .into_par_iter()
-        .map(|c| {
-            let mut seg_first: Vec<u32> = Vec::with_capacity(seg_rows.len());
-            let mut at = 0u32;
-            for r in seg_rows {
-                seg_first.push(at);
-                at += r[c];
-            }
-            let mut order = vec![u32::MAX; at as usize];
-            let mut slices: Vec<(&Page, &mut [u32])> = Vec::with_capacity(pages[c].len());
-            let mut rest: &mut [u32] = &mut order;
-            for p in &pages[c] {
-                let len = 1usize << (p.k + p.d);
-                let (s, tail) = rest.split_at_mut(len);
-                slices.push((p, s));
-                rest = tail;
-            }
-            slices.into_par_iter().with_min_len(64).for_each(|(p, s)| {
-                let e = &entries[p.e as usize];
-                let rows_d = 1usize << p.d;
-                for q in 0..(1usize << p.k) {
-                    let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
-                    let base = seg_first[seg] + p.start;
-                    for (j, o) in s[q * rows_d..(q + 1) * rows_d].iter_mut().enumerate() {
-                        *o = base + j as u32;
-                    }
-                }
-            });
-            order
-        })
-        .collect()
-}
-
-/// Prover's schedule (piece 5, feature 1): the leaves cut as [`schedule_from`] cuts them (the
+/// Prover's schedule (piece 5, feature 1): the leaves cut as `schedule_of` cuts them (the
 /// innermost census scopes, the gaps between them, a gap's hints one a leaf), each leaf relocated
 /// ONCE (copy a of [`derive`]) and compiled once into unpadded rows, its body id a digest of those
 /// rows' non-multiplicity cells and its rows per chip read off them: no second copy, no per-cell
@@ -2775,10 +2705,6 @@ fn order_v3(
 ) -> Result<Vec<Vec<u32>>, String> {
     Err("layout v3: not in this build".into())
 }
-
-/// The leaves (instruction ranges, a partition of the program in order) and each leaf's rows per
-/// chip, beside the page order: what lever (a)'s row pass needs to place each row.
-pub(crate) type LeafRows = (Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>);
 
 /// [`order_fast`] with the leaves and their rows per chip.
 pub(crate) fn order_fast_full(
@@ -3166,104 +3092,6 @@ fn derive_fast(
     (h, words, rows)
 }
 
-/// PoC A/B arm: derive the order but leave level 1 in emission order (prices the schedule alone).
-const SCHEDULE_ONLY: bool = false;
-
-/// PoC: level 1's program paged in place of its emission order, from the census marks its walk
-/// recorded: every chip's real rows placed by the host layout, except `B3L` (kept in emission
-/// order: its head values come from the lean fill in emission order). The order is kept for
-/// [`page_records`]. Returns the seconds of the schedule, layout + order, and the permute.
-pub(crate) fn page_program(
-    program: &mut compiler::LfmProgram,
-    marks: Vec<(usize, &'static str, bool)>,
-) -> Result<(f64, f64, f64), String> {
-    let t = Instant::now();
-    let rom: Rom = Mutex::new(HashMap::new());
-    let mask = mult_mask();
-    let instrs = std::mem::take(&mut program.instrs);
-    let d = schedule_from(instrs, marks, 0.0, 0.0, &rom, &mask, false);
-    let d = match d {
-        Ok(d) => d,
-        Err(e) => return Err(format!("paged level 1: {e}")),
-    };
-    let Derived { sched, instrs, .. } = d;
-    program.instrs = instrs;
-    let sched_s = t.elapsed().as_secs_f64();
-    let t = Instant::now();
-    let romv: RomMap = rom
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|b| (k, b)))
-        .collect();
-    let pages = layout(&sched.entries, &romv);
-    let mut order = page_order(&sched.entries, &romv, &pages, &sched.seg_body);
-    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
-    let order_s = t.elapsed().as_secs_f64();
-    if SCHEDULE_ONLY {
-        return Ok((sched_s, order_s, 0.0));
-    }
-    let t = Instant::now();
-    let groups = std::mem::replace(
-        &mut program.groups,
-        compiler::emit_rows(&[], 0, 0).take_groups(),
-    );
-    let arr = groups.into_array_owned();
-    let paged: Vec<compiler::ColumnGroup> = arr
-        .into_par_iter()
-        .enumerate()
-        .map(|(c, g)| {
-            if c == compiler::chip::B3L || g.real_rows == 0 {
-                g
-            } else {
-                permute_group(&g, &order[c])
-            }
-        })
-        .collect();
-    let paged: [compiler::ColumnGroup; NUM_CHIPS] =
-        paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
-    program.groups = compiler::LfmColumnGroups::from_array(paged);
-    program.page = Some(Arc::new(compiler::PageOrder { order, inv: None }));
-    Ok((sched_s, order_s, t.elapsed().as_secs_f64()))
-}
-
-/// PoC (two cards): a compiled level-1 range leaf paged as the closed level 1 is: the order
-/// [`order_fast`] derives from the census marks of its walk, every chip's real rows taken through
-/// it exactly as `compiler::join_slices_paged` does (a chip whose order does not cover its real
-/// rows, or of no width, is kept). `keep`: hold the order for [`page_records`] (the prover; a
-/// verifier passes false).
-pub(crate) fn page_compiled(
-    program: &mut compiler::LfmProgram,
-    marks: &[(usize, &'static str, bool)],
-    keep: bool,
-) -> Result<f64, String> {
-    let t = Instant::now();
-    let order = order_fast(&program.instrs, marks, program.num_addrs, None)?;
-    let groups = std::mem::replace(
-        &mut program.groups,
-        compiler::emit_rows(&[], 0, 0).take_groups(),
-    );
-    let arr = groups.into_array_owned();
-    let paged: Vec<compiler::ColumnGroup> = arr
-        .into_par_iter()
-        .enumerate()
-        .map(|(c, g)| {
-            if g.width == 0 || order[c].len() != g.real_rows {
-                g
-            } else {
-                permute_group(&g, &order[c])
-            }
-        })
-        .collect();
-    let paged: [compiler::ColumnGroup; NUM_CHIPS] =
-        paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
-    program.groups = compiler::LfmColumnGroups::from_array(paged);
-    if keep {
-        program.page = Some(Arc::new(compiler::PageOrder { order, inv: None }));
-    }
-    Ok(t.elapsed().as_secs_f64())
-}
-
 /// PoC (two cards, deferred paging): `program` paged by `order` into a new program that owns the
 /// order (for the records gather): its instructions copied, every chip's real rows taken through
 /// the order by `compiler::join_slices_paged`'s rule (a chip the order does not cover, or of no
@@ -3443,6 +3271,7 @@ pub(crate) fn permute_group(group: &compiler::ColumnGroup, order: &[u32]) -> com
     }
 }
 
+#[cfg(test)]
 /// `group`'s columns with its real rows taken through `order` (the paged form of
 /// `wlfm::group_columns_tiled_par`: tiles of rows, each tile writing its rows of every column),
 /// zero padded to `padded_rows`.
@@ -3498,6 +3327,7 @@ fn prover_program(
     Ok((program, walk, compiled))
 }
 
+#[cfg(test)]
 fn vm_hwm_kb() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -3509,87 +3339,13 @@ fn vm_hwm_kb() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn pct(v: &mut [f64], q: f64) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     if v.is_empty() {
         return 0.0;
     }
     v[((v.len() as f64 - 1.0) * q).round() as usize]
-}
-
-/// A level's evaluation, prepared: the bodies it uses, its entries, its pages and one point per
-/// chip ([`eval_job`]); [`eval_jobs`] evaluates several levels at once on the caller's pool.
-pub(crate) struct EvalJob {
-    romv: RomMap,
-    entries: Vec<Entry>,
-    pages: Vec<Vec<Page>>,
-    points: Vec<Vec<FEE>>,
-    widths: Vec<usize>,
-}
-
-pub(crate) fn eval_job(d: &Derived, rom: &Rom, seed: u64) -> EvalJob {
-    let romg = rom.lock().unwrap();
-    let romv: RomMap = d
-        .sched
-        .entries
-        .iter()
-        .map(|e| (e.body, romg[&e.body].clone().expect("a used body is held")))
-        .collect();
-    drop(romg);
-    let entries = d.sched.entries.clone();
-    let pages = layout(&entries, &romv);
-    let real = compiler::emit_rows(&d.instrs, 0, 0).take_groups();
-    let real = real.as_array();
-    EvalJob {
-        points: (0..NUM_CHIPS)
-            .map(|c| random_point(log2_ceil(real[c].real_rows), seed ^ (c as u64 * 7919)))
-            .collect(),
-        widths: (0..NUM_CHIPS).map(|c| real[c].width).collect(),
-        romv,
-        entries,
-        pages,
-    }
-}
-
-/// Every level's layout and columns, all levels' chips as one parallel set: (layout ms, eval ms).
-pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
-    let t = Instant::now();
-    let _pages: Vec<Vec<Vec<Page>>> = jobs
-        .par_iter()
-        .map(|j| layout(&j.entries, &j.romv))
-        .collect();
-    let lay = t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
-    let tasks: Vec<(usize, usize)> = (0..jobs.len())
-        .flat_map(|j| (0..NUM_CHIPS).map(move |c| (j, c)))
-        .collect();
-    let flat: Vec<Vec<FEE>> = tasks
-        .par_iter()
-        .map(|&(j, c)| {
-            let jb = &jobs[j];
-            if jb.pages[c].is_empty() {
-                vec![FEE::zero(); jb.widths[c]]
-            } else {
-                eval_chip(
-                    c,
-                    &jb.entries,
-                    &jb.pages[c],
-                    &jb.romv,
-                    &jb.points[c],
-                    jb.widths[c],
-                )
-            }
-        })
-        .collect();
-    let ev = t.elapsed().as_secs_f64() * 1e3;
-    let mut out: Vec<Vec<Vec<FEE>>> = Vec::new();
-    for (k, v) in flat.into_iter().enumerate() {
-        if k % NUM_CHIPS == 0 {
-            out.push(Vec::new());
-        }
-        out.last_mut().unwrap().push(v);
-    }
-    (lay, ev, out)
 }
 
 /// The test and gate arm: the verifier also builds level 1's items from every group's expanded
@@ -3681,9 +3437,11 @@ pub(crate) mod tests {
 
     pub(crate) struct Out {
         pub(crate) block: u64,
+        #[allow(dead_code)]
         pub(crate) line: String,
         pub(crate) eval12_ms: f64,
         pub(crate) eval1_ms: f64,
+        #[allow(dead_code)]
         pub(crate) lay_ms: f64,
         pub(crate) ew: u64,
         pub(crate) pages: u64,

@@ -32,6 +32,7 @@ pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
 /// The environment variable that names the release macros of K and C groups (`DBMAC004`,
 /// [`super::sched2::MacroFile`]). Unset: every group is emitted (the walk as before).
+#[cfg(feature = "canon-tiers")]
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
 /// The release macros [`MACROS_ENV`] names, read once a process: (path, file).
@@ -348,6 +349,7 @@ pub(crate) struct ReleaseKey {
     pub(crate) facts: FactsMap,
     /// The file's index digest ([`rom_index`]; every body is held to it through its index
     /// entry): the verifier key's ROM pin is held to it ([`check_rom_pin`]).
+    #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
     pub(crate) file_digest: [u8; 32],
     pub(crate) path: String,
 }
@@ -579,12 +581,15 @@ fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
     let u32_ = |s: &[u8]| u32::from_le_bytes(s.try_into().expect("4 bytes"));
     let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes"));
     let ll = u32_(take(4)?) as usize;
+    // The label and the instruction count are diagnostics: only the test harnesses keep them.
+    let _label = take(ll)?;
+    #[cfg(test)]
     let label: &'static str = Box::leak(
-        String::from_utf8_lossy(take(ll)?)
+        String::from_utf8_lossy(_label)
             .into_owned()
             .into_boxed_str(),
     );
-    let n_instrs = u32_(take(4)?);
+    let _n_instrs = u32_(take(4)?);
     let n_words = u32_(take(4)?);
     let val0 = u32_(take(4)?);
     // The value words start among the body's words.
@@ -656,8 +661,11 @@ fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
         word,
         n_words,
         val0,
-        n_instrs,
+        #[cfg(test)]
+        n_instrs: _n_instrs,
+        #[cfg(test)]
         label,
+        #[cfg(any(test, feature = "canon-tiers"))]
         nz: Default::default(),
     };
     if super::body_id(&body) != h {
@@ -668,6 +676,7 @@ fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
     Ok(body)
 }
 
+#[cfg(test)]
 /// One body's bytes as [`parse_body`] reads them.
 pub(crate) fn body_bytes(b: &Body) -> Vec<u8> {
     let mut v = Vec::with_capacity(b.cells() * 12 + 64 + b.label.len());
@@ -688,6 +697,7 @@ pub(crate) fn body_bytes(b: &Body) -> Vec<u8> {
     v
 }
 
+#[cfg(test)]
 /// ★ The `DBROM003` file of `bodies` (each under its id; [`parse_rom`]'s inverse): the index in id
 /// order, its digest in the header ([`rom_index`]'s rule).
 pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Vec<u8> {
@@ -702,6 +712,7 @@ pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Ve
     rom_file_of(&index, all.iter().map(|x| x.1.as_slice()))
 }
 
+#[cfg(test)]
 /// The file of an index and its bodies, with the index's digest in the header.
 fn rom_file_of<'a>(index: &[u8], bodies: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let n = (index.len() / ROM_ENTRY) as u64;

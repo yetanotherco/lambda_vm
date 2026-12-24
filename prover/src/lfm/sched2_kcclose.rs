@@ -554,39 +554,6 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
     Ok(c)
 }
 
-/// Every leaf of the items in recipe form: item repeat `q`'s word = its first repeat's recipe
-/// moved by `q x delta`.
-#[cfg(test)]
-fn expansion(c: &KcClosed) -> Result<Vec<(u128, Vec<Rc>)>, String> {
-    let mut out = Vec::new();
-    for it in &c.items {
-        let per = it.per as usize;
-        if per == 0 || it.n == 0 || it.bodies.len() != per || it.woff.len() != per + 1 {
-            return Err("layout v3: a closed item of no leaf".into());
-        }
-        if it.rc0.len() != it.delta.len() || it.woff[per] as usize != it.rc0.len() {
-            return Err("layout v3: a closed item's words do not match its deltas".into());
-        }
-        for q in 0..i64::from(it.n) {
-            for j in 0..per {
-                let (a, b) = (it.woff[j] as usize, it.woff[j + 1] as usize);
-                if a > b {
-                    return Err("layout v3: a closed item's word offsets go back".into());
-                }
-                out.push((
-                    it.bodies[j],
-                    it.rc0[a..b]
-                        .iter()
-                        .zip(&it.delta[a..b])
-                        .map(|(r, &d)| rc_moved(r, d.wrapping_mul(q)))
-                        .collect(),
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// The shipped form of a record's closed items (the K / C bundle's section (e)): the record's
 /// distinct leaf bodies (a count, then each id), then per item its leaves a repeat, its repeats,
 /// per leaf its body's place in that list and its word count, then per word its recipe (a tag,

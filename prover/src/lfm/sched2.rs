@@ -20,7 +20,9 @@
 //! * Check: the expanded per-leaf list equals v1's leaf for leaf; the columns evaluated from it
 //!   equal the real program's at a random point; five faults refused.
 
-#![allow(dead_code, clippy::type_complexity, clippy::too_many_arguments)]
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+// Without `canon-tiers` only the tests compile this module, and not the release verifier's path.
+#![cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,16 +165,7 @@ fn rc_moved(r: &Rc, d: i64) -> Rc {
     }
 }
 
-/// The leaves (body, recipes) as runs, and the literal lanes in order.
-fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
-    let mut rb = RunsBuilder::default();
-    for (body, w) in leaves {
-        rb.push(*body, w);
-    }
-    (rb.runs, rb.slots)
-}
-
-/// [`runs_of`] one leaf at a time, a leaf's recipes borrowed: a vector is made only for a run
+/// The leaves (body, recipes) as runs, and the literal lanes in order, one leaf at a time, a leaf's recipes borrowed: a vector is made only for a run
 /// that starts (its recipes with each slot's placeholder, its strides).
 #[derive(Default)]
 struct RunsBuilder {
@@ -332,6 +325,7 @@ impl GroupRec {
         h.fin()
     }
 
+    #[cfg(test)]
     /// The record's heap bytes (its vectors' lengths).
     pub(crate) fn heap_bytes(&self) -> usize {
         self.runs
@@ -344,6 +338,7 @@ impl GroupRec {
     }
 }
 
+#[cfg(test)]
 /// The memo's heap bytes: (records, their bytes); a record held in two states counts once each.
 pub(crate) fn memo_bytes(memo: &HashMap<String, MemoState>) -> (usize, usize) {
     let mut n = 0usize;
@@ -391,6 +386,7 @@ pub(crate) enum MemoState {
     /// A lean memo's first recording: its digest (label aside) and label, nothing held.
     Seen(u128, u64),
     /// A confirmed record written to the release memo file ([`Disk::Write`]), nothing held.
+    #[cfg(test)]
     Stored,
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
@@ -414,6 +410,7 @@ pub(crate) struct Flat {
 }
 
 impl Flat {
+    #[cfg(test)]
     fn push(&mut self, body: u128, words: &[u64]) {
         if self.off.is_empty() {
             self.off.push(0);
@@ -1336,9 +1333,11 @@ pub(crate) struct Stats {
     /// did not fit (emitted).
     pub(crate) group_how: Vec<u8>,
     /// [`schedule`]'s plan derivation, ms.
+    #[cfg(test)]
     pub(crate) plan_ms: f64,
     /// [`schedule_plan`] after the walk: the flat schedule (entries, words) and the page layout, ms.
     pub(crate) flat_ms: f64,
+    #[cfg(test)]
     pub(crate) layout_ms: f64,
     /// The memo keys of the groups walked (in order, every program).
     pub(crate) keys: Vec<String>,
@@ -1355,6 +1354,7 @@ pub(crate) struct Stats {
     pub(crate) class_lines: Vec<String>,
     /// `S2_ENTRIES=1` in [`schedule_plan`]: the direct entries against the expanded leaves' runs
     /// (`None`: not compared; `Some(Err)`: the first difference).
+    #[cfg(test)]
     pub(crate) entries_cmp: Option<Result<(), String>>,
 }
 
@@ -2526,6 +2526,7 @@ enum GroupOut {
     Rec(Arc<GroupRec>, Args, bool, Option<Vec<u64>>),
 }
 
+#[cfg(test)]
 /// `schedule_of_v2`: the per-leaf schedule of `plan`'s closed block, front, groups, tail.
 pub(crate) fn schedule_of_v2(
     ctx: &Ctx<'_>,
@@ -2536,6 +2537,7 @@ pub(crate) fn schedule_of_v2(
     schedule_of_v2_of(ctx, plan, PartsOf::Closed, workers, st)
 }
 
+#[cfg(test)]
 /// [`schedule_of_v2`] for the program `of` names: the closed block, or a two-card range leaf
 /// (its front, its groups, its tail: [`super::super::whir_block`]'s `emit_leaf_over`).
 pub(crate) fn schedule_of_v2_of(
@@ -2890,6 +2892,7 @@ fn walk_parts(
                             Some(MemoState::Confirmed(rec)) => Some(rec.clone()),
                             _ => None,
                         };
+                        #[cfg(test)]
                         if confirmed.is_none()
                             && let Disk::Read(ix) = ctx.disk
                             && let Some(r) = ix.read(key)
@@ -3176,6 +3179,7 @@ fn walk_parts(
                                 Some(MemoState::Seen(d0, l0)) if d0 == d => {
                                     norm.label_fixed = !instance && l0 == rec.label;
                                     match ctx.disk {
+                                        #[cfg(test)]
                                         Disk::Write(store) => {
                                             store.append(key, &norm).map_err(|e| e.to_string())?;
                                             m.insert(key.clone(), MemoState::Stored);
@@ -3189,6 +3193,7 @@ fn walk_parts(
                                     }
                                     gst.confirmed_now += 1;
                                 }
+                                #[cfg(test)]
                                 Some(MemoState::Stored) => {
                                     m.insert(key.clone(), MemoState::Stored);
                                 }
@@ -3258,6 +3263,7 @@ fn walk_parts(
                                 m.insert(key.clone(), MemoState::Inconsistent);
                                 gst.inconsistent += 1;
                             }
+                            #[cfg(test)]
                             Some(MemoState::Stored) => {
                                 m.insert(key.clone(), MemoState::Stored);
                             }
@@ -3933,6 +3939,7 @@ fn class_line(parts: &WalkParts, entries: &[Entry], st: &Stats) -> String {
         .join(" | ")
 }
 
+#[cfg(test)]
 /// What the verifier cut before: every leaf expanded, then [`super::affine_runs`] of each part
 /// (the front, each group, the tail: version 2's unit edges). Returns the entries and the leaves.
 fn leaf_runs(flats: &[Flat]) -> (Vec<Entry>, usize) {
@@ -3950,6 +3957,7 @@ fn leaf_runs(flats: &[Flat]) -> (Vec<Entry>, usize) {
     (out, leaves)
 }
 
+#[cfg(test)]
 /// `a` and `b` entry for entry, or the first difference.
 fn entries_equal(a: &[Entry], b: &[Entry]) -> Result<(), String> {
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
@@ -4177,6 +4185,7 @@ pub(crate) fn schedule_entries(
     })
 }
 
+#[cfg(test)]
 /// Flat entries (affine runs of one body) from v2's leaves, as v1's flat schedule builds them.
 pub(crate) fn entries_of(v2: &[Flat]) -> (Vec<Entry>, Vec<u128>, u64) {
     let per: Vec<(u128, &[u64])> = v2
@@ -4228,6 +4237,7 @@ pub(crate) fn entries_of(v2: &[Flat]) -> (Vec<Entry>, Vec<u128>, u64) {
     (out, per.iter().map(|p| p.0).collect(), wt)
 }
 
+#[cfg(test)]
 fn rc_bytes(v: &mut Vec<u8>, r: &Rc) {
     let (t, a, b) = match *r {
         Rc::Own(x) => (0u8, x, 0),
@@ -4246,6 +4256,7 @@ fn rc_bytes(v: &mut Vec<u8>, r: &Rc) {
 }
 
 /// One record's bytes (little endian): its fields in order.
+#[cfg(test)]
 fn record_bytes(r: &GroupRec) -> Vec<u8> {
     let mut v = Vec::new();
     let u64s = |v: &mut Vec<u8>, xs: &[u64]| {
@@ -4287,6 +4298,7 @@ fn record_bytes(r: &GroupRec) -> Vec<u8> {
 }
 
 /// Reads one record [`record_bytes`] wrote.
+#[cfg(test)]
 fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     struct Cur<'d> {
         d: &'d [u8],
@@ -4379,6 +4391,7 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     })
 }
 
+#[cfg(test)]
 /// The release memo being written: confirmed records appended to `path` as they are confirmed
 /// (nothing held), the index (key, offset, length) written beside it at `path.idx` by
 /// [`MemoStore::finish`].
@@ -4393,7 +4406,9 @@ pub(crate) struct MemoStore {
     counted: Mutex<(usize, u64)>,
 }
 
+#[cfg(test)]
 impl MemoStore {
+    #[cfg(test)]
     pub(crate) fn create(
         path: &str,
         only: Option<std::collections::HashSet<String>>,
@@ -4406,11 +4421,13 @@ impl MemoStore {
             counted: Mutex::new((0, 0)),
         })
     }
+    #[cfg(test)]
     /// Writes only the keys of the macro classes `classes` (`K`, `C`).
     pub(crate) fn with_classes(mut self, classes: Option<String>) -> Self {
         self.classes = classes;
         self
     }
+    #[cfg(test)]
     /// Every confirmed record, written or not: (records, bytes).
     pub(crate) fn counted(&self) -> (usize, u64) {
         *self.counted.lock().unwrap()
@@ -4440,6 +4457,7 @@ impl MemoStore {
         g.2.push((key.to_string(), at, b.len() as u64));
         Ok(())
     }
+    #[cfg(test)]
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
         let g = self.inner.lock().unwrap();
@@ -4458,12 +4476,15 @@ impl MemoStore {
 
 /// A release memo read lazily: its index in memory, a record read from the file the first
 /// time its key is asked for.
+#[cfg(test)]
 pub(crate) struct MemoIndex {
     file: Mutex<std::fs::File>,
     idx: HashMap<String, (u64, u64)>,
 }
 
+#[cfg(test)]
 impl MemoIndex {
+    #[cfg(test)]
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
         if d.len() < 16 || &d[..8] != b"S2MIDX04" {
@@ -4495,9 +4516,11 @@ impl MemoIndex {
             idx,
         })
     }
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.idx.len()
     }
+    #[cfg(test)]
     pub(crate) fn has(&self, key: &str) -> bool {
         self.idx.contains_key(key)
     }
@@ -4598,6 +4621,7 @@ fn macro_header_digest(head: &[u8]) -> MacroDigest {
     )
 }
 
+#[cfg(test)]
 /// LEB128 of `x` (at most 10 bytes).
 fn put_var(v: &mut Vec<u8>, mut x: u64) {
     while x >= 0x80 {
@@ -4607,6 +4631,7 @@ fn put_var(v: &mut Vec<u8>, mut x: u64) {
     v.push(x as u8);
 }
 
+#[cfg(test)]
 /// One recipe, compact: its tag, its first payload as LEB128, and the second only for `Rc::Aff`
 /// (every other kind has none).
 fn rc4_bytes(v: &mut Vec<u8>, r: &Rc) {
@@ -4628,6 +4653,7 @@ fn rc4_bytes(v: &mut Vec<u8>, r: &Rc) {
     }
 }
 
+#[cfg(test)]
 /// One record of a `DBMAC004` file (little endian, LEB128 counts and words): the record's bodies
 /// once each (16 bytes each, in first use), then per run its body's number, its count and width,
 /// a flag for a stride that is not all zero (then the strides, zigzag), and its recipes
@@ -4853,6 +4879,7 @@ fn record4_of(d: &[u8]) -> Result<GroupRec, String> {
     })
 }
 
+#[cfg(test)]
 /// A macro file ([`MacroFile`]) of `recs`, in the order given.
 pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
     let bodies: Vec<(&str, Vec<u8>)> = recs
@@ -4862,6 +4889,7 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
     macros_file_of(&bodies)
 }
 
+#[cfg(test)]
 /// A macro file of records already encoded ([`record4_bytes`]), in the order given.
 fn macros_file_of(recs: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut head = Vec::new();
@@ -4875,6 +4903,7 @@ fn macros_file_of(recs: &[(&str, Vec<u8>)]) -> Vec<u8> {
     macros_file(&head, recs.iter().map(|(_, b)| b.as_slice()))
 }
 
+#[cfg(test)]
 /// A macro file of a header and its records, the header's digest computed here.
 fn macros_file<'a>(head: &[u8], recs: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut v = MACROS_MAGIC.to_vec();
@@ -4889,6 +4918,7 @@ fn macros_file<'a>(head: &[u8], recs: impl Iterator<Item = &'a [u8]>) -> Vec<u8>
 /// Where a [`MacroFile`]'s bytes are read from.
 enum MacroSrc {
     /// The whole file, in memory.
+    #[cfg(test)]
     Bytes(Vec<u8>),
     /// The file, through the handle opened at its first read: a file replaced by a rename never
     /// reaches a running verifier, and one overwritten in place is caught by each record's
@@ -4907,6 +4937,7 @@ impl MacroSrc {
     fn read(&self, at: u64, n: usize) -> Result<Vec<u8>, String> {
         let mut b = vec![0u8; n];
         match self {
+            #[cfg(test)]
             MacroSrc::Bytes(d) => {
                 let s = usize::try_from(at)
                     .ok()
@@ -4944,6 +4975,7 @@ pub(crate) struct MacroTop {
 }
 
 impl MacroTop {
+    #[cfg(test)]
     /// The top of a macro file held in memory ([`Self::read`]).
     pub(crate) fn of_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let len = bytes.len();
@@ -5030,11 +5062,13 @@ struct MacroAt {
 }
 
 impl MacroFile {
+    #[cfg(test)]
     /// ★ Opens a release macro file held in memory: [`MacroTop::of_bytes`], then [`Self::of_top`].
     pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, String> {
         Self::of_top(MacroTop::of_bytes(bytes)?)
     }
 
+    #[cfg(test)]
     /// ★ Opens the release macro file at `path`, reading its header only: [`MacroTop::of_path`],
     /// then [`Self::of_top`]. A verifier with a key compares the top's digest with the key's pin
     /// first (`designb_host::verify::check_macros_pin`); a release tool opens here.
@@ -5228,13 +5262,16 @@ pub(crate) enum Disk<'a> {
     #[default]
     None,
     /// The release sweep: confirmed records are appended here, only a marker kept.
+    #[cfg(test)]
     Write(&'a MemoStore),
     /// The release memo, frozen: a key it holds is read on first use.
+    #[cfg(test)]
     Read(&'a MemoIndex),
     /// The release macro file: a record is decoded and checked on first use.
     Macros(&'a MacroFile),
 }
 
+#[cfg(test)]
 /// The walk's level-1 schedule of one program (the closed block, or one two-card range leaf):
 /// what a key-reading verifier evaluates, with no whole-program emission (only the front, the
 /// tail and the groups the memo does not hold are emitted, each on a builder of its own).
@@ -5246,13 +5283,16 @@ pub(crate) struct WalkSchedule {
     pub(crate) words: Vec<u64>,
     pub(crate) word_off: Vec<u32>,
     /// The leaves as entries (affine runs of one template), as the prover's paged order cuts them.
+    #[allow(dead_code)] // made for its time ([`Stats::layout_ms`])
     pub(crate) entries: Vec<Entry>,
     /// Each chip's pages ([`layout`], B3L included; the prover keeps B3L in emission order).
+    #[allow(dead_code)]
     pub(crate) pages: Vec<Vec<Page>>,
     /// Template ids the release ROM lacks (closure misses), distinct, in id order.
     pub(crate) missing: Vec<u128>,
 }
 
+#[cfg(test)]
 /// [`WalkSchedule`] of program `of` of `plan`. `release`: the release ROM's ids (a miss is an id
 /// outside it); the bodies themselves are read from `ctx.rom`, where a miss's derived body is held.
 /// `with_pages`: also the entries and the page layout (a verifier lays out its own pages and asks
@@ -5355,6 +5395,7 @@ pub(crate) fn schedule_plan(
     })
 }
 
+#[cfg(test)]
 /// [`schedule_plan`] of a statement: its level-1 plan (one card), or under a two-card range
 /// file's leaf map `map` its cluster plan and one schedule per range leaf.
 pub(crate) fn schedule(
@@ -5369,6 +5410,7 @@ pub(crate) fn schedule(
     schedule_with_roots(ctx, elf, statement, map, None, release, workers, st)
 }
 
+#[cfg(test)]
 /// [`schedule`] with the plan's prepared roots given (`roots`: per prepared stack its group and
 /// roots) instead of committed: the plan commits nothing (a measurement of a perfect lookup).
 pub(crate) fn schedule_with_roots(
@@ -5388,6 +5430,7 @@ pub(crate) fn schedule_with_roots(
     schedule_from(ctx, elf, statement, map, from, release, workers, st)
 }
 
+#[cfg(test)]
 /// [`schedule`] with the prepared roots read from the release key by each stack's inputs (no
 /// column built, nothing committed); a stack the key lacks is refused by name.
 pub(crate) fn schedule_keyed(
@@ -5406,6 +5449,7 @@ pub(crate) fn schedule_keyed(
     schedule_from(ctx, elf, statement, map, from, release, workers, st)
 }
 
+#[cfg(test)]
 /// [`schedule`] with the plan's prepared roots from `from`.
 pub(crate) fn schedule_from(
     ctx: &Ctx<'_>,

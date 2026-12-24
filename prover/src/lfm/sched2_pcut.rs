@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::super::super::builder::kc_piece::{PieceLib, PieceRelease};
+#[cfg(test)]
 use super::super::super::instr::Instr;
 use super::super::super::whir_block::lean_plan::ShapeTable;
 use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
@@ -53,6 +54,14 @@ pub(crate) struct PCut {
     pub(crate) spans: Vec<(usize, usize, &'static str)>,
     /// Per span its live key (the builder's exact lookup key, digested), or none (a scope span).
     pub(crate) keys: Vec<Option<[u8; 32]>>,
+    /// The harness's measures of the cut.
+    #[cfg(test)]
+    pub(crate) measures: CutMeasures,
+}
+
+/// What the harness reads of a piece cut besides the cut.
+#[cfg(test)]
+pub(crate) struct CutMeasures {
     /// Leaves straddling a live call's edge (given to glue).
     pub(crate) partial: usize,
     pub(crate) instrs: usize,
@@ -92,6 +101,7 @@ pub(crate) fn piece_cut(
     let _ = b.seal();
     let first = b.next_addr();
     b.resume_at(first, 0, &[])?;
+    #[cfg(test)]
     let t = Instant::now();
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
@@ -114,10 +124,14 @@ pub(crate) fn piece_cut(
     let lib = b.take_pieces();
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     let piece = b.seal();
+    #[cfg(test)]
     let emit_ms = t.elapsed().as_secs_f64() * 1e3;
+    #[cfg(test)]
     let n = piece.instrs.len();
+    #[cfg(test)]
     let t = Instant::now();
     let leaves = cut(&piece.instrs, &marks)?;
+    #[cfg(test)]
     let cut_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut inst: Vec<(usize, usize, &'static str)> = Vec::new();
     let mut stack: Vec<(usize, &'static str)> = Vec::new();
@@ -191,10 +205,13 @@ pub(crate) fn piece_cut(
     }
     spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
     let mut kept: Vec<(usize, usize, &'static str)> = Vec::new();
+    #[cfg(test)]
     let mut straddle = 0usize;
     for s in spans {
         match kept.last() {
-            Some(k) if s.0 < k.1 => {
+            Some(k) if s.0 < k.1 =>
+            {
+                #[cfg(test)]
                 if s.1 > k.1 {
                     straddle += 1;
                 }
@@ -202,6 +219,61 @@ pub(crate) fn piece_cut(
             _ => kept.push(s),
         }
     }
+    #[cfg(test)]
+    let stats = span_stats(&piece, first, &kept);
+    // A leaf goes to the outermost span holding its first instruction; a live call takes only
+    // the leaves wholly inside it (a leaf over its edge is glue).
+    let mut of = Vec::with_capacity(leaves.len());
+    #[cfg(test)]
+    let mut partial = 0usize;
+    let mut j = 0usize;
+    for &(lo, hi, _) in &leaves {
+        while j < kept.len() && kept[j].1 <= lo {
+            j += 1;
+        }
+        let inside = j < kept.len() && kept[j].0 <= lo;
+        let whole = inside && (!live_key.contains_key(&(kept[j].0, kept[j].1)) || hi <= kept[j].1);
+        // A leaf over a live call's edge, from inside it or from before it.
+        #[cfg(test)]
+        let straddles = live
+            && !inside
+            && j < kept.len()
+            && kept[j].0 < hi
+            && live_key.contains_key(&(kept[j].0, kept[j].1));
+        #[cfg(test)]
+        if (inside && !whole) || straddles {
+            partial += 1;
+        }
+        of.push(whole.then_some(j as u32));
+    }
+    let keys = kept
+        .iter()
+        .map(|s| live_key.get(&(s.0, s.1)).copied())
+        .collect();
+    Ok(PCut {
+        leaves,
+        of,
+        keys,
+        spans: kept,
+        #[cfg(test)]
+        measures: CutMeasures {
+            partial,
+            instrs: n,
+            straddle,
+            emit_ms,
+            cut_ms,
+            stats,
+        },
+    })
+}
+
+/// [`CutMeasures::stats`] of the `spans` of `piece`, whose addresses start at `first`.
+#[cfg(test)]
+fn span_stats(
+    piece: &crate::lfm::pieces::SealedPiece,
+    first: u64,
+    spans: &[(usize, usize, &'static str)],
+) -> Vec<[u64; 9]> {
     let end = piece.end_addr;
     let na = end.saturating_sub(first) as usize;
     let mut first_read = vec![u32::MAX; na];
@@ -231,8 +303,8 @@ pub(crate) fn piece_cut(
             }
         }
     }
-    let mut stats = Vec::with_capacity(kept.len());
-    for &(lo, hi, _) in &kept {
+    let mut stats = Vec::with_capacity(spans.len());
+    for &(lo, hi, _) in spans {
         let mut st = [0u64; 9];
         let read_after = |k: usize| first_read[k] != u32::MAX && last_read[k] as usize >= hi;
         let unread_in = |k: usize| first_read[k] == u32::MAX || first_read[k] as usize >= hi;
@@ -276,44 +348,7 @@ pub(crate) fn piece_cut(
         }
         stats.push(st);
     }
-    // A leaf goes to the outermost span holding its first instruction; a live call takes only
-    // the leaves wholly inside it (a leaf over its edge is glue).
-    let mut of = Vec::with_capacity(leaves.len());
-    let mut partial = 0usize;
-    let mut j = 0usize;
-    for &(lo, hi, _) in &leaves {
-        while j < kept.len() && kept[j].1 <= lo {
-            j += 1;
-        }
-        let inside = j < kept.len() && kept[j].0 <= lo;
-        let whole = inside && (!live_key.contains_key(&(kept[j].0, kept[j].1)) || hi <= kept[j].1);
-        // A leaf over a live call's edge, from inside it or from before it.
-        let straddles = live
-            && !inside
-            && j < kept.len()
-            && kept[j].0 < hi
-            && live_key.contains_key(&(kept[j].0, kept[j].1));
-        if (inside && !whole) || straddles {
-            partial += 1;
-        }
-        of.push(whole.then_some(j as u32));
-    }
-    let keys = kept
-        .iter()
-        .map(|s| live_key.get(&(s.0, s.1)).copied())
-        .collect();
-    Ok(PCut {
-        leaves,
-        of,
-        keys,
-        partial,
-        spans: kept,
-        instrs: n,
-        straddle,
-        emit_ms,
-        cut_ms,
-        stats,
-    })
+    stats
 }
 
 /// Per word of a group's leaves its recipe kind: 0 own, 1 B3, 2 B2, 3 outside cell (carried,

@@ -100,6 +100,7 @@ impl Red {
     }
 }
 
+#[cfg(test)]
 /// The reduction of every template from its items (in this block).
 pub(crate) fn reductions(items: &mut [It], tmpls: &[impl AsRef<Tmpl>]) -> Vec<Red> {
     reductions_but(items, tmpls, &[])
@@ -215,6 +216,7 @@ fn reductions_but(
     reds
 }
 
+#[cfg(test)]
 /// A template piece at its low point: the constant per column, one sum per (lane, column).
 pub(crate) struct TSums {
     pub(crate) s0: Vec<FEE>,
@@ -231,6 +233,7 @@ fn by_lane(m: IdMap<u64, FEE>, w: usize) -> Vec<(u32, u32, FEE)> {
         .collect()
 }
 
+#[cfg(test)]
 /// Template `t`'s piece (`start`, `d`) of chip `c` at `eqd` (the low `d` coordinates' eq table).
 pub(crate) fn tmpl_sums(
     t: &Tmpl,

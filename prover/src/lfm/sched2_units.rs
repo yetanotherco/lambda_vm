@@ -18,20 +18,28 @@ use super::super::piece_sums;
 #[cfg(test)]
 use super::super::verify::Facts;
 use super::super::verify::{Prog, covers, prog};
-use super::super::{Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip};
+use super::super::{Item, UNIT_BIT, body_runs};
+#[cfg(test)]
+use super::super::{Page, PieceSums, fe_i64, layout_items_chip};
 use super::*;
 #[cfg(test)]
 use crate::lfm::builder::WordMap;
 use crate::lfm::designb_host::RomMap;
 use crate::lfm::designb_host::verify::FactsMap;
 
+#[cfg(test)]
 /// Interface word indices: first address, B3L rows, B2L rows, front end, label; then the
 /// carried cells, the answer cells.
 const V_F: usize = 0;
+#[cfg(test)]
 const V_B3: usize = 1;
+#[cfg(test)]
 const V_B2: usize = 2;
+#[cfg(test)]
 const V_FRONT: usize = 3;
+#[cfg(test)]
 const V_LABEL: usize = 4;
+#[cfg(test)]
 const V0: usize = 5;
 
 /// One record's inner structure (per process, per record).
@@ -43,7 +51,9 @@ pub(crate) struct Prep {
     pub(crate) rows: [u64; NUM_CHIPS],
     /// The body runs as layout items, and per chip their pages (offsets inside the unit), made
     /// when a unit is paged (layout v3 pages by its own items).
+    #[cfg(test)]
     items: Vec<Item>,
+    #[cfg(test)]
     pages: std::sync::OnceLock<Vec<Vec<Page>>>,
     n_carried: usize,
     n_answers: usize,
@@ -153,6 +163,7 @@ impl Prep {
         if ri != rec.runs.len() {
             return Err("a unit's runs past its body runs".into());
         }
+        #[cfg(test)]
         let items: Vec<Item> = bruns
             .iter()
             .enumerate()
@@ -173,7 +184,9 @@ impl Prep {
             bruns,
             rinfo,
             rows,
+            #[cfg(test)]
             items,
+            #[cfg(test)]
             pages: std::sync::OnceLock::new(),
             n_carried,
             n_answers,
@@ -269,6 +282,7 @@ impl Prep {
         Ok((ports, vals))
     }
 
+    #[cfg(test)]
     /// Chip `c`'s inner pages.
     fn pages_of(&self, c: usize) -> &[Page] {
         &self.pages.get_or_init(|| {
@@ -687,6 +701,8 @@ fn outside_addr(g: &GroupPart, front_end: u64, x: Rc, d: i64, q: u32) -> Option<
 
 /// One instance's interface in the field, checked against its record's structure (every word
 /// it resolves lies in `[0, 2^64)`, every argument and literal lane it reads exists).
+// Only the tests' evaluation reads the values; the release verifier takes [`Iface::of`]'s refusals.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Iface {
     fixed: Vec<FE>,
     slots: Vec<FE>,
@@ -728,6 +744,7 @@ impl Iface {
     }
 }
 
+#[cfg(test)]
 /// A unit piece's columns at a point, linear in the interface: `s0[col]`, the base words'
 /// coefficients per (word, column), and groups: one word's per-leaf terms (argument cells,
 /// literal lanes) summed once per instance and spread to the word's columns.
@@ -737,6 +754,7 @@ pub(crate) struct InnerSums {
     groups: Vec<Group>,
 }
 
+#[cfg(test)]
 /// One word of one body piece: `Σ iface·k` over its terms, times `s` into each column.
 struct Group {
     args: Vec<(u32, FEE)>,
@@ -744,7 +762,9 @@ struct Group {
     cols: Vec<(u32, FEE)>,
 }
 
+#[cfg(test)]
 impl InnerSums {
+    #[cfg(test)]
     /// The instance's columns times `top`, added to `out`.
     pub(crate) fn add_to(&self, iface: &Iface, top: &FEE, out: &mut [FEE]) {
         let mut v = self.s0.clone();
@@ -769,6 +789,7 @@ impl InnerSums {
     }
 }
 
+#[cfg(test)]
 /// `eq(mid, x)`: `mid[0]` the highest bit of `x` (`eq_evals`' order).
 fn eq_at(mid: &[FEE], x: u64) -> FEE {
     let k = mid.len();
@@ -783,6 +804,7 @@ fn eq_at(mid: &[FEE], x: u64) -> FEE {
     e
 }
 
+#[cfg(test)]
 /// `(Σ eq(mid, x), Σ x·eq(mid, x))` over `x` in `[a, b)`, by aligned blocks (a block's free low
 /// bits sum to 1, and their `x` part to `Σ 2^j·mid_j`).
 fn range_sums(mid: &[FEE], a: u64, b: u64) -> (FEE, FEE) {
@@ -812,6 +834,7 @@ fn range_sums(mid: &[FEE], a: u64, b: u64) -> (FEE, FEE) {
     (e0, e1)
 }
 
+#[cfg(test)]
 /// The inner pages of `p`'s piece `(start, d)` of chip `c`, each with its place in the piece (a
 /// piece that is a part of one inner page, a page halved at a table edge, takes that part).
 /// Refused unless the inner pages fill the piece: a row no inner page holds would count as zero.
@@ -864,6 +887,7 @@ fn subs_of(p: &Prep, c: usize, start: u64, d: usize) -> Result<Vec<(Page, u64)>,
     Ok(subs)
 }
 
+#[cfg(test)]
 /// One word's sum over a chunk's leaves, before the piece's `s`: a constant, the base words'
 /// coefficients, the argument cells' and literal lanes' terms.
 struct Lin {
@@ -873,6 +897,7 @@ struct Lin {
     lanes: Vec<(u32, FEE)>,
 }
 
+#[cfg(test)]
 /// One chunk's share of a key's [`InnerSums`]: the constant, the base words' coefficients
 /// (dense, `var·width + col`), the groups.
 struct Part {
@@ -881,6 +906,7 @@ struct Part {
     groups: Vec<Group>,
 }
 
+#[cfg(test)]
 /// `eq(mid, x)·scale` for every `x` (`eq_evals`' order).
 fn eq_table(mid: &[FEE], scale: &FEE) -> Vec<FEE> {
     let mut t = vec![*scale];
@@ -891,6 +917,7 @@ fn eq_table(mid: &[FEE], scale: &FEE) -> Vec<FEE> {
     t
 }
 
+#[cfg(test)]
 /// The share of the inner sum of a unit piece of size `2^d` that the inner pages `subs` hold,
 /// every one of them of the body piece `ps` (its sums at `r`'s last coordinates), at the table
 /// point `r` (the piece's low coordinates are `r`'s last `d`). Every leaf's word is summed per
@@ -1119,6 +1146,7 @@ fn run_entry(
 /// indices of the whole program) and the units (the groups), as items in program order.
 pub(crate) struct V2 {
     /// Per unit: its record.
+    #[cfg(test)]
     pub(crate) recs: Vec<Arc<GroupRec>>,
     /// The front's entries, then the tail's.
     pub(crate) entries: Vec<Entry>,
@@ -1127,6 +1155,7 @@ pub(crate) struct V2 {
     pub(crate) items: Vec<Item>,
     /// Per unit: its record's structure (shared by the instances of one record).
     pub(crate) preps: Vec<Arc<Prep>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) ifaces: Vec<Iface>,
     pub(crate) leaves: usize,
     /// The walk itself (the premises' entries are made from it, beside the upper levels).
@@ -1423,6 +1452,7 @@ pub(crate) fn v2_of(
     }
     leaves += parts.tail.len();
     Ok(V2 {
+        #[cfg(test)]
         recs: parts.groups.iter().map(|g| Arc::clone(&g.rec)).collect(),
         entries,
         n_front,
