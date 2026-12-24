@@ -156,7 +156,8 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             };
             let made = program_key::create(&vm, &new, &output)?;
             let [roots, runs, tiers] = made.seconds;
-            println!("Program: {}", hex(&made.program));
+            println!("Program: {} (BLAKE3 of the ELF)", hex(&made.program));
+            println!("Program key: {}", hex(&made.key));
             println!(
                 "Package {}: {} prepared stacks, {} tier entries in {:.3}s (roots {roots:.3} runs \
                  {runs:.3} tiers {tiers:.3})",
@@ -180,7 +181,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             let elf = read(&elf)?;
             let verifier = read_verifier_key(Some(&verifier_key))?.ok_or("no verifier key")?;
             let prover = read_verifier_key(prover_key.as_deref())?.zip(prover_bundle);
-            let program = program_key::import(
+            let key = program_key::import(
                 &vm,
                 &elf,
                 (App::Ethrex, 192),
@@ -188,7 +189,8 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 (verifier, prover),
                 &output,
             )?;
-            println!("Program: {}", hex(&program));
+            println!("Program: {} (BLAKE3 of the ELF)", hex(&key.program()));
+            println!("Program key: {}", hex(&key.digest()));
             Ok(())
         }
         ProgramCommand::ProveProgram {
@@ -237,8 +239,9 @@ fn verify(
     let t = Instant::now();
     let verifier = Verifier::bind(vm, package)?;
     println!(
-        "Bound to program {} in {:.4}s",
+        "Bound to program {} (key {}) in {:.4}s",
         hex(&verifier.program()),
+        hex(&verifier.key()),
         t.elapsed().as_secs_f64()
     );
     for (i, path) in proofs.iter().enumerate() {

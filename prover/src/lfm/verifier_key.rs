@@ -229,24 +229,6 @@ impl VerifierKey {
         }
     }
 
-    /// The digest of what this key says of its program: the format, the ELF's digest and the prepared
-    /// roots by their stacks' inputs, and none of its file pins.
-    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
-    pub(crate) fn program_digest(&self) -> [u8; 32] {
-        let bare = Self {
-            format: self.format,
-            elf: self.elf,
-            entries: self.entries.clone(),
-            inputs: self.inputs.clone(),
-            designb_macros: None,
-            designb_tiers: None,
-            designb_range_tiers: None,
-            designb_rom: None,
-            designb_kc_bundle: None,
-        };
-        blake3::derive_key("lambda-vm program id v1", &bare.to_bytes())
-    }
-
     /// The digest of the design B K / C bundle file this key pins, if any.
     pub fn designb_kc_bundle(&self) -> Option<[u8; 32]> {
         self.designb_kc_bundle

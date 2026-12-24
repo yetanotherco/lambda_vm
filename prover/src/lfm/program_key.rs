@@ -214,11 +214,16 @@ impl ProgramKey {
         Ok(out)
     }
 
-    /// The program's identity: the digest of its ELF's digest and its prepared roots under this
-    /// format. The files made for the program, which only decide how fast it is proved and
-    /// checked, are no part of it.
+    /// The program's identity: BLAKE3 of its ELF, the same for every package of one program.
     pub fn program(&self) -> [u8; 32] {
-        self.key.program_digest()
+        *self.key.elf_digest().as_bytes()
+    }
+
+    /// The digest of the whole key: the program with its prepared roots, its output length and its
+    /// files. A package from someone else is the one they published only if this digest is theirs:
+    /// [`Self::program`] alone does not cover the roots.
+    pub fn digest(&self) -> [u8; 32] {
+        blake3::derive_key("lambda-vm program key v1", &self.to_bytes())
     }
 
     /// The one key a verifier (or, with `prover`, a prover) of this program holds its files to.
@@ -263,6 +268,7 @@ pub struct NewProgram<'a> {
 /// What [`create`] built.
 pub struct Created {
     pub program: [u8; 32],
+    pub key: [u8; 32],
     pub stacks: usize,
     pub tiers: usize,
     /// Seconds of the prepared roots, of the runs and of the tier entries.
@@ -346,6 +352,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     write(&dst.join("program.key"), &key.to_bytes())?;
     Ok(Created {
         program: key.program(),
+        key: key.digest(),
         stacks: key.key.stack_count(),
         tiers,
         seconds: [roots_s, run_s, tier_s],
@@ -363,7 +370,7 @@ pub fn import(
     compression: ProofCompression,
     (verifier, prover): (VerifierKey, Option<(VerifierKey, PathBuf)>),
     dst: &Path,
-) -> Result<[u8; 32], String> {
+) -> Result<ProgramKey, String> {
     verifier.check(elf)?;
     let pins = [
         verifier.designb_macros(),
@@ -444,7 +451,7 @@ pub fn import(
     }
     write(&dst.join("guest.elf"), elf)?;
     write(&dst.join("program.key"), &key.to_bytes())?;
-    Ok(key.program())
+    Ok(key)
 }
 
 /// A package opened for one use and its files bound to the process ([`bound_files::bind`]).
@@ -529,9 +536,14 @@ impl Verifier {
         Ok(Self { program, key, elf })
     }
 
-    /// The bound program's identity.
+    /// The bound program's identity ([`ProgramKey::program`]).
     pub fn program(&self) -> [u8; 32] {
         self.program.program()
+    }
+
+    /// The bound program key's digest ([`ProgramKey::digest`]).
+    pub fn key(&self) -> [u8; 32] {
+        self.program.digest()
     }
 
     /// What the bound program's output is.
@@ -598,5 +610,111 @@ impl Verifier {
             program: self.program(),
             output,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm() -> VmKey {
+        VmKey {
+            format: super::super::verifier_key::format_digest(),
+            rom: [1; 32],
+            macros: [2; 32],
+        }
+    }
+
+    fn program(elf: &[u8], pins: impl FnOnce(VerifierKey) -> VerifierKey) -> ProgramKey {
+        ProgramKey {
+            vm: vm().id(),
+            app: App::Raw,
+            compression: ProofCompression::Four,
+            output_len: 32,
+            prover_bundle: None,
+            key: pins(VerifierKey::new(elf).with_designb_tiers([4; 32])),
+        }
+    }
+
+    /// Both keys read back as they were written, and no other encoding is taken: one of the format
+    /// before them is refused by name.
+    #[test]
+    fn each_key_has_one_encoding_and_an_old_key_is_refused_by_name() {
+        let bytes = vm().to_bytes();
+        assert_eq!(VmKey::from_bytes(&bytes), Ok(vm()));
+        let mut p = program(b"elf", |k| k.with_designb_kc_bundle([5; 32]));
+        p.prover_bundle = Some([6; 32]);
+        for p in [p, program(b"elf", |k| k)] {
+            let bytes = p.to_bytes();
+            assert_eq!(ProgramKey::from_bytes(&bytes).unwrap().to_bytes(), bytes);
+            for cut in [bytes.len() - 1, 8, 20, 40, 47] {
+                ProgramKey::from_bytes(&bytes[..cut]).expect_err("a key cut short");
+            }
+            let mut long = bytes.clone();
+            long.push(0);
+            ProgramKey::from_bytes(&long).expect_err("bytes past the key");
+            // The application, the compression and the flags byte.
+            for at in [40, 41, 46] {
+                let mut bad = bytes.clone();
+                bad[at] = 0xee;
+                ProgramKey::from_bytes(&bad).expect_err("an unknown code");
+            }
+        }
+        VmKey::from_bytes(&[&bytes[..], &[0]].concat()).expect_err("bytes past the key");
+        VmKey::from_bytes(&bytes[..bytes.len() - 1]).expect_err("a key cut short");
+        let old = VerifierKey::new(b"elf").to_bytes();
+        let e = VmKey::from_bytes(&old).unwrap_err();
+        assert!(e.contains("LVKEY") && e.contains("import-release"), "{e}");
+        let e = ProgramKey::from_bytes(&old).unwrap_err();
+        assert!(e.contains("LVKEY") && e.contains("import-release"), "{e}");
+    }
+
+    /// The joined key pins every file a verifier reads: the program's own where it has one, else the
+    /// VM's. It is made only under the VM key the program key names.
+    #[test]
+    fn the_joined_key_pins_the_programs_files_over_the_vms() {
+        let bare = program(b"elf", |k| k);
+        let key = bare.over(&vm(), false).unwrap();
+        assert_eq!(key.designb_rom(), Some([1; 32]));
+        assert_eq!(key.designb_macros(), Some([2; 32]));
+        assert_eq!(key.designb_tiers(), Some([4; 32]));
+        assert_eq!(key.designb_kc_bundle(), None);
+        key.check(b"elf").expect("its own ELF");
+        key.check(b"elg").expect_err("another ELF");
+
+        let mut tuned = program(b"elf", |k| {
+            k.with_designb_rom([7; 32])
+                .with_designb_macros([8; 32])
+                .with_designb_kc_bundle([5; 32])
+        });
+        let key = tuned.over(&vm(), false).unwrap();
+        assert_eq!(key.designb_rom(), Some([7; 32]));
+        assert_eq!(key.designb_macros(), Some([8; 32]));
+        assert_eq!(key.designb_kc_bundle(), Some([5; 32]));
+        // A prover needs its own build's bundle.
+        let e = tuned.over(&vm(), true).unwrap_err();
+        assert!(e.contains("none for a prover"), "{e}");
+        tuned.prover_bundle = Some([6; 32]);
+        let key = tuned.over(&vm(), true).unwrap();
+        assert_eq!(key.designb_kc_bundle(), Some([6; 32]));
+
+        let other = VmKey {
+            rom: [3; 32],
+            ..vm()
+        };
+        let e = bare.over(&other, false).unwrap_err();
+        assert!(e.contains("made for the VM key"), "{e}");
+    }
+
+    /// One program has one identity whatever files its package holds; the key's digest tells the
+    /// packages apart.
+    #[test]
+    fn a_programs_identity_is_its_elfs() {
+        let bare = program(b"elf", |k| k);
+        let tuned = program(b"elf", |k| k.with_designb_rom([7; 32]));
+        assert_eq!(bare.program(), *blake3::hash(b"elf").as_bytes());
+        assert_eq!(bare.program(), tuned.program());
+        assert_ne!(bare.digest(), tuned.digest());
+        assert_ne!(bare.program(), program(b"elg", |k| k).program());
     }
 }
