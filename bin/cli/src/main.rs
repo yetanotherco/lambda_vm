@@ -2118,6 +2118,29 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    /// The cli's key reader takes a key that pins no release file in every build. One that pins some
+    /// is taken by a build with design B, and refused in another as soon as it is read, by its path
+    /// and by name: every command reads its key before it reads or makes a proof.
+    #[test]
+    fn a_pinning_key_is_refused_when_it_is_read_in_a_build_without_design_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str, key: VerifierKey| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, key.to_bytes()).unwrap();
+            read_verifier_key(Some(&path)).map(|key| key.expect("given"))
+        };
+        let key = || VerifierKey::new(b"the guest");
+        read("general.key", key()).expect("no pin");
+        let pinned = read("release.key", key().with_designb_macros([1; 32]));
+        if cfg!(any(feature = "canon-tiers", feature = "designb-v3")) {
+            assert_eq!(pinned.unwrap().designb_macros(), Some([1; 32]));
+        } else {
+            let e = pinned.unwrap_err();
+            assert!(e.contains("release.key: a design B verifier key"), "{e}");
+            assert!(e.contains("it pins the release macros"), "{e}");
+        }
+    }
+
     /// A stream's line that names no file, or is not UTF-8, is its
     /// position's FAILED block and the series goes on at the next position;
     /// blank and `#` lines take none; only a failed read ends the series.

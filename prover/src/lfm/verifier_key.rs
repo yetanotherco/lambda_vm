@@ -540,8 +540,9 @@ impl VerifierKey {
             return Ok(());
         }
         Err(format!(
-            "a design B verifier key (it pins {}): this build verifies the general format only; \
-             build the cli with its default features (designb-v3): refused",
+            "a design B verifier key (it pins {}): this build has no design B and verifies the \
+             general format only; use the build of the release the key ships with, or a key this \
+             build makes (cli verifier-key): refused",
             named.join(", ")
         ))
     }
@@ -775,6 +776,15 @@ mod tests {
         let (level, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
         let key = || VerifierKey::new(elf);
         assert_eq!(key().check_build(), Ok(()));
+        // The order: a file no verifier takes, its proof one byte too long. Under a key that pins
+        // nothing the proof's own check refuses it; under a pinned one the key is named, so the key
+        // is asked first.
+        let mut long = BlockLevelsFile::from_published(bytes, None)
+            .expect("the fixture")
+            .1;
+        long.last_level.push(0);
+        let e = key().verify(elf, &long, level, false).unwrap_err();
+        assert!(e.contains("trailing bytes"), "{e}");
         for (what, pinned) in [
             ("the release macros", key().with_designb_macros([1; 32])),
             ("a tier file", key().with_designb_tiers([2; 32])),
@@ -783,11 +793,14 @@ mod tests {
             ("a K / C bundle", key().with_designb_kc_bundle([5; 32])),
         ] {
             let want = format!(
-                "a design B verifier key (it pins {what}): this build verifies the general format \
-                 only; build the cli with its default features (designb-v3): refused"
+                "a design B verifier key (it pins {what}): this build has no design B and verifies \
+                 the general format only; use the build of the release the key ships with, or a key \
+                 this build makes (cli verifier-key): refused"
             );
-            let why = pinned.verify(elf, &file, level, false).unwrap_err();
-            assert_eq!(why, want);
+            for file in [&file, &long] {
+                let why = pinned.verify(elf, file, level, false).unwrap_err();
+                assert_eq!(why, want);
+            }
             let why = pinned.verify_ethrex(elf, &file, level, false, None);
             assert_eq!(why.err(), Some(want));
         }
