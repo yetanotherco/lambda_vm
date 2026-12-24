@@ -479,9 +479,10 @@ impl H2 {
 
 /// Where `held` differs from `derived` as a template, `None` when it does not: the first value
 /// word and the word count, then per chip what [`body_id`] hashes (the rows, each cell's canonical
-/// constant and word, the cell counts included) and the width. The label, the instruction count
-/// and the cell cache are not template content. A held body is selected by its 128-bit id alone;
-/// this is what makes the selection the derived template itself, not a body that shares its id.
+/// constant and word) and what it does not (the width, the cell counts). The label, the instruction
+/// count and the cell cache are not template content. A held body is selected by its 128-bit id
+/// alone; this is what makes the selection the derived template itself, not a body that shares its
+/// id.
 #[cfg(any(test, feature = "canon-tiers"))]
 pub(crate) fn template_difference(held: &Body, derived: &Body) -> Option<String> {
     if (held.val0, held.n_words) != (derived.val0, derived.n_words) {
