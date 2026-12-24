@@ -219,6 +219,13 @@ def msb16Table : StaticLookupChannel (F p) fieldPair where
 
 abbrev Msb16 : Channel (F p) fieldPair := msb16Table.toChannel
 
+/-- The top bit `MSB16` returns is a bit. Chips that read a sign flag off this bus rather than
+constraining it themselves -- `SIGN` does, and so every chip that calls it -- get the flag's
+`IsBool` from here, which is what a counted pull under that flag needs. -/
+lemma isBool_of_msb16 {x s : F p} (g : msb16Table.Guarantees (x, s)) : IsBool s := by
+  simp only [msb16Table] at g
+  exact isBool_of_val_lt_two (by omega)
+
 /-- `ZERO[X + 2^8·Y + 2^16·Z] -> ZERO` (`BusId::Zero`): a 20-bit value and its zero flag. -/
 def zeroTable : StaticLookupChannel (F p) fieldPair where
   name := "ZERO"
@@ -253,6 +260,14 @@ def zeroTable : StaticLookupChannel (F p) fieldPair where
       split_ifs <;> simp
 
 abbrev Zero : Channel (F p) fieldPair := zeroTable.toChannel
+
+/-- The zero flag `ZERO` returns is a bit, for the same reason as `isBool_of_msb16`. -/
+lemma isBool_of_zero {v z : F p} (g : zeroTable.Guarantees (v, z)) : IsBool z := by
+  simp only [zeroTable] at g
+  rw [g.2]
+  split_ifs
+  · exact .inr rfl
+  · exact .inl rfl
 
 /-! ## Byte ALU and halfword shift channels -/
 
@@ -315,6 +330,20 @@ def byteAluTable : StaticLookupChannel (F p) ByteAluMsg where
         simp
 
 abbrev ByteAlu : Channel (F p) ByteAluMsg := byteAluTable.toChannel
+
+/-- A `BYTE_ALU` answer to an `AND` query is the `AND`: the three `opsel` values are distinct
+in the field, since their casts are injective below `2^40`, so the `OR` and `XOR` branches of
+the guarantee cannot hold. -/
+lemma byteAlu_and {x y out : F p}
+    (h : byteAluTable.Guarantees ⟨(opselAND : F p), x, y, out⟩) :
+    x.val < 2^8 ∧ y.val < 2^8 ∧ out.val = x.val &&& y.val := by
+  obtain ⟨hx, hy, ⟨-, h⟩ | ⟨h, -⟩ | ⟨h, -⟩⟩ := h
+  · exact ⟨hx, hy, h⟩
+  all_goals
+    have := congrArg ZMod.val h
+    rw [val_natCast_of_lt_two_pow_40 (by norm_num [opselAND, opselOR, opselXOR]),
+      val_natCast_of_lt_two_pow_40 (by norm_num [opselAND, opselOR, opselXOR])] at this
+    norm_num [opselAND, opselOR, opselXOR] at this
 
 /-- Message of `HWSL[X + 2^8·Y, Z] -> [SLL, SLLC]` (`BusId::Hwsl`). -/
 structure HwslMsg (F : Type) where

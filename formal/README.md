@@ -6,8 +6,11 @@ Lean 4 project that models the Lambda VM arithmetization in
 What it covers: the AIR tables, the LogUp buses (Clean "channels"), the
 semantic specification of each table, and some of the verifier's checks (see
 `LambdaVM/Verifier/`, which includes the sumcheck, the zerocheck and GKR in
-their plain form). What it does not cover: the batched forms the block
-verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
+their plain form and in the batched forms the block verifier runs). Those
+checks are proven one at a time: no theorem yet composes them into a bound on
+the block verifier (`verify_block_whir`) accepting a false statement. What it
+does not cover: WHIR, Fiat-Shamir, the executor, GPU code, reads of a row's
+neighbour (shifted factors), and that composition.
 
 ## Layout
 
@@ -45,8 +48,13 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   DIVREM), which is now every value `alu_op` takes in `types.rs`. Each clause
   takes as hypotheses the `IS_WORD` assumptions of its chip's spec (BYTEWISE:
   none; LT: the low words; EQ: all four words; SHIFT, MUL and DIVREM: none). The
-  flag byte is read as a natural, so a chip pushing with one `opsel` discharges
-  the other clauses by `omega`.
+  flag byte is read as a natural, and no two clauses share a flag value.
+  `Guarantees.of_lt`, `of_mul` and the rest build `Guarantees` from one clause
+  and refute the other clauses once: a pusher uses them in soundness, and a
+  puller in completeness, where Clean asks the honest prover to show that every
+  message it pulls is true. A puller reads one clause back with `Guarantees.lt`,
+  `Guarantees.mul` and the rest, so no chip depends on the position of a clause
+  in the conjunction.
 - `LambdaVM/Tables/` — one file per chip. `Bitwise.lean` transcribes the
   precomputed row function of `prover/src/tables/bitwise.rs` and defines each bus
   the table serves as a `StaticLookupChannel` (read through `toChannel`), with
@@ -77,7 +85,8 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   itself, which only type-checks as a `SoundEnsemble` because every channel is
   finished before the tables that pull from it; the theorem says something
   about active rows once a component pulls from ALU. `LtStaged.lean` is the
-  counted-pulls ensemble (see below).
+  counted-pulls ensemble, and `DvrmStaged.lean` the one that orders a single
+  bus by class of message (both below).
 - `LambdaVM/Verifier/` — checks of `verify_block_whir` (`prover/src/block_whir/verifier.rs`)
   against the Clean model, with WHIR and hashes taken as given and
   challenges drawn uniformly from the extension field `K`. `LogUp.lean`: if the
@@ -101,9 +110,10 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   the true roots is the LogUp check on the leaves of `Witness.lean`, or the
   COMMIT check of `Commit.lean` for the global trees. Each of the three also proves
   completeness: the honest prover is always accepted. These three model the plain
-  protocols (`crypto/multilinear/src/{sumcheck,zerocheck,gkr}.rs`), not the
-  batched ones of the block verifier (lockstep GKR, one constraint sumcheck
-  per group).
+  protocols (`crypto/multilinear/src/{sumcheck,zerocheck,gkr}.rs`). The batched
+  ones the block verifier runs are `Batch.lean`, `FrontLoaded.lean`,
+  `GkrLockstep.lean`, `Argue.lean` and `Chunks.lean` (see "The batched
+  verifier").
 - `LambdaVM/Tables/ShiftCore.lean` and `Shift.lean` — the SHIFT chip. `ShiftCore`
   is the two-phase shift argument of `spec/src/shift.toml` on naturals (HWSL
   per limb, then whole limbs, left and right, logical and arithmetic), ending in
@@ -112,17 +122,19 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   overrides) and concludes `shiftResult`. `Shift.lean` mirrors the 22 constraints
   and 17 interactions of `shift.rs` and proves soundness and completeness, the
   latter for both the honest active row and the padding row.
-- `LambdaVM/Tables/Bytewise.lean` — the BYTEWISE chip: `AND`, `OR` and `XOR` of
-  two 64-bit operands, looked up one byte triple at a time in `BYTE_ALU` with a
-  common `op` and pushed on the `ALU` bus with the operands re-limbed to
-  `DWordWL`. `Bits.compose` is the arithmetic behind the re-limbing: an
-  operation that acts on each bit independently commutes with reading bytes as a
-  little-endian number, so the eight byte results assemble into the operation on
-  the whole values. `op` is never constrained — `BYTE_ALU` only has rows for the
-  three operations, so the lookup is the range check — and the operand bytes are
-  not assumed either, since that same guarantee supplies them, which is why
-  soundness needs no assumption at all. `IS_BYTE[μ]` is a constraint of the chip,
-  which is what makes the eight pulls counted pulls of multiplicity at most 255.
+- `LambdaVM/Tables/BytewiseCore.lean` and `Bytewise.lean` — the BYTEWISE chip:
+  `AND`, `OR` and `XOR` of two 64-bit operands, looked up one byte triple at a
+  time in `BYTE_ALU` with a common `op` and pushed on the `ALU` bus with the
+  operands re-limbed to `DWordWL`. `BytewiseCore` is the arithmetic on naturals,
+  the way `ShiftCore` is for SHIFT, and `BytewiseCore.compose` is the part
+  behind the re-limbing: an operation that acts on each bit independently
+  commutes with reading bytes as a little-endian number, so the eight byte
+  results assemble into the operation on the whole values. `op` is never
+  constrained — `BYTE_ALU` only has rows for the three operations, so the lookup
+  is the range check — and the operand bytes are not assumed either, since that
+  same guarantee supplies them, which is why soundness needs no assumption at
+  all. `IS_BYTE[μ]` is a constraint of the chip, which is what makes the eight
+  pulls counted pulls of multiplicity at most 255.
 - `LambdaVM/Tables/MulCore.lean` and `Mul.lean` — the MUL chip, the 128-bit
   product of two 64-bit operands, each read as signed or unsigned by its own
   flag, so one chip serves `MUL`, `MULH`, `MULHU` and `MULHSU`. `MulCore` is the
@@ -154,6 +166,136 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   rather than holding 34 flat fields, because `deriving ProvableStruct` does not
   reach that many components; the flattened order is unchanged, so it is still
   the column order of `dvrm.rs`.
+
+- `LambdaVM/Tables/KeccakRc.lean` — the KECCAK_RC table, which is a static
+  lookup channel and not a chip: all 32 rows `keccak_rc.rs` commits, each as the
+  round index and the eight little-endian bytes `generate_row` writes — the 24
+  Keccak-f[1600] round constants, then eight padding rows with a zero constant.
+  The padding is part of the table because it answers through the same
+  unconstrained `μ` column as a real row: an honest trace leaves it at zero, but
+  nothing forces that. Like `ARE_BYTES` it has no constraints of its own, so
+  there is no `RowSpec` and no soundness theorem; its content is
+  `guarantees_iff`, and `Guarantees` gives `round < 32` and the bytes of
+  `rcOf round`, which is zero past the last round. It is in `modelChannels` now,
+  with KECCAK_ROUND as its puller; `MSB8` is the one static table still outside,
+  for want of one.
+
+- `LambdaVM/Buses/Branch.lean` and `Tables/Branch.lean` — the BRANCH chip, the
+  jump-target table. `BRANCH[next_pc; pc, offset, register, JALR]` is the second
+  bus here that is not a static table: one `Guarantees` clause, premised on the
+  three operands being words — which is the caller's job — and concluding that
+  `JALR` is a bit, which the chip checks itself. `Branch.lean` mirrors the five
+  constraints and six interactions of `branch.rs` over 14 columns. The chip adds
+  one base to the offset, written **twice**, once per base, each guarded by the
+  selector, with virtual carries; the repacked sum `next_pc_unmasked` is virtual
+  too. The low bit is cleared by a `BYTE_ALU[AND, unmasked_low_byte, 254]`
+  lookup, so `next_pc_low[0]` has no constraint of its own: both its value and
+  its byte-ness come from that guarantee. `branchResult` clears bit 0 on every
+  jump, where RISC-V clears it only for `JALR`; the two agree when the target is
+  even, which for branches and `JAL` the CPU and decoder guarantee outside this
+  model. No `BranchCore.lean`: the arithmetic
+  is two carries and a bit-clear, smaller than LT's. The asymmetry that holds
+  the chip up is that `ARE_BYTES[μ, next_pc_low[1]]` fires with multiplicity `1`
+  on every row while `BYTE_ALU` and the three `IS_HALF` fire with `μ`, so the
+  other five columns are bounded only once `μ ≠ 0`.
+
+- `LambdaVM/Tables/LocalBytes.lean` — the LOCAL_BYTES table, a static lookup
+  channel and not a chip: `2^16` rows, four preprocessed columns (`X`, `Y`,
+  `X ∧ Y`, `X ⊕ Y`) and no constraints at all, which is what `table_airs.rs`
+  says by building it with `EmptyConstraints`. It is BITWISE's byte half with
+  two differences a caller feels: `LOCAL_BYTE_ALU` serves `AND` and `XOR` only,
+  where `BYTE_ALU` serves three operations, and there is no shift amount, so the
+  table is `2^16` rows against BITWISE's `2^20`.
+  It exists for a reason about the proof system rather than about bytes: a
+  lookup on a **local** bus is argued under its own group's challenges, and only
+  LOCAL_BYTES receives those buses, so a sender's group placement decides
+  whether its send can balance. None of that is visible in the AIR, so the model
+  states none of it; what it states is the table. KECCAK_ROUND is its only
+  sender today.
+- `LambdaVM/Tables/KeccakRoundCore.lean`, `Buses/Keccak.lean` and
+  `Tables/KeccakRound.lean` — the KECCAK_ROUND chip, one Keccak-f[1600] round per
+  row: **1,480 columns, 141 constraints and 1,011 bus interactions**, an order of
+  magnitude past DVRM, which has 35. The `Core` is the arithmetic on naturals,
+  and its central result is that the chip's two-step ρ — `hwsl` by the
+  nibble `rnc`, then π reading bytes a halfword offset `rbc` away — is
+  `rotl64 _ (16·rbc + rnc)`, which `rho_split` makes `KECCAK_RHO[x][y]`, the
+  rotation the reference asks for (`rotl64_eq_recombine_shifted`; on lanes,
+  `rho_two_steps`). It gets there through bit indices rather than arithmetic:
+  `rotl64`'s definition multiplies by `2^s` before reducing, and `omega` loses
+  the `% 2^64` of a product the size of `2^95`, while on bit indices a rotation
+  is a cyclic shift and composing two is adding them (`testBit_rotl64`,
+  `rotl64_comp`). `ofBytes_recombine` carries that from halfwords down to the
+  byte columns the chip actually commits.
+  `KECCAK[key, j, state[200]]` is the first bus here that is **not a lookup**:
+  no output, no table, and both of its users push and pull. Its `Guarantees` is
+  `True`, deliberately — balance is the whole content, and what one round
+  establishes belongs to the chip's `RowSpec`. Its wire order is the **transpose**
+  of the column order (`8·(5x + y) + b` against `8·(x + 5y) + b`), which the
+  differential check would catch at 160 of the 200 positions — they agree
+  exactly when `x = y`, which `statePos_eq_stateCol_iff` proves.
+  The model is `KeccakRndForm::LeanLocal`, the form the block format runs by
+  default (`BlockFormat::DEFAULT`, what `cli prove` proves):
+  `block_whir::format` sets `B3_BASE_LOCAL_DEFAULT = true`, so
+  `B3_BASE_KECCAK_RND` is `LeanLocal`. `Full` is the type's `#[default]` and is
+  still what the whole-run builder uses.
+  The three forms differ in the interaction list alone —
+  `KeccakRndConstraints::eval` does not take the form — so the 141 constraints,
+  and everything proven about them, are the chip's whatever the form.
+  `LeanLocal` is `Lean` with each `AreBytes` send moved to `LOCAL_ARE_BYTES` and
+  each `ByteAlu` send to `LOCAL_BYTE_ALU`, and `Lean` is `Full` without the
+  twenty `ARE_BYTES` checks on `Cxz_left`.
+  Those twenty are not lost. `KeccakRoundCore.cxzLeft_byte_of_theta` derives the
+  same bound from what the `D` lookups already carry: an odd `Cxz_left` byte
+  *is* a `D` operand, so it is a byte outright; an even one is a `D` operand
+  less a carry, which leaves `-1` as the only non-byte it could be, and the
+  θ shift identity rules that out by parity, since `in·2` is even and `-1`
+  would make the halfword it equals odd. That is the argument
+  `keccak_rnd.rs:819` gives for dropping the sends, and soundness now runs
+  through it rather than citing it.
+  **Both directions are proven.** Soundness: a row meeting the 141 constraints
+  with its 1,010 pulls answered takes, when active, the state it pushes to the
+  state it pulls by one round of Keccak-f[1600].
+  Completeness: an honest row meets the constraints and every pull it makes is
+  legal. Completeness here is the framework's: an honest, fully filled row is
+  accepted; it does not say that every valid round has an accepting row. The
+  row statement allows round indices up to 31: indices 24-31 use a zero round
+  constant, and the real system excludes them through the sponge's constants,
+  which are outside this model. No test in this repository yet ties the Lean
+  round to Keccak-f[1600] on concrete inputs; a known-answer test is a
+  follow-up. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
+  soundness derives `Honest` from the lookups and applies it, completeness
+  assumes `Honest` and owes the constraints instead, so what the two proofs
+  share is that structure and not the lemma. Two facts the chip relies on and nothing had stated
+  fall out of that: a `rotated_Cxz` byte stays a byte because its halfword is
+  `2·H mod 2^16`, hence even, so the carry cannot push 255 to 256
+  (`rotatedCVal_lt`, the ℕ twin of `cxzLeft_byte_of_theta`); and a `pi` byte
+  stays a byte because its two sources sit a halfword apart and their bits never
+  collide inside one (`piVal_lt`). Without them χ's lookups would carry operands
+  `LOCAL_BYTE_ALU` has no row for.
+- `LambdaVM/Tables/DecodeCore.lean` and `Tables/Decode.lean` — the DECODE table,
+  which like KECCAK_RC is a static lookup channel and not a chip: `decode.rs`
+  emits no constraint and one interaction, and its five value columns are
+  preprocessed from the committed program. So there is no `circuit` here either,
+  and soundness over zero constraints would say nothing. What the model does say
+  is where the content is. `DecodeCore.pack` is `packed_decode`: ten flag bits at
+  positions 0..9 and six bytes at `10 + 8·i`, the layout
+  `ShrunkDecode::pack` in `types.rs` fixes, and the positions `decode.toml`
+  lists. `ShrunkDecode::pack` folds its shifted fields with `|`
+  and this with `+`, which agree only because no field reaches into another's
+  bits — not assumed, but what `unpackFlag_pack` and `unpackByte_pack` say.
+  `pack_inj` proves that packing is unambiguous, which is what lets CPU and
+  CPU32 unpack it with constraints and pin an instruction;
+  `unpack_of_guarantees`, `bounds_of_guarantees` and `same_pc` are the interface
+  they take. The table is a `Program` parameter, not a constant, since it *is*
+  the program; binding it to an ELF is the verifier's job, outside the AIR, and
+  the file says so. `Program`'s two hypotheses, `wellFormed` and `pcFunctional`,
+  are checked on the prover's table by `lean_diff_decode_program`, and
+  `pcFunctional` holds only because no instruction sits at the padding's
+  `pc = 1`: `generate_decode_trace` does not check that, and the ELF's word
+  alignment is what keeps it true. `packed` is the one value in the whole model
+  that passes `2^40`: it packs 58 bits, so it needs the bound against `p` itself
+  rather than the `2^40` helper every other limb uses. `decode.toml` is identical in all three spec revisions;
+  PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
@@ -192,14 +334,19 @@ The Lean circuits are hand transcriptions of `prover/src/tables/*.rs`. The check
 that they are the same polynomials and the same bus interactions is mechanical:
 
 1. `lake env lean --run LambdaVM/Export.lean` writes
-   `export/{lt,eq,shift,bytewise,mul,dvrm}.json`:
+   `export/{lt,eq,shift,bytewise,mul,dvrm,branch,keccak_round}.json`:
    every `assert` as an expression tree and every `interact` with its channel,
    direction, multiplicity and message, variables numbered in Rust column order.
    Multiplicities are nonnegative; the direction carries the sign. It also writes
    `export/bitwise.json`: the size of the BITWISE table and of every static
    lookup channel, and a sample of the table (every `z` with edge bytes, which
    includes the last row, and 256 pseudo-random rows) with the precomputed
-   columns of each row and the message every channel serves there.
+   columns of each row and the message every channel serves there, and
+   `export/local_bytes.json`, the same for the LOCAL_BYTES table. Last, it
+   writes `export/keccak_rc.json` (the whole KECCAK_RC table),
+   `export/decode.json` (DECODE's packing samples and three of its table
+   entries) and `export/bus_ids.json` (the bus ID of every channel the verifier
+   proofs name).
 2. `prover/src/tests/lean_diff.rs` is the prover test that reads them:
    `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.
 
@@ -230,6 +377,14 @@ enforces, on every PR:
   `lt.rs`.
 - BITWISE: same size, all 2^20 rows, 656 sampled rows and 8 channels (10 Rust
   receivers), exact match.
+- LOCAL_BYTES: same size, all 2^16 rows, 281 sampled rows and 2 channels (3 Rust
+  receivers), exact match on the messages. As in BITWISE, the receivers'
+  multiplicities are not compared: only their fingerprints are.
+- KECCAK_RC: no constraints at all, one channel, 32 messages — the whole table,
+  padding included, not a sample, since it fits. Each is checked against
+  `generate_row`, and every row of `generate_keccak_rc_trace` against the
+  exported one, and each message against `bus_interactions()` evaluated on that
+  row, which pins the bus, the direction and the multiplicity.
 - BYTEWISE: 0 constraints and 10 interactions, over 26 columns, exact match.
   `lean_diff_bytewise` feeds repeated operations so the rows carry `μ > 1` and
   one of them crosses `MU_MAX` into two rows, which is the only way to exercise
@@ -252,6 +407,40 @@ enforces, on every PR:
   it, with division by zero and the signed overflow `−2^63 / −1` named among
   the cases rather than left to the random ones, and one repeated operation
   asked for both results so the row carries `μ_q > 1` and `μ_r > 1`.
+
+- BRANCH: 5 constraints and 6 interactions, over 14 columns. The column count
+  (`cols::NUM_COLUMNS = 14`), the five constraints as a set (`IS_BIT<JALR>`
+  and the two guarded `ADD` carry pairs, `pc` path and `register` path; the
+  model emits the bit first, `BranchConstraints` last, and `lean_diff_branch`
+  matches them as a multiset) and the interaction split (`ARE_BYTES` once at
+  multiplicity `1`, `BYTE_ALU` once, `IS_HALF` three times, `BRANCH` pushed)
+  all agree with `branch.rs`. `lean_diff_branch` checks it, with a sum that
+  wraps past `2^64` and an odd unmasked target named among the cases rather
+  than left to the random ones, so `carry_1 = 1` and the `254` mask are both
+  exercised.
+- KECCAK_ROUND: 141 constraints and 1,011 interactions, over 1,480 columns.
+  `lean_diff_keccak_round` compares against
+  `bus_interactions_for(KeccakRndForm::LeanLocal)` and **not** `bus_interactions()`,
+  which is `Full`: the model follows the form
+  `block_whir::format::B3_BASE_KECCAK_RND` pins for `BlockFormat::DEFAULT`, so
+  comparing against `Full` would check a different list. The
+  interaction split (`LOCAL_BYTE_ALU` 808, `LOCAL_ARE_BYTES` 200, `KECCAK`
+  twice, `KECCAK_RC` once) is what the export carries. Its honest-trace cases
+  include the all-ones and all-zeros states, which the parity chain, the
+  rotation carries and χ's complement each need and a random state reaches on
+  no byte.
+- DECODE: no constraints and no circuit. `lean_diff_decode` checks that
+  `DecodeCore.pack` and `ShrunkDecode::pack` agree on 106 exported samples: all
+  flags off, all on, each flag alone, each byte field at `1`, `0x1F`, `0x7F`,
+  `0x80` and `0xFF`, and 64 pseudo-random fillings. It also takes three messages
+  out of `DECODE.table` itself and checks them against `bus_interactions()`
+  evaluated on a row laid out by hand in `decode.rs`'s columns, which pins the
+  bus, the direction,
+  the multiplicity and the order of the five elements — the first entry's are
+  pairwise distinct, so a permuted `Msg` would show. `lean_diff_decode_program`
+  checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
+  `instructions_from_elf` on an ELF made in the test, and that a map with an
+  instruction at `pc = 1` breaks them.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
@@ -318,10 +507,11 @@ since the chip receives on its pulls and owes on its pushes, so ordering the
 `Ensemble.tableSoundness_of_stagedRequirementsOn` finishes one bus in two classes of
 messages, which is how a puller and a pusher of one bus are ordered.
 
-That ensemble is not written yet, but the two obstacles to it are gone. Both were
-the same bug on a different bus: a chip pulling with a multiplicity above `1` has
-to use the counted channel, a chip pulling under a bit could use either, and the
-two spellings are different `RawChannel`s carrying one name.
+That ensemble is `Ensembles/DvrmStaged.lean`, written once the two obstacles to
+it were gone. Both were the same bug on a different bus: a chip pulling with a
+multiplicity above `1` has to use the counted channel, a chip pulling under a
+bit could use either, and the two spellings are different `RawChannel`s carrying
+one name.
 
 On `ALU` the bus used to be two `RawChannel`s under one name: the five chips
 that push used
@@ -376,12 +566,13 @@ applies.
 `countedPushStatic` emits the entries of a real `StaticLookupChannel` and proves the guarantee
 from membership in the table, so `eq_rows_correct` discharges `witness.Assumptions`
 outright — "no component assumes anything". It has no ALU consumer, though, so its
-conclusion about EQ rows is vacuous for now (see `Ensembles/` above). There is no
-`lt_rows_correct`. Writing one needs LT's three range checks served by the static-table
-providers (`pushStatic` for `ARE_BYTES`, `countedPushStatic` for `IS_HALF` and `MSB16`)
-rather than by stand-ins, together with an ALU consumer, and `LtStaged` has only the
-consumer. What `LtStaged` does establish is that the staged finishing order
-admits counted pulls, which is what it was written for.
+conclusion about EQ rows is vacuous for now (see `Ensembles/` above). `LtStaged` has no
+`lt_rows_correct` of its own: writing one there needs LT's three range checks served by the
+static-table providers rather than by stand-ins. The DVRM ensemble below does that — it
+puts all five of its providers on real static tables (`pushStatic` for `ARE_BYTES`,
+`countedPushStatic` for the rest) — and `lt_rows_correct` is stated there, about that
+ensemble. What `LtStaged` does establish is that the staged finishing order admits counted
+pulls, which is what it was written for.
 
 A prototype of the counted channel lived in `LambdaVM/Channels/Counted.lean`
 until the fork carried the real one. Its `not_consistent` is why the fork's
@@ -402,8 +593,10 @@ writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB
 IS_HALF and on BYTE_ALU, each one a separate surprise.
 
 `Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
-uses; `lt_canonical` through `dvrm_canonical` check the six chips against it, and four more
-checks do the same for the two ensembles and the stand-alone `SIGN` and `NEG` templates. A chip that
+uses; `lt_canonical` through `keccakRound_canonical` check the eight chips against it, and four
+more checks do the same for the `LtStaged` and `eqLookup` ensembles and the stand-alone `SIGN`
+and `NEG` templates. `DvrmStaged` needs no check of its own: its `channels` is `modelChannels`
+itself. A chip that
 moves a pull between `pullIf` and `pullUpTo` on its own now fails `lake build` at that chip,
 not at the next ensemble. Adding a bus means adding a line, so a new bus arrives with its
 spelling decided rather than defaulted.
@@ -414,27 +607,228 @@ closes by evaluating a `String` and then by `rfl` on two syntactically equal cha
 closures of a chip with 35 interactions.
 
 It leaves `model_channels_agree` behind, which is the `tables_channels` premise of an
-ensemble over all six chips, and `modelChannels_unique_names` is its `unique_channel_names`.
+ensemble over all eight chips, and `modelChannels_unique_names` is its `unique_channel_names`.
 
 `ARE_BYTES` and `HWSL` are the two buses on `toRaw`: the first is pulled with multiplicity
 `1` everywhere, in the model and in the prover, and the second has a single puller.
+
+## The DVRM ensemble
+
+`Ensembles/DvrmStaged.lean` is nine components: the five providers of the
+static lookups DVRM's dependency cone needs, the chips LT, MUL and DVRM, and
+`aluConsumer`, a counted consumer of the `ALU` bus that stands in for the CPU.
+It is the only user of `Ensemble.tableSoundness_of_stagedRequirementsOn` in
+either repository.
+
+DVRM is the first chip that both receives and owes on one bus. It pulls `ALU`
+three times, once for an `LT` comparison (`|r| < |d|`) and twice for `MUL`
+products (`d·q = n − r`), and pushes `ALU` twice with its own `DIVREM` results.
+A finishing order over whole channels cannot say that: `ALU` would have to
+finish both before and after DVRM. A `Stage` is a channel together with a class
+of its messages, and the class is read off `flags`, the fifth element of an
+`Alu.Msg`, which carries the `alu_op` descriptor. `divremFlags` is
+`[8, 40, 136, 168]`, the four bytes DVRM writes; `stageQuery` is the
+complement, where the `LT` and `MUL` answers live. `finished` opens with
+`stageDivrem` and `stageQuery` and then carries one whole-channel stage per
+remaining entry of `modelChannels`, fourteen in all; the five that no component
+of this ensemble touches — `BRANCH`, `BYTE_ALU`, `HWSL`, `KECCAK`, `KECCAK_RC`
+— and the two local byte buses are there only so that `modelChannel_covered`
+reads off `modelChannels` instead of a hand-written list.
+
+The `staged` premise is one obligation per stage of `finished` — fourteen — for
+each of the three chips and the consumer. Ten of each chip's fourteen are buses
+it does not require, and are vacuous; the consumer requires only `ALU`, where
+its one pull is a count of one whatever has finished before.
+
+The chain behind `dvrm_stageDivrem` is the content; the rest is plumbing. If
+`muQ ≠ 0` then `mu ≠ 0`, so the counted pulls are active; `ZERO` answers, which
+is what makes `overflow` a bit; with `IS_BIT signed` that fixes
+`signQ = signed·(1 − overflow)`, so the flag bytes of the three `ALU` pulls
+are the literal `4` of the `LT` comparison and `7 + 32·signed + 64·signQ`, plus
+`128` for the high half, of the two `MUL` products: `{7, 39, 71, 103}` and
+`{135, 167, 199, 231}`, none of which meets `divremFlags`. The pulls are therefore in the query class, which has already
+finished, and soundness at the row gives the guarantee of the push. If
+`muQ = 0` the push is suppressed and nothing is owed, which is where the case
+split goes.
+
+That chain is also why `MSB16` has to finish before `ZERO`. DVRM's
+multiplicities come in three kinds: `mu = muQ + muR`, bounded by its own
+`ARE_BYTES` pull; the literal `1` of that pull, which is already a bit; and the
+sign flags, with which each `NEG` template pulls `ZERO` twice. The chip does not
+constrain those flags to be bits. They are bits because `MSB16` returned them.
+
+`dvrm_rows_correct` is what the ensemble is for. The nine components assume
+nothing, so `component_rows_correct` discharges `witness.Assumptions` rather
+than leaving it to the caller, and the conclusion is about rows: for any witness
+whose constraints hold, whose channels carry few enough interactions for the
+balance check and whose channels balance, every active `DVRM` row (`μ ≠ 0`)
+carries the quotient and remainder of its two operands, signed or unsigned, with the division-by-zero
+and overflow cases the spec names. That is the shape `eq_rows_correct` has and
+`LtStaged` still lacks.
+
+`lt_rows_correct` and `mul_rows_correct` are the same conclusion,
+`component_rows_correct`, read at the other two chips, and cost nothing beyond
+their statements: the providers that answer LT's and MUL's range checks are the
+same static tables. Every active `LT` row of this ensemble whose two low words
+are range-checked carries the comparison bit its operands determine — those two
+`IS_WORD` hypotheses stay in `LT.RowSpec`, since no component discharges them —
+and every active `MUL` row holds the low and high halves of the 128-bit product
+of its two operands, each read as signed or unsigned by its own flag. **Every
+chip of this ensemble concludes about its rows, and no component assumes
+anything.**
+
+Without the consumer the three would be vacuous; with it, active rows are admissible, though
+no lemma here exhibits a witness that has one. `Balanced` is
+`LogUpBalanced`, every message summing to zero, and `InteractionsFit` keeps the
+sums from wrapping, so a `DIVREM` push nobody pulls forces `muQ` and `muR` to
+zero; then DVRM's own pulls are off, the `LT` and `MUL` pushes they matched go
+unmatched too, and every row spec's `μ ≠ 0` guard is false.
+
+All three are stated about this ensemble, which asks all of `LT`, `MUL` and
+`DVRM` to balance together, among these nine tables only. A prover trace
+balances each bus over every table that touches it, the CPU and the other chips
+included, so a statement about such a trace needs the ensemble that holds all of
+them. The narrower statement, about one chip and its own
+providers alone, still needs `LtStaged` to move off the providers that assume
+their own answers.
+
+Two general facts came out of this and belong in Clean rather than here:
+`requirementsChannelsLawful_of_cover`, which lets a chip not declare every
+channel it touches, and `requirementsAfterOn_of_rows`, which reads a stage's
+obligation one row and one interaction at a time. They sit in `Dvrm.lean` and
+`DvrmStaged.lean` for now.
+
+The row facts the chip does not state on its own live in `Dvrm.lean`, where the
+goals are small and legible: `bytes_mu`, `flags_of_constraints`,
+`isBool_overflow` and `isBool_signs`. The ensemble only plugs them in. Three
+costs are worth not rediscovering. Heartbeats are per declaration, which is why
+`dvrm_fullGuarantees` and `dvrm_rowRequirements` are two theorems and not one.
+An `exact` that fails on `(!divremFlags.contains e) = true` sends the unifier
+into decidable equality of `ZMod p` at a 64-bit modulus, so the three `ALU`
+pulls are dispatched by position rather than through `first`, which took that
+proof from a timeout to four seconds. And `tauto` over a context holding the
+whole conjunction of the chip's constraints cost more than the rest of its
+branch; naming the disjunct and clearing the conjunction took it from 15s to 9s.
+
+## The batched verifier
+
+`verify_block_whir` does not run one zerocheck and one GKR per table. It
+draws `z, α, β` once per block. Each group runs the LogUp trees of each bin in
+lockstep, checks its local balance (if it has local lookups, with its own
+`z_g, α_g`), draws `ξ` and `λ`, and closes everything with one sumcheck
+(`crypto/stark/src/multilinear_table/batched.rs`). The global balance is
+checked once, after every group (`multilinear_block.rs`). Five files model
+it: `Batch.lean` holds the counting lemma the others share, and the
+other four prove soundness and completeness:
+
+- `Batch.lean`: a combination `Σᵢ λ^{e i}·vᵢ` with one `vᵢ ≠ 0` and distinct
+  exponents `≤ D` vanishes for at most `D` values of `λ`. The ladder's form
+  (`μ^{2a}, μ^{2a+1}`, two values per tree) gives `2A − 1`; the group's
+  (`λ^{st+j}`, `s` rules per table) gives `sT − 1`.
+- `FrontLoaded.lean`: the front-loaded sumcheck (`front_loaded.rs`, SWIRL
+  2.7.3). A table of `n_t < N` variables is padded by `Π_{j ≥ n_t} x_j`, which
+  keeps its sum (`cubeSum_pad`), and is evaluated at the prefix `r_{<n_t}`.
+  Both are what the Rust does. A false claim passes with probability at most
+  `(D + N·d)/|K|`.
+- `GkrLockstep.lean`: lockstep GKR (`gkr_lockstep.rs`). A step batches the
+  active trees with `μ`, one sumcheck at the common point, each tree descending
+  one layer (degree 3) or two (`GkrLadder::Double`, degree 5, `c₁` and `c₂`,
+  the line through each half then the line through the two). A false claim
+  survives a step with probability at most `((2A − 1) + ℓ·deg + lay)/|K|`,
+  `lay` 1 or 2 the most layers a tree descends in the step (with one tree and
+  one layer, `Gkr.layer_sound`'s `1 + 3ℓ + 1`), and the ladder adds the steps
+  up. Each step replaces the point by `(c₁[, c₂], ρ)`, `ρ` new, so a tree
+  that reaches its leaves keeps the point of that step, not a suffix of the
+  final one. The schedule (which trees are active, how each descends) and how
+  one step's claims feed the next are hypotheses of `ladder_sound`, not
+  derived from the heights.
+- `Argue.lean`: the group's sumcheck. Each table has `k` bus pairs (`k = 1`
+  the global bus; `k = 2` in a group with local interactions, under the
+  default `B3_BASE_LOCAL_DEFAULT`), and the sumcheck is
+  `Σ_t λ^{(2k+1)t}·[eq(ξ_{<n_t},·)·C_t + Σ_i (λ^{1+2i}·eq(ρ_{t,i},·)·N_{t,i} +
+  λ^{2+2i}·eq(ρ_{t,i},·)·D_{t,i})]`: stride 3 (`[C, N, D]`) or 5
+  (`[C, N, D, N^L, D^L]`). `ρ_{t,i}` is the row part (suffix) of pair `i`'s
+  leaf point and `N_{t,i}, D_{t,i}` its interaction sides weighted by
+  `eq(s_{t,i}, j)`, `s_{t,i}` the slot part (prefix); a table with no
+  interaction in a class has zero sides and the claim `(0, 0)`. A leaf claim
+  is the sum of `eq(ρ,·)·N` over the rows (`mle_leaves`), so a false leaf
+  claim or a row that breaks a constraint passes with probability at most
+  `(N + ((2k+1)T − 1) + N·(d+1))/|K|`, plus `m/|K|` for `β` in
+  `sound_witness`, which concludes `witness.Constraints` and true leaf claims
+outside that probability, under the cover hypothesis `hcover` (below).
+  That is the check `Gkr.lean` took as a hypothesis ("the claim on the leaves
+  is checked").
+- `Chunks.lean`: `GkrPack::Chunks`, the default (`GkrPack::PRODUCTION`). A
+  table cut into `c ≤ 2^ℓ` chunks leaves one claim per chunk at a common point
+  `P`; `combine_chunk_claims` combines them with `s'` into the whole tree's
+  claim at `s' ‖ P`, the missing chunks counted as padding (`p ≡ 0`,
+  `q ≡ 1`). It is `mle_append` (`combine_holds`), and a false chunk claim
+  survives for at most `ℓ/|K|` of the `s'` (`sound`).
+
+Hypotheses and gaps: WHIR (the column values at `r` are the committed
+columns' extensions) and Fiat-Shamir are assumed. Reads of a row's neighbour
+(shifted factors and `claim_reduce`) are not modelled, since Clean's
+constraints are per row; nor are the in-guest emitter or the recursion of
+#1096. #1096 (open) changes the ladder's schedule and the transcript's labels,
+not the relations of a step, and makes `DoubleC2`, which draws `c₂` in every
+step, the default; the schedule is a hypothesis of `ladder_sound` and the
+theorems count challenges without modelling the transcript, so they hold for
+both routes. The model always draws `c₂`, as `DoubleC2` does; `Double` draws
+it only in a step with a two-layer relation. A one-layer relation does not
+read it, so the bound is the same. That `N_{t,i}, D_{t,i}` are the
+interactions of `Witness.lean`, split into the global and local classes, and
+the step from `ladder_sound` and `Argue.sound` to the bus balance, are left
+for the end-to-end theorem. So is a cover of the witness by the tables:
+`sound_witness` asks that each table of the Clean witness be one table of the
+group with all its rows (`hcover`), which fails for a block with several
+groups, a chip split into several tables (`LT[0]`, `LT[1]`), a table Rust
+omits when empty, and `BITWISE` (one Rust table of `2^20` rows; one row per
+entry in the model).
 
 ## What is intentionally not proven
 
 Scope limits, not bugs. Each is also noted where it applies.
 
+- **DECODE's table is a parameter, and nothing builds one.** The model proves
+  what holds of any well-formed `Program`: that a pulled message is one of its
+  entries, with its sixteen fields and their bounds. That the program is the
+  committed ELF is not stated here, because `decode.rs` does not state it
+  either — the verifier binds the preprocessed columns, outside the AIR. And
+  until CPU or CPU32 pulls the channel, nothing in the model exercises it.
+- **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
+  carries soundness and completeness (an honest row is accepted) over 1,480
+  columns, 141 constraints and 1,011 interactions, for round indices below 32;
+  that the index is below 24 comes from the sponge, which is not modelled. What it has no counterpart for is its `KECCAK` push, which
+  `keccak_w.rs` — the sponge — answers in the prover and which no model pulls.
+  An ensemble holding this chip alone would push messages nothing pulls, a
+  balanced witness would force `μ = 0` on every row, and all three row theorems
+  would go vacuous: the defect `Ensembles/DvrmStaged.lean` records having had.
+  So the chip stands alone until the sponge has a model, and `Axioms.lean`
+  prints the few pieces `circuit` does not reach one by one.
+
 - **The lookups a row makes are assumed, not proven.** Every chip theorem is
   about one row, given that each range check or lookup the row pulls is
   answered correctly. Nothing discharges that for the whole system:
-  `eq_rows_correct` is trivially true because `EqLookup` has no ALU consumer, the
-  ensembles this branch adds prove `Ensemble.TableSoundness` from providers
-  that assume their own answers, and SHIFT has no ensemble. A negative
+  `eq_rows_correct` is trivially true because `EqLookup` has no ALU consumer,
+  `LtStaged` proves `Ensemble.TableSoundness` from providers that assume their
+  own answers, `DvrmStaged` concludes only about witnesses of its own nine
+  tables, and SHIFT has no ensemble. A negative
   multiplicity in an unmodelled table that shares `IS_HALF` (the bug PR #1016
   fixed) leaves every theorem and `lean_diff` green.
-- **There is no `lt_rows_correct`.** LT's soundness and completeness do cover
-  the deduplicated rows `lt.rs` produces (`μ = 2…255`), but the `ARE_BYTES`,
-  `IS_HALF` and `MSB16` providers assume their own answers, so nothing
-  concludes about the LT rows of a real trace. See "Counted pulls".
+- **`DvrmStaged`'s `ALU` consumer is a stand-in.** `aluConsumer` pulls any
+  `ALU` message once and stands for the CPU, which is not modelled. It is what
+  lets `dvrm_rows_correct`, `lt_rows_correct` and `mul_rows_correct` speak about
+  active rows; what the CPU itself pulls, and with which multiplicity, is not
+  checked.
+- **BRANCH is in no ensemble.** Nothing modelled pulls the `BRANCH` bus: its
+  only puller is `CPU`, with multiplicity `branch_cond` (`cpu.rs`), and the
+  CPU reaches nine buses of which four — `Reg`, `Cpu32`, `MemoryOp`, `Ecall`
+  — have no model at all, `Decode` being the one that now does. So
+  `BRANCH.circuit` is a row theorem and a differential check, and no more: no
+  `LogUpBalanced` argument
+  ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
+  Adding it to `DvrmStaged` would not help, since a bus that is only pushed
+  cannot balance.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The
   loop over all 2^20 rows compares `generate_bitwise_row` with a Rust
   transcription of `Bitwise.row`, not with Lean.
@@ -442,15 +836,17 @@ Scope limits, not bugs. Each is also noted where it applies.
   consumer, `../formal-riscv/`: it proves that the LT, EQ and SHIFT clauses give
   the Sail results of 22 RV64 shift, set-less-than and branch-condition
   instructions, assuming the operands the CPU sends. The CPU is not modelled,
-  and the stand-in consumer inside `LtStaged` concludes `True`, so it keeps the
-  ensemble theorem from being vacuous without saying anything about meaning.
+  and the stand-in consumers inside `LtStaged` and `DvrmStaged` conclude `True`,
+  so they make active rows admissible without saying anything about meaning.
+  No lemma here exhibits a balanced witness with an active row: the consumer
+  removes the reason the theorems were vacuous, but non-vacuity is not proven.
   "Proved against the spec" means `spec/main@2eaf1f080`, not the `spec/` copy
   in this repository.
 
 ## Known differences from the Rust prover
 
 - Every chip whose `μ` the spec types as `Byte` needs the counted treatment LT
-  got above. BYTEWISE, MUL and DVRM have it; BRANCH is not modelled yet.
+  got above. BYTEWISE, MUL, DVRM and BRANCH all have it.
 - `isByte` sends `ARE_BYTES[X, 0]`, as every single-byte check in the prover
   does; `spec/src/is_byte.toml` writes `[0, X]`.
 - `bytewise.toml` is one of the files where the `spec/` copy in this repository
@@ -458,11 +854,28 @@ Scope limits, not bugs. Each is also noted where it applies.
   typed `BaseField` with no range check, while the branch types it `Byte` and
   adds `IS_BYTE[μ]`. The model follows the branch, because an unbounded `μ` on
   the pull side admits no sound bound for counted pulls at all.
+- `branch.toml` lags in the same way, and here the older shape is not merely
+  stale but unsound as a model of the chip: it types `μ` as a `Bit` and guards
+  the check on `next_pc_low[1]` by `μ`, and with that shape a BRANCH row can
+  carry a negative `ARE_BYTES` weight and cancel another table's `μ` bound —
+  the forgery `prover/src/tests/branch_carrier_poc.rs` rejects. `spec/main`
+  types `μ` as a `Byte`, adds an unconditional `IS_BYTE[μ]` and drops the
+  guard, which is what lets the two checks share the one `ARE_BYTES` message
+  `branch.rs` sends. The model follows the branch.
+- `keccak_rc.toml` is the one file where the vendored copy and the branch agree,
+  down to everything but a `code = "KCC"`. Its neighbour `keccak_round.toml` does
+  not: the branch drops the `["-", "μ"]` sign on that chip's KECCAK_RC pull,
+  which is what makes the pair balance, adds `IS_BIT` on the multiplicity —
+  which is what makes a ROUND row pull KECCAK_RC at most once — and types the
+  `timestamp` `Word` rather than `DWordWL`. `Tables/KeccakRound.lean` follows
+  the newest revision of that file rather than the `spec/` copy; this table
+  does not care either way.
 - `dvrm.toml` lags in the same way, in two readings the model takes from
   `dvrm.rs` and the newer spec instead: the multiplicities are bytes,
   range-checked through `ARE_BYTES`, and `div_by_zero` pads to `0`, not `1`.
 - The `spec/` copy in this repository lags the `spec/main` branch; the spec the
-  models follow is that branch at `2eaf1f080` (EQ's `μ` is `Bit` with
+  models follow is that branch, at `eb00ee1f1` for BRANCH and `2eaf1f080` for
+  the chips that landed before it (EQ's `μ` is `Bit` with
   `IS_BIT[μ]` there). Constraints are cited from `spec/src/*.toml`, which the
   `.typ` pages render.
 

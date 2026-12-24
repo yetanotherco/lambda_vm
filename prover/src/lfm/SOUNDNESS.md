@@ -282,9 +282,16 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   read, and a read of one of the body's own cells comes after its write. What
   a body reads by a fixed address is a release constant; everything else it
   reads from outside is a word of its leaf. The rows are the compiler's, so
-  (U′) holds inside the body by the layout above. The file's body ids, order
-  and digest are recomputed when it is read (`verify::parse_rom`), and the
-  verifier key pins its digest.
+  (U′) holds inside the body by the layout above. The file (`DBROM003`)
+  starts with an index: per body its id, length and BLAKE3. The verifier key
+  pins the index digest (over a domain string, the index and the format
+  constants: the canonical tier rule and the release constant list), and the
+  verifier hashes the index against that pin before it parses anything
+  (`verify::index_pin`). It then requires the bodies to tile the file, holds
+  each body to its index digest and checks it on its own: lengths, cells =
+  rows x width, word bounds, canonical constants, and the body stored under
+  its own template id (`verify::parse_rom`). The release writer checks the
+  positional order and the digest over all bodies before it writes the file.
 - *Between leaves, for every proof, before any column is evaluated*
   (`verify::check_premises`): no leaf writes address 0; the leaves' write
   extents, in program order, go upwards without overlap, so two leaves never
@@ -299,6 +306,17 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   already written. A template is checked when the bundle is loaded
   (`sched2::stamp::load`): it may read only its arguments and the release
   addresses its body names.
+- *Closed items of a K / C record* (layout v3's items, each a run of leaves
+  repeated with an affine step) are the period search's result over the
+  record's leaves (`sched2::kcclose::close`). The K / C bundle ships them
+  (section (e)); the verifier takes them only from the bundle its key pins and
+  holds each record's items to the record before use: they expand to the
+  record's leaves, leaf for leaf, modulo 2^64 (`kcclose::check`), and every
+  repeat of every item stays in the integers, payload + (n - 1) x step in
+  [0, 2^64) computed in i128 (`kcclose::exact`), so each repeat is the
+  record's leaf exactly. A closing is not unique; another valid one changes
+  only the layout (an honest proof is then refused), and the release check
+  requires the shipped items to equal a fresh search.
 
 So a read of address 0 is refused at one of two places. A 0 fixed inside a body
 is refused when the file of bodies is made, and only there: the columns hold it

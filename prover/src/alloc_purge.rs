@@ -68,8 +68,8 @@ const BUILT_IN: Option<AllocatorHooks> = None;
 /// build) can read them.
 pub fn stats() -> Option<AllocStats> {
     // The page-locked pool's arenas count in jemalloc's resident bytes what
-    // they hold free, which no purge returns (their hooks refuse every one)
-    // and which is room for the block's later allocations: off, as the host's
+    // they hold free, which is room for the block's later allocations (and
+    // which a purge returns only outside the pool): off, as the host's
     // readings take the pool's free part off.
     hooks().and_then(|h| (h.stats)()).map(|mut s| {
         s.resident = s
@@ -970,8 +970,8 @@ fn job_end_keeps(retain: bool, room: impl FnOnce() -> bool) -> bool {
 /// coordinator (`retain`) keeps them for the next one
 /// ([`purge_unless_retained`]). A pair's worker always purges: it idles
 /// between its jobs, and only the coordinator sees the next block's size. The
-/// pinned pool's arenas keep their pages, and purging leaves the CUDA context
-/// untouched.
+/// pinned pool keeps its pages (what its arenas took past it goes back), and
+/// purging leaves the CUDA context untouched.
 pub(crate) fn purge_resident_job(retain: bool) {
     let purge = if job_end_keeps(retain, retained) {
         None

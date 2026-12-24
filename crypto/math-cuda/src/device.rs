@@ -4401,6 +4401,9 @@ mod device_state_scan_tests {
         ("argue_fused.rs", "ON"),
         // The compiled zerocheck's modules: one cell a backend.
         ("argue_fused/compiled.rs", "MODULES"),
+        // The BLAKE2b modules, one a digest length: one cell a backend.
+        ("blake2b_whir.rs", "K32"),
+        ("blake2b_whir.rs", "K40"),
         ("blake3_whir.rs", "KERNELS"),
         ("card_rows.rs", "BYTES"),
         ("card_rows.rs", "CACHE"),

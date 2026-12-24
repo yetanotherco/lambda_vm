@@ -21,11 +21,13 @@
 //! thread cache, so no small block of ours is handed to code outside a scope.
 //!
 //! The arenas' hooks carve each extent from the pool, or take it from
-//! jemalloc's default hooks once the pool is spent. They never purge,
-//! decommit or unmap an extent, and never merge two extents that lie in
-//! different pieces of the pool (each piece is locked apart). They allocate
-//! nothing and lock nothing (their bookkeeping is atomics in statics), so
-//! jemalloc is never re-entered and no driver call waits on them.
+//! jemalloc's default hooks once the pool is spent. They never decommit or
+//! unmap an extent, and never merge two extents that lie in different pieces
+//! of the pool (each piece is locked apart). A purge returns the pages of a
+//! free extent the default hooks made and keeps its addresses for reuse; it
+//! never touches the pool's. They allocate nothing and lock nothing (their
+//! bookkeeping is atomics in statics), so jemalloc is never re-entered and no
+//! driver call waits on them.
 //!
 //! A copy from or into page-locked memory returns before the DMA ends, where
 //! one through pageable memory returns after it. The buffers made here are
@@ -665,8 +667,9 @@ pub fn shrink<T>(list: &mut Vec<T>) -> u64 {
     back
 }
 
-/// What the arenas hold of the pool and no allocation does (resident in
-/// jemalloc's figures, and no purge returns it: the hooks refuse every one).
+/// What the arenas hold and no allocation does: free memory of the pool, and
+/// what they took past it. Both are resident in jemalloc's figures. A purge
+/// returns only the pages outside the pool ([`hook_purge_forced`]).
 /// A reading of the allocator's resident bytes takes it off as the host's
 /// readings take [`unused_bytes`] off. 0 without a pool, after
 /// [`retire_netting`], or where jemalloc keeps no figures.
@@ -944,7 +947,7 @@ fn make_arenas() -> Option<Arenas> {
                 (&raw mut limit).cast(),
                 std::mem::size_of::<usize>(),
             );
-            // No decay: a purge the hooks refuse would only be retried.
+            // No decay: free pages go back only at an explicit purge.
             for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
                 let name = std::ffi::CString::new(format!("arena.{id}.{knob}")).ok()?;
                 let mut never: isize = -1;
@@ -1108,12 +1111,12 @@ static HOOKS: Hooks = Hooks(std::cell::UnsafeCell::new(jem::extent_hooks_t {
     alloc: Some(hook_alloc),
     dalloc: Some(hook_dalloc),
     destroy: Some(hook_destroy),
-    // Committed from the start and never decommitted or purged: a locked
-    // page stays the page the driver locked.
+    // Committed from the start and never decommitted. A purge leaves the pool
+    // alone: a locked page stays the page the driver locked.
     commit: None,
     decommit: None,
     purge_lazy: None,
-    purge_forced: None,
+    purge_forced: Some(hook_purge_forced),
     split: Some(hook_split),
     merge: Some(hook_merge),
 }));
@@ -1167,8 +1170,9 @@ unsafe extern "C" fn hook_alloc(
     ptr
 }
 
-/// Kept: neither the pool nor the default hooks' extents go back to the
-/// system while the process lives (jemalloc retains them and reuses them).
+/// Kept: no extent's addresses go back to the system while the process lives
+/// (jemalloc retains them and reuses them). The pages of an extent outside
+/// the pool do, at a purge ([`hook_purge_forced`]).
 unsafe extern "C" fn hook_dalloc(
     _hooks: *mut jem::extent_hooks_t,
     _addr: *mut c_void,
@@ -1177,6 +1181,37 @@ unsafe extern "C" fn hook_dalloc(
     _arena_ind: u32,
 ) -> bool {
     true
+}
+
+/// Whether any of `len` bytes from `at` lie in the pool, locked or not.
+fn in_pool(at: usize, len: usize) -> bool {
+    let base = POOL_BASE.load(Ordering::Relaxed);
+    at < base + POOL_LEN.load(Ordering::Relaxed) && base < at + len
+}
+
+/// Returns a free extent's pages through the default hooks, which leave its
+/// addresses mapped and reading as zeros. Refused (`true`) for the pool: the
+/// card keeps the pages it locked, and the addresses must stay theirs.
+unsafe extern "C" fn hook_purge_forced(
+    _hooks: *mut jem::extent_hooks_t,
+    addr: *mut c_void,
+    size: usize,
+    offset: usize,
+    length: usize,
+    arena_ind: u32,
+) -> bool {
+    if in_pool(addr as usize + offset, length) {
+        return true;
+    }
+    let defaults = DEFAULT_HOOKS.load(Ordering::Acquire);
+    // SAFETY: as for `hook_alloc`'s call of the default table; an extent
+    // outside the pool is one its `alloc` made.
+    unsafe {
+        match defaults.as_ref().and_then(|d| d.purge_forced) {
+            Some(purge) => purge(defaults, addr, size, offset, length, arena_ind),
+            None => true,
+        }
+    }
 }
 
 /// Only an arena's destruction, which nothing here asks for: the pool stays,
@@ -1424,7 +1459,7 @@ mod tests {
         };
         let arena = arena_of(first);
         give(first, bytes);
-        // The hooks refuse every purge: the pages stay locked and mapped.
+        // The hooks refuse to purge the pool: its pages stay locked and mapped.
         let name = std::ffi::CString::new(format!("arena.{arena}.purge")).expect("a name");
         // SAFETY: a control that takes no value.
         let rc = unsafe {
@@ -1444,6 +1479,73 @@ mod tests {
         assert!(arenas.ids.contains(&arena_of(again)));
         assert!(is_pinned(again.cast(), bytes));
         give(again, bytes);
+    }
+
+    /// An arena of the test's own, so no other test takes what it frees. A
+    /// request larger than a piece never fits the pool: it overflows.
+    #[test]
+    fn a_purge_returns_the_overflow_and_leaves_the_pool() {
+        let _ = on();
+        let (mut arena, mut len) = (0u32, std::mem::size_of::<u32>());
+        let mut hooks = HOOKS.0.get();
+        // SAFETY: `arenas.create` reads a hooks table's address and gives
+        // back an `unsigned`.
+        let rc = unsafe {
+            jem::mallctl(
+                c"arenas.create".as_ptr(),
+                (&raw mut arena).cast(),
+                &mut len,
+                (&raw mut hooks).cast(),
+                std::mem::size_of::<*mut jem::extent_hooks_t>(),
+            )
+        };
+        assert_eq!(rc, 0, "arenas.create");
+        let flags = jem::MALLOCX_ARENA(arena as usize) | jem::MALLOCX_TCACHE_NONE;
+        let written = 16 << 20;
+        let take = |bytes: usize| {
+            // SAFETY: a plain allocation of at least `written` bytes.
+            unsafe {
+                let ptr = jem::mallocx(bytes, flags).cast::<u8>();
+                assert!(!ptr.is_null());
+                std::ptr::write_bytes(ptr, 0xab, written);
+                ptr
+            }
+        };
+        let (pooled, overflow) = (take(written), take(PIECE + 1));
+        assert!(is_pinned(pooled, written));
+        assert!(!in_pool(overflow as usize, PIECE + 1));
+        let name = std::ffi::CString::new(format!("arena.{arena}.purge")).expect("a name");
+        // SAFETY: both came from `take`; the purge takes no value.
+        unsafe {
+            jem::sdallocx(pooled.cast(), written, flags);
+            jem::sdallocx(overflow.cast(), PIECE + 1, flags);
+            let rc = jem::mallctl(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(rc, 0, "arena purge");
+        }
+        // A returned page reads as zeros, a kept one as it was written.
+        let every = |ptr: *mut u8, byte: u8| {
+            (0..written).step_by(PAGE).all(|at| {
+                // SAFETY: the hooks unmap nothing, and only this test uses
+                // the arena.
+                unsafe { ptr.add(at).read_volatile() == byte }
+            })
+        };
+        assert!(every(pooled, 0xab), "the pool's pages stay");
+        assert!(every(overflow, 0), "the overflow's pages went back");
+        // The same extent serves the next request, and its pages can be
+        // written again. (jemalloc moves a large allocation's start by a
+        // random offset inside the extent's first page.)
+        let again = take(PIECE + 1);
+        assert_eq!(again as usize / PAGE, overflow as usize / PAGE);
+        assert!(every(again, 0xab));
+        // SAFETY: `again` came from `take`.
+        unsafe { jem::sdallocx(again.cast(), PIECE + 1, flags) };
     }
 
     #[test]

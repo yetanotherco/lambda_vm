@@ -4140,23 +4140,6 @@ fn check_digested_point_shapes(
     Ok(tables)
 }
 
-/// [`check_digested`]'s comparison: each table's `values` at its point (in
-/// `tables`' order, as [`check_digested_points`] returns them), digested as
-/// the parent digests them ([`digested_columns_digest`]) and compared with
-/// the two words its parent published. Refuses a value count other than the
-/// table's column count. Tests only: the published file's verifier feeds the
-/// derived digest to the last proof instead ([`digest_of_values`]).
-#[cfg(test)]
-pub(crate) fn compare_digested(
-    a: &WlfmArtifacts,
-    tables: &[(usize, u8, usize)],
-    points: &[Vec<FieldElement<E>>],
-    values: &[Vec<FieldElement<E>>],
-    published: &[LfmWord],
-) -> Result<(), String> {
-    compare_digest_words(&digest_of_values(a, tables, points, values)?, published)
-}
-
 pub(crate) fn digest_of_values(
     a: &WlfmArtifacts,
     tables: &[(usize, u8, usize)],
@@ -4212,7 +4195,10 @@ pub(crate) fn digest_of_values(
     Ok(digest_words(&digest))
 }
 
-fn compare_digest_words(derived: &[LfmWord], published: &[LfmWord]) -> Result<(), String> {
+pub(crate) fn compare_digest_words(
+    derived: &[LfmWord],
+    published: &[LfmWord],
+) -> Result<(), String> {
     if derived != published {
         return Err(
             "the published columns digest differs from the host's: level 1's instruction \

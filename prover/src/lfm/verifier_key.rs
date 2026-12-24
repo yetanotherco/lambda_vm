@@ -201,8 +201,8 @@ pub struct VerifierKey {
     /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR1` file's:
     /// the chain above a two-card range join); `None`: no range tier file is accepted with it.
     designb_range_tiers: Option<KeyDigest>,
-    /// BLAKE3 of the design B level-1 ROM file (`DBROM002`, `LAMBDA_DESIGNB_KEY`) this key pins:
-    /// the bytes the verifier parses are held to it
+    /// The index digest of the design B level-1 ROM file (`DBROM003`, `LAMBDA_DESIGNB_KEY`) this key
+    /// pins: the index the verifier reads is held to it, and each body to its index digest
     /// ([`super::designb_host::verify::check_rom_pin`]); `None`: no ROM is accepted with it.
     designb_rom: Option<KeyDigest>,
     /// BLAKE3 of the design B K / C bundle file (`LVKCB1`, `LAMBDA_DESIGNB_KC_BUNDLE`) this key

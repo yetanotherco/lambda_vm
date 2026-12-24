@@ -28,6 +28,7 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.BYTEWISE.circuit
 #print axioms LambdaVM.MUL.circuit
 #print axioms LambdaVM.DVRM.circuit
+#print axioms LambdaVM.BRANCH.circuit
 
 -- One RawChannel per bus name, so a chip that moves a pull between spellings fails here
 -- rather than at the next ensemble somebody writes.
@@ -36,6 +37,12 @@ soundness theorem or global row theorem.
 -- The ensembles.
 #print axioms LambdaVM.Ensembles.eq_rows_correct
 #print axioms LambdaVM.Ensembles.LtStaged.tableSoundness
+#print axioms LambdaVM.Ensembles.DvrmStaged.tableSoundness
+#print axioms LambdaVM.Ensembles.DvrmStaged.component_rows_correct
+#print axioms LambdaVM.Ensembles.DvrmStaged.dvrm_rows_correct
+#print axioms LambdaVM.Ensembles.DvrmStaged.lt_rows_correct
+#print axioms LambdaVM.Ensembles.DvrmStaged.mul_rows_correct
+
 -- The templates the chips are built from. They are `FormalAssertion`s that nothing above
 -- reaches, so without these lines a `sorry` in one of them would pass the check.
 #print axioms LambdaVM.IsBit.circuit
@@ -51,6 +58,55 @@ soundness theorem or global row theorem.
 -- `guarantees_iff`.
 #print axioms LambdaVM.Bitwise.isB20Table
 #print axioms LambdaVM.Bitwise.msb8Table
+-- `KeccakRc.table` is pulled by KECCAK_ROUND, whose `circuit` reaches it below; the line is
+-- kept so the table stays covered if that chip ever stops pulling it.
+#print axioms LambdaVM.KeccakRc.table
+
+-- LOCAL_BYTES. No constraints and no `circuit`, like DECODE and KECCAK_RC: four preprocessed
+-- columns and three receivers. The two tables are what the model asserts, and KECCAK_ROUND's
+-- `circuit` reaches both, but a line each keeps them covered if it ever stops pulling them.
+#print axioms LambdaVM.LocalBytes.localAreBytesTable
+#print axioms LambdaVM.LocalBytes.localByteAluTable
+
+-- KECCAK_ROUND. `circuit` carries soundness and completeness, so it reaches `main`, `RowSpec`,
+-- `Honest` and the arithmetic those run through -- most of `KeccakRoundCore` included. The
+-- lines that follow are the pieces it does **not** reach: the two π inverses and the table
+-- check, which hold the index functions to `cols::pi_src_cols`; `rhoPi_piDst`, which ties the
+-- chip's π to the reference's; and `laneIdx_inj`, `wireToLane_inj` and the two that tie
+-- `laneIdx` and `wireToLane` to `Buses/Keccak.lean`'s indexings, which are about the push order
+-- rather than the row. Without a line each, a `sorry` in them would pass the check, since
+-- this chip is in no ensemble and nothing else uses them. `cxzLeft_byte_of_theta` is no longer
+-- one of them -- now that the model is `LeanLocal`, soundness runs through it, which is the
+-- whole point of that form -- but its line stays, the way `KeccakRc.table`'s does, so it keeps
+-- its own cover if the proof ever stops reaching it.
+#print axioms LambdaVM.KECCAK_ROUND.circuit
+#print axioms LambdaVM.KeccakRoundCore.rho_two_steps
+#print axioms LambdaVM.KeccakRoundCore.rhoPi_piDst
+#print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine_one
+#print axioms LambdaVM.KeccakRoundCore.cxzLeft_byte_of_theta
+#print axioms LambdaVM.KeccakRoundCore.piSrc_leftInverse
+#print axioms LambdaVM.KeccakRoundCore.piSrc_rightInverse
+#print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_eq_table
+#print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_lt
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_inj
+#print axioms LambdaVM.KECCAK_ROUND.cxzIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.cxzRightIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.wireToLane_inj
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_eq_stateCol
+#print axioms LambdaVM.KECCAK_ROUND.wireToLane_statePos
+#print axioms LambdaVM.Keccak.statePos_eq_stateCol_iff
+
+-- DECODE. The chip has no constraints and no `circuit`, the way `KeccakRc` has none: its
+-- value columns are preprocessed from the program and its one interaction carries them
+-- unchanged. So `table` is what the model asserts, and the three lines after it are the
+-- interface CPU and CPU32 take -- `pack_inj` is not reached by `table`, since the channel
+-- only says a message is some entry, not that the entry is unique.
+#print axioms LambdaVM.DECODE.table
+#print axioms LambdaVM.DECODE.unpack_of_guarantees
+#print axioms LambdaVM.DECODE.bounds_of_guarantees
+#print axioms LambdaVM.DECODE.same_pc
+#print axioms LambdaVM.DecodeCore.pack_inj
 
 -- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
 #print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le
@@ -80,3 +136,21 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Gkr.root_ratio
 #print axioms LambdaVM.Verifier.Gkr.witness_passes_iff_rootsCheck
 #print axioms LambdaVM.Verifier.Gkr.check_iff_rootsCheck
+#print axioms LambdaVM.Verifier.Batch.card_sum_pow_zero_le
+#print axioms LambdaVM.Verifier.Batch.card_powers_zero_le
+#print axioms LambdaVM.Verifier.Batch.card_pairs_zero_le
+#print axioms LambdaVM.Verifier.Batch.card_rules_zero_le
+#print axioms LambdaVM.Verifier.FrontLoaded.cubeSum_pad
+#print axioms LambdaVM.Verifier.FrontLoaded.sound
+#print axioms LambdaVM.Verifier.FrontLoaded.complete
+#print axioms LambdaVM.Verifier.GkrLockstep.step_sound
+#print axioms LambdaVM.Verifier.GkrLockstep.step_complete
+#print axioms LambdaVM.Verifier.GkrLockstep.ladder_sound
+#print axioms LambdaVM.Verifier.GkrLockstep.ladder_complete
+#print axioms LambdaVM.Verifier.Argue.mle_leaves
+#print axioms LambdaVM.Verifier.Argue.sound
+#print axioms LambdaVM.Verifier.Argue.complete
+#print axioms LambdaVM.Verifier.Argue.sound_witness
+#print axioms LambdaVM.Verifier.Argue.complete_witness
+#print axioms LambdaVM.Verifier.Chunks.combine_holds
+#print axioms LambdaVM.Verifier.Chunks.sound

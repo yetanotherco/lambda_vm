@@ -20,7 +20,12 @@
 //! version 3) section (d), the piece library (piece review F4): a u32 length and that many bytes,
 //! empty when the release has none; else the release form of
 //! [`super::builder::kc_piece::PieceRelease`] (its modes, level 1's order, the replayable
-//! templates by key digest, the hint keys), parsed strictly. Pinned with the rest of the file by the version-7 key's bit 4.
+//! templates by key digest, the hint keys), parsed strictly. Then (format version 4) section (e), the
+//! release macros' closed items (layout v3): a u32 count and its entries in strictly increasing
+//! digest order, each a macro key's digest ([`closed_digest`]), u32 length, and that record's closed
+//! items in their shipped form ([`super::designb_host::sched2::kcclose::encode`]); kept as bytes and
+//! decoded at a record's first use, where the verifier holds them to the record with the same check
+//! as items it searched itself. Pinned with the rest of the file by the version-7 key's bit 4.
 //!
 //! The loader ([`KcBundle::parse`]) refuses by name: another magic, version or domain, another
 //! source digest, a truncated or overlong file, a section out of order or with a repeated digest,
@@ -55,9 +60,9 @@ type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
 /// one key suite is refused by the other's build by name.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
 pub(crate) const KC_BUNDLE_VERSION: u32 = if cfg!(feature = "blake2b-320") {
-    3 | (160 << 16)
+    4 | (160 << 16)
 } else {
-    3
+    4
 };
 
 /// The key suite a bundle format version `version` names.
@@ -136,7 +141,24 @@ pub(crate) struct KcBundle {
     #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) pieces: Option<super::builder::kc_piece::PieceRelease>,
     pub(crate) pieces_len: usize,
+    /// Section (e): each release macro's closed items, shipped form, by the key's digest.
+    pub(crate) closed: HashMap<[u8; 32], Vec<u8>>,
     pub(crate) file_digest: KeyDigest,
+}
+
+/// A release macro key's digest in section (e): BLAKE3 over a domain string and the key.
+pub(crate) fn closed_digest(key: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"design-b kc closed items v1\0");
+    h.update(key.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+impl KcBundle {
+    /// Section (e)'s shipped closed items of the release macro of key `key`, if any.
+    pub(crate) fn closed_items(&self, key: &str) -> Option<&[u8]> {
+        self.closed.get(&closed_digest(key)).map(Vec::as_slice)
+    }
 }
 
 /// A literal lane derived from the plan: `k` plus the commit label's little-endian byte `i` placed
@@ -335,6 +357,7 @@ pub(crate) fn entry_digest(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// The bundle's bytes ([`KcBundle::parse`]'s inverse): entries sorted by digest (a map's order).
+#[cfg(test)]
 pub(crate) fn write_bundle(
     ids: &ReleaseIds,
     source: &[u8; 32],
@@ -342,6 +365,19 @@ pub(crate) fn write_bundle(
     rows: &BTreeMap<[u8; 32], Vec<u8>>,
     records: &BTreeMap<[u8; 32], Vec<u8>>,
     pieces: &[u8],
+) -> Vec<u8> {
+    write_bundle_with(ids, source, buses, rows, records, pieces, &BTreeMap::new())
+}
+
+/// [`write_bundle`] with section (e), `closed`.
+pub(crate) fn write_bundle_with(
+    ids: &ReleaseIds,
+    source: &[u8; 32],
+    buses: &BTreeMap<[u8; 32], Vec<u8>>,
+    rows: &BTreeMap<[u8; 32], Vec<u8>>,
+    records: &BTreeMap<[u8; 32], Vec<u8>>,
+    pieces: &[u8],
+    closed: &BTreeMap<[u8; 32], Vec<u8>>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(KC_BUNDLE_MAGIC);
@@ -352,7 +388,7 @@ pub(crate) fn write_bundle(
     for id in [&ids.elf[..], &ids.shape_table, &ids.rom, &ids.macros] {
         out.extend_from_slice(id);
     }
-    for section in [buses, rows, records] {
+    let section = |out: &mut Vec<u8>, section: &BTreeMap<[u8; 32], Vec<u8>>| {
         let n = u32::try_from(section.len()).expect("a bundle section's count fits");
         out.extend_from_slice(&n.to_le_bytes());
         for (digest, bytes) in section {
@@ -361,10 +397,14 @@ pub(crate) fn write_bundle(
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(bytes);
         }
+    };
+    for s in [buses, rows, records] {
+        section(&mut out, s);
     }
     let n = u32::try_from(pieces.len()).expect("the piece library's length fits");
     out.extend_from_slice(&n.to_le_bytes());
     out.extend_from_slice(pieces);
+    section(&mut out, closed);
     out
 }
 
@@ -434,8 +474,9 @@ impl KcBundle {
             rom: r.dkey("ROM id")?,
             macros: r.dkey("macros id")?,
         };
-        // `hashed`: an entry's digest is its bytes' (sections (a), (b)); a record's is its key's.
-        let mut section = |name: &str, hashed: bool| -> Result<Entries<'_>, String> {
+        // `hashed`: an entry's digest is its bytes' (sections (a), (b)); a record's is its key's,
+        // and so is a closed items entry's.
+        fn section<'b>(r: &mut Rd<'b>, name: &str, hashed: bool) -> Result<Entries<'b>, String> {
             let n = r.u32(name)? as usize;
             let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n.min(1 << 20));
             for _ in 0..n {
@@ -459,12 +500,16 @@ impl KcBundle {
                 out.push((digest, body));
             }
             Ok(out)
-        };
-        let bus_entries = section("bus decisions", true)?;
-        let row_entries = section("fixed rows", true)?;
-        let record_entries = section("records", false)?;
+        }
+        let bus_entries = section(&mut r, "bus decisions", true)?;
+        let row_entries = section(&mut r, "fixed rows", true)?;
+        let record_entries = section(&mut r, "records", false)?;
         let pieces_len = r.u32("piece library length")? as usize;
         let pieces_bytes = r.take(pieces_len, "piece library")?;
+        let closed: HashMap<[u8; 32], Vec<u8>> = section(&mut r, "closed items", false)?
+            .into_iter()
+            .map(|(d, b)| (d, b.to_vec()))
+            .collect();
         if r.at != bytes.len() {
             return Err(format!(
                 "the K / C bundle has {} trailing bytes",
@@ -515,6 +560,7 @@ impl KcBundle {
             #[cfg(any(test, feature = "canon-tiers"))]
             pieces,
             pieces_len,
+            closed,
             file_digest: key_digest(bytes),
         })
     }
@@ -616,11 +662,14 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 eprintln!(
                     "DBV KC BUNDLE: {path}: {} bus decisions, {} fixed-row lists, {} records, \
-                     piece library {} bytes, digest {}, {} bytes read and parsed in {:.2} ms",
+                     piece library {} bytes, closed items of {} macros ({} bytes), digest {}, {} \
+                     bytes read and parsed in {:.2} ms",
                     b.buses.len(),
                     b.rows.len(),
                     b.records.len(),
                     b.pieces_len,
+                    b.closed.len(),
+                    b.closed.values().map(Vec::len).sum::<usize>(),
                     hex(&b.file_digest),
                     bytes.len(),
                     t0.elapsed().as_secs_f64() * 1e3
@@ -670,6 +719,21 @@ pub(crate) struct Collect {
     /// Section (d)'s release form, when the generation recorded a piece library
     /// ([`set_collected_pieces`]); empty: none.
     pub(crate) pieces: Vec<u8>,
+    /// Section (e): the release macros' closed items ([`set_collected_closed`]); empty: none.
+    pub(crate) closed: BTreeMap<[u8; 32], Vec<u8>>,
+}
+
+/// Hands the generation section (e) (the release macros' closed items, each searched and checked,
+/// [`super::designb_host::sched2::kcclose::ClosedLib::shipped_section`]).
+#[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
+pub(crate) fn set_collected_closed(closed: BTreeMap<[u8; 32], Vec<u8>>) -> Result<(), String> {
+    COLLECT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .ok_or("the K / C bundle collector is not on")?
+        .closed = closed;
+    Ok(())
 }
 
 /// Hands the generation section (d)'s bytes (a piece library's release form,
@@ -1254,13 +1318,14 @@ pub(crate) fn collect_finish(ids: &ReleaseIds) -> Result<Vec<u8>, String> {
             ),
         }
     }
-    let bytes = write_bundle(
+    let bytes = write_bundle_with(
         ids,
         &KC_SOURCE_DIGEST,
         &c.buses,
         &c.rows,
         &records,
         &c.pieces,
+        &c.closed,
     );
     // The generation's own output passes the loader, and every record it parses to reproduces
     // its key's stored group (review F1's gate).
@@ -1344,15 +1409,15 @@ mod tests {
             &BTreeMap::new(),
             &[],
         );
-        // Its last byte before the records' count and the piece library's length (four bytes
-        // each, zero).
-        let at = t.len() - 9;
+        // Its last byte before the records' count, the piece library's length and the closed
+        // items' count (four bytes each, zero).
+        let at = t.len() - 13;
         t[at] ^= 1;
         assert!(refused(&t, "tampered").contains("is not its digest"));
         // A record is keyed by its key's digest, not its bytes': a tampered record that still
         // decodes parses, and the file digest (the version-7 key's pin) is what refuses it.
         let mut t = bytes.clone();
-        let at = t.len() - 5;
+        let at = t.len() - 9;
         t[at] ^= 1;
         let tb = KcBundle::parse(&t).expect("a record's component 0 -> 1 still decodes");
         assert_ne!(tb.file_digest, b.file_digest);
@@ -1368,6 +1433,10 @@ mod tests {
         let mut t = bytes.clone();
         t[8] = 1;
         assert!(refused(&t, "version").contains("format version"));
+        // The format before section (e) (closed items), refused by name.
+        let mut t = bytes.clone();
+        t[8] = 3;
+        assert!(refused(&t, "version 3").contains("format version 3"));
         // The other key suite's bundle (its ids another width): refused by both suites' names.
         let mut t = bytes.clone();
         let other = KC_BUNDLE_VERSION ^ (160 << 16);
@@ -1422,8 +1491,10 @@ mod tests {
         bad.insert(d, v[..v.len() - 1].to_vec());
         let t = write_bundle(&ids, &KC_SOURCE_DIGEST, &buses, &rows, &bad, &[]);
         assert!(refused(&t, "record undecodable").contains("record does not decode"));
+        // The last record's last byte (before the piece library's length and the closed items'
+        // count).
         let mut tail = bytes.clone();
-        let last = tail.len() - 1;
+        let last = tail.len() - 9;
         tail[last] ^= 0xff;
         assert!(
             KcBundle::parse(&tail).is_err(),

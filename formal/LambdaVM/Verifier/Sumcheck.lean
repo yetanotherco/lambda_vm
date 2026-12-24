@@ -2,6 +2,7 @@ module
 
 public import LambdaVM.Verifier.Fixed
 public import Mathlib.Algebra.Polynomial.BigOperators
+public import Mathlib.Logic.Equiv.Fin.Basic
 
 @[expose] public section
 
@@ -323,5 +324,88 @@ lemma cubeSum_eqw_mul : ∀ (n : ℕ) (a : Fin n → K) (g : (Fin n → K) → K
 omit [Field K] in
 lemma card_point [Fintype K] (n : ℕ) : Fintype.card (Fin n → K) = Fintype.card K ^ n := by
   rw [Fintype.card_fun, Fintype.card_fin]
+
+lemma cubeSum_sum {ι : Type} [Fintype ι] (n : ℕ) (g : ι → (Fin n → K) → K) :
+    cubeSum n (fun x => ∑ t, g t x) = ∑ t, cubeSum n (g t) := by
+  unfold cubeSum
+  exact sum_comm
+
+lemma eqw_eq_prod : ∀ (k : ℕ) (a x : Fin k → K),
+    eqw k a x = ∏ j, (a j * x j + (1 - a j) * (1 - x j))
+  | 0, _, _ => by simp [eqw]
+  | k + 1, a, x => by
+    rw [eqw, Fin.prod_univ_succ, eqw_eq_prod k]
+    rfl
+
+/-- The extension as a sum over the Boolean points. -/
+lemma mle_eq_sum (k : ℕ) (c : (Fin k → Bool) → K) (a : Fin k → K) :
+    mle k c a = ∑ w, eqw k a (boolPoint w) * c w := by
+  calc mle k c a = mle k (fun w => mle k c (boolPoint w)) a := by simp only [mle_bool]
+    _ = cubeSum k (fun x => eqw k a x * mle k c x) := (cubeSum_eqw_mul k a _).symm
+    _ = ∑ w, eqw k a (boolPoint w) * c w := by simp only [cubeSum, mle_bool]
+
+/-! ## Points split in two
+
+A point of `K^{b+n}` is a prefix of `b` coordinates and a suffix of `n`: GKR's leaf points
+(the interaction, then the row), and a cut table's (the chunk, then the chunk's leaf). -/
+
+section Append
+
+variable {b n : ℕ}
+
+/-- The first `b` coordinates of a point. -/
+def slotPt (pt : Fin (b + n) → K) : Fin b → K := fun i => pt (Fin.castAdd n i)
+
+/-- The last `n` coordinates of a point (`claim_row_point`). -/
+def rowPt (pt : Fin (b + n) → K) : Fin n → K := fun j => pt (Fin.natAdd b j)
+
+lemma eqw_append (s : Fin b → K) (ρ : Fin n → K) (u : Fin b → K) (v : Fin n → K) :
+    eqw (b + n) (Fin.append s ρ) (Fin.append u v) = eqw b s u * eqw n ρ v := by
+  rw [eqw_eq_prod, eqw_eq_prod, eqw_eq_prod, Fin.prod_univ_add]
+  simp only [Fin.append_left, Fin.append_right]
+
+/-- The extension at `(s, ρ)`: the extensions of the slots at `ρ`, weighted by `eq(s, i)`. -/
+lemma mle_append (c : (Fin (b + n) → Bool) → K) (pt : Fin (b + n) → K) :
+    mle (b + n) c pt = ∑ i : Fin b → Bool,
+      eqw b (slotPt pt) (boolPoint i) * mle n (fun y => c (Fin.append i y)) (rowPt pt) := by
+  have hpt : pt = Fin.append (slotPt pt) (rowPt pt) := Fin.append_castAdd_natAdd.symm
+  conv_lhs => rw [hpt, mle_eq_sum, ← (Fin.appendEquiv b n).sum_comp]
+  rw [Fintype.sum_prod_type]
+  refine sum_congr rfl fun i _ => ?_
+  rw [mle_eq_sum, mul_sum]
+  refine sum_congr rfl fun y _ => ?_
+  change eqw (b + n) _ (boolPoint (Fin.append i y)) * c (Fin.append i y) = _
+  rw [boolPoint_append, eqw_append]
+  ring
+
+end Append
+
+/-! ## Filters, whatever their decidability instance
+
+The counting lemmas filter with classical decidability, the statements sometimes with the
+instances of their predicates. These move between the two. -/
+
+/-- Membership in a filter, whatever its decidability instance. -/
+lemma of_mem_filter' {α : Type} {P : α → Prop} {inst : DecidablePred P} {s : Finset α} {a : α}
+    (h : a ∈ @filter α P inst s) : P a :=
+  ((@mem_filter α P inst s a).1 h).2
+
+/-- Membership in a filter of `univ`, whatever its decidability instance. -/
+lemma mem_filter' {α : Type} [Fintype α] {P : α → Prop} {inst : DecidablePred P} {a : α}
+    (h : P a) : a ∈ @filter α P inst univ :=
+  (@mem_filter α P inst univ a).2 ⟨mem_univ _, h⟩
+
+/-- A filter of `univ` is no larger than another with a weaker predicate, whatever their
+decidability instances. -/
+lemma card_filter_mono' {α : Type} [Fintype α] {P Q : α → Prop} {i : DecidablePred P}
+    {j : DecidablePred Q} (h : ∀ a, P a → Q a) :
+    (@filter α P i univ).card ≤ (@filter α Q j univ).card :=
+  card_le_card fun _ ha => mem_filter' (h _ (of_mem_filter' ha))
+
+/-- A filter of `univ` whose predicate never holds is empty, whatever its decidability
+instance. -/
+lemma card_filter_none' {α : Type} [Fintype α] {P : α → Prop} {i : DecidablePred P}
+    (h : ∀ a, ¬ P a) : (@filter α P i univ).card = 0 :=
+  card_eq_zero.2 (eq_empty_of_forall_notMem fun _ ha => h _ (of_mem_filter' ha))
 
 end LambdaVM.Verifier.Sumcheck
