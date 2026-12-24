@@ -4183,9 +4183,10 @@ mod tcp {
     /// below n = 1 takes a window); every worker's range stops at the halt and
     /// owns nothing, the coordinator's starts at the halting window before
     /// its own cut and labels its groups as leaf 0 from the placed cuts. The
-    /// attempt itself proves the block (no fallback in the topology): one
-    /// leaf, the one-process reference's file at those cuts, byte for byte,
-    /// and the public verifier accepts it.
+    /// attempt ends without an error (no fallback in the topology) and the
+    /// block is proved as one range: the file of the one-process reference at
+    /// those cuts and of the block proved on one card with no cut at all,
+    /// byte for byte, and the public verifier accepts it.
     #[test]
     #[ignore = "three prover processes and the serial range reference"]
     fn a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines() {
@@ -4201,6 +4202,7 @@ mod tcp {
         wide.max_rows.cpu = 512;
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = executor::elf::Elf::load(&elf).unwrap();
+        let one_card = prove_range_compression_reference(&elf, &[], &wide, &[], PROFILE).unwrap();
         for workers in [1, 2] {
             for staged in [false, true] {
                 let case = format!("{workers} workers, staged {staged}");
@@ -4226,6 +4228,7 @@ mod tcp {
                 let groups = actual.statement.groups.len();
                 let map = shipped_map(&actual.file, groups);
                 assert!(map.is_none(), "{case}: one leaf, no map");
+                assert_eq!(actual.file, one_card.file, "{case}: the one-card file");
                 let expected =
                     prove_range_compression_reference(&elf, &[], &wide, &cuts, PROFILE).unwrap();
                 assert_eq!(actual.file, expected.file, "{case}");

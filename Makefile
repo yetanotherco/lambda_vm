@@ -794,11 +794,19 @@ CLUSTER_INPUT_TESTS := $(addprefix block_whir::cluster::tcp::input_tests::, \
 	cluster_worker_reports_start_refusals_before_input \
 	a_local_hit_waits_for_the_other_workers_before_starting_commit \
 	coordinator_error_closes_peers_before_joining_range_readers)
+# Two ranges over TCP, and a block that halts in its first window, which the
+# coordinator proves as one range.
+CLUSTER_SMOKE_TESTS := two_leaf_tcp_matches_one_process_reference \
+	a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines \
+	a_halt_in_the_first_window_leaves_the_coordinator_the_only_leaf
 test-cluster-cuda-smoke: compile-programs-asm
-	LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1 \
+	@set -eu; \
+	export LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
+	for test in $(CLUSTER_SMOKE_TESTS); do \
 	    $(GPU_TEST_TIMEOUT) cargo nextest run --release -p lambda-vm-prover --lib --features cuda,test-security \
-	    --run-ignored ignored-only --no-tests=fail --test-threads=1 \
-	    -E 'test(=lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference)'
+	        --run-ignored ignored-only --no-tests=fail --test-threads=1 \
+	        -E "test(=lfm::cluster_levels::tests::tcp::$$test)"; \
+	done
 
 test-cluster-cuda: compile-programs-asm
 	@set -eu; \

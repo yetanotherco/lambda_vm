@@ -1588,9 +1588,14 @@ type RangeLevels = (
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
-/// What a range attempt proved: today's range levels.
+/// How a range attempt ended.
 pub(crate) enum RangeOutcome {
+    /// Two or more machines had groups: the range levels, proved.
     Levels(Box<RangeLevels>),
+    /// The coordinator owned every group (the block halted before any worker's
+    /// range began). No level is proved and the workers have finished; the
+    /// caller proves the block as one range.
+    OneRange,
 }
 
 type OpenedLevels = (
@@ -1781,7 +1786,7 @@ fn prove_as<'a>(
     format: &BlockFormat,
     stamps: &mut BlockStamps,
     own_commits: impl FnOnce() -> Result<Owned<'a>, Error>,
-) -> Result<Option<RangeLevels>, Error> {
+) -> Result<RangeOutcome, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
     let Coordinator {
@@ -2127,6 +2132,10 @@ fn prove_as<'a>(
         Ok::<_, Error>(())
     })?;
     let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
+    if map.is_none() {
+        finish_one_range(coordinator, &owners, deadline)?;
+        return Ok(RangeOutcome::OneRange);
+    }
     let derive_plan = || {
         let plan = cluster_levels::cluster_plan_from(
             program,
@@ -2150,14 +2159,47 @@ fn prove_as<'a>(
         open_local,
         &mut join_level,
     )?;
-    Ok(Some((
+    Ok(RangeOutcome::Levels(Box::new((
         statement.to_owned(),
         map,
         proof,
         points,
         join_level,
         wrap_plan,
-    )))
+    ))))
+}
+
+/// Ends, after Bind, an attempt whose groups are all the coordinator's. Its
+/// groups were committed under range labels, which a plan without a leaf map
+/// does not derive, so no leaf can be proved over them: the block is proved
+/// again as one range. A worker without groups opens nothing and only
+/// reports the end of its openings; any leaf frame from it is refused.
+fn finish_one_range(
+    coordinator: &Coordinator<'_>,
+    owners: &[usize],
+    deadline: Instant,
+) -> Result<(), Error> {
+    if owners != [coordinator.peers.len()] {
+        return Err(fail("the terminal machine has no leaf"));
+    }
+    Phase {
+        name: "leaf",
+        reply: Kind::Leaf,
+        end: Kind::OpenedAll,
+        duration: coordinator.topology.open,
+        peers: &coordinator.peers,
+        attempt: coordinator.attempt,
+    }
+    .run_until(
+        deadline,
+        coordinator.clock,
+        |_, _, _| Ok(()),
+        |_, _, _, _| Err(wire::invalid("unexpected worker leaf")),
+    )
+    .map_err(peer_io)?;
+    finish_peers(coordinator);
+    coordinator.clock.mark("one-range");
+    Ok(())
 }
 
 fn finish_peers(coordinator: &Coordinator<'_>) {
@@ -5077,8 +5119,7 @@ fn prove_ranges_with(
             stamps,
             join_commits,
         )
-        .and_then(|proof| proof.ok_or_else(|| fail("range levels: no proof")))
-        .map(|proof| (RangeOutcome::Levels(Box::new(proof)), cycles))
+        .map(|outcome| (outcome, cycles))
         .map_err(stop)
     })
 }
@@ -6503,7 +6544,9 @@ mod repeat_tests {
                 None,
             )
             .unwrap();
-            let RangeOutcome::Levels(proof) = proof;
+            let RangeOutcome::Levels(proof) = proof else {
+                panic!("two leaves");
+            };
             assert!(proof.1.is_some(), "two leaves");
         };
         std::thread::scope(|scope| {

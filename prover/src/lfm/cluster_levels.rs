@@ -3699,51 +3699,51 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             options,
             compression,
         )
-        .map(|(cluster_tcp::RangeOutcome::Levels(levels), clock, cycles)| (*levels, clock, cycles))
     };
-    let ((statement, map, proof, points, join_level, plan), clock, cycles) =
-        match retry_disconnected(resident, run) {
-            Ok(result) => {
-                if let Some(session) = guest.session() {
-                    session.all_back();
-                }
-                result
+    let (outcome, clock, cycles) = match retry_disconnected(resident, run) {
+        Ok(result) => {
+            if let Some(session) = guest.session() {
+                session.all_back();
             }
-            // The handshake cannot tell which side's files or build are the wrong ones. Only a
-            // coordinator held to the release's key knows that its own proof will be taken.
-            Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
-                return Err(format!(
-                    "{error}; `fallback local` proves a refused worker's block only under \
+            result
+        }
+        // The handshake cannot tell which side's files or build are the wrong ones. Only a
+        // coordinator held to the release's key knows that its own proof will be taken.
+        Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
+            return Err(format!(
+                "{error}; `fallback local` proves a refused worker's block only under \
                      --verifier-key, which holds this coordinator's own files to the release"
-                ));
-            }
-            Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
-                if let Some(session) = guest.session() {
-                    let workers = topology.workers();
-                    match &error {
-                        crate::Error::ClusterStalled(id, _) => session.passed_a_limit(*id, workers),
-                        crate::Error::ClusterFailed(id, why) => session.reported(*id, workers, why),
-                        _ => {}
-                    }
+            ));
+        }
+        Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
+            if let Some(session) = guest.session() {
+                let workers = topology.workers();
+                match &error {
+                    crate::Error::ClusterStalled(id, _) => session.passed_a_limit(*id, workers),
+                    crate::Error::ClusterFailed(id, why) => session.reported(*id, workers, why),
+                    _ => {}
                 }
-                forget();
-                let cuts = topology.resolved_cuts(program, input, options)?;
-                let count = cluster_tcp::count_local_fallback();
-                if let Some(session) = guest.session() {
-                    session.log_missing_workers();
-                }
-                eprintln!(
-                    "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
-                );
-                #[cfg(test)]
-                FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
-                return prove_reference_for_program(program, input, options, &cuts, compression);
             }
-            Err(error) => return Err(error.to_string()),
-        };
-    let Some(map) = map else {
+            forget();
+            let cuts = topology.resolved_cuts(program, input, options)?;
+            let count = cluster_tcp::count_local_fallback();
+            if let Some(session) = guest.session() {
+                session.log_missing_workers();
+            }
+            eprintln!(
+                "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
+            );
+            #[cfg(test)]
+            FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
+            return prove_reference_for_program(program, input, options, &cuts, compression);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let cluster_tcp::RangeOutcome::Levels(levels) = outcome else {
         return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
+    let (statement, map, proof, points, join_level, plan) = *levels;
+    let map = map.ok_or("range levels without a leaf map")?;
     compressed_join_shipment(
         program,
         statement,
