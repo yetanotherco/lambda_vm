@@ -8,6 +8,7 @@ use crate::lfm::{
     last_level::{CLUSTER_POINTS_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_VERSION},
     whir_block::{LeafChecks, leaf_program_as_carrier, leaf_program_with, range_labels},
     wlfm::LeafArtifacts,
+    wlfm_leg::wlfm_leg_arena,
 };
 use crate::tables::types::FE;
 use digest::Digest;

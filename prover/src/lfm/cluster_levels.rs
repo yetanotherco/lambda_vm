@@ -34,7 +34,7 @@ use super::{
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
-        wlfm_leg_arena, wlfm_leg_builder, wlfm_leg_program,
+        wlfm_leg_builder,
     },
 };
 use crate::{
@@ -645,8 +645,8 @@ impl LeafArena {
     /// [`Self::prove`], handing `sink` the join's leg arena over this leaf in
     /// pieces as the prove opens its groups: the front (index 0) once its
     /// roots and answers exist, then group `g`'s words (index `g + 1`). The
-    /// same words as the leg arena of the proof ([`wlfm_leg_arena`]), and the
-    /// same proof.
+    /// same words as the leg arena of the proof
+    /// ([`super::wlfm_leg::wlfm_leg_arena`]), and the same proof.
     fn prove_in_pieces(
         self,
         level: &Level,
@@ -1339,26 +1339,6 @@ pub(crate) fn prebuild_weakened_leaf(
     )
 }
 
-pub(crate) fn prove_closed_leaf(
-    plan: &WhirBlockPlan,
-    pre: LeafPrebuild,
-    last: LastLevel,
-    clock: Clock,
-    prove: impl FnOnce(&Level) -> Result<WlfmProof, String>,
-) -> Result<WlfmProof, String> {
-    let (child, proof) = pre.prove(0, clock, |level| {
-        Ok((levels::child_of(plan, level), prove(level)?))
-    })?;
-    let arena = wlfm_leg_arena(&child, &proof)?;
-    prove_join_program(
-        || Ok(wlfm_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail)),
-        &[arena],
-        level_rounds(plan),
-        last,
-        clock,
-    )
-}
-
 /// Each leaf's group points in leaf order: what a range file carries
 /// (`last_level::CLUSTER_COMPRESSION_FILE_VERSION`). Empty for stacked leaves.
 pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
@@ -1374,8 +1354,7 @@ pub(crate) struct JoinFormat {
 }
 
 impl JoinFormat {
-    /// A range leaf's, and a one-leaf run's closed program: every level's
-    /// stop, the pinned last level.
+    /// A range leaf's: every level's stop, the pinned last level.
     pub(crate) fn leaf() -> Self {
         Self {
             stop: LevelStop::DEFAULT,
@@ -3054,26 +3033,6 @@ pub(crate) fn build_early_join(
     })
 }
 
-fn prove_join_program(
-    program: impl FnOnce() -> Result<LfmProgram, String>,
-    arenas: &[Vec<super::LfmWord>],
-    rounds: Option<u8>,
-    last: LastLevel,
-    clock: Clock,
-) -> Result<WlfmProof, String> {
-    let level = build_join_program(
-        program,
-        rounds,
-        JoinFormat {
-            last,
-            ..JoinFormat::leaf()
-        },
-        None,
-        clock,
-    )?;
-    prove_level_staged(&level, arenas, clock, "join")
-}
-
 fn build_join_program(
     program: impl FnOnce() -> Result<LfmProgram, String>,
     rounds: Option<u8>,
@@ -3743,7 +3702,6 @@ pub(crate) fn prove_cluster_attempt<'elf>(
         return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
     let (statement, map, proof, points, join_level, plan) = *levels;
-    let map = map.ok_or("range levels without a leaf map")?;
     compressed_join_shipment(
         program,
         statement,
