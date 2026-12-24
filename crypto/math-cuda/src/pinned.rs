@@ -1053,14 +1053,15 @@ fn make_arenas() -> Option<Arenas> {
 }
 
 /// No decay in `arena`: its free pages go back only at an explicit purge.
-fn never_decay(arena: u32) {
-    for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
+/// Whether jemalloc took both settings.
+fn never_decay(arena: u32) -> bool {
+    let never = |knob: &str| {
         let Ok(name) = std::ffi::CString::new(format!("arena.{arena}.{knob}")) else {
-            return;
+            return false;
         };
         let mut never: isize = -1;
         // SAFETY: the control takes an `ssize_t`; the name is NUL-terminated.
-        let _ = unsafe {
+        let rc = unsafe {
             jem::mallctl(
                 name.as_ptr(),
                 std::ptr::null_mut(),
@@ -1069,7 +1070,9 @@ fn never_decay(arena: u32) {
                 std::mem::size_of::<isize>(),
             )
         };
-    }
+        rc == 0
+    };
+    never("dirty_decay_ms") & never("muzzy_decay_ms")
 }
 
 /// This thread's arena, as jemalloc has it.
@@ -1607,7 +1610,10 @@ mod tests {
             )
         };
         assert_eq!(rc, 0, "arenas.create");
-        never_decay(arena);
+        assert!(never_decay(arena));
+        for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
+            assert_eq!(control::<isize>(&format!("arena.{arena}.{knob}")), Some(-1));
+        }
         let flags = jem::MALLOCX_ARENA(arena as usize) | jem::MALLOCX_TCACHE_NONE;
         let written = 16 << 20;
         let take = |bytes: usize| {
@@ -1622,14 +1628,23 @@ mod tests {
         let (pooled, overflow) = (take(written), take(PIECE + 1));
         assert!(is_pinned(pooled, written));
         assert!(!in_pool(overflow as usize, PIECE + 1));
-        // The whole pages written, by address: how many bytes, and how many
-        // of them are resident.
+        // The whole system pages written, by address: how many bytes, and how
+        // many of them are resident. A probe that fails, fails the test.
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let pages = |ptr: *mut u8| {
-            let (from, to) = (ptr.addr().next_multiple_of(PAGE), ptr.addr() + written);
-            (from, to / PAGE * PAGE - from)
+            let from = ptr.addr().next_multiple_of(page);
+            (from, (ptr.addr() + written) / page * page - from)
+        };
+        let resident = |(at, len): (usize, usize)| {
+            let mut held = vec![0u8; len / page];
+            // SAFETY: `mincore` reads no memory of the range, and `held` has
+            // a byte for each of its pages.
+            let rc = unsafe { libc::mincore(at as *mut c_void, len, held.as_mut_ptr().cast()) };
+            assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+            held.iter().filter(|&&p| p & 1 != 0).count() * page
         };
         let (pool_pages, overflow_pages) = (pages(pooled), pages(overflow));
-        let resident = |(at, len): (usize, usize)| resident_of(at, len) as usize;
         // SAFETY: both came from `take`.
         unsafe {
             jem::sdallocx(pooled.cast(), written, flags);
@@ -1655,7 +1670,7 @@ mod tests {
         // written again. (jemalloc moves a large allocation's start by a
         // random offset inside the extent's first page.)
         let again = take(PIECE + 1);
-        assert_eq!(again.addr() / PAGE, overflow.addr() / PAGE);
+        assert_eq!(again.addr() / page, overflow.addr() / page);
         assert_eq!(resident(pages(again)), pages(again).1);
         // SAFETY: `again` came from `take`.
         unsafe { jem::sdallocx(again.cast(), PIECE + 1, flags) };
