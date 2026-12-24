@@ -620,8 +620,8 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
     static BUNDLE: std::sync::OnceLock<Result<Option<(String, KcBundle)>, String>> =
         std::sync::OnceLock::new();
     BUNDLE
-        .get_or_init(|| match std::env::var(KC_BUNDLE_ENV) {
-            Ok(path) => {
+        .get_or_init(|| match super::bound_files::named(KC_BUNDLE_ENV) {
+            Some(path) => {
                 let t0 = std::time::Instant::now();
                 let bytes = std::fs::read(&path)
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
@@ -643,7 +643,7 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
                 );
                 Ok(Some((path, b)))
             }
-            Err(_) => Ok(None),
+            None => Ok(None),
         })
         .as_ref()
         .map(Option::as_ref)

@@ -24,6 +24,7 @@ pub mod blake3_lean;
 pub mod block_node;
 #[cfg(feature = "parallel")]
 pub mod block_settings;
+pub(crate) mod bound_files;
 pub mod builder;
 /// The LFM chips' tables held as their records (the W-LFM prover's holding).
 pub(crate) mod chip_records;

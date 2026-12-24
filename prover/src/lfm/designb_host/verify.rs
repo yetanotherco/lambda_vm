@@ -51,13 +51,13 @@ type ReadMacros = (
 #[cfg(feature = "canon-tiers")]
 fn macros_as_read() -> Result<Option<&'static ReadMacros>, String> {
     static TOP: OnceLock<Result<Option<ReadMacros>, String>> = OnceLock::new();
-    TOP.get_or_init(|| match std::env::var(MACROS_ENV) {
-        Ok(path) => {
+    TOP.get_or_init(|| match super::super::bound_files::named(MACROS_ENV) {
+        Some(path) => {
             let top = super::sched2::MacroTop::of_path(&path)
                 .map_err(|e| format!("the design B release macros {path}: {e}"))?;
             Ok(Some((path, top.digest, std::sync::Mutex::new(Some(top)))))
         }
-        Err(_) => Ok(None),
+        None => Ok(None),
     })
     .as_ref()
     .map(Option::as_ref)
@@ -386,15 +386,15 @@ impl RomRead {
 /// ([`check_rom_pin`]).
 fn rom_as_read() -> Result<Option<&'static RomRead>, String> {
     static FILE: OnceLock<Result<Option<RomRead>, String>> = OnceLock::new();
-    FILE.get_or_init(|| match std::env::var(KEY_ENV) {
-        Ok(path) => {
+    FILE.get_or_init(|| match super::super::bound_files::named(KEY_ENV) {
+        Some(path) => {
             let t = std::time::Instant::now();
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("the design B release key {path}: {e}"))?;
             let read = t.elapsed();
             Ok(Some(RomRead::of(path, bytes, read)))
         }
-        Err(_) => Ok(None),
+        None => Ok(None),
     })
     .as_ref()
     .map(Option::as_ref)

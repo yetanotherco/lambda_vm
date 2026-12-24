@@ -4470,8 +4470,8 @@ impl WList {
 pub(crate) fn w_list() -> Result<&'static WList, String> {
     static LIST: std::sync::OnceLock<Result<WList, String>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
-        let path = std::env::var("LAMBDA_DESIGNB_W_LIST")
-            .map_err(|_| "design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
+        let path = super::bound_files::named("LAMBDA_DESIGNB_W_LIST")
+            .ok_or("design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
         let bytes =
             std::fs::read(&path).map_err(|e| format!("the W list {path} does not read: {e}"))?;
         WList::from_bytes(&bytes)
@@ -4483,7 +4483,9 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
 /// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
 #[cfg(feature = "canon-tiers")]
 pub(crate) fn w_list_digest() -> Result<Option<[u8; 32]>, String> {
-    if !super::designb_tier::TIER_KEY || std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() {
+    if !super::designb_tier::TIER_KEY
+        || super::bound_files::named("LAMBDA_DESIGNB_W_LIST").is_none()
+    {
         return Ok(None);
     }
     Ok(Some(w_list()?.digest()))
@@ -4501,7 +4503,7 @@ pub(crate) fn w_list_file() -> Result<Option<&'static super::designb_tier::TierF
         Ok(list) => Ok(Some(&list.file)),
         Err(_)
             if W_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
-                && std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() =>
+                && super::bound_files::named("LAMBDA_DESIGNB_W_LIST").is_none() =>
         {
             Ok(None)
         }

@@ -554,15 +554,10 @@ pub(crate) struct LoadedTiers {
 }
 
 /// The tier file at `path` (from `env`), keyed by level `first`; `None` when unset.
-fn load_tiers(
-    path: Option<std::ffi::OsString>,
-    env: &str,
-    first: u8,
-) -> Result<Option<LoadedTiers>, String> {
+fn load_tiers(path: Option<String>, env: &str, first: u8) -> Result<Option<LoadedTiers>, String> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let path = path.to_string_lossy().into_owned();
     let bytes = std::fs::read(&path).map_err(|e| format!("the tier file {path}: {e}"))?;
     let file = TierFile::from_bytes(&bytes)?;
     if file.first != first {
@@ -590,7 +585,7 @@ fn tiers_at(
     env: &str,
     first: u8,
 ) -> Result<Option<&'static LoadedTiers>, String> {
-    cell.get_or_init(|| load_tiers(std::env::var_os(env), env, first))
+    cell.get_or_init(|| load_tiers(super::bound_files::named(env), env, first))
         .as_ref()
         .map(Option::as_ref)
         .map_err(Clone::clone)
