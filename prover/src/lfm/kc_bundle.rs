@@ -1100,6 +1100,8 @@ pub(crate) struct GateWalks {
     pub(crate) misfits: [usize; 2],
     /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     pub(crate) stamped: BTreeMap<[u8; 32], u64>,
+    /// Groups that took a release macro, by the macro's key, of the same walks.
+    pub(crate) macros: BTreeMap<String, u64>,
 }
 
 /// [`GateWalks`] while the release gate runs.
@@ -1157,6 +1159,56 @@ impl GateWalks {
             ));
         }
         Ok(lines)
+    }
+
+    /// Every record of the release macros file (`keys`, its records' keys) was taken by some group
+    /// of a walk whose leaves the full-emission walk gave too, else `Err` naming the ones none took.
+    /// A record names the bodies of its leaves by their 128-bit template ids, and a verify reads
+    /// them from the ROM by those ids alone. The full emission derives each leaf of the group and
+    /// compares the body held under its id with the whole derived template: what ties a record's
+    /// ids to the templates they stand for, once for every later use of the record.
+    pub(crate) fn macros_checked<'k>(
+        &self,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> Result<String, String> {
+        let name = |key: &str| {
+            let class = super::designb_host::sched2::macro_key_class(key).unwrap_or('?');
+            let tables: String = key
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect();
+            format!("{class} {} {tables}", &hex(&closed_digest(key))[..16])
+        };
+        let keys: Vec<&str> = keys.collect();
+        let mut never: Vec<String> = keys
+            .iter()
+            .filter(|k| !self.macros.contains_key(**k))
+            .map(|k| name(k))
+            .collect();
+        never.sort();
+        let line = format!(
+            "KC RELEASE GATE: {} of {} release macros taken at least once under the full emission \
+             ({} groups)",
+            keys.len() - never.len(),
+            keys.len(),
+            self.macros.values().sum::<u64>()
+        );
+        if never.is_empty() {
+            return Ok(line);
+        }
+        Err(format!(
+            "{line}\nKC RELEASE GATE: FAIL: {} release macros that no proof here took under the \
+             full emission: add proofs with their groups, or leave them out of the file\n{}",
+            never.len(),
+            never
+                .iter()
+                .map(|n| format!("KC RELEASE GATE: never taken: {n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ))
     }
 
     /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
@@ -1933,6 +1985,44 @@ mod tests {
         for misfits in [[1, 0], [0, 1], [8, 8]] {
             let e = walks(misfits).every_macro_fits("p").unwrap_err();
             assert!(e.contains("p: ") && e.contains("don't fit it"), "{e}");
+        }
+    }
+
+    /// ★ A release macros file with one record no proof's group took fails the gate, which names
+    /// it, whatever its class; with every record taken it passes.
+    #[test]
+    fn the_gate_fails_on_a_release_macro_no_proof_took() {
+        let keys = [
+            "CPU/(42, 3)/None;|Lx",
+            "KECCAK_RND/(9, 3)/None;|Lx",
+            "ECDAS/(7, 3)/None;|Lx",
+        ];
+        let taken = |by: &[&str]| super::GateWalks {
+            macros: by.iter().map(|k| (k.to_string(), 2)).collect(),
+            ..Default::default()
+        };
+        let line = taken(&keys)
+            .macros_checked(keys.into_iter())
+            .expect("all taken");
+        assert!(
+            line.contains("3 of 3 release macros") && line.contains("(6 groups)"),
+            "{line}"
+        );
+        for (i, class) in ["C ", "K ", "E "].into_iter().enumerate() {
+            let mut some = keys.to_vec();
+            let lost = some.remove(i);
+            let why = taken(&some).macros_checked(keys.into_iter()).unwrap_err();
+            assert!(
+                why.contains("2 of 3 release macros") && why.contains("FAIL: 1 release"),
+                "{why}"
+            );
+            let named = why.lines().last().unwrap();
+            let digest = hex(&closed_digest(lost));
+            assert!(
+                named.contains(&format!("never taken: {class}{}", &digest[..16]))
+                    && named.ends_with(lost.split('|').next().unwrap()),
+                "{why}"
+            );
         }
     }
 
