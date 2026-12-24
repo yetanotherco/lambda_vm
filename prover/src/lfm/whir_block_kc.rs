@@ -20,7 +20,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::super::kc_shape::{self, AffId, KcFacts, KcShape, KeyR, KeyW, RouteTag};
-use super::super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest};
+use super::super::verifier_key::KeyDigest;
 use super::super::whir_bus::{KeyAffine, KeyShape};
 use super::*;
 
@@ -1454,9 +1454,12 @@ impl WhirBlockPlan {
         let _ = b.seal();
         let mut out = Vec::new();
         for g in 0..self.groups.len() {
-            if let KcVerdict::Eligible(call) =
-                self.kc_classify(&front, g, &b, &[0; KEY_DIGEST_BYTES])?
-            {
+            if let KcVerdict::Eligible(call) = self.kc_classify(
+                &front,
+                g,
+                &b,
+                &[0; super::super::verifier_key::KEY_DIGEST_BYTES],
+            )? {
                 out.push((g, call.shape));
             }
         }
@@ -1513,9 +1516,12 @@ impl WhirBlockPlan {
         let _ = b.seal();
         let mut out = Vec::new();
         for g in 0..self.groups.len() {
-            if let KcVerdict::Eligible(call) =
-                self.kc_classify(&front, g, &b, &[0; KEY_DIGEST_BYTES])?
-            {
+            if let KcVerdict::Eligible(call) = self.kc_classify(
+                &front,
+                g,
+                &b,
+                &[0; super::super::verifier_key::KEY_DIGEST_BYTES],
+            )? {
                 out.push((g, call.shape, call.lanes));
             }
         }
