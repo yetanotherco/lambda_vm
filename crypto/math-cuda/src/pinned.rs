@@ -668,10 +668,11 @@ pub fn shrink<T>(list: &mut Vec<T>) -> u64 {
 }
 
 /// What the arenas hold and no allocation does: free memory of the pool, and
-/// what they took past it. Both are resident in jemalloc's figures. A purge
-/// returns only the pages outside the pool ([`hook_purge_forced`]).
-/// A reading of the allocator's resident bytes takes it off as the host's
-/// readings take [`unused_bytes`] off. 0 without a pool, after
+/// what they took past it. Both are resident in jemalloc's figures, and both
+/// serve the block's later allocations, so a reading that forecasts the
+/// allocator's growth takes them off, as the host's readings take
+/// [`unused_bytes`] off. A purge can give back only the part outside the pool
+/// ([`overflow_free_bytes`]). 0 without a pool, after
 /// [`retire_netting`], or where jemalloc keeps no figures.
 pub fn arena_free_bytes() -> u64 {
     if !netting() {
@@ -703,6 +704,68 @@ pub fn arena_free_bytes() -> u64 {
         resident += bytes as u64;
     }
     resident.saturating_sub(live)
+}
+
+/// The part of [`arena_free_bytes`] outside the pool: free pages the arenas
+/// took from the default hooks once the pool was spent, still resident. A
+/// purge can give these back and never the pool's, so what decides on a purge
+/// counts them. Read from the pages themselves (jemalloc's figures do not say
+/// which of an arena's free pages lie in the pool), so while allocations past
+/// the pool are live it is an upper bound. Never more than
+/// [`arena_free_bytes`], and 0 where that is.
+pub fn overflow_free_bytes() -> u64 {
+    match arena_free_bytes() {
+        0 => 0,
+        free => free.min(overflow_resident_bytes()),
+    }
+}
+
+/// The resident bytes of the extents the default hooks made for the arenas;
+/// all they ever made when an extent was not recorded ([`MAX_CHUNKS`]).
+fn overflow_resident_bytes() -> u64 {
+    let n = NCHUNKS.load(Ordering::Acquire);
+    if n > MAX_CHUNKS {
+        return SPILLED_BYTES.load(Ordering::Relaxed);
+    }
+    CHUNKS[..n]
+        .iter()
+        .filter(|c| c.ready.load(Ordering::Acquire) && !c.pool.load(Ordering::Relaxed))
+        .map(|c| {
+            resident_of(
+                c.base.load(Ordering::Relaxed),
+                c.len.load(Ordering::Relaxed),
+            )
+        })
+        .sum()
+}
+
+/// How many of the mapped, page-aligned `len` bytes from `at` are resident.
+/// A range the system will not answer for counts whole.
+#[cfg(target_os = "linux")]
+fn resident_of(at: usize, len: usize) -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+    let mut pages = [0u8; 1 << 14];
+    let mut resident = 0;
+    for start in (at..at + len).step_by(pages.len() * page) {
+        let bytes = (at + len - start).min(pages.len() * page);
+        // SAFETY: `mincore` reads no memory of the range, and `pages` has a
+        // byte for each of its pages.
+        let rc = unsafe { libc::mincore(start as *mut c_void, bytes, pages.as_mut_ptr().cast()) };
+        resident += match rc {
+            0 => {
+                let pages = &pages[..bytes.div_ceil(page)];
+                pages.iter().filter(|&&p| p & 1 != 0).count() * page
+            }
+            _ => bytes,
+        };
+    }
+    resident as u64
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_of(_at: usize, len: usize) -> u64 {
+    len as u64
 }
 
 /// The block's prove is over: the pool's free bytes stop being room for its

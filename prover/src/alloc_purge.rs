@@ -68,9 +68,9 @@ const BUILT_IN: Option<AllocatorHooks> = None;
 /// build) can read them.
 pub fn stats() -> Option<AllocStats> {
     // The page-locked pool's arenas count in jemalloc's resident bytes what
-    // they hold free, which is room for the block's later allocations (and
-    // which a purge returns only outside the pool): off, as the host's
-    // readings take the pool's free part off.
+    // they hold free, which is room for the block's later allocations: off,
+    // as the host's readings take the pool's free part off. A decision on a
+    // purge adds back the part outside the pool ([`kept_bytes`]).
     hooks().and_then(|h| (h.stats)()).map(|mut s| {
         s.resident = s
             .resident
@@ -368,6 +368,14 @@ pub(crate) fn purgeable(stats: &AllocStats) -> u64 {
     stats.resident.saturating_sub(stats.active) as u64
 }
 
+/// The freed pages the process keeps and a purge could return: the
+/// [`purgeable`] ones of [`stats`], which leaves out all the page-locked pool's
+/// arenas hold free, and what those arenas hold free outside the pool.
+pub(crate) fn kept_bytes() -> Option<u64> {
+    let outside_the_pool = multilinear::pinned::overflow_free_bytes;
+    stats().map(|s| purgeable(&s).saturating_add(outside_the_pool()))
+}
+
 /// What a purge returned: jemalloc's resident bytes before less after
 /// (nothing when they grew while it ran).
 fn returned(purge: &Purge) -> u64 {
@@ -566,6 +574,12 @@ pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: 
         && cycles < KEEP_CYCLES_MAX
         && headroom.is_some_and(|headroom| headroom >= target / 4)
         && kept <= kept_cap(target)
+}
+
+/// [`keep_pages`] on the pages the process keeps now ([`kept_bytes`]); no
+/// reading of them purges.
+pub(crate) fn keeps_now(cycles: u64, headroom: Option<u64>, target: u64) -> bool {
+    keep_pages(cycles, headroom, kept_bytes().unwrap_or(u64::MAX), target)
 }
 
 /// The most freed pages a boundary keeps: 18 GiB, or a sixth of the memory
@@ -840,7 +854,7 @@ impl Drop for JobEnd<'_> {
 /// ([`crate::block_whir::held_bytes_after`]).
 pub(crate) fn purge_kept_before_admission() -> bool {
     let crossed = first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX);
-    let step = admission_step(crossed, stats().map(|s| purgeable(&s)));
+    let step = admission_step(crossed, kept_bytes());
     kept_returned_for_admission(step, &KEPT_PURGE, &KEPT_GATE, CROSSING_WAIT, gated_purge)
 }
 
@@ -923,9 +937,9 @@ enum AdmissionStep {
 }
 
 /// The admission's step: `crossed` when this call made the job large,
-/// `purgeable` the allocator's freed pages now.
-fn admission_step(crossed: bool, purgeable: Option<u64>) -> AdmissionStep {
-    match purgeable {
+/// `kept` the allocator's freed pages now ([`kept_bytes`]).
+fn admission_step(crossed: bool, kept: Option<u64>) -> AdmissionStep {
+    match kept {
         Some(bytes) if bytes >= KEPT_NOTHING => {
             if crossed {
                 AdmissionStep::Purge
@@ -1492,23 +1506,11 @@ mod tests {
         assert!(first_crossing(&seen, line));
     }
 
-    /// ★ The lib's test harness runs the CLI's compiled allocator options
-    /// ([`NEVER_PURGE_CONF`], exported beside `TEST_ALLOC` in `lib.rs`): in a
-    /// child process whose environment has no `_RJEM_MALLOC_CONF` (which
-    /// would set the same options from outside, so a read-back could not tell
-    /// them apart), jemalloc reads back both decay timers off and, on Linux,
-    /// transparent huge pages for its extents and its metadata.
-    #[test]
-    fn the_lib_tests_run_the_clis_allocator_options() {
-        let name = "alloc_purge::tests::the_lib_tests_allocator_options_in_a_process_of_its_own";
+    /// Runs the ignored test `name` alone in a process of its own, with no
+    /// allocator options from outside.
+    fn runs_alone(name: &str) {
         let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "--exact",
-                name,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            .args(["--exact", name, "--ignored", "--nocapture"])
             .env_remove("_RJEM_MALLOC_CONF")
             .env_remove("MALLOC_CONF")
             .env("ALLOC_OPTIONS_CHILD", "1")
@@ -1518,8 +1520,76 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success() && stdout.contains("1 passed"),
-            "the allocator options child:\n{stdout}\n{stderr}"
+            "{name}:\n{stdout}\n{stderr}"
         );
+    }
+
+    /// Freed pages the pool's arenas took past the pool count as kept: they
+    /// alone take a boundary over its cap, and an admission returns them.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn free_overflow_past_the_pool_counts_as_kept() {
+        runs_alone(
+            "alloc_purge::tests::free_overflow_past_the_pool_counts_as_kept_in_a_process_of_its_own",
+        );
+    }
+
+    /// Run by [`free_overflow_past_the_pool_counts_as_kept`]: the pool, locked
+    /// by a stand-in, stays for the process's life.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    #[ignore = "run in a process of its own by free_overflow_past_the_pool_counts_as_kept"]
+    fn free_overflow_past_the_pool_counts_as_kept_in_a_process_of_its_own() {
+        const MIB: usize = 1 << 20;
+        math_cuda::pinned::set_lock(|_, _| true);
+        assert_eq!(math_cuda::pinned::set_pool_gib_for_tests(1), 1);
+        math_cuda::pinned::lock_pool().expect("the pool");
+        let written = |bytes: usize| {
+            let mut list = Vec::with_capacity(bytes);
+            list.resize(bytes, 1u8);
+            list
+        };
+        // Freed: 512 MiB of the ordinary arenas, 256 MiB of the pool and
+        // 1.25 GiB past it (more than a piece, so the pool never serves it).
+        let (ordinary, pooled, past) = (512 * MIB, 256 * MIB, 1280 * MIB);
+        drop(written(ordinary));
+        let list = multilinear::pinned::with_pinned(pooled, || written(pooled));
+        assert!(multilinear::pinned::is_pinned(list.as_ptr(), pooled));
+        drop(list);
+        let list = multilinear::pinned::with_pinned(past, || written(past));
+        assert!(!multilinear::pinned::is_pinned(list.as_ptr(), past));
+        drop(list);
+
+        let without = purgeable(&stats().expect("the allocator's figures"));
+        let kept = kept_bytes().expect("the allocator's figures");
+        assert!(without >= ordinary as u64, "{without}");
+        assert!(without < KEPT_NOTHING, "{without}");
+        let overflow = kept - without;
+        assert!(
+            (past as u64..(past + pooled / 2) as u64).contains(&overflow),
+            "the overflow, not the pool: {overflow}"
+        );
+        // A cap between the two: the ordinary pages alone would be kept.
+        let target = 6 * (without + past as u64 / 2);
+        assert!(keep_pages(0, Some(target), without, target));
+        assert!(!keeps_now(0, Some(target), target), "the boundary purges");
+        // Under 1 GiB without the overflow, an admission would go on at once.
+        assert!(purge_kept_before_admission());
+        // What stays is the arenas' own metadata, which no purge returns.
+        let left = multilinear::pinned::overflow_free_bytes();
+        assert!(left < 4 * MIB as u64, "{left}");
+        assert!(keeps_now(0, Some(target), target), "nothing left to return");
+    }
+
+    /// ★ The lib's test harness runs the CLI's compiled allocator options
+    /// ([`NEVER_PURGE_CONF`], exported beside `TEST_ALLOC` in `lib.rs`): in a
+    /// child process whose environment has no `_RJEM_MALLOC_CONF` (which
+    /// would set the same options from outside, so a read-back could not tell
+    /// them apart), jemalloc reads back both decay timers off and, on Linux,
+    /// transparent huge pages for its extents and its metadata.
+    #[test]
+    fn the_lib_tests_run_the_clis_allocator_options() {
+        runs_alone("alloc_purge::tests::the_lib_tests_allocator_options_in_a_process_of_its_own");
     }
 
     /// Run by [`the_lib_tests_run_the_clis_allocator_options`].

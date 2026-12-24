@@ -382,7 +382,7 @@ fn host_memory_target_bytes() -> u64 {
 /// headroom is the memory target less the host's working set (the cgroup's
 /// charge less its inactive file pages: every process in it, a one-host pair's
 /// other one included), or `MemAvailable` without a cgroup reading; the kept
-/// pages are the allocator's resident bytes past its active ones.
+/// pages are those a purge could return ([`crate::alloc_purge::kept_bytes`]).
 pub(crate) fn retain_room(cycles: u64) -> bool {
     let target = memory_target_bytes();
     let host = HostReading::now();
@@ -391,8 +391,7 @@ pub(crate) fn retain_room(cycles: u64) -> bool {
     } else {
         mem_available()
     };
-    let kept = crate::alloc_purge::stats().map_or(u64::MAX, |s| crate::alloc_purge::purgeable(&s));
-    crate::alloc_purge::keep_pages(cycles, headroom, kept, target)
+    crate::alloc_purge::keeps_now(cycles, headroom, target)
 }
 
 /// `MemAvailable` in `/proc/meminfo`, on Linux.

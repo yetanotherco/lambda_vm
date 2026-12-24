@@ -65,11 +65,20 @@ pub fn unused_pool_bytes() -> u64 {
     0
 }
 
-/// What the page-locked pool's arenas hold free: in the allocator's resident
-/// figure. A purge returns only the part outside the pool. 0 without a pool.
+/// What the page-locked pool's arenas hold free, in the pool and past it: in
+/// the allocator's resident figure. 0 without a pool.
 pub fn arena_free_bytes() -> u64 {
     #[cfg(feature = "cuda")]
     return math_cuda::pinned::arena_free_bytes();
+    #[cfg(not(feature = "cuda"))]
+    0
+}
+
+/// The part of [`arena_free_bytes`] outside the pool, which a purge can give
+/// back. 0 without a pool.
+pub fn overflow_free_bytes() -> u64 {
+    #[cfg(feature = "cuda")]
+    return math_cuda::pinned::overflow_free_bytes();
     #[cfg(not(feature = "cuda"))]
     0
 }
