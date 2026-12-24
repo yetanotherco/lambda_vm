@@ -744,4 +744,37 @@ pub(crate) mod tests {
             "{e}"
         );
     }
+
+    /// ★ The macros pin is compared before the header is parsed: a file whose header does not
+    /// parse is refused for the pin under a key that pins another file, and for its header only
+    /// under the key that pins it.
+    #[test]
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    fn the_macros_pin_is_held_before_the_header_is_parsed() {
+        use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
+        let bytes = macros_bytes(&[("no group's key".into(), test_rec(10))]);
+        in_a_process_of_its_own("a_pin_on_a_header_that_does_not_parse", &[(MACROS, bytes)]);
+    }
+
+    /// [`the_macros_pin_is_held_before_the_header_is_parsed`]'s process.
+    #[test]
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[ignore = "run in a process of its own by the_macros_pin_is_held_before_the_header_is_parsed"]
+    fn a_pin_on_a_header_that_does_not_parse() {
+        use crate::lfm::designb_host::verify::{check_macros_pin, release_macros_digest};
+        let own = release_macros_digest()
+            .expect("the header's digest is the one the file states")
+            .expect("given");
+        let mut other = own;
+        other[0] ^= 1;
+        let under =
+            |pin| check_macros_pin(Some(&VerifierKey::new(b"elf").with_designb_macros(pin)));
+        let e = under(other).unwrap_err();
+        assert!(
+            e.contains("are not the ones the verifier key pins") && !e.contains("macro 0"),
+            "{e}"
+        );
+        let e = under(own).unwrap_err();
+        assert!(e.contains("macro 0") && !e.contains("pins"), "{e}");
+    }
 }
