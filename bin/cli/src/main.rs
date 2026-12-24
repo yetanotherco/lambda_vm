@@ -165,6 +165,10 @@ enum Commands {
         /// with --flamegraph (that path has no per-log data).
         #[arg(long)]
         cycles: bool,
+
+        /// Print the public output (hex) of a run that halted.
+        #[arg(long)]
+        print_output: bool,
     },
 
     /// Prove a RISC-V program with a BLAKE3 WHIR base and two recursion levels
@@ -629,6 +633,7 @@ fn main() -> ExitCode {
             flamegraph_checkpoint_cycles,
             cycle_budget,
             cycles,
+            print_output,
         } => cmd_execute(
             elf,
             private_input,
@@ -639,6 +644,7 @@ fn main() -> ExitCode {
             },
             cycle_budget,
             cycles,
+            print_output,
         ),
         Commands::Prove {
             elf,
@@ -1924,6 +1930,7 @@ fn cmd_execute(
     flamegraph: FlamegraphCliOptions,
     cycle_budget: Option<u64>,
     cycles: bool,
+    print_output: bool,
 ) -> ExitCode {
     let elf_data = match std::fs::read(&elf_path) {
         Ok(data) => data,
@@ -2073,7 +2080,12 @@ fn cmd_execute(
         // stopped by the cycle budget has no exit code yet.
         let halted = executor.pc() == 0;
         let exit_code = match executor.finish() {
-            Ok(values) => values.register_values.0,
+            Ok(values) => {
+                if print_output && halted {
+                    println!("Output: {}", hex(&values.memory_values));
+                }
+                values.register_values.0
+            }
             Err(e) => {
                 eprintln!("Failed to finish execution: {:?}", e);
                 return ExitCode::FAILURE;

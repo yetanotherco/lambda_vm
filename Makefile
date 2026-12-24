@@ -142,6 +142,14 @@ compile-bench: prepare-sysroot $(BENCH_ARTIFACTS)
 
 compile-programs: compile-programs-asm compile-programs-rust compile-bench
 
+# The C++ block guest (ziskethone's cpp-guest on LambdaVM): see
+# executor/programs/cpp/ethone/README.md. Not part of compile-programs: it fetches its
+# sources and needs clang-18, cmake and a bare-metal riscv64 GCC's libgcc.
+CPP_ETHONE_ELF := $(abspath ./executor/program_artifacts/cpp/ethone.elf)
+.PHONY: compile-cpp-ethone
+compile-cpp-ethone: prepare-sysroot
+	SYSROOT_DIR=$(abspath $(SYSROOT_DIR)) bash ./executor/programs/cpp/ethone/build.sh $(CPP_ETHONE_ELF)
+
 
 $(RUST_ARTIFACTS_DIR):
 	mkdir -p $@
