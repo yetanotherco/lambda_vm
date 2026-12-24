@@ -115,6 +115,13 @@ pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
 pub mod validator;
+/// The VM's generic key, a program's own key, and the verifier bound to both.
+#[cfg(all(
+    feature = "parallel",
+    feature = "designb-v3",
+    not(feature = "blake2b-320")
+))]
+pub mod program_key;
 /// Trusted prepared roots for the published verifier.
 #[cfg(feature = "parallel")]
 pub mod verifier_key;

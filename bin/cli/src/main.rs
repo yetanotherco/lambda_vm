@@ -105,6 +105,8 @@ struct Cli {
 }
 
 mod estimate;
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+mod program;
 
 #[derive(Subcommand)]
 enum Commands {
@@ -415,6 +417,10 @@ enum Commands {
         output: PathBuf,
     },
 
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+    #[command(flatten)]
+    Program(program::ProgramCommand),
+
     /// Prove a program's WHIR base and verify it on the host
     ///
     /// The base `prove` proves under its levels, in the same format (7-round
@@ -584,7 +590,8 @@ fn main() -> ExitCode {
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
             | Commands::KcReleaseGate { .. }
-    ) {
+    ) || is_program(&cli.command)
+    {
         // A LAMBDA_VM_* or LFM_* word this build does not read refuses the
         // command before anything runs (`prover::env_words`).
         if let Err(why) = prover::env_words::check_environment() {
@@ -780,6 +787,8 @@ fn main() -> ExitCode {
         Commands::VerifierKey { elf, proof, output } => {
             report_block_levels(cmd_verifier_key(&elf, &proof, &output))
         }
+        #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+        Commands::Program(command) => report_block_levels(program::run(command)),
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),
@@ -794,6 +803,17 @@ fn main() -> ExitCode {
             &prover_bundle,
             &proofs,
         )),
+    }
+}
+
+/// Whether `command` is a program package's ([`program`]).
+fn is_program(command: &Commands) -> bool {
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+    return matches!(command, Commands::Program(_));
+    #[cfg(not(all(feature = "designb-v3", not(feature = "blake2b-320"))))]
+    {
+        let _ = command;
+        false
     }
 }
 
