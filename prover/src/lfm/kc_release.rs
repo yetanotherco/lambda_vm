@@ -85,7 +85,8 @@ pub fn kc_bundle_of_proofs(
         not(feature = "blake2b-320")
     )))]
     {
-        let _ = (elf, key, proofs);
+        let _ = (elf, proofs);
+        key.check_build()?;
         Err("kcbundle needs the design B walk (build with --features designb-v3)".into())
     }
 }
@@ -311,6 +312,7 @@ pub fn kc_release_gate(
     )))]
     {
         let _ = (elf, prover_bundle, proofs);
+        key.check_build()?;
         Err(
             "the K / C release gate needs the design B walk (build with --features designb-v3)"
                 .into(),
@@ -370,6 +372,20 @@ mod tests {
             sec.values().map(Vec::len).sum::<usize>(),
             b.len()
         );
+    }
+
+    /// A build without design B makes no K / C bundle: a key that pins design B release files is
+    /// refused by name, one that pins none for the walk the build lacks.
+    #[cfg(not(feature = "canon-tiers"))]
+    #[test]
+    fn a_build_without_design_b_names_the_key_it_makes_no_bundle_under() {
+        let elf = b"the guest";
+        let key = VerifierKey::new(elf);
+        let why = kc_bundle_of_proofs(elf, &key, &[]).unwrap_err();
+        assert!(why.contains("needs the design B walk"), "{why}");
+        let key = key.with_designb_macros([1; 32]);
+        let why = kc_bundle_of_proofs(elf, &key, &[]).unwrap_err();
+        assert_eq!(Err(why), key.check_build());
     }
 
     /// The release gate refuses, before it reads a file or a proof: no proof at all, a key of

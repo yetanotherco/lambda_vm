@@ -819,10 +819,11 @@ fn cmd_kc_release_gate(
     prover_bundle: &Path,
     proofs: &[PathBuf],
 ) -> Result<(), String> {
+    // The key first: one this build refuses is named before a release file is read.
+    let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let prover_bundle = std::fs::read(prover_bundle)
         .map_err(|e| format!("Failed to read {}: {e}", prover_bundle.display()))?;
-    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
     let proofs = proofs
         .iter()
         .map(|p| Ok((p.display().to_string(), read_block_proof(p)?)))
@@ -2132,12 +2133,33 @@ mod tests {
         let key = || VerifierKey::new(b"the guest");
         read("general.key", key()).expect("no pin");
         let pinned = read("release.key", key().with_designb_macros([1; 32]));
-        if cfg!(any(feature = "canon-tiers", feature = "designb-v3")) {
-            assert_eq!(pinned.unwrap().designb_macros(), Some([1; 32]));
-        } else {
-            let e = pinned.unwrap_err();
-            assert!(e.contains("release.key: a design B verifier key"), "{e}");
-            assert!(e.contains("it pins the release macros"), "{e}");
+        // The linked prover says which build this is: its features can be on without the cli's.
+        match key().with_designb_macros([1; 32]).check_build() {
+            Ok(()) => assert_eq!(pinned.unwrap().designb_macros(), Some([1; 32])),
+            Err(why) => {
+                let e = pinned.unwrap_err();
+                assert!(e.ends_with(&why), "{e}");
+                assert!(e.contains("release.key: a design B verifier key"), "{e}");
+                assert!(e.contains("it pins the release macros"), "{e}");
+            }
+        }
+    }
+
+    /// The release gate asks its key before it reads the prover's bundle: with no bundle at the path
+    /// given, a build that refuses the key names the key, and one that takes it names the bundle.
+    #[cfg(feature = "release-tools")]
+    #[test]
+    fn the_release_gate_asks_its_key_before_it_reads_the_provers_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let key = VerifierKey::new(b"the guest").with_designb_kc_bundle([1; 32]);
+        std::fs::write(path("guest.elf"), b"the guest").unwrap();
+        std::fs::write(path("release.key"), key.to_bytes()).unwrap();
+        let (elf, bundle) = (path("guest.elf"), path("no-bundle"));
+        let e = cmd_kc_release_gate(&elf, &path("release.key"), &bundle, &[]).unwrap_err();
+        match key.check_build() {
+            Ok(()) => assert!(e.contains("no-bundle"), "{e}"),
+            Err(why) => assert!(e.contains("release.key: ") && e.ends_with(&why), "{e}"),
         }
     }
 

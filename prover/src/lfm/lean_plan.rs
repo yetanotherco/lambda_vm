@@ -1749,8 +1749,8 @@ pub fn key_rows_have_the_walk() -> Result<(), String> {
         return Ok(());
     }
     Err(
-        "level 1's rows by the walk (LP_ROWS=1) need a build with design B's walk \
-         (--features designb-v3): refused"
+        "level 1's rows by the walk (LP_ROWS=1) need design B's walk, which only a BLAKE3 build \
+         with the feature designb-v3 has (no blake2b-320 build does): refused"
             .into(),
     )
 }
