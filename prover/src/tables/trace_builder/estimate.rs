@@ -118,6 +118,14 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
 
 /// The statement a prove of `program` on `input` makes, by [`estimate_layout`]'s count: the program
 /// is run and its tables counted and grouped by the prover's slot plan, nothing is committed.
+#[cfg_attr(
+    not(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn counted_statement(
     program: &Elf,
     input: Vec<u8>,

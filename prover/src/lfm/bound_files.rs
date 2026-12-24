@@ -24,6 +24,14 @@ pub(crate) const W_LIST: usize = 5;
 
 /// The release files of the program this process is bound to, in [`FILES`]' order: the digest of the
 /// key they were bound under and each file's path (`None`: the program has no such file).
+#[cfg_attr(
+    not(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    )),
+    allow(dead_code)
+)]
 struct Bound {
     id: [u8; 32],
     paths: [Option<String>; FILES.len()],
@@ -49,6 +57,14 @@ pub(crate) fn named(env: &str) -> Option<String> {
 /// Binds this process to one program's release files (`paths` in [`FILES`]' order) under the key of
 /// digest `id`, once: the readers hold each file for the life of the process, so a process that read
 /// one already, is bound to another program, or has a release word in its environment is refused.
+#[cfg_attr(
+    not(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn bind(id: [u8; 32], paths: [Option<String>; FILES.len()]) -> Result<(), String> {
     if let Some((name, env)) = FILES.iter().find(|f| std::env::var_os(f.1).is_some()) {
         return Err(format!(

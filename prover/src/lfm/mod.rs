@@ -111,10 +111,6 @@ pub mod kc_release;
 pub(crate) mod kc_shape;
 #[cfg(test)]
 pub(crate) mod l1_b2_tails;
-pub mod statement;
-pub mod trace;
-pub mod transcript_replay;
-pub mod validator;
 /// The VM's generic key, a program's own key, and the verifier bound to both.
 #[cfg(all(
     feature = "parallel",
@@ -122,6 +118,10 @@ pub mod validator;
     not(feature = "blake2b-320")
 ))]
 pub mod program_key;
+pub mod statement;
+pub mod trace;
+pub mod transcript_replay;
+pub mod validator;
 /// Trusted prepared roots for the published verifier.
 #[cfg(feature = "parallel")]
 pub mod verifier_key;
