@@ -325,8 +325,9 @@ mod tests {
     /// Test release files only (`--ignored`; never a release): a format-3 K / C bundle
     /// (`KCROM_BUNDLE_IN`) made format 4 by appending section (e), every release macro's closed
     /// items searched and checked here (`check_every_release_macro`, under LAMBDA_DESIGNB_KEY and
-    /// LAMBDA_DESIGNB_MACROS), written to `KCROM_BUNDLE_OUT`. The stamp is the caller's to set;
-    /// the release gate then checks section (e) against its own search.
+    /// LAMBDA_DESIGNB_MACROS), written to `KCROM_BUNDLE_OUT` with the ids of that ROM and those
+    /// macros. The stamp is the caller's to set; the release gate then checks section (e) against
+    /// its own search.
     #[cfg(all(
         feature = "parallel",
         feature = "canon-tiers",
@@ -344,6 +345,13 @@ mod tests {
         let (_, file) = super::super::designb_host::verify::release_macros()
             .expect("read")
             .expect("given");
+        // The ROM and the macros the bundle is for: the ones read here, whose pins (`DBROM003`'s and
+        // `DBMAC004`'s) are not those a format-3 bundle states.
+        let rom = super::super::designb_host::verify::release_key()
+            .expect("read")
+            .expect("given")
+            .file_digest;
+        super::super::kc_bundle::set_release_files(&mut b, &rom, &file.digest);
         let sec = super::super::designb_host::sched2::kcclose::closed_lib()
             .expect("a library")
             .expect("given")
