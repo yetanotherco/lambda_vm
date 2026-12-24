@@ -980,6 +980,8 @@ lint:
 	# same binary with `diagnostics`, the performance build.
 	cargo clippy -p cli --features cuda -- -D warnings -A clippy::op_ref
 	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
+	# The release's own subcommand (`kc-release-gate`), in no other pass.
+	cargo clippy -p cli --features release-tools -- -D warnings -A clippy::op_ref
 	# The EthProofs client is a detached workspace (its own lock file and
 	# target), so no pass above reaches it.
 	cargo fmt --check --manifest-path $(ETHPROOFS_CLIENT)

@@ -146,8 +146,8 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
     Ok(())
 }
 
-/// Review R-KCREPLAY-RO C1, the release gate, run by the shipped verifier binary (`cli
-/// kc-release-gate`): each of `proofs` (name, published bytes) verified under `key` (a version-7
+/// Review R-KCREPLAY-RO C1, the release gate, run by the cli built with its `release-tools` feature
+/// (`cli kc-release-gate`), which links the very prover library the shipped cli links: each of `proofs` (name, published bytes) verified under `key` (a version-7
 /// key pinning the bundle `LAMBDA_DESIGNB_KC_BUNDLE` names) with the K / C walk in its shadow arm
 /// (capture, and the bundle's replay must equal it, else the proof is refused). Passes when every
 /// proof verifies (0 differences), no group that has a release macro misses it

@@ -449,6 +449,7 @@ enum Commands {
     /// K / C walk in its shadow arm (the bundle's replay must equal capture). Passes when every
     /// proof verifies and every record of the bundle is visited; run it under `env -i` with only
     /// PATH and the design B paths (anything else refuses)
+    #[cfg(feature = "release-tools")]
     KcReleaseGate {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
@@ -583,8 +584,8 @@ fn main() -> ExitCode {
             | Commands::VerifierKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
-            | Commands::KcReleaseGate { .. }
-    ) {
+    ) || is_release_gate(&cli.command)
+    {
         // A LAMBDA_VM_* or LFM_* word this build does not read refuses the
         // command before anything runs (`prover::env_words`).
         if let Err(why) = prover::env_words::check_environment() {
@@ -783,6 +784,7 @@ fn main() -> ExitCode {
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),
+        #[cfg(feature = "release-tools")]
         Commands::KcReleaseGate {
             elf,
             verifier_key,
@@ -797,7 +799,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether `command` is the release gate (built with `release-tools` only): it verifies proofs, so
+/// it takes the same posture as `verify`.
+fn is_release_gate(command: &Commands) -> bool {
+    #[cfg(feature = "release-tools")]
+    return matches!(command, Commands::KcReleaseGate { .. });
+    #[cfg(not(feature = "release-tools"))]
+    {
+        let _ = command;
+        false
+    }
+}
+
 /// `kc-release-gate`: the K / C bundle's release gate (`prover::lfm::kc_release::kc_release_gate`).
+#[cfg(feature = "release-tools")]
 fn cmd_kc_release_gate(
     elf: &Path,
     key: &Path,
