@@ -563,7 +563,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
         (chip::MUX, 3),    // BIT, IN_L, IN_R
         (chip::CAP, 1),    // the node
         (chip::CAP_READ, 2), // the handle, the index
-        (chip::B2L, 12),   // h (4) | the block (8)
+        (chip::B2L, 13),   // h (4) | the block (8) | the data-counter word
     ];
     let reads = receives_per_row.iter().fold(0u64, |acc, &(c, per_row)| {
         acc.saturating_add((rows[c] as u64).saturating_mul(per_row))
@@ -901,8 +901,11 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
 ///   zero the counts elsewhere, where the same columns are receive addresses.
 ///
 /// Then a forged read of `a` (value `v ≠ W(a)`) is a receive token
-/// `(a, v)` that no send can match: the one slot at `a` sends `W(a)`. Refuses
-/// a program with `B2L_HEAD` rows (the 160 suite's: not under this lever).
+/// `(a, v)` that no send can match: the one slot at `a` sends `W(a)`, and its
+/// count is the number of reads of `(a, W(a))`. At the sink only each token's
+/// total count is forced to zero (two padding slots sending one token with +1
+/// and −1 balance): no instruction reads it, so nothing more is needed.
+/// `B2L_HEAD` (the 160-bit suite's) is counted as `B3L_HEAD` is.
 pub fn check_witness_mult(program: &LfmProgram) -> Result<(), LfmViolation> {
     let mut writes = Vec::new();
     for instr in &program.instrs {
@@ -913,9 +916,6 @@ pub fn check_witness_mult(program: &LfmProgram) -> Result<(), LfmViolation> {
         }
     }
     let g = &program.groups;
-    if g.b2l.real_rows > 0 {
-        return Err(LfmViolation::GroupShapeMismatch { chip: "B2L_HEAD" });
-    }
     let n = program.num_addrs as usize;
     let mut seen = vec![false; n];
     for (chip, group, slots) in send_slots(g) {
@@ -988,5 +988,15 @@ pub(crate) fn send_slots(g: &LfmColumnGroups) -> Vec<SendSlots<'_>> {
                 .chain((0..layout::b3l::DIGEST_WORDS).map(layout::b3l::raddr))
                 .collect::<Vec<_>>()),
         ),
+        // The four output words, the tail word and the two reversed words: no column of these is
+        // a receive address (the chip reads at HADDR, MADDR, CADDR), and an absent tail or
+        // reversed digest keeps address 0.
+        ("B2L_HEAD", &g.b2l, {
+            use super::blake2b_lean::head as h;
+            all(&(0..4)
+                .map(|j| h::OADDR + j)
+                .chain([h::TADDR, h::RADDR, h::RADDR + 1])
+                .collect::<Vec<_>>())
+        }),
     ]
 }

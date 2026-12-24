@@ -2653,13 +2653,7 @@ mod fixed_closed_form_tests {
 
     fn point(vars: usize, seed: &mut u64) -> Vec<FEE> {
         (0..vars)
-            .map(|_| {
-                FEE::new([
-                    FE::from(rng(seed)),
-                    FE::from(rng(seed)),
-                    FE::from(rng(seed)),
-                ])
-            })
+            .map(|_| FEE::new(core::array::from_fn(|_| FE::from(rng(seed)))))
             .collect()
     }
 

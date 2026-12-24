@@ -21,6 +21,7 @@
 
 use super::super::super::super::builder::kc_piece::{PieceLib, PieceMode};
 use super::super::super::super::kc_shape::{AffId, KcShape};
+use super::super::super::super::verifier_key::KeyDigest;
 use super::super::super::super::whir_block::kc::KcVerdict;
 use super::*;
 
@@ -648,7 +649,7 @@ fn kcreplay() {
         cap_st: [usize; 3],
         /// Stage 1: the release prologue's digest, each group's classifier key (K / C admitted
         /// groups) and the walk's admitted / not-admitted counts.
-        prologue: [u8; 32],
+        prologue: KeyDigest,
         kc: Vec<Option<KcShape>>,
         kc_walk: [usize; 2],
     }
@@ -1904,7 +1905,7 @@ fn kcreplay() {
                 let key = ReleaseKey {
                     rom: romv.clone(),
                     facts: romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
-                    file_digest: [0; 32],
+                    file_digest: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
                     path: String::new(),
                 };
                 let all = |fls: &[Flat], sub: Option<&HashMap<usize, Vec<(u128, Vec<u64>)>>>| {
@@ -2103,7 +2104,7 @@ fn kcreplay() {
                     u64,
                     usize,
                     Vec<u64>,
-                    Option<[u8; 32]>,
+                    Option<KeyDigest>,
                     Vec<(u64, u64)>,
                     f64,
                 );

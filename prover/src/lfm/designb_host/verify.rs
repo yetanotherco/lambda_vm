@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 use rayon::prelude::*;
 
 use super::super::pieces::{LevelFrame, fixed_sums};
+use super::super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, KeyHasher, key_digest};
 use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
 use super::{Body, Entry, NONE, NUM_CHIPS, Page, RomMap, compiler};
 use crate::tables::types::{FE, FEE};
@@ -67,7 +68,7 @@ fn macros_as_read() -> Result<Option<&'static ReadMacros>, String> {
 /// The header digest of the release macros [`MACROS_ENV`] names (checked against the file, its
 /// header not parsed); `None` when the variable is unset.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn release_macros_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn release_macros_digest() -> Result<Option<KeyDigest>, String> {
     Ok(macros_as_read()?.map(|(_, d, _)| *d))
 }
 
@@ -110,11 +111,7 @@ pub(crate) fn release_macros() -> Result<Option<&'static LoadedMacros>, String> 
 /// release ROM, and under layout v3 its closed items
 /// ([`super::sched2::kcclose::ClosedLib::check_every`]): the release's own check, since a verify
 /// checks only the records its block asks for. Returns the number of records.
-#[cfg(all(
-    feature = "parallel",
-    feature = "canon-tiers",
-    not(feature = "blake2b-320")
-))]
+#[cfg(all(feature = "parallel", feature = "canon-tiers"))]
 pub(crate) fn check_every_release_macro() -> Result<usize, String> {
     let rom = release_key()?.ok_or("no design B ROM (LAMBDA_DESIGNB_KEY)")?;
     let (path, file) =
@@ -130,8 +127,8 @@ pub(crate) fn check_every_release_macro() -> Result<usize, String> {
 }
 
 #[cfg(feature = "canon-tiers")]
-fn hex32(d: &[u8; 32]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+fn hex32(d: &[u8]) -> String {
+    super::super::verifier_key::key_hex(d)
 }
 
 /// Whether [`check_macros_pin`] accepted the release macros against the verifier key.
@@ -166,10 +163,10 @@ pub(crate) fn check_macros_pin(
 #[cfg(any(test, feature = "canon-tiers"))]
 fn macros_pin_holds(
     path: &str,
-    digest: &[u8; 32],
+    digest: &KeyDigest,
     key: Option<&super::super::verifier_key::VerifierKey>,
 ) -> Result<(), String> {
-    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = |d: &KeyDigest| super::super::verifier_key::key_hex(d);
     match key.and_then(|k| k.designb_macros()) {
         Some(pin) if pin == *digest => Ok(()),
         Some(pin) => Err(format!(
@@ -210,7 +207,7 @@ pub(crate) fn check_rom_pin(
 /// only a file that holds it reaches `parse`.
 fn pin_then_parse(
     file: &RomRead,
-    pin: Option<[u8; 32]>,
+    pin: Option<KeyDigest>,
     parse: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let digest = file.digest.as_ref().map_err(|e| {
@@ -225,8 +222,8 @@ fn pin_then_parse(
 
 /// [`check_rom_pin`]'s rule: the parsed ROM's digest `digest` (of the file at `path`) against the
 /// key's `pin`.
-fn rom_pin_holds(path: &str, digest: &[u8; 32], pin: Option<[u8; 32]>) -> Result<(), String> {
-    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+fn rom_pin_holds(path: &str, digest: &KeyDigest, pin: Option<KeyDigest>) -> Result<(), String> {
+    let hex = super::super::verifier_key::key_hex;
     match pin {
         Some(pin) if pin == *digest => Ok(()),
         Some(pin) => Err(format!(
@@ -252,7 +249,7 @@ pub(crate) fn bundle_is_for(
 ) -> Result<(), String> {
     use super::super::kc_bundle::hex;
     let ids = [
-        ("ELF", Some(*key.elf_digest().as_bytes()), b.ids.elf),
+        ("ELF", Some(key.elf_digest()), b.ids.elf),
         ("ROM", key.designb_rom(), b.ids.rom),
         ("release macros", key.designb_macros(), b.ids.macros),
     ];
@@ -276,7 +273,7 @@ pub(crate) fn bundle_is_for(
 pub(crate) fn kc_pin_holds(
     path: &str,
     b: &super::super::kc_bundle::KcBundle,
-    pin: [u8; 32],
+    pin: KeyDigest,
     key: &super::super::verifier_key::VerifierKey,
 ) -> Result<(), String> {
     use super::super::kc_bundle::hex;
@@ -346,9 +343,9 @@ pub(crate) struct ReleaseKey {
     pub(crate) rom: RomMap,
     /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
     pub(crate) facts: FactsMap,
-    /// The file's index digest ([`rom_index`]; every body is held to it through its index
-    /// entry): the verifier key's ROM pin is held to it ([`check_rom_pin`]).
-    pub(crate) file_digest: [u8; 32],
+    /// The file's index digest in the key suite ([`rom_index`]; every body is held to it through
+    /// its index entry): the verifier key's ROM pin is held to it ([`check_rom_pin`]).
+    pub(crate) file_digest: KeyDigest,
     pub(crate) path: String,
 }
 
@@ -357,7 +354,7 @@ pub(crate) struct ReleaseKey {
 /// counts), and the bytes themselves until [`release_key`] parses them.
 pub(crate) struct RomRead {
     path: String,
-    digest: Result<[u8; 32], String>,
+    digest: Result<KeyDigest, String>,
     read: std::time::Duration,
     bytes: std::sync::Mutex<Option<Vec<u8>>>,
 }
@@ -444,38 +441,53 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
 /// A ROM file as the release build writes it (`DBROM003`, little endian): the magic, the ROM's
 /// index digest ([`rom_index`]: what the verifier key's ROM pin holds), the body count, the index
 /// (per body, in strictly increasing id order: its template id (u128), its byte length (u64) and
-/// the BLAKE3 of its bytes), then the bodies in index order, each its label, instruction count,
+/// the key suite's digest of its bytes, [`key_digest`]), then the bodies in index order, each its label, instruction count,
 /// word count, first value word, and per chip its rows, width and cells (a canonical u64 constant
 /// and a u32 word each). `DBROM002` (one digest over every body, recomputed in full on every load)
 /// is refused by name.
-pub(crate) const ROM_MAGIC: &[u8; 8] = b"DBROM003";
+///
+/// The magic states the digests' width. The 128-bit suite's file is `DBROM003` (32 bytes, BLAKE3);
+/// under `blake2b-320` it is `DBROM3`, a zero byte and the width, 40 (BLAKE2b-320), so a file of one
+/// key suite is refused by the other's build by name.
+pub(crate) const ROM_MAGIC: &[u8; 8] = if cfg!(feature = "blake2b-320") {
+    ROM_MAGIC_160
+} else {
+    ROM_MAGIC_128
+};
+const ROM_MAGIC_128: &[u8; 8] = b"DBROM003";
+const ROM_MAGIC_160: &[u8; 8] = b"DBROM3\0\x28";
 
 /// Bytes of one index entry: id, length, digest.
-const ROM_ENTRY: usize = 16 + 8 + 32;
+const ROM_ENTRY: usize = 16 + 8 + KEY_DIGEST_BYTES;
+
+/// Where the header's body count lies (after the magic and the index digest) and where the index
+/// starts.
+const ROM_COUNT: usize = 8 + KEY_DIGEST_BYTES;
+const ROM_TOP: usize = ROM_COUNT + 8;
 
 /// A `DBROM003` file's index as read: each body's id, byte range and digest, and the index digest
 /// recomputed over the index and this build's format constants.
 pub(crate) struct RomIndex {
-    pub(crate) digest: [u8; 32],
-    pub(crate) bodies: Vec<(u128, std::ops::Range<usize>, [u8; 32])>,
+    pub(crate) digest: KeyDigest,
+    pub(crate) bodies: Vec<(u128, std::ops::Range<usize>, KeyDigest)>,
 }
 
-/// ★ The index of a `DBROM003` file and its digest, BLAKE3 over a domain string, the body count,
-/// the index bytes, and the format constants a key carries (the canonical tier rule's digest and
+/// ★ The index of a `DBROM003` file and its digest, the key suite's hash over a domain string, the
+/// body count, the index bytes, and the format constants a key carries (the canonical tier rule's digest and
 /// the release constant list, as `DBROM002`'s digest hashed them): so a ROM made under other
 /// constants has another digest. Refuses another magic (`DBROM002` by name), a truncated index, a
 /// header digest that is not the one recomputed, ids not strictly increasing, and body lengths
 /// that do not tile the rest of the file exactly. Looks at no body's bytes.
 pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
     let digest = index_pin(d)?;
-    let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
-    let n = u64::from_le_bytes(d[40..48].try_into().expect("8 bytes"));
+    let want: KeyDigest = d[8..ROM_COUNT].try_into().expect("a digest's bytes");
+    let n = u64::from_le_bytes(d[ROM_COUNT..ROM_TOP].try_into().expect("8 bytes"));
     let index_len = n as usize * ROM_ENTRY;
-    let index = &d[48..48 + index_len];
+    let index = &d[ROM_TOP..ROM_TOP + index_len];
     if digest != want {
         return Err("the ROM index digest differs from its header".into());
     }
-    let mut at = 48 + index_len;
+    let mut at = ROM_TOP + index_len;
     let mut bodies = Vec::with_capacity(index_len / ROM_ENTRY);
     for (b, e) in index.chunks_exact(ROM_ENTRY).enumerate() {
         let h = u128::from_le_bytes(e[..16].try_into().expect("16 bytes"));
@@ -493,7 +505,7 @@ pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
             .and_then(|l| at.checked_add(l))
             .filter(|&end| end <= d.len())
             .ok_or_else(|| format!("body {b} ({h:032x}): {len} bytes past the file's end"))?;
-        bodies.push((h, at..end, e[24..].try_into().expect("32 bytes")));
+        bodies.push((h, at..end, e[24..].try_into().expect("a digest's bytes")));
         at = end;
     }
     if at != d.len() {
@@ -506,8 +518,8 @@ pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
 /// ([`index_digest`]) as the header's count delimits them, with nothing else read (no id, length or
 /// body looked at), so the pin is checked before any structure of the file is parsed
 /// ([`pin_then_parse`]); [`rom_index`] then parses the index of a pinned file. Refuses another magic
-/// (`DBROM002` by name) and an index past the file's end.
-pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
+/// (`DBROM002` and the other key suite's file by name) and an index past the file's end.
+pub(crate) fn index_pin(d: &[u8]) -> Result<KeyDigest, String> {
     let magic = d.get(..8).ok_or("truncated at byte 0")?;
     if magic == b"DBROM002" {
         return Err(
@@ -516,19 +528,25 @@ pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
                 .into(),
         );
     }
+    if magic != ROM_MAGIC && (magic == ROM_MAGIC_128 || magic == ROM_MAGIC_160) {
+        return Err(format!(
+            "a DBROM003 file of {}-byte digests: this verifier's suite takes {KEY_DIGEST_BYTES}",
+            if magic == ROM_MAGIC_160 { 40 } else { 32 }
+        ));
+    }
     if magic != ROM_MAGIC {
         return Err("not a DBROM003 file".into());
     }
     let n = u64::from_le_bytes(
-        d.get(40..48)
-            .ok_or("truncated at byte 40")?
+        d.get(ROM_COUNT..ROM_TOP)
+            .ok_or_else(|| format!("truncated at byte {ROM_COUNT}"))?
             .try_into()
             .expect("8 bytes"),
     );
     let index = usize::try_from(n)
         .ok()
         .and_then(|n| n.checked_mul(ROM_ENTRY))
-        .and_then(|l| d.get(48..48usize.checked_add(l)?))
+        .and_then(|l| d.get(ROM_TOP..ROM_TOP.checked_add(l)?))
         .ok_or_else(|| format!("an index of {n} bodies past the file's end"))?;
     Ok(index_digest(n, index))
 }
@@ -545,7 +563,7 @@ pub(crate) fn parse_rom(d: &[u8]) -> Result<RomMap, String> {
         .enumerate()
         .map(|(b, (h, range, digest))| {
             let bytes = &d[range.clone()];
-            if blake3::hash(bytes).as_bytes() != digest {
+            if key_digest(bytes) != *digest {
                 return Err(format!(
                     "body {b} ({h:032x}): its bytes are not its index digest's"
                 ));
@@ -697,7 +715,7 @@ pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Ve
     for (h, bytes) in &all {
         index.extend_from_slice(&h.to_le_bytes());
         index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        index.extend_from_slice(blake3::hash(bytes).as_bytes());
+        index.extend_from_slice(&key_digest(bytes));
     }
     rom_file_of(&index, all.iter().map(|x| x.1.as_slice()))
 }
@@ -706,19 +724,19 @@ pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Ve
 fn rom_file_of<'a>(index: &[u8], bodies: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let n = (index.len() / ROM_ENTRY) as u64;
     let mut v = ROM_MAGIC.to_vec();
-    v.extend_from_slice(&[0; 32]);
+    v.extend_from_slice(&[0; KEY_DIGEST_BYTES]);
     v.extend_from_slice(&n.to_le_bytes());
     v.extend_from_slice(index);
     for b in bodies {
         v.extend_from_slice(b);
     }
-    v[8..40].copy_from_slice(&index_digest(n, index));
+    v[8..ROM_COUNT].copy_from_slice(&index_digest(n, index));
     v
 }
 
 /// [`rom_index`]'s digest of an index of `n` bodies.
-fn index_digest(n: u64, index: &[u8]) -> [u8; 32] {
-    let mut hs = blake3::Hasher::new();
+fn index_digest(n: u64, index: &[u8]) -> KeyDigest {
+    let mut hs = KeyHasher::new();
     hs.update(b"design-b release rom v3");
     hs.update(&n.to_le_bytes());
     hs.update(index);
@@ -730,7 +748,7 @@ fn index_digest(n: u64, index: &[u8]) -> [u8; 32] {
             hs.update(&super::canon(x).to_le_bytes());
         }
     }
-    *hs.finalize().as_bytes()
+    hs.finalize()
 }
 
 /// [`Facts`] by template digest (probed only).
@@ -1437,13 +1455,14 @@ fn v3_eval(v: &V3, _: &RomMap, _: usize, _: &[Page], _: &[FEE], _: usize) -> Vec
     match *v {}
 }
 
-/// The leaves holding B3L rows, in program order, as entries.
+/// The leaves holding rows of chip `c` (B3L or B2L, in emission order), in program order, as
+/// entries.
 #[cfg(feature = "canon-tiers")]
-fn units_b3l(v: &Units, rom: &RomMap) -> Result<Vec<Entry>, String> {
-    v.b3l_entries(rom)
+fn units_lean(v: &Units, rom: &RomMap, c: usize) -> Result<Vec<Entry>, String> {
+    v.lean_entries(rom, c)
 }
 #[cfg(not(feature = "canon-tiers"))]
-fn units_b3l(v: &Units, _: &RomMap) -> Result<Vec<Entry>, String> {
+fn units_lean(v: &Units, _: &RomMap, _: usize) -> Result<Vec<Entry>, String> {
     match *v {}
 }
 
@@ -1931,12 +1950,29 @@ fn check_entries<'k>(key: &'k ReleaseKey, es: &[Entry]) -> Result<EntryChecks<'k
 /// rows of one repeat; refused otherwise. Returns the work in chunks of at most 1,024 repeats
 /// (entry, first repeat, end repeat, the chunk's first row) and the rows in all.
 type B3lChunk = (usize, u64, u64, usize);
+#[cfg(test)]
 fn b3l_chunks(
     entries: &[Entry],
     bodies: &[&Body],
     w: usize,
 ) -> Result<(Vec<B3lChunk>, usize), String> {
-    let c = compiler::chip::B3L;
+    lean_chunks(compiler::chip::B3L, entries, bodies, w)
+}
+
+/// [`b3l_chunks`] for chip `c` (B3L or B2L, the chips kept in emission order): each leaf's rows at
+/// its base word of that chip.
+fn lean_chunks(
+    c: usize,
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+) -> Result<(Vec<B3lChunk>, usize), String> {
+    let name = chip_name(c);
+    let wi = if c == compiler::chip::B2L {
+        super::W_B2
+    } else {
+        super::W_B3
+    } as usize;
     let mut chunks = Vec::new();
     let mut at = 0u64;
     for (ei, (e, body)) in entries.iter().zip(bodies).enumerate() {
@@ -1946,11 +1982,11 @@ fn b3l_chunks(
         }
         if body.cst[c].len() != r * w || body.word[c].len() != r * w {
             return Err(format!(
-                "design B verify: template {:032x}'s B3L cells are not its {r} rows of {w}",
+                "design B verify: template {:032x}'s {name} cells are not its {r} rows of {w}",
                 e.body
             ));
         }
-        let (b, d) = (e.base[super::W_B3 as usize], e.stride[super::W_B3 as usize]);
+        let (b, d) = (e.base[wi], e.stride[wi]);
         if b != at || (e.count > 1 && d != r as i64) {
             let i = if b != at {
                 e.first_seg
@@ -1958,12 +1994,8 @@ fn b3l_chunks(
                 e.first_seg + 1
             };
             return Err(format!(
-                "design B verify: leaf {i}'s B3L base {} is not the {} rows before it",
-                if b != at {
-                    b
-                } else {
-                    word_at(e, super::W_B3 as usize, 1)
-                },
+                "design B verify: leaf {i}'s {name} base {} is not the {} rows before it",
+                if b != at { b } else { word_at(e, wi, 1) },
                 if b != at { at } else { at + r as u64 }
             ));
         }
@@ -1990,6 +2022,7 @@ fn b3l_chunks(
 /// only regrouped. Rows past every table are not counted (as the fold, which reads only the
 /// tables' rows); leaves whose rows are not the chip's `real` rows, more or fewer (a missing
 /// leaf's rows would count as zero), and a table past them are refused.
+#[cfg(test)]
 fn b3l_values(
     entries: &[Entry],
     bodies: &[&Body],
@@ -1998,11 +2031,34 @@ fn b3l_values(
     tables: &[(usize, usize, usize)],
     frame: &LevelFrame,
 ) -> Result<Vec<(usize, Vec<FEE>)>, String> {
-    let c = compiler::chip::B3L;
-    let (chunks, total) = b3l_chunks(entries, bodies, w)?;
+    lean_values(compiler::chip::B3L, entries, bodies, w, real, tables, frame)
+}
+
+/// The chips kept in emission order (B3L, and B2L under the 160-bit suite) by name, for refusals.
+fn chip_name(c: usize) -> &'static str {
+    if c == compiler::chip::B2L {
+        "B2L"
+    } else {
+        "B3L"
+    }
+}
+
+/// [`b3l_values`] for chip `c`: B3L, or B2L, which the prover keeps in emission order too (its
+/// rows are tagged by ordinal; [`super::order_fast_full`]).
+fn lean_values(
+    c: usize,
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+    real: usize,
+    tables: &[(usize, usize, usize)],
+    frame: &LevelFrame,
+) -> Result<Vec<(usize, Vec<FEE>)>, String> {
+    let name = chip_name(c);
+    let (chunks, total) = lean_chunks(c, entries, bodies, w)?;
     if total != real {
         return Err(format!(
-            "design B verify: the leaves hold {total} B3L rows, the chip {real}"
+            "design B verify: the leaves hold {total} {name} rows, the chip {real}"
         ));
     }
     for &(t, from, n) in tables {
@@ -2011,7 +2067,7 @@ fn b3l_values(
         }
         if from + n > real {
             return Err(format!(
-                "design B verify: B3L table {t} past the chip's rows"
+                "design B verify: {name} table {t} past the chip's rows"
             ));
         }
         let weights = frame.weights[t]
@@ -2019,7 +2075,7 @@ fn b3l_values(
             .expect("a digested table's weights");
         if n > weights.rows() {
             return Err(format!(
-                "design B verify: B3L table {t}: {:?}",
+                "design B verify: {name} table {t}: {:?}",
                 multilinear::Error::VariableCountMismatch {
                     expected: weights.rows(),
                     got: n,
@@ -2423,8 +2479,9 @@ pub(crate) fn level1_values(
 
     // Paged chips: the pages placed in their tables, each table summed at its point.
     let t = std::time::Instant::now();
+    // B2L is never paged: the prover keeps it in emission order ([`super::order_fast_full`]).
     let chips: Vec<usize> = (0..NUM_CHIPS)
-        .filter(|&c| c != chip::B3L || super::B3L_PAGED)
+        .filter(|&c| (c != chip::B3L || super::B3L_PAGED) && c != chip::B2L)
         .collect();
     let jobs_of = |pages: &[Vec<Page>]| -> Result<Vec<(usize, usize, Vec<Page>)>, String> {
         let mut jobs: Vec<(usize, usize, Vec<Page>)> = Vec::new();
@@ -2495,19 +2552,21 @@ pub(crate) fn level1_values(
     }
     stamps.paged = t.elapsed().as_secs_f64();
 
-    // The frame's weights: the B3L chip's tables (emission order) and the fixed tables.
+    // The frame's weights: the emission-order chips' tables (B3L, B2L) and the fixed tables.
     let frame = LevelFrame::new(trows.clone(), &a.counts, points, rows.real, b3_lean)
         .map_err(|r| r.text())?;
     let t = std::time::Instant::now();
-    if !super::B3L_PAGED && rows.real[chip::B3L] > 0 {
-        let c = chip::B3L;
-        // The leaves holding B3L rows, in program order: under the units each unit's runs at its
-        // interface ([`units_b3l`]), else the entries.
+    let lean = [chip::B3L, chip::B2L]
+        .into_iter()
+        .filter(|&c| (c != chip::B3L || !super::B3L_PAGED) && rows.real[c] > 0);
+    for c in lean {
+        // The leaves holding the chip's rows, in program order: under the units each unit's runs
+        // at its interface ([`units_lean`]), else the entries.
         let b3_owned: Vec<Entry>;
         let b3_entries: &[Entry] = match entries {
             Some(e) => e,
             None => {
-                b3_owned = units_b3l(units.expect("entries or units"), &key.rom)?;
+                b3_owned = units_lean(units.expect("entries or units"), &key.rom, c)?;
                 &b3_owned
             }
         };
@@ -2530,7 +2589,8 @@ pub(crate) fn level1_values(
                 _ => None,
             })
             .collect();
-        let b3l = b3l_values(
+        let b3l = lean_values(
+            c,
             b3_entries,
             &bodies,
             rows.width[c],
@@ -2574,13 +2634,54 @@ mod tests {
     /// ROM, or another ROM, is refused by name; the pinned digest is accepted.
     #[test]
     fn an_unpinned_or_substituted_rom_is_refused() {
-        let parsed = *blake3::hash(b"the ROM bytes parsed").as_bytes();
-        let other = *blake3::hash(b"a substituted ROM").as_bytes();
+        let parsed = key_digest(b"the ROM bytes parsed");
+        let other = key_digest(b"a substituted ROM");
         let e = rom_pin_holds("rom.bin", &parsed, None).unwrap_err();
         assert!(e.contains("pins no ROM"), "{e}");
         let e = rom_pin_holds("rom.bin", &parsed, Some(other)).unwrap_err();
         assert!(e.contains("is not the one the verifier key pins"), "{e}");
+        for near in near_pins(&parsed) {
+            let e = rom_pin_holds("rom.bin", &parsed, Some(near)).unwrap_err();
+            assert!(e.contains("is not the one the verifier key pins"), "{e}");
+        }
         assert!(rom_pin_holds("rom.bin", &parsed, Some(parsed)).is_ok());
+    }
+
+    /// `pin` with one bit changed in one of its last eight bytes (bytes 33 to 40 of a 40-byte
+    /// digest), each in turn: a pin that only a comparison of the whole digest refuses.
+    fn near_pins(pin: &KeyDigest) -> impl Iterator<Item = KeyDigest> {
+        let pin = *pin;
+        (KEY_DIGEST_BYTES - 8..KEY_DIGEST_BYTES).map(move |at| {
+            let mut near = pin;
+            near[at] ^= 1;
+            near
+        })
+    }
+
+    /// ★ Under the 160-bit suite the ROM's index digest and its bodies' digests are BLAKE2b-320 of
+    /// all their input, 40 bytes: each recomputed here from the bytes with the hash itself.
+    #[cfg(feature = "blake2b-320")]
+    #[test]
+    fn a_160_roms_digests_are_blake2b_320() {
+        use digest::Digest;
+        let hash = |d: &[u8]| -> [u8; 40] { crypto::hash::blake2b::Blake2b320::digest(d).into() };
+        let a = body(&[(0, 0), (1, 0)], 3);
+        let rom = rom_file([(body_id(&a), &a)].into_iter());
+        assert_eq!(rom[48..56], 1u64.to_le_bytes());
+        // The one index entry: the id, the body's length, the body's digest; then the body.
+        let (entry, bytes) = rom[56..].split_at(16 + 8 + 40);
+        assert_eq!(bytes, body_bytes(&a));
+        assert_eq!(entry[24..], hash(bytes));
+        let release = super::super::super::l1_release::release_words();
+        let mut all = b"design-b release rom v3".to_vec();
+        all.extend_from_slice(&rom[48..56]);
+        all.extend_from_slice(entry);
+        all.extend_from_slice(&super::super::super::wlfm::canon_tiers::rule_digest());
+        all.extend_from_slice(&(release.len() as u64).to_le_bytes());
+        for x in release.iter().flat_map(|w| w.iter()) {
+            all.extend_from_slice(&super::super::canon(x).to_le_bytes());
+        }
+        assert_eq!(rom[8..48], hash(&all));
     }
 
     /// ★ The K / C bundle's rule under a key that pins one, as the verify entries and the release
@@ -2595,29 +2696,36 @@ mod tests {
         use super::super::super::verifier_key::VerifierKey;
         let elf = b"the guest";
         let ids = ReleaseIds {
-            elf: *blake3::hash(elf).as_bytes(),
+            elf: key_digest(elf),
             shape_table: [2; 32],
-            rom: [3; 32],
-            macros: [4; 32],
+            rom: [3; KEY_DIGEST_BYTES],
+            macros: [4; KEY_DIGEST_BYTES],
         };
         let none = std::collections::BTreeMap::new();
         let bytes = write_bundle(&ids, &KC_SOURCE_DIGEST, &none, &none, &none, &[]);
         let b = KcBundle::parse(&bytes).expect("an empty bundle of this build");
         let key = |elf: &[u8], rom: u8| {
             VerifierKey::new(elf)
-                .with_designb_rom([rom; 32])
-                .with_designb_macros([4; 32])
+                .with_designb_rom([rom; KEY_DIGEST_BYTES])
+                .with_designb_macros([4; KEY_DIGEST_BYTES])
                 .with_designb_kc_bundle(b.file_digest)
         };
         assert_eq!(
             kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 3)),
             Ok(())
         );
-        let why = kc_pin_holds("kc.bin", &b, [9; 32], &key(elf, 3)).unwrap_err();
+        let why = kc_pin_holds("kc.bin", &b, [9; KEY_DIGEST_BYTES], &key(elf, 3)).unwrap_err();
         assert!(
             why.contains("is not the one the verifier key pins"),
             "{why}"
         );
+        for near in near_pins(&b.file_digest) {
+            let why = kc_pin_holds("kc.bin", &b, near, &key(elf, 3)).unwrap_err();
+            assert!(
+                why.contains("is not the one the verifier key pins"),
+                "{why}"
+            );
+        }
         let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(b"another guest", 3)).unwrap_err();
         assert!(why.contains("was made for another ELF"), "{why}");
         let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 5)).unwrap_err();
@@ -2746,7 +2854,7 @@ mod tests {
             });
             points.push(
                 (0..vars)
-                    .map(|_| FEE::new([FE::from(rng()), FE::from(rng()), FE::from(rng())]))
+                    .map(|_| FEE::new(core::array::from_fn(|_| FE::from(rng()))))
                     .collect::<Vec<FEE>>(),
             );
             tables.push((t, from, n));
@@ -2794,7 +2902,7 @@ mod tests {
         ReleaseKey {
             rom,
             facts,
-            file_digest: [0; 32],
+            file_digest: [0; KEY_DIGEST_BYTES],
             path: "test".into(),
         }
     }
@@ -2997,7 +3105,7 @@ mod tests {
         for (h, bytes) in bodies {
             index.extend_from_slice(&h.to_le_bytes());
             index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            index.extend_from_slice(blake3::hash(bytes).as_bytes());
+            index.extend_from_slice(&key_digest(bytes));
         }
         rom_file_of(&index, bodies.iter().map(|b| b.1.as_slice()))
     }
@@ -3028,6 +3136,24 @@ mod tests {
         let mut two = good.clone();
         two[..8].copy_from_slice(b"DBROM002");
         assert!(refused(&two).contains("a DBROM002 file"));
+        // The suite's magic, byte for byte, and the other key suite's file, by its digests' width.
+        let (own, other, words) = if cfg!(feature = "blake2b-320") {
+            (
+                *b"DBROM3\x00\x28",
+                *b"DBROM003",
+                "a DBROM003 file of 32-byte digests: this verifier's suite takes 40",
+            )
+        } else {
+            (
+                *b"DBROM003",
+                *b"DBROM3\x00\x28",
+                "a DBROM003 file of 40-byte digests: this verifier's suite takes 32",
+            )
+        };
+        assert_eq!(good[..8], own);
+        two[..8].copy_from_slice(&other);
+        let e = refused(&two);
+        assert!(e.contains(words), "{e}");
         let mut magic = good.clone();
         magic[7] = b'9';
         assert!(refused(&magic).contains("not a DBROM003 file"));
@@ -3113,7 +3239,7 @@ mod tests {
         assert!(refused(&rom_raw(&[(0, long)])).contains("truncated"));
         // An index of more bodies than the file holds is refused before room is made for it.
         let mut many = rom_file([(ia, &a)].into_iter());
-        many[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        many[ROM_COUNT..ROM_TOP].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(refused(&many).contains("past the file's end"));
     }
 
@@ -3135,7 +3261,7 @@ mod tests {
             parsed.set(parsed.get() + 1);
             parse_rom(&file.take().expect("the bytes, once")).map(|_| ())
         };
-        let other = *blake3::hash(b"another ROM").as_bytes();
+        let other = key_digest(b"another ROM");
         let why = pin_then_parse(&file, Some(other), parse).unwrap_err();
         assert!(
             why.contains("is not the one the verifier key pins"),
@@ -3200,9 +3326,10 @@ mod tests {
     /// under the key that pins them they are taken.
     #[test]
     fn macros_pin_refuses_no_key_no_pin_and_another_pin() {
+        use super::super::super::verifier_key::KEY_DIGEST_BYTES;
         use super::super::super::verifier_key::VerifierKey;
-        let digest = [0xab; 32];
-        let ab = "ab".repeat(32);
+        let digest = [0xab; KEY_DIGEST_BYTES];
+        let ab = "ab".repeat(KEY_DIGEST_BYTES);
         let why = macros_pin_holds("m.bin", &digest, None).unwrap_err();
         let unpinned = format!(
             "the design B release macros m.bin (digest {ab}): the verifier key pins no release \
@@ -3214,15 +3341,23 @@ mod tests {
             macros_pin_holds("m.bin", &digest, Some(&bare)).unwrap_err(),
             unpinned
         );
-        let other = VerifierKey::new(b"elf").with_designb_macros([0xcd; 32]);
+        let other = VerifierKey::new(b"elf").with_designb_macros([0xcd; KEY_DIGEST_BYTES]);
         assert_eq!(
             macros_pin_holds("m.bin", &digest, Some(&other)).unwrap_err(),
             format!(
                 "the design B release macros m.bin (digest {ab}) are not the ones the verifier \
                  key pins ({}): refused",
-                "cd".repeat(32)
+                "cd".repeat(KEY_DIGEST_BYTES)
             )
         );
+        for near in near_pins(&digest) {
+            let near = VerifierKey::new(b"elf").with_designb_macros(near);
+            let why = macros_pin_holds("m.bin", &digest, Some(&near)).unwrap_err();
+            assert!(
+                why.contains("are not the ones the verifier key pins"),
+                "{why}"
+            );
+        }
         let pinned = VerifierKey::new(b"elf").with_designb_macros(digest);
         assert_eq!(macros_pin_holds("m.bin", &digest, Some(&pinned)), Ok(()));
     }
@@ -3500,7 +3635,9 @@ mod tests {
                 .map(|(t, _)| {
                     (0..t.padded.trailing_zeros())
                         .map(|_| {
-                            FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())])
+                            FEE::new(core::array::from_fn(|i| {
+                                FE::from(if i == 1 { g.next() } else { g.word() })
+                            }))
                         })
                         .collect()
                 })
@@ -3598,7 +3735,11 @@ mod tests {
         let cases = 300u64;
         let point = |padded: u64, g: &mut Rng| -> Vec<FEE> {
             (0..padded.trailing_zeros())
-                .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
+                .map(|_| {
+                    FEE::new(core::array::from_fn(|i| {
+                        FE::from(if i == 1 { g.next() } else { g.word() })
+                    }))
+                })
                 .collect()
         };
         // Every row of chip `c` in emission order: (leaf, row of its body).

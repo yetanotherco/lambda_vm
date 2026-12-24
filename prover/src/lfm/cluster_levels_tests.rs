@@ -1492,14 +1492,14 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "check_range_compression: `{anchor}`"
         );
     }
-    // Each leaf's digest is derived once on each path: the key's, or the fold's paged leaf (a
-    // BLAKE2b-320 build: the fold's values).
-    for derivation in [
-        "range_leaf_from_keyed(",
-        "paged_leaf_digest(",
-        "digest_of_values(",
+    // Each leaf's digest is derived once on each path, the key's or the whole paged leaf's, and
+    // in every build from nothing else: never from the fold's values (emission order).
+    for (derivation, times) in [
+        ("range_leaf_from_keyed(", 1),
+        ("paged_leaf_digest(", 1),
+        ("digest_of_values(", 0),
     ] {
-        assert_eq!(flat.matches(derivation).count(), 1, "{derivation}");
+        assert_eq!(flat.matches(derivation).count(), times, "{derivation}");
     }
     // ★ Every final verification of this file, each held by the function it
     // sits in (a fourth, or one moved elsewhere, is read and added here): the

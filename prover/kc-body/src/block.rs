@@ -16,7 +16,7 @@ pub fn emit_share<B: KcBuild>(b: &mut B, p: B::Ext, q: B::Ext) -> B::Ext {
 }
 
 /// The commit-time out-of-domain point on a fresh sponge `t`: the group's prefix (one constant
-/// run), its roots (two words each), one draw `z0` refused inside the group's `2^log_size`
+/// run), its roots (a node's words each), one draw `z0` refused inside the group's `2^log_size`
 /// domain; the point is `z0^(2^j)`, `j < n_stack`, from one squaring chain.
 pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
     b: &mut B,
@@ -28,9 +28,10 @@ pub fn emit_commit_ood<B: KcBuild, T: Transcript<B>>(
 ) -> Vec<B::Ext> {
     assert!(n_stack <= log_size, "the stack lies inside its domain");
     t.absorb_const_bytes(b, prefix);
-    for root in roots.chunks(2) {
-        assert_eq!(root.len(), 2, "a BLAKE3 root is two words");
-        let d = b.digest_of([root[0], root[1]]);
+    let nw = B::HASH.node_words();
+    for root in roots.chunks(nw) {
+        assert_eq!(root.len(), nw, "a root is its hash's words");
+        let d = b.digest_of(root);
         t.absorb_root(b, &d);
     }
     let z0 = t.sample_ext(b);

@@ -205,8 +205,11 @@ host's evaluation no longer pins them. Addresses, selectors, modes and
 `is_real` stay pinned.
 
 Where it is on (`levels::level1_witness_mult`), a verifier constant that no
-proof field feeds, and only for the BLAKE3 suite (`LEVEL1_WITNESS_MULT` is
-false under `blake2b-256` and `blake2b-320`):
+proof field feeds, for the BLAKE3 suite and for design B's 160-bit build
+(`blake2b-320` with `canon-tiers`, `levels::SEC160_WITNESS_MULT`, whose
+`B2L_HEAD` send slots the validator counts as `B3L_HEAD`'s);
+`LEVEL1_WITNESS_MULT` is false under `blake2b-256` and in the 160-bit build
+without `canon-tiers`:
 
 - **With a release key** (feature `designb-v3`: the verifier holds a
   pinned file of level-1 bodies and a pinned file of the levels above): level 1
@@ -280,11 +283,12 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   a body reads by a fixed address is a release constant; everything else it
   reads from outside is a word of its leaf. The rows are the compiler's, so
   (U′) holds inside the body by the layout above. The file (`DBROM003`)
-  starts with an index: per body its id, length and BLAKE3. The verifier key
-  pins the index digest (over a domain string, the index and the format
-  constants: the canonical tier rule and the release constant list), and the
-  verifier hashes the index against that pin before it parses anything
-  (`verify::index_pin`). It then requires the bodies to tile the file, holds
+  starts with an index: per body its id, length and digest in the key suite
+  (BLAKE3, 32 bytes; BLAKE2b-320, 40 bytes, under `blake2b-320`, whose magic
+  states that width). The verifier key pins the index digest (over a domain
+  string, the index and the format constants: the canonical tier rule and the
+  release constant list), and the verifier hashes the index against that pin
+  before it parses anything (`verify::index_pin`). It then requires the bodies to tile the file, holds
   each body to its index digest and checks it on its own: lengths, cells =
   rows x width, word bounds, canonical constants, and the body stored under
   its own template id (`verify::parse_rom`). The release writer checks the
@@ -303,6 +307,21 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   already written. A template is checked when the bundle is loaded
   (`sched2::stamp::load`): it may read only its arguments and the release
   addresses its body names.
+- *Records of the K / C bundle* (section (c)): the verifier writes a K or C
+  group's structural key from its own plan and takes the record stored under
+  the key's digest; the record gives the group's literal constants. The key
+  names its buses, its tables' constraint DAGs, their fixed rows and the
+  release prologue by digest too. All of these are the key suite's digests
+  (BLAKE3, 32 bytes; BLAKE2b-320, 40 bytes, under `blake2b-320`), so taking
+  another group's record needs a collision in that hash.
+- *Release macros* (the stored K, C and E group records): a group finds its
+  macro by a text key, two parts of which are short hashes, and takes it only
+  when the structural stream digest of the group's emission (`capture_fits`), or
+  of its K / C bundle record, is the macro's. That digest is the key suite's
+  too. The bodies a macro names are held to the block's own emission when the
+  release is made, not in a verify: the release gate runs every walk against
+  its full emission, and fails unless some proof took each K / C record of the
+  bundle, each stamped template with leaves and each record of the macros file.
 - *Closed items of a K / C record* (layout v3's items, each a run of leaves
   repeated with an affine step) are the period search's result over the
   record's leaves (`sched2::kcclose::close`). The K / C bundle ships them
@@ -370,9 +389,13 @@ harmless before only because their counts were pinned to 0.
 
 **Error terms.** The counts are base-field columns bound before `(z, α)` (§1).
 The LogUp term is of the same order as without the lever, and the lanes gates
-add five degree-2 zerocheck terms; both are over the cubic extension and
-negligible. §7's total is unchanged.
+add five degree-2 zerocheck terms; both are over the challenge extension (the
+cubic, and the quartic in the 160-bit build, `ext4`) and negligible. §7's total
+is unchanged.
 
-**Not covered.** `B2L_HEAD` (the BLAKE2b suites' compression): its rows are
-refused by `check_witness_mult`, and the lever is off under both BLAKE2b
-features.
+**`B2L_HEAD`** (the BLAKE2b suites' compression): in design B's 160-bit build
+(`blake2b-320` with `canon-tiers`) the lever is on, and `check_witness_mult`
+counts `B2L_HEAD`'s send slots as `B3L_HEAD`'s (the validator's own rule, as
+above). Under `blake2b-256`, and under `blake2b-320` without `canon-tiers`,
+the lever is off (`LEVEL1_WITNESS_MULT` is false) and the send counts stay
+program text.

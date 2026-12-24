@@ -2462,9 +2462,9 @@ mod tests {
     }
 }
 
-/// The BLAKE2b-320 cursor sponge against the native resumable sponge: fresh and seeded (every
-/// eight-byte residue of the statement's last block), a conditional piece present and absent, a
-/// tail crossing blocks.
+/// The BLAKE2b-320 cursor sponge against the native resumable sponge: a fresh segment, a
+/// conditional piece present and absent, a tail crossing blocks. (The seeded segment resumed route 2's
+/// front seed, which is gone with the fixed leaf.)
 #[cfg(all(test, feature = "blake2b-320"))]
 mod b2_tests {
     use super::*;
@@ -2489,39 +2489,24 @@ mod b2_tests {
             .collect()
     }
 
-    /// The program: an optional seed (50 cells), a present bit, then pieces A (fixed), B (if the
-    /// bit), C (fixed); publishes `h'`'s words and the tail word.
-    fn run(seed: Option<&[u8]>, a: &[u8], bb: &[u8], c: &[u8], present: bool) -> [u8; 40] {
+    /// The program: a present bit, then pieces A (fixed), B (if the bit), C (fixed); publishes
+    /// `h'`'s words and the tail word.
+    fn run(a: &[u8], bb: &[u8], c: &[u8], present: bool) -> [u8; 40] {
         let mut b = LfmBuilder::new();
-        let total = 50 + 1 + (a.len() + bb.len() + c.len()) / 4;
+        let total = 1 + (a.len() + bb.len() + c.len()) / 4;
         let arena = b.declare_arena(total as u32);
         let mut at = 0u32;
         let mut hint = |b: &mut LfmBuilder| {
             at += 1;
             b.hint_felt(arena, at - 1)
         };
-        let cv: [Felt; 16] = core::array::from_fn(|_| hint(&mut b));
-        let counter = hint(&mut b);
-        let pending: [Felt; 32] = core::array::from_fn(|_| hint(&mut b));
-        let cursor = hint(&mut b);
         let p = hint(&mut b);
         let mut piece =
             |b: &mut LfmBuilder, n: usize| -> Vec<Felt> { (0..n / 4).map(|_| hint(b)).collect() };
         let pa = piece(&mut b, a.len());
         let pb = piece(&mut b, bb.len());
         let pc = piece(&mut b, c.len());
-        let mut sponge = match seed {
-            Some(_) => B2CursorSponge::seeded(
-                &mut b,
-                &B2SeedCells {
-                    cv,
-                    counter,
-                    pending,
-                    cursor,
-                },
-            ),
-            None => B2CursorSponge::new(&mut b),
-        };
+        let mut sponge = B2CursorSponge::new(&mut b);
         sponge.absorb(&mut b, &pa, Flag::Const(true));
         sponge.absorb(&mut b, &pb, Flag::Cell(p));
         sponge.absorb(&mut b, &pc, Flag::Const(true));
@@ -2534,13 +2519,6 @@ mod b2_tests {
         // The arena.
         let mut words: Vec<LfmWord> = Vec::new();
         let w = |v: u64| base_word(FE::from(v));
-        match seed {
-            Some(s) => {
-                let f = crate::lfm::route2_front::front_seed(s).expect("seed");
-                words.extend(f.words().iter().map(|&x| w(u64::from(x))));
-            }
-            None => words.extend((0..50).map(|_| w(0))),
-        }
         words.push(w(u64::from(present)));
         for d in [a, bb, c] {
             words.extend(halves_of(d).into_iter().map(w));
@@ -2560,11 +2538,8 @@ mod b2_tests {
         out
     }
 
-    fn native(seed: Option<&[u8]>, a: &[u8], bb: &[u8], c: &[u8], present: bool) -> [u8; 40] {
+    fn native(a: &[u8], bb: &[u8], c: &[u8], present: bool) -> [u8; 40] {
         let mut h = Blake2b320ChainSponge::default();
-        if let Some(s) = seed {
-            h.absorb(s);
-        }
         h.absorb(a);
         if present {
             h.absorb(bb);
@@ -2578,17 +2553,10 @@ mod b2_tests {
         let (a, bb, c) = (bytes(1, 200), bytes(2, 48), bytes(3, 136));
         for present in [false, true] {
             assert_eq!(
-                run(None, &a, &bb, &c, present),
-                native(None, &a, &bb, &c, present)
+                run(&a, &bb, &c, present),
+                native(&a, &bb, &c, present),
+                "present {present}"
             );
-            for s_len in [136usize, 168, 248, 256, 264, 1000, 2688] {
-                let s = bytes(9, s_len);
-                assert_eq!(
-                    run(Some(&s), &a, &bb, &c, present),
-                    native(Some(&s), &a, &bb, &c, present),
-                    "seed {s_len} present {present}"
-                );
-            }
         }
     }
 }

@@ -15,11 +15,7 @@ pub fn kc_bundle_of_proofs(
     key: &VerifierKey,
     proofs: &[Vec<u8>],
 ) -> Result<(Vec<u8>, String), String> {
-    #[cfg(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    ))]
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
     {
         use super::designb_host::verify::{check_every_release_macro, release_key, release_macros};
         use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
@@ -39,7 +35,7 @@ pub fn kc_bundle_of_proofs(
                 .map_err(|e| format!("census proof {i}: {e}"))?;
         }
         let ids = ReleaseIds {
-            elf: *blake3::hash(elf).as_bytes(),
+            elf: super::verifier_key::key_digest(elf),
             shape_table: super::whir_block::lean_plan::release_table(elf)?.digest(),
             rom: release_key()?
                 .ok_or("kcbundle: no ROM (LAMBDA_DESIGNB_KEY)")?
@@ -64,7 +60,7 @@ pub fn kc_bundle_of_proofs(
         let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
         let line = format!(
             "KCBUNDLE proofs {} release macros checked {macros} bus decisions {} fixed-row lists {} \
-             closed items of {} macros ({} bytes) bytes {} blake3 {} source {}\n\
+             closed items of {} macros ({} bytes) bytes {} digest {} source {}\n\
              {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
              keys; the bundle parsed in {parse_ms:.1} ms",
             proofs.len(),
@@ -79,11 +75,7 @@ pub fn kc_bundle_of_proofs(
         );
         Ok((out, line))
     }
-    #[cfg(not(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    )))]
+    #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     {
         let _ = (elf, key, proofs);
         Err("kcbundle needs the design B walk (build with --features designb-v3)".into())
@@ -91,12 +83,12 @@ pub fn kc_bundle_of_proofs(
 }
 
 /// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM003`): its index
-/// digest, which covers every body through the body's own digest in the index (`lean_plan
+/// digest in the key suite, which covers every body through the body's own digest in the index (`lean_plan
 /// rompin`). Given only for a file the verifier's reader takes whole: the index (ids strictly
 /// increasing, bodies tiling the file), every body held to its index digest, and every body's rules
 /// (lengths, cells, words, canonical constants, the body under its own template id).
-pub fn designb_rom_pin(rom: &[u8]) -> Result<[u8; 32], String> {
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+pub fn designb_rom_pin(rom: &[u8]) -> Result<super::verifier_key::KeyDigest, String> {
+    #[cfg(feature = "parallel")]
     {
         use super::designb_host::verify::{parse_rom, rom_index};
         let index = rom_index(rom)?;
@@ -106,10 +98,10 @@ pub fn designb_rom_pin(rom: &[u8]) -> Result<[u8; 32], String> {
         }
         Ok(index.digest)
     }
-    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "parallel"))]
     {
         let _ = rom;
-        Err("the design B ROM needs the parallel BLAKE3 build".into())
+        Err("the design B ROM needs the parallel build".into())
     }
 }
 
@@ -154,7 +146,8 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's, every piece
 /// template that holds leaves stamped a call of some such walk (a template without leaves is
 /// never stamped, its calls run the body: named, and it fails nothing), every record of the
-/// bundle is visited by some proof, every release macro passes the checks a verify runs on the
+/// bundle is visited by some proof, every record of the release macros file (K, C and E) is taken
+/// by a group of some such walk ([`super::kc_bundle::GateWalks::macros_checked`]), every release macro passes the checks a verify runs on the
 /// ones it uses, some verify closed a record from the bundle's shipped items, and the environment
 /// holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
 /// record its groups and the proofs that cover it, then the summary line. Needs the walk
@@ -182,11 +175,7 @@ pub fn kc_release_gate(
         ));
     }
     refused_up_front(elf, key, proofs.len())?;
-    #[cfg(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    ))]
+    #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
     {
         use super::kc_bundle::{
             GATE_HITS, GATE_WALKS, GateWalks, KC_SHADOW_ARM, gate_verdict, release_bundle,
@@ -205,7 +194,7 @@ pub fn kc_release_gate(
         let pin = key.designb_kc_bundle().expect("checked up front");
         super::designb_host::verify::kc_pin_holds(path, own, pin, key).map_err(refused)?;
         let read = std::fs::read(path).map_err(|e| format!("KC RELEASE GATE: {path}: {e}"))?;
-        if *blake3::hash(&read).as_bytes() != own.file_digest {
+        if super::verifier_key::key_digest(&read) != own.file_digest {
             return Err(format!(
                 "KC RELEASE GATE: FAIL: {path} changed under the gate"
             ));
@@ -261,7 +250,7 @@ pub fn kc_release_gate(
             visits.push((name.clone(), m));
         }
         let (_, b) = release_bundle()?.ok_or("KC RELEASE GATE: refused: no K / C bundle read")?;
-        let records: Vec<[u8; 32]> = b.records.keys().copied().collect();
+        let records: Vec<super::verifier_key::KeyDigest> = b.records.keys().copied().collect();
         let mut lines = gate_verdict(&records, &visits, uncovered)?;
         // The verifies ran on closed items decoded from the bundle, as a release verify does.
         let taken = lib.made().shipped - taken;
@@ -277,7 +266,11 @@ pub fn kc_release_gate(
         let checked = std::cell::RefCell::new(Ok(Vec::new()));
         walks(&|w| {
             *checked.borrow_mut() = match w.as_ref() {
-                Some(w) => w.templates_checked(&templates),
+                Some(w) => w.templates_checked(&templates).and_then(|mut lines| {
+                    let macros = w.macros_checked(file.keys());
+                    lines.push(macros.map_err(|e| format!("{}\n{e}", lines.join("\n")))?);
+                    Ok(lines)
+                }),
                 None => Err("KC RELEASE GATE: FAIL: the walks' tally is gone".into()),
             };
         });
@@ -297,17 +290,13 @@ pub fn kc_release_gate(
             format!(
                 "KC RELEASE GATE: the prover's bundle (digest {}) equals the verifier's (digest \
                  {}) after the stamp",
-                blake3::hash(prover_bundle).to_hex(),
+                super::kc_bundle::hex(&super::verifier_key::key_digest(prover_bundle)),
                 super::kc_bundle::hex(&own.file_digest)
             ),
         );
         Ok(lines)
     }
-    #[cfg(not(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    )))]
+    #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     {
         let _ = (elf, prover_bundle, proofs);
         Err(
@@ -369,7 +358,8 @@ mod tests {
     #[test]
     fn the_gate_refuses_no_proof_another_elf_and_a_key_without_a_bundle() {
         let elf = b"the guest";
-        let key = VerifierKey::new(elf).with_designb_kc_bundle([7; 32]);
+        let key = VerifierKey::new(elf)
+            .with_designb_kc_bundle([7; super::super::verifier_key::KEY_DIGEST_BYTES]);
         assert_eq!(refused_up_front(elf, &key, 1), Ok(()));
         let why = refused_up_front(elf, &key, 0).unwrap_err();
         assert!(why.contains("refused: no proof given"), "{why}");

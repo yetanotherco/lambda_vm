@@ -103,6 +103,19 @@ argue.rs: pub alpha: B::Ext,
 argue.rs: pub powers: usize,
 argue.rs: pub fn emit_walk_segment<
 argue.rs: pub fn emit_walk_segment_classed<
+b2.rs: pub const BLOCK_BYTES: usize = 128;
+b2.rs: pub enum Cv<C> {
+b2.rs: pub enum Half<C> {
+b2.rs: pub enum Count<C> {
+b2.rs: pub struct Out<C> {
+b2.rs: pub words: [C; 4],
+b2.rs: pub tail: Option<C>,
+b2.rs: pub fn node<B: KcBuild>(b: &mut B, outlen: u8, o: &Out<B::Cell>) -> B::Digest {
+b2.rs: pub fn chain<B: KcBuild>(
+b2.rs: pub fn felts<B: KcBuild>(
+b2.rs: pub fn pair<B: KcBuild>(b: &mut B, outlen: u8, left: &[B::Cell], right: &[B::Cell]) -> B::Digest {
+b2.rs: pub fn pair40<B: KcBuild>(b: &mut B, outlen: u8, left: &[B::Cell], right: &[B::Cell]) -> B::Digest {
+b2.rs: pub fn prefix_words<B: KcBuild>(b: &mut B, prefix: &[u32; 16]) -> [B::Cell; 4] {
 b3.rs: pub const BLOCK_LEN: usize = 64;
 b3.rs: pub const fn num_blocks(len_bytes: usize) -> usize {
 b3.rs: pub const fn block_flags(index: usize, num_blocks: usize) -> u32 {
@@ -258,7 +271,6 @@ epoch.rs: pub fn emit_grinding_check<B: KcBuild>(
 fold.rs: pub fn prepare_lean_alphas<B: KcBuild>(b: &mut B, alphas: &[B::Ext]) -> (Vec<B::Ext>, B::Felt) {
 fold.rs: pub fn emit_fold_coset_lean_at<B: KcBuild>(
 fold.rs: pub fn emit_fold_coset_lean<B: KcBuild>(
-hint.rs: pub const NODE_WORDS: usize = 2;
 hint.rs: pub struct RoundWords {
 hint.rs: pub messages: usize,
 hint.rs: pub carries: [bool; 3],
@@ -269,6 +281,7 @@ hint.rs: pub base_block: bool,
 hint.rs: pub path: usize,
 hint.rs: pub next: bool,
 hint.rs: pub sent: usize,
+hint.rs: pub node: usize,
 hint.rs: pub fn words(&self) -> usize {
 hint.rs: pub enum CurrentBlock<B: KcBuild> {
 hint.rs: pub type CurrentOpening<B> = (CurrentBlock<B>, Vec<<B as KcBuild>::Digest>);
@@ -344,6 +357,7 @@ ladder.rs: pub fn emit_active_bits<B: KcBuild>(b: &mut B, m: B::Felt, cap: usize
 ladder.rs: pub fn emit_ladders<B: KcBuild, T: Transcript<B>>(
 lib.rs: pub mod air;
 lib.rs: pub mod argue;
+lib.rs: pub mod b2;
 lib.rs: pub mod b3;
 lib.rs: pub mod block;
 lib.rs: pub mod bus;
@@ -360,6 +374,8 @@ lib.rs: pub mod pre;
 lib.rs: pub mod stacked;
 lib.rs: pub mod tr;
 lib.rs: pub enum Code {
+lib.rs: pub enum NodeHash {
+lib.rs: pub const fn node_words(self) -> usize {
 lib.rs: pub enum ConstUse<L> {
 lib.rs: pub trait KcBuild {
 lib.rs: type Felt: Copy;
@@ -401,13 +417,15 @@ lib.rs: fn felt_cell(&mut self, f: Self::Felt) -> Self::Cell;
 lib.rs: fn felt_ext(&mut self, f: Self::Felt) -> Self::Ext;
 lib.rs: fn cell_felt(&mut self, c: Self::Cell) -> Self::Felt;
 lib.rs: fn ext_cell(&mut self, e: Self::Ext) -> Self::Cell;
-lib.rs: fn digest_of(&mut self, words: [Self::Cell; 2]) -> Self::Digest;
+lib.rs: fn digest_of(&mut self, words: &[Self::Cell]) -> Self::Digest;
 lib.rs: fn pack_ext(&mut self, coords: &[Self::Felt]) -> Self::Ext;
 lib.rs: fn cap_table(&mut self, words: &[Self::Cell]) -> Self::CapTable;
 lib.rs: fn cap_read(&mut self, table: Self::CapTable, bits: &[Self::Bit]) -> Self::Cell;
 lib.rs: fn select(&mut self, bit: Self::Bit, l: Self::Cell, r: Self::Cell) -> [Self::Cell; 2];
 lib.rs: fn b3_compress(
 lib.rs: fn b3_compress_rev(
+lib.rs: fn b2_compress(
+lib.rs: fn b2_compress_tail(
 lib.rs: fn unpack(&mut self, w: Self::Cell) -> [Self::Felt; 4];
 lib.rs: fn pack_word(&mut self, lanes: [Self::Felt; 4]) -> Self::Cell;
 lib.rs: fn hint_run(&mut self, at: &mut Self::Cursor, count: usize) -> Vec<Self::Ext>;
@@ -418,7 +436,7 @@ lib.rs: fn bit_dec(&mut self, x: Self::Felt, n: usize) -> Vec<Self::Bit>;
 lib.rs: fn enter(&mut self, label: &'static str);
 lib.rs: fn leave(&mut self, label: &'static str);
 lib.rs: fn piece<O: piece::PieceOut<Self>>(
-open.rs: pub type RootLanes<F> = [[F; 4]; 2];
+open.rs: pub type RootLanes<F> = Vec<[F; 4]>;
 open.rs: pub enum BlockValues<'a, B: KcBuild> {
 open.rs: pub fn len(&self) -> usize {
 open.rs: pub fn is_empty(&self) -> bool {
@@ -430,7 +448,8 @@ open.rs: pub struct JointLeaf {
 open.rs: pub blocks: usize,
 open.rs: pub per_block: usize,
 open.rs: pub midstate: [u32; 8],
-open.rs: pub fn words<B: KcBuild>(d: &B::Digest) -> [B::Cell; 2] {
+open.rs: pub prefix: Option<[u32; 16]>,
+open.rs: pub fn words<B: KcBuild>(d: &B::Digest) -> &[B::Cell] {
 open.rs: pub fn hash_pair<B: KcBuild>(b: &mut B, left: &B::Digest, right: &B::Digest) -> B::Digest {
 open.rs: pub fn leaf_hash<B: KcBuild>(b: &mut B, values: &[B::Felt]) -> B::Digest {
 open.rs: pub fn emit_block_leaf<B: KcBuild>(
@@ -499,6 +518,7 @@ stacked.rs: pub weight: E,
 stacked.rs: pub struct WeightPlan {
 stacked.rs: pub parents: Vec<Vec<usize>>,
 stacked.rs: pub groups: Vec<WeightGroup>,
+stacked.rs: pub per_bit: bool,
 stacked.rs: pub struct WeightGroup {
 stacked.rs: pub leader: usize,
 stacked.rs: pub prefix: usize,

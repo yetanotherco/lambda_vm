@@ -79,6 +79,61 @@ fn a_second_send_slot_is_refused() {
     ));
 }
 
+/// Two compressions under the lever: the first with its tail and reversed digest (all seven send
+/// slots live), the second without (its tail and reversed slots at address 0), each output read.
+fn b2l_program() -> LfmProgram {
+    use super::builder::{B2Cv, B2Half};
+    let mut b = LfmBuilder::new().with_witness_mult();
+    let z = b.digest_const([FE::zero(); 4]).as_cell();
+    let outlen = super::b3l_tables::b2l_outlen() as u8;
+    let halves = || [B2Half::Lanes([z; 4]), B2Half::Lanes([z; 4])];
+    let full = b.b2_compress(outlen, B2Cv::Iv, halves(), 128, true, true, true);
+    let bare = b.b2_compress(outlen, B2Cv::Iv, halves(), 128, true, false, false);
+    for c in full.words.into_iter().chain(bare.words) {
+        b.public(c);
+    }
+    b.public(full.tail.expect("a tail"));
+    for c in full.rev.expect("a reversed digest") {
+        b.public(c);
+    }
+    compile(b.finish())
+}
+
+/// ★ `B2L_HEAD`'s seven send slots are counted: the honest program passes the premises, and a
+/// live address of the first head (an output word, its tail, a reversed word) given to a slot of
+/// the second (an output slot, the absent tail's, the absent reversed word's) is two send slots at
+/// one address, refused. Without them a second head could send a forged word at a live address
+/// with a free count.
+#[test]
+fn b2l_duplicate_send_slot_is_refused() {
+    use super::blake2b_lean::head as h;
+    let honest = b2l_program();
+    validate(&honest).expect("admissible");
+    check_witness_mult(&honest).expect("the sink and one send slot an address");
+    assert_eq!(honest.groups.b2l.real_rows, 2);
+    for (from, to) in [
+        (h::OADDR, h::OADDR + 1),
+        (h::TADDR, h::TADDR),
+        (h::RADDR + 1, h::RADDR),
+    ] {
+        let mut forged = b2l_program();
+        let g = &mut forged.groups.b2l;
+        let live = *g.at(0, from);
+        assert_ne!(live, FE::zero(), "column {from} of the first head is live");
+        g.set(1, to, live);
+        assert!(
+            matches!(
+                check_witness_mult(&forged),
+                Err(LfmViolation::DoubleSendSlot {
+                    chip: "B2L_HEAD",
+                    ..
+                })
+            ),
+            "column {from} of the first head copied to column {to} of the second"
+        );
+    }
+}
+
 /// ★ An Unpack row's word address is a RECEIVE address: it counts as a send
 /// slot only on Pack rows (the gate zeroes its count elsewhere). Counted on
 /// every row, the honest program would read as a double write.
@@ -589,7 +644,7 @@ fn every_instruction_sends_only_its_writes() {
 /// send address columns, gated exactly where the column is also a receive
 /// address (the lanes chip), and its gate is 1 on a real row exactly when no
 /// receive at that column is live there. A chip with no slot list sends
-/// nothing on `LfmMem`, but `B2L_HEAD`, which the lever refuses.
+/// nothing on `LfmMem`.
 #[test]
 fn the_validators_send_slots_are_the_airs() {
     let airs = chip_airs();
@@ -609,7 +664,7 @@ fn the_validators_send_slots_are_the_airs() {
         let receives: Vec<&BusInteraction> = mem.iter().copied().filter(|i| !i.is_sender).collect();
         let Some((_, group, list)) = slots.iter().find(|(chip, ..)| chip == name) else {
             assert!(
-                senders.is_empty() || name == B2L_HEAD_NAME,
+                senders.is_empty(),
                 "{name}: sends on LfmMem with no slot list"
             );
             continue;

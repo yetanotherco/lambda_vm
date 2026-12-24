@@ -241,7 +241,9 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // tiers and 44 under design B (a format each, refused by the other builds
     // by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    let version = if cfg!(feature = "designb-v3") {
+    let version = if cfg!(all(feature = "blake2b-320", feature = "canon-tiers")) {
+        if cfg!(feature = "designb-v3") { 50 } else { 48 }
+    } else if cfg!(feature = "designb-v3") {
         44
     } else if cfg!(feature = "canon-tiers") {
         15
@@ -1610,6 +1612,7 @@ const OLD_VERSION_2: &str = match super::last_level::LAST_FILE_VERSION_COMPRESSI
     44 => "LVLF version 2, expected version 44",
     36 => "LVLF version 2, expected version 36",
     46 => "LVLF version 2, expected version 46",
+    48 => "LVLF version 2, expected version 48",
     _ => panic!("a new file version: say here what its reader answers"),
 };
 

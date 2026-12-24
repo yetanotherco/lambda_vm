@@ -270,9 +270,9 @@ fn paged_inv_of(program: &LfmProgram) -> Option<&[Vec<u32>]> {
 
 #[inline]
 fn paged_slot(inv: &[Vec<u32>], instr: &Instr, slot: u32) -> u32 {
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     return super::designb_host::paged_slot(inv, instr, slot);
-    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "parallel"))]
     {
         let _ = (inv, instr);
         slot

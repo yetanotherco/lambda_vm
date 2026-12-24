@@ -1082,18 +1082,19 @@ fn run_entry(
     front_end: u64,
     at: usize,
     out: &mut Vec<Entry>,
+    (base, stride): &mut (Vec<u64>, Vec<i64>),
 ) -> Result<(), String> {
     let run = &g.rec.runs[ri];
     let n = run.base.len();
-    let (mut base, mut stride) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    if resolve_run(run, g, front_end, &mut base, &mut stride)? {
+    // Resolved into the caller's scratch lists: a run taken leaf by leaf allocates nothing here.
+    if resolve_run(run, g, front_end, base, stride)? {
         out.push(Entry {
             body: run.body,
             first_seg: at,
             count: run.count,
             seg_stride: 1,
-            base,
-            stride,
+            base: base.clone(),
+            stride: stride.clone(),
         });
         return Ok(());
     }
@@ -1161,13 +1162,18 @@ impl V2 {
         (t, n, ids)
     }
 
-    /// The leaves holding B3L rows, in program order, as entries: the front's and the tail's
-    /// as they are; each unit's runs of such a template at its interface, a run whose recipes
-    /// all resolve affinely as one entry ([`super::resolve_run`]), else leaf by leaf
-    /// ([`super::leaf_words`], its literal lanes from the run's first lane).
+    /// The leaves holding B3L rows, in program order, as entries ([`Self::lean_entries`]).
     pub(crate) fn b3l_entries(&self, rom: &RomMap) -> Result<Vec<Entry>, String> {
+        self.lean_entries(rom, compiler::chip::B3L)
+    }
+
+    /// The leaves holding rows of chip `b3` (B3L or B2L, the chips kept in emission order), in
+    /// program order, as entries: the front's and the tail's as they are; each unit's runs of such
+    /// a template at its interface, a run whose recipes all resolve affinely as one entry
+    /// ([`super::resolve_run`]), else leaf by leaf ([`super::leaf_words`], its literal lanes from
+    /// the run's first lane).
+    pub(crate) fn lean_entries(&self, rom: &RomMap, b3: usize) -> Result<Vec<Entry>, String> {
         let parts = self.parts.as_ref().ok_or("the units hold no walk")?;
-        let b3 = compiler::chip::B3L;
         let has = |h: &u128| rom.get(h).is_some_and(|b| b.rows[b3] > 0);
         let copy = |e: &Entry| Entry {
             body: e.body,
@@ -1195,6 +1201,7 @@ impl V2 {
             .zip(self.preps.par_iter().zip(&firsts))
             .map(|(g, (p, &first))| -> Result<Vec<Entry>, String> {
                 let mut out = Vec::new();
+                let mut sc = (Vec::new(), Vec::new());
                 let mut at = first;
                 let mut calls = g.calls.iter().peekable();
                 // A stamped call as a group of its own: its template's record at the call's bases,
@@ -1226,7 +1233,7 @@ impl V2 {
                             let mut l = at;
                             for (k, run) in own.rec.runs.iter().enumerate() {
                                 if has(&run.body) {
-                                    run_entry(&own, t, k, parts.front_end, l, &mut out)?;
+                                    run_entry(&own, t, k, parts.front_end, l, &mut out, &mut sc)?;
                                 }
                                 l += run.count as usize;
                             }
@@ -1237,7 +1244,7 @@ impl V2 {
                         break;
                     };
                     if has(&run.body) {
-                        run_entry(g, p, ri, parts.front_end, at, &mut out)?;
+                        run_entry(g, p, ri, parts.front_end, at, &mut out, &mut sc)?;
                     }
                     at += run.count as usize;
                 }
@@ -1318,7 +1325,7 @@ type PrepCell = std::sync::OnceLock<Result<Arc<Prep>, String>>;
 /// ([`MacroFile::get`]), then its structure under the ROM and its memory premises ([`Prep::of`]).
 /// A verify does this for the records its block asks for, so a release does it for all of them.
 /// Returns the number of records; a bad one is refused by its number.
-#[cfg(any(test, all(feature = "parallel", not(feature = "blake2b-320"))))]
+#[cfg(any(test, feature = "parallel"))]
 pub(crate) fn check_macros(
     file: &MacroFile,
     rom: &RomMap,
@@ -2121,7 +2128,7 @@ pub(crate) mod tests {
         super::super::super::verify::ReleaseKey {
             rom,
             facts,
-            file_digest: [0; 32],
+            file_digest: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
             path: "test".into(),
         }
     }
@@ -2147,7 +2154,8 @@ pub(crate) mod tests {
             front_reads: Vec::new(),
             label: 0,
             label_fixed: true,
-            stream: [0; 32],
+            stream: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
+            slot_words: SlotWords::default(),
         }
     }
 
@@ -2245,7 +2253,8 @@ pub(crate) mod tests {
         const K: &str = "KECCAK_RND/(1480, 16)/None;|Ly|T1";
         let k = key2();
         let sound = || GroupRec {
-            stream: [1; 32],
+            stream: [1; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
+            slot_words: SlotWords::default(),
             ..honest()
         };
         let check = |recs: &[(String, GroupRec)]| {

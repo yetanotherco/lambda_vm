@@ -32,7 +32,7 @@ pub mod chips;
 #[cfg(feature = "parallel")]
 pub mod cluster_levels;
 pub mod compiler;
-#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[cfg(feature = "parallel")]
 pub(crate) mod designb_host;
 pub(crate) mod designb_tier;
 pub mod device_permit;
@@ -189,7 +189,7 @@ pub(crate) mod default_block_tests;
 #[cfg(test)]
 mod exec_identity_tests;
 #[cfg(all(test, feature = "parallel"))]
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub(crate) mod file_tamper_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod last_level_tests;
@@ -220,6 +220,9 @@ mod preprocessed_tests;
 mod program_fast_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod public_tree_tests;
+#[cfg(test)]
+#[path = "whir_b3_tests/round_form_cases.rs"]
+pub(crate) mod round_form_cases;
 #[cfg(all(test, feature = "parallel"))]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod round_form_level_tests;
@@ -232,7 +235,6 @@ pub(crate) mod whir_air_tests;
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_b3_tests;
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(test)]
 mod whir_batch_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -249,6 +251,8 @@ mod whir_bus_tests;
 mod whir_chain_tests;
 #[cfg(test)]
 mod whir_fold_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod whir_stacked_kc_tests;
 
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test

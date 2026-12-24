@@ -10,6 +10,7 @@ use std::time::Instant;
 use super::super::{NONE, affine_runs, fe_i64};
 use super::*;
 use crate::lfm::builder::WordMap;
+use crate::tables::types::EXT_DEGREE;
 
 /// `b - a` as an exact i64, if it is one.
 #[inline(always)]
@@ -483,6 +484,55 @@ fn lane_ends(pairs: &[(u32, u32, FEE)]) -> Vec<(u32, u32)> {
     out
 }
 
+/// A sum of products `a · b` (`a` a word, `b` an extension value) kept as integers: per
+/// coordinate the 128-bit sum of `a` times the coordinate's representative and how often that sum
+/// wrapped, reduced once by [`Self::value`]. The field is exact, so the value is the sum of the
+/// field products `FE::from(a) · b`; only the reductions move to the end.
+///
+/// Exact for any operands and any number of terms below 2^64, by these bounds:
+/// - `a` and a coordinate's representative are each at most 2^64 - 1 (any u64, canonical or
+///   not), so one product is at most (2^64 - 1)^2 = 2^128 - 2^65 + 1 < 2^128;
+/// - adding a value below 2^128 to a u128 wraps at most once, and each wrap is counted, so after
+///   `t` terms the integer sum is exactly `lo + wraps · 2^128` with `wraps <= t`;
+/// - `wraps` is a u64: it cannot overflow before 2^64 terms. Here the terms of one lane are the
+///   pages of one template piece, at most `pages.len()`, which the u32 page indices bound by 2^32.
+///
+/// [`Self::value`] reduces `lo + wraps · 2^128` with field operations only.
+#[derive(Clone, Copy)]
+struct WordSum {
+    lo: [u128; EXT_DEGREE],
+    wraps: [u64; EXT_DEGREE],
+}
+
+impl WordSum {
+    const ZERO: Self = Self {
+        lo: [0; EXT_DEGREE],
+        wraps: [0; EXT_DEGREE],
+    };
+
+    #[inline(always)]
+    fn add(&mut self, a: u64, b: &FEE) {
+        for (i, x) in b.value().iter().enumerate() {
+            let (s, wrapped) = self.lo[i].overflowing_add(u128::from(a) * u128::from(*x.value()));
+            self.lo[i] = s;
+            self.wraps[i] += u64::from(wrapped);
+        }
+    }
+
+    /// The sum in the field: `lo + wraps · 2^128`, with `2^64 = 2^32 - 1` and
+    /// `2^128 = (2^32 - 1)^2` modulo the prime.
+    fn value(&self) -> FEE {
+        let two64 = FE::from(u64::from(u32::MAX));
+        let two128 = two64 * two64;
+        FEE::new(core::array::from_fn(|i| {
+            let lo = self.lo[i];
+            FE::from(lo as u64)
+                + FE::from((lo >> 64) as u64) * two64
+                + FE::from(self.wraps[i]) * two128
+        }))
+    }
+}
+
 /// Adds each lane's `acc` times its pairs' sums to their columns.
 fn add_lanes(out: &mut [FEE], pairs: &[(u32, u32, FEE)], ends: &[(u32, u32)], acc: &[FEE]) {
     let mut at = 0usize;
@@ -556,8 +606,11 @@ pub(crate) fn eval_rel(
         let mut a = FEE::zero();
         let mut bsum = FEE::zero();
         let (lanes, dlanes) = (lane_ends(rp), lane_ends(dp));
-        let mut acc = vec![FEE::zero(); lanes.len()];
+        let mut acc = vec![WordSum::ZERO; lanes.len()];
         let mut accd = vec![FEE::zero(); dlanes.len()];
+        // The piece's index sums by block size `k`: `Σ_j 2^j · r[n - d - 1 - j]` over `j < k`
+        // (the middle variables of a page of `2^k` repeats), each made once for the piece.
+        let mut mids: [Option<FEE>; 65] = [None; 65];
         for &pi in pis {
             let p = &pages[pi as usize];
             let (k, d) = (p.k as usize, p.d as usize);
@@ -565,20 +618,23 @@ pub(crate) fn eval_rel(
             let top = top_of(k + d, p.offset >> (k + d));
             let it = &items[p.e as usize];
             for (slot, (x, _)) in acc.iter_mut().zip(&lanes) {
-                *slot += &FE::from(it.red[*x as usize]) * &top;
+                slot.add(it.red[*x as usize], &top);
             }
             work += lanes.len();
             a += top;
             if k == 0 && p.q0 == 0 {
                 continue;
             }
-            let mid = &r[h..h + k];
-            let mut index = FEE::from(p.q0 as u64);
-            let mut weight = FE::one();
-            for bit in mid.iter().rev() {
-                index += &weight * bit;
-                weight = &weight + &weight;
-            }
+            let mid = *mids[k].get_or_insert_with(|| {
+                let mut sum = FEE::zero();
+                let mut weight = FE::one();
+                for bit in r[h..h + k].iter().rev() {
+                    sum += &weight * bit;
+                    weight = &weight + &weight;
+                }
+                sum
+            });
+            let index = FEE::from(p.q0 as u64) + mid;
             let ti = &top * &index;
             if fold {
                 bsum += ti;
@@ -593,6 +649,7 @@ pub(crate) fn eval_rel(
             out[col] += &s0[col] * &a;
             out[col] += &d0[col] * &bsum;
         }
+        let acc: Vec<FEE> = acc.iter().map(WordSum::value).collect();
         add_lanes(&mut out, rp, &lanes, &acc);
         add_lanes(&mut out, dp, &dlanes, &accd);
     }
@@ -2063,6 +2120,73 @@ pub(crate) mod tests {
 
     use super::units::tests::{Case, Rng};
 
+    /// The plain field sum of `a · b`, as the page loop made it before [`WordSum`].
+    fn field_sum(terms: &[(u64, FEE)]) -> FEE {
+        terms
+            .iter()
+            .fold(FEE::zero(), |s, (a, b)| s + &FE::from(*a) * b)
+    }
+
+    fn word_sum(terms: &[(u64, FEE)]) -> FEE {
+        let mut w = WordSum::ZERO;
+        for (a, b) in terms {
+            w.add(*a, b);
+        }
+        w.value()
+    }
+
+    /// Worst case: every word 2^64 - 1, every coordinate p - 1, so every product is the largest
+    /// a canonical coordinate gives and the 128-bit sum wraps on about every term; 2^20 terms,
+    /// over a million wraps. Also the largest words with each coordinate p - 1 alone.
+    #[test]
+    fn word_sums_are_exact_at_the_largest_operands() {
+        let pm1 = FE::zero() - FE::one();
+        let all = FEE::new(core::array::from_fn(|_| pm1));
+        for n in [1usize, 2, 3, 1000, 1 << 20] {
+            let terms = vec![(u64::MAX, all); n];
+            assert_eq!(word_sum(&terms), field_sum(&terms), "{n} terms");
+            let terms = vec![(0xFFFF_FFFF_0000_0000u64, all); n];
+            assert_eq!(word_sum(&terms), field_sum(&terms), "{n} terms of p - 1");
+        }
+        for i in 0..EXT_DEGREE {
+            let one = FEE::new(core::array::from_fn(
+                |j| if j == i { pm1 } else { FE::zero() },
+            ));
+            let terms = vec![(u64::MAX, one); 4097];
+            assert_eq!(word_sum(&terms), field_sum(&terms), "coordinate {i}");
+        }
+        let mut w = WordSum::ZERO;
+        assert_eq!(w.value(), FEE::zero());
+        w.add(u64::MAX, &all);
+        w.add(0, &all);
+        assert_eq!(w.value(), field_sum(&[(u64::MAX, all)]));
+    }
+
+    /// Random words and values (words often near 2^64 or p, values often p - 1) against the field sum.
+    #[test]
+    fn word_sums_match_the_field_sums() {
+        let mut g = Rng::new(0x5ead);
+        let pm1 = FE::zero() - FE::one();
+        for case in 0..200 {
+            let n = 1 + g.below(3000) as usize;
+            let terms: Vec<(u64, FEE)> = (0..n)
+                .map(|_| {
+                    let a = match g.below(4) {
+                        0 => u64::MAX - g.below(1 << 33),
+                        1 => g.below(1 << 20),
+                        _ => g.word(),
+                    };
+                    let b = FEE::new(core::array::from_fn(|_| match g.below(3) {
+                        0 => pm1,
+                        _ => FE::from(g.word()),
+                    }));
+                    (a, b)
+                })
+                .collect();
+            assert_eq!(word_sum(&terms), field_sum(&terms), "case {case}");
+        }
+    }
+
     /// The case's items as [`verifier_v3`] makes them, each group by one of its four ways: its
     /// record's closed items from the class reductions, the same over its expanded leaves, a cut
     /// (calls of one length, or hint calls), glue. Returns how many groups took each.
@@ -2350,7 +2474,12 @@ pub(crate) mod tests {
 
     fn random_point(n: usize, g: &mut Rng) -> Vec<FEE> {
         (0..n)
-            .map(|_| FEE::new([FE::from(g.word()), FE::from(g.next()), FE::from(g.word())]))
+            // Word, next, word, ...: the cubic build's draws in its order, one more in the quartic.
+            .map(|_| {
+                FEE::new(std::array::from_fn(|i| {
+                    FE::from(if i % 2 == 1 { g.next() } else { g.word() })
+                }))
+            })
             .collect()
     }
 

@@ -1,15 +1,16 @@
 //! WHIR openings (the prover's `lfm::whir_open`, the Merkle walk of `lfm::edsl` and
 //! `lfm::merkle_cap`): leaf hashes, the Merkle walk, a tree's root and its authenticated cap.
-//! BLAKE3 only: a node is two words.
+//! Under the builder's node hash ([`crate::NodeHash`]): BLAKE3 (two-word nodes) or BLAKE2b (two
+//! words at 32 bytes, three at 40).
 
 use alloc::vec::Vec;
 
-use crate::KcBuild;
 use crate::b3::{self, Cv};
 use crate::cap::pack_digest;
+use crate::{KcBuild, NodeHash};
 
-/// A tree's root, unpacked once: one `[felt; 4]` a word.
-pub type RootLanes<F> = [[F; 4]; 2];
+/// A tree's root, unpacked once: one `[felt; 4]` a word, [`NodeHash::node_words`] of them.
+pub type RootLanes<F> = Vec<[F; 4]>;
 
 /// An opened block: round 0's base values, or extension values after it.
 pub enum BlockValues<'a, B: KcBuild> {
@@ -59,32 +60,53 @@ pub struct QueryOpening<'a, B: KcBuild> {
 }
 
 /// A joint round 0's leaf: `blocks` base blocks of `per_block` values, hashed after a constant
-/// prefix block whose chaining value is `midstate` (a function of the two counts).
+/// prefix block (a function of the two counts): under BLAKE3 from that block's chaining value
+/// `midstate`; under BLAKE2b (no midstate) the block itself, `prefix`'s sixteen halves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JointLeaf {
     pub blocks: usize,
     pub per_block: usize,
     pub midstate: [u32; 8],
+    pub prefix: Option<[u32; 16]>,
 }
 
-/// A node's two words.
-pub fn words<B: KcBuild>(d: &B::Digest) -> [B::Cell; 2] {
+/// A node's words: [`NodeHash::node_words`] of them (checked).
+pub fn words<B: KcBuild>(d: &B::Digest) -> &[B::Cell] {
     let w = d.as_ref();
-    assert_eq!(w.len(), 2, "a BLAKE3 node is two words");
-    [w[0], w[1]]
+    assert_eq!(w.len(), B::HASH.node_words(), "a node is its hash's words");
+    w
 }
 
-/// The Merkle parent hash `hash(left ‖ right)`: one block of the two nodes' four words.
+/// The Merkle parent hash `hash(left ‖ right)`: under BLAKE3 one block of the two nodes' four
+/// words; under BLAKE2b one compression ([`crate::b2::pair`]).
 pub fn hash_pair<B: KcBuild>(b: &mut B, left: &B::Digest, right: &B::Digest) -> B::Digest {
-    let out = b3::hash_pair(b, words::<B>(left), words::<B>(right), 64);
-    b.digest_of(out)
+    match B::HASH {
+        NodeHash::Blake3 => {
+            let (l, r) = (words::<B>(left), words::<B>(right));
+            let out = b3::hash_pair(b, [l[0], l[1]], [r[0], r[1]], 64);
+            b.digest_of(&out)
+        }
+        NodeHash::Blake2b(outlen) => {
+            let (l, r): (Vec<B::Cell>, Vec<B::Cell>) =
+                (words::<B>(left).to_vec(), words::<B>(right).to_vec());
+            crate::b2::pair(b, outlen, &l, &r)
+        }
+    }
 }
 
 /// A Merkle leaf over `values`' canonical big-endian bytes, eight felts a block.
 pub fn leaf_hash<B: KcBuild>(b: &mut B, values: &[B::Felt]) -> B::Digest {
     assert!(!values.is_empty(), "a leaf covers at least one column");
-    let d = b3::felt_chain(b, Cv::Iv, 0, values, 8 * values.len());
-    b.digest_of(d)
+    match B::HASH {
+        NodeHash::Blake3 => {
+            let d = b3::felt_chain(b, Cv::Iv, 0, values, 8 * values.len());
+            b.digest_of(&d)
+        }
+        NodeHash::Blake2b(outlen) => {
+            let o = crate::b2::felts(b, outlen, None, values);
+            crate::b2::node(b, outlen, &o)
+        }
+    }
 }
 
 /// A block's leaf: its base felts, or each extension value's `ext_degree` coordinates.
@@ -132,14 +154,27 @@ pub fn emit_joint_block_leaf<B: KcBuild>(
         joint.per_block,
         "the prefix names the leaf's block width"
     );
-    let d = b3::felts_resumed(b, &joint.midstate, 1, felts);
-    let d = b.digest_of(d);
+    let d = match B::HASH {
+        NodeHash::Blake3 => {
+            let d = b3::felts_resumed(b, &joint.midstate, 1, felts);
+            b.digest_of(&d)
+        }
+        NodeHash::Blake2b(outlen) => {
+            let prefix = match &joint.prefix {
+                Some(p) => p,
+                None => panic!("a BLAKE2b joint leaf names its prefix block"),
+            };
+            let words = crate::b2::prefix_words(b, prefix);
+            let o = crate::b2::felts(b, outlen, Some(words), felts);
+            crate::b2::node(b, outlen, &o)
+        }
+    };
     b.leave("emit_blake3_joint_leaf");
     b.leave("emit_joint_block_leaf");
     d
 }
 
-/// Walk an authentication path, `bits` low first: per level both words selected on the bit
+/// Walk an authentication path, `bits` low first: per level every word selected on the bit
 /// (`0`: the current node is the left child), then the parent hash.
 pub fn merkle_walk<B: KcBuild>(
     b: &mut B,
@@ -151,12 +186,17 @@ pub fn merkle_walk<B: KcBuild>(
     assert_eq!(bits.len(), siblings.len(), "one sibling per level");
     let mut current = leaf;
     for (bit, sibling) in bits.iter().zip(siblings) {
-        let c = words::<B>(&current);
-        let s = words::<B>(sibling);
-        let [l0, r0] = b.select(*bit, c[0], s[0]);
-        let [l1, r1] = b.select(*bit, c[1], s[1]);
-        let left = b.digest_of([l0, l1]);
-        let right = b.digest_of([r0, r1]);
+        let c = words::<B>(&current).to_vec();
+        let s = words::<B>(sibling).to_vec();
+        let mut l = Vec::with_capacity(c.len());
+        let mut r = Vec::with_capacity(c.len());
+        for (x, y) in c.iter().zip(&s) {
+            let [lw, rw] = b.select(*bit, *x, *y);
+            l.push(lw);
+            r.push(rw);
+        }
+        let left = b.digest_of(&l);
+        let right = b.digest_of(&r);
         current = hash_pair(b, &left, &right);
     }
     b.leave("merkle_walk");
@@ -198,7 +238,8 @@ pub fn assert_word_eq<B: KcBuild>(b: &mut B, x: B::Cell, y: B::Cell) {
 
 /// A node equals a root's lanes, word by word.
 pub fn assert_digest_eq_lanes<B: KcBuild>(b: &mut B, d: &B::Digest, lanes: &RootLanes<B::Felt>) {
-    let w = words::<B>(d);
+    let w = words::<B>(d).to_vec();
+    assert_eq!(w.len(), lanes.len(), "a node and its root are one width");
     for (cell, word) in w.iter().zip(lanes) {
         assert_word_eq_lanes(b, *cell, word);
     }
@@ -325,13 +366,13 @@ impl<B: KcBuild> CapCells<B> {
             return;
         }
         let node = self.select(b, top_bits);
-        let (x, y) = (words::<B>(&walked), words::<B>(&node));
+        let (x, y) = (words::<B>(&walked).to_vec(), words::<B>(&node).to_vec());
         for (x, y) in x.iter().zip(&y) {
             assert_word_eq(b, *x, *y);
         }
     }
 
-    /// The node at the top bits, low first: a balanced mux over both words, pairs `(2t, 2t + 1)`.
+    /// The node at the top bits, low first: a balanced mux over every word, pairs `(2t, 2t + 1)`.
     fn select(&self, b: &mut B, top_bits: &[B::Bit]) -> B::Digest {
         assert_eq!(top_bits.len(), self.height, "one mux level per index bit");
         let mut level: Vec<B::Digest> = self.cap.clone();
@@ -339,10 +380,13 @@ impl<B: KcBuild> CapCells<B> {
             level = level
                 .chunks_exact(2)
                 .map(|pair| {
-                    let (l, r) = (words::<B>(&pair[0]), words::<B>(&pair[1]));
-                    let w0 = b.select(*bit, l[0], r[0])[0];
-                    let w1 = b.select(*bit, l[1], r[1])[0];
-                    b.digest_of([w0, w1])
+                    let (l, r) = (words::<B>(&pair[0]).to_vec(), words::<B>(&pair[1]).to_vec());
+                    let w: Vec<B::Cell> = l
+                        .iter()
+                        .zip(&r)
+                        .map(|(x, y)| b.select(*bit, *x, *y)[0])
+                        .collect();
+                    b.digest_of(&w)
                 })
                 .collect();
         }

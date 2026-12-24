@@ -933,7 +933,7 @@ const SETS: usize = 16;
 
 type RecOf = dyn Fn(&str) -> Option<Result<Arc<GroupRec>, String>> + Send + Sync;
 type Slot = OnceLock<Result<Arc<KcClosed>, String>>;
-type Source = Option<([u8; 32], bool)>;
+type Source = Option<(crate::lfm::verifier_key::KeyDigest, bool)>;
 
 /// What a library closed so far: records (one closed from two sources counts twice), items, and
 /// the milliseconds of finding the items, of checking them against their records (CPU) and of the classes' reductions (wall).
@@ -1142,7 +1142,8 @@ impl ClosedLib {
     pub(crate) fn shipped_section<'k>(
         &self,
         keys: impl Iterator<Item = &'k str>,
-    ) -> Result<std::collections::BTreeMap<[u8; 32], Vec<u8>>, String> {
+    ) -> Result<std::collections::BTreeMap<crate::lfm::verifier_key::KeyDigest, Vec<u8>>, String>
+    {
         keys.map(|k| {
             let c = self
                 .get(k)?
@@ -1370,7 +1371,8 @@ pub(crate) fn test_rec(reps: u32) -> GroupRec {
         front_reads: Vec::new(),
         label: 0,
         label_fixed: false,
-        stream: [0; 32],
+        stream: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
+        slot_words: SlotWords::default(),
     }
 }
 
@@ -1494,14 +1496,14 @@ mod tests {
     }
     /// A K / C bundle (format 4) whose section (e) is `closed` (nothing else in it).
     fn bundle_of(
-        closed: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+        closed: &std::collections::BTreeMap<crate::lfm::verifier_key::KeyDigest, Vec<u8>>,
     ) -> crate::lfm::kc_bundle::KcBundle {
         use crate::lfm::kc_bundle::{KC_SOURCE_DIGEST, KcBundle, ReleaseIds, write_bundle_with};
         let ids = ReleaseIds {
-            elf: [1; 32],
+            elf: [1; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
             shape_table: [2; 32],
-            rom: [3; 32],
-            macros: [4; 32],
+            rom: [3; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
+            macros: [4; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
         };
         let none = std::collections::BTreeMap::new();
         let bytes = write_bundle_with(&ids, &KC_SOURCE_DIGEST, &none, &none, &none, &[], closed);

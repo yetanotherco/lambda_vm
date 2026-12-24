@@ -31,6 +31,7 @@ use rayon::prelude::*;
 
 use crate::lfm::designb_host::RomMap;
 use crate::lfm::designb_host::verify::FactsMap;
+use crate::lfm::verifier_key::KeyDigest;
 
 use super::super::builder::{Ext, LfmBuilder, census_hook as hook, one_output_selects};
 use super::super::instr::{Addr, Instr};
@@ -118,7 +119,29 @@ pub(crate) struct GroupRec {
     label_fixed: bool,
     /// Change L: the recording's structural stream digest ([`hook::StreamDigest`]; zeros: none,
     /// never captured). A stripped run takes the record only when its own stream has this digest.
-    stream: [u8; 32],
+    stream: KeyDigest,
+    /// [`GroupRec::slot_words`], counted at its first use: a record's runs never change once it
+    /// is made (they are set once, before any use, in [`record_group`]).
+    slot_words: SlotWords,
+}
+
+/// The stream digest of a record that has none.
+const NO_STREAM: KeyDigest = [0; MACRO_DIGEST];
+
+/// A count made at its first use, kept beside the record. Records compare (and print) without it.
+#[derive(Clone, Default)]
+pub(crate) struct SlotWords(std::sync::OnceLock<usize>);
+
+impl PartialEq for SlotWords {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for SlotWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
 }
 
 /// A run of leaves of one body whose words are affine in the repeat: leaf `q`'s word `w` is
@@ -271,10 +294,14 @@ impl GroupRec {
 
     /// The literal lanes a replay takes (`Rc::Slot` words), whether stored or captured.
     fn slot_words(&self) -> usize {
-        self.runs
-            .iter()
-            .map(|r| r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count())
-            .sum()
+        *self.slot_words.0.get_or_init(|| {
+            self.runs
+                .iter()
+                .map(|r| {
+                    r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count()
+                })
+                .sum()
+        })
     }
 
     /// The record's digest, its label aside (the lean memo's first recording).
@@ -390,11 +417,75 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
 pub(crate) enum MemoState {
     /// A lean memo's first recording: its digest (label aside) and label, nothing held.
     Seen(u128, u64),
-    /// A confirmed record written to the release memo file ([`Disk::Write`]), nothing held.
-    Stored,
+    /// A confirmed record written to the release memo file ([`Disk::Write`]): its digest (label
+    /// aside), nothing held. A later recording that differs takes it out again
+    /// ([`MemoStore::forget`]), so what a sweep keeps does not follow the order it ran in.
+    Stored(u128),
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
     Inconsistent,
+}
+
+/// What one more recording of a key did to a lean memo ([`lean_record`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lean {
+    /// The key's first recording: nothing is kept but its digest.
+    First,
+    /// It agrees with the first: the record is confirmed (and written, under [`Disk::Write`]).
+    Confirmed,
+    /// The key was confirmed already, or had disagreed already.
+    Same,
+    /// It differs from the ones before: the key has no record, whatever comes later.
+    Differs,
+}
+
+/// ★ One recording `rec` of the key `key` in a lean memo (the release sweep's): a key's record is
+/// kept only if all of its recordings agree (their digests, the label aside) and there are two or
+/// more. A key whose recordings disagree is dropped: its record, if written, leaves the index, and
+/// no later recording brings it back. It is no error: a block's group of that key is emitted in
+/// full. So what a sweep keeps does not depend on the order its statements ran in.
+fn lean_record(
+    m: &mut HashMap<String, MemoState>,
+    disk: Disk<'_>,
+    key: &str,
+    mut rec: GroupRec,
+    instance: bool,
+) -> Result<Lean, String> {
+    let (d, label) = (rec.digest_wo_label(), rec.label);
+    let (state, did) = match m.remove(key) {
+        None => (MemoState::Seen(d, label), Lean::First),
+        Some(MemoState::Seen(d0, l0)) if d0 == d => {
+            rec.label_fixed = !instance && l0 == label;
+            let state = match disk {
+                Disk::Write(store) => {
+                    store.append(key, &rec).map_err(|e| e.to_string())?;
+                    MemoState::Stored(d)
+                }
+                _ => MemoState::Confirmed(Arc::new(rec)),
+            };
+            (state, Lean::Confirmed)
+        }
+        Some(MemoState::Stored(d0)) if d0 == d => (MemoState::Stored(d), Lean::Same),
+        Some(MemoState::Confirmed(c)) if c.digest_wo_label() == d => {
+            let c = if c.label_fixed && c.label != label {
+                let mut n = (*c).clone();
+                n.label_fixed = false;
+                Arc::new(n)
+            } else {
+                c
+            };
+            (MemoState::Confirmed(c), Lean::Same)
+        }
+        Some(MemoState::Inconsistent) => (MemoState::Inconsistent, Lean::Same),
+        Some(prev) => {
+            if let (MemoState::Stored(_), Disk::Write(store)) = (&prev, disk) {
+                store.forget(key);
+            }
+            (MemoState::Inconsistent, Lean::Differs)
+        }
+    };
+    m.insert(key.to_string(), state);
+    Ok(did)
 }
 
 /// The macro memo: shape projection -> state. Persists across blocks (the release ROM's stand-in).
@@ -1321,7 +1412,11 @@ pub(crate) struct Stats {
     /// Under [`KcWalk::Replay`]: K / C groups taken from their bundle record (nothing emitted).
     pub(crate) kc_replayed: usize,
     /// The bundle record (by key digest) each replayed, or (shadow) equal, K / C group used.
-    pub(crate) kc_hits: Vec<[u8; 32]>,
+    pub(crate) kc_hits: Vec<KeyDigest>,
+    /// Under the full check: the key of the release macro each group took (by capture or by the
+    /// K / C replay), for the release gate's tally
+    /// ([`super::super::kc_bundle::GateWalks::macros`]).
+    pub(crate) macro_hits: Vec<String>,
     /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
     /// (the second, warm run), with it, with its encoding but no hash, with no instruction
     /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
@@ -1575,7 +1670,9 @@ fn bodies_fused(
     if si != stamps.len() {
         return Err("a stamped call without its row".into());
     }
-    unread.sort_unstable();
+    // Collected in instruction order, so mostly in runs that ascend: the stable sort merges runs
+    // (a number sorts the same either way).
+    unread.sort();
     Ok((out, val0s, unread, n3, n2, splices))
 }
 
@@ -1767,7 +1864,7 @@ fn record_group(
         )
         .of_emission(&instrs, &marks, piece.end_addr - first, &outputs)
     } else {
-        [0; 32]
+        NO_STREAM
     };
     st.post_parts[0] += t_post.elapsed().as_secs_f64() * 1e3;
     let tp = Instant::now();
@@ -1836,7 +1933,9 @@ fn record_group(
     for c in stamps {
         c.unread_into(first, &mut unread);
     }
-    unread.sort_unstable();
+    // The leaves' list (sorted) and each call's (sorted, at its anchor): the stable sort merges
+    // these runs where an unstable one sorts afresh (a number sorts the same either way).
+    unread.sort();
     st.stamped += stamps.len() - hinted;
     st.stamped_leaves += stamped;
     st.v3_cut = v3_cut;
@@ -1856,6 +1955,7 @@ fn record_group(
         label: args.label,
         label_fixed: true,
         stream,
+        slot_words: SlotWords::default(),
     };
     let mut rb = RunsBuilder::default();
     let mut recipes: Vec<Rc> = Vec::new();
@@ -1955,9 +2055,11 @@ fn record_group(
         ));
     }
     (rec.runs, rec.slots) = (rb.runs, rb.slots);
+    rec.slot_words = SlotWords::default();
     st.whole = whole.map(|w| GroupRec {
         runs: w.runs,
         slots: w.slots,
+        slot_words: SlotWords::default(),
         ..rec.clone()
     });
     st.calls = calls;
@@ -2080,11 +2182,11 @@ fn expand_runs(
     }
 }
 
-/// The release prologue's digest: BLAKE3 over a domain tag, the constant count, then each
+/// The release prologue's digest: the key suite's over a domain tag, the constant count, then each
 /// release constant's address and canonical lanes, in program order (the K / C key's pin of the
 /// prologue every pooled request resolves against).
 #[cfg(test)]
-pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
+pub(crate) fn prologue_digest(instrs: &[Instr]) -> KeyDigest {
     let consts: Vec<(u64, [u64; 4])> = instrs
         .iter()
         .filter_map(|ins| match ins {
@@ -2100,8 +2202,8 @@ pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
 /// [`prologue_digest`] over the release constants as `(address, canonical lanes)`, in program
 /// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]).
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> KeyDigest {
+    let mut h = crate::lfm::verifier_key::KeyHasher::new();
     h.update(b"KCPROLOG");
     h.update(&(consts.len() as u64).to_le_bytes());
     for (addr, value) in consts {
@@ -2111,12 +2213,12 @@ pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
             h.update(&v.to_le_bytes());
         }
     }
-    *h.finalize().as_bytes()
+    h.finalize()
 }
 
 /// What a group's capture produced: its literal lanes, its structural stream digest, its address
 /// count and its bus outputs (own offsets).
-type CaptureOut<'a> = (&'a [u64], Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
+type CaptureOut<'a> = (&'a [u64], Option<&'a KeyDigest>, u64, &'a [(u64, u64)]);
 
 /// ★ kcsound stage 3, shadow mode ([`super::super::kc_bundle`]): a K or C group the release macros
 /// captured runs again, stripped, on the decoded-key arm (its key from the shared classifier, the
@@ -2168,7 +2270,7 @@ fn kc_shadow(
 
 /// A decoded-arm run's literal lanes, structural stream digest, address count, outputs and its
 /// stream's count of reads no rule names (review F2).
-type DecodedRun = (Vec<u64>, Option<[u8; 32]>, u64, Vec<(u64, u64)>, u64);
+type DecodedRun = (Vec<u64>, Option<KeyDigest>, u64, Vec<(u64, u64)>, u64);
 
 /// One stripped run of group `g` on the decoded-key arm ([`kc_shadow`]): `None` when it is not
 /// decodable (not admitted, or a digest its source lacks).
@@ -2246,7 +2348,7 @@ pub(crate) fn kc_replay(
     front: &super::super::whir_block::LeafFront,
     g: usize,
     b: &LfmBuilder,
-    prologue: &[u8; 32],
+    prologue: &KeyDigest,
 ) -> Result<Option<KcReplayed>, String> {
     use super::super::whir_block::kc::KcVerdict;
     // Review R-KCREPLAY-RO F5 / C2: the replay is verifier-only. Its bundle comes from the walk's
@@ -2276,7 +2378,7 @@ pub(crate) fn kc_replay(
 /// A replayed K / C group: its key's digest, its record, its literal lanes.
 #[cfg(feature = "parallel")]
 pub(crate) type KcReplayed = (
-    [u8; 32],
+    KeyDigest,
     &'static super::super::kc_bundle::KcRecord,
     Vec<u64>,
 );
@@ -2342,7 +2444,7 @@ fn kc_collect_record(
     args: &Args,
     front_end: u64,
     absolute: &Arc<[bool]>,
-    prologue: &[u8; 32],
+    prologue: &KeyDigest,
     (cap, stream, addrs, outs): CaptureOut<'_>,
 ) -> Result<(), String> {
     use super::super::kc_bundle::{COLLECT, DecodeFrom, FirstGroup, GenRec};
@@ -2501,9 +2603,9 @@ fn capture_fits(
     addrs: u64,
     outputs: &[(u64, u64)],
     lanes: usize,
-    stream: Option<&[u8; 32]>,
+    stream: Option<&KeyDigest>,
 ) -> Result<(), &'static str> {
-    if rec.stream == [0; 32] {
+    if rec.stream == NO_STREAM {
         return Err("no stream digest");
     }
     if addrs != rec.addrs {
@@ -2768,7 +2870,7 @@ fn walk_parts(
                 let mut spare = ctx.scratch.lock().unwrap().pop();
                 // The release prologue's digest (the K / C classifier's), once a worker.
                 #[cfg(feature = "parallel")]
-                let mut kc_prologue: Option<[u8; 32]> = None;
+                let mut kc_prologue: Option<KeyDigest> = None;
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     if i >= groups.len() {
@@ -2942,6 +3044,9 @@ fn walk_parts(
                                 gst.captured += 1;
                                 gst.kc_replayed += 1;
                                 gst.kc_hits.push(*d);
+                                if items::full_check() {
+                                    gst.macro_hits.push(key.clone());
+                                }
                                 let lanes = lanes.clone();
                                 return Ok(GroupOut::Rec(rec, args, true, Some(lanes)));
                             }
@@ -2988,6 +3093,9 @@ fn walk_parts(
                             match capture_fits(&rec, addrs, &outs, cap.len(), stream.as_ref()) {
                                 Ok(()) => {
                                     gst.captured += 1;
+                                    if items::full_check() {
+                                        gst.macro_hits.push(key.clone());
+                                    }
                                     // kcsound stage 3: under a pinned bundle (the shadow arm, or
                                     // a replay that fell back here) the bundle's replay must
                                     // reproduce capture when the key has a record, else the
@@ -3166,63 +3274,12 @@ fn walk_parts(
                             {
                                 norm.slots.clear();
                             }
-                            let d = norm.digest_wo_label();
                             let mut m = ctx.memo.lock().unwrap();
-                            match m.remove(key) {
-                                None => {
-                                    m.insert(key.clone(), MemoState::Seen(d, rec.label));
-                                    gst.recorded += 1;
-                                }
-                                Some(MemoState::Seen(d0, l0)) if d0 == d => {
-                                    norm.label_fixed = !instance && l0 == rec.label;
-                                    match ctx.disk {
-                                        Disk::Write(store) => {
-                                            store.append(key, &norm).map_err(|e| e.to_string())?;
-                                            m.insert(key.clone(), MemoState::Stored);
-                                        }
-                                        _ => {
-                                            m.insert(
-                                                key.clone(),
-                                                MemoState::Confirmed(Arc::new(norm)),
-                                            );
-                                        }
-                                    }
-                                    gst.confirmed_now += 1;
-                                }
-                                Some(MemoState::Stored) => {
-                                    m.insert(key.clone(), MemoState::Stored);
-                                }
-                                Some(MemoState::Confirmed(c)) => {
-                                    let c = if c.label_fixed
-                                        && c.label != rec.label
-                                        && c.digest_wo_label() == d
-                                    {
-                                        let mut n = (*c).clone();
-                                        n.label_fixed = false;
-                                        Arc::new(n)
-                                    } else {
-                                        c
-                                    };
-                                    m.insert(key.clone(), MemoState::Confirmed(c));
-                                }
-                                Some(prev) => {
-                                    #[cfg(test)]
-                                    if let MemoState::Seen(_, l0) = &prev
-                                        && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
-                                    {
-                                        println!(
-                                            "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
-                                            classes_of.get(i).copied().unwrap_or('?'),
-                                            rec.label,
-                                            rec.runs.len(),
-                                            rec.addrs,
-                                            key.split('|').next().unwrap_or("")
-                                        );
-                                    }
-                                    let _ = prev;
-                                    m.insert(key.clone(), MemoState::Inconsistent);
-                                    gst.inconsistent += 1;
-                                }
+                            match lean_record(&mut m, ctx.disk, key, norm, instance)? {
+                                Lean::First => gst.recorded += 1,
+                                Lean::Confirmed => gst.confirmed_now += 1,
+                                Lean::Same => {}
+                                Lean::Differs => gst.inconsistent += 1,
                             }
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
@@ -3258,8 +3315,8 @@ fn walk_parts(
                                 m.insert(key.clone(), MemoState::Inconsistent);
                                 gst.inconsistent += 1;
                             }
-                            Some(MemoState::Stored) => {
-                                m.insert(key.clone(), MemoState::Stored);
+                            Some(MemoState::Stored(d)) => {
+                                m.insert(key.clone(), MemoState::Stored(d));
                             }
                             Some(MemoState::Confirmed(c)) => {
                                 // A label-fixed record met another label: fit from the two.
@@ -3324,6 +3381,7 @@ fn walk_parts(
         st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
         st.kc_replayed += gst.kc_replayed;
         st.kc_hits.extend(gst.kc_hits.iter().copied());
+        st.macro_hits.extend(gst.macro_hits.iter().cloned());
         st.v3_calls += gst.v3_calls;
         st.stamped += gst.stamped;
         st.stamped_leaves += gst.stamped_leaves;
@@ -3531,9 +3589,10 @@ impl Pieces {
 
 /// Run `run`'s words resolved at the group's true bases as one affine piece (`base`, `stride`),
 /// when every recipe resolves affinely and exactly: `Own` / `B3` / `B2` / `Val` / `FrontEnd`
-/// with their strides, `Carried` / `Answer` / `Aff` with stride 0. `false` (nothing pushed)
-/// otherwise: a literal lane, a strided argument cell, or a word outside `[0, 2^64)`; the run's
-/// leaves are then taken one by one ([`leaf_words`]).
+/// with their strides, `Carried` / `Answer` / `Aff` with stride 0. `false` otherwise: a literal
+/// lane, a strided argument cell, or a word outside `[0, 2^64)`; part of the lists may then have
+/// been pushed, which the caller ignores (the next call clears them), and the run's leaves are
+/// taken one by one ([`leaf_words`]).
 fn resolve_run(
     run: &Run,
     g: &GroupPart,
@@ -4150,6 +4209,9 @@ pub(crate) fn schedule_entries(
             for c in parts.groups.iter().flat_map(|g| &g.calls) {
                 *w.stamped.entry(c.info.digest).or_default() += 1;
             }
+            for key in &st.macro_hits {
+                *w.macros.entry(key.clone()).or_default() += 1;
+            }
         });
     }
     let units = units_of_parts(&parts);
@@ -4360,7 +4422,7 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     let front_reads = c.rcs()?;
     let label = c.u64()?;
     let label_fixed = c.take(1)?[0] != 0;
-    let stream: [u8; 32] = c.take(32)?.try_into().unwrap();
+    let stream: KeyDigest = c.take(MACRO_DIGEST)?.try_into().unwrap();
     if c.at != d.len() {
         return Err("bytes after a memo record".into());
     }
@@ -4376,6 +4438,7 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
         label,
         label_fixed,
         stream,
+        slot_words: SlotWords::default(),
     })
 }
 
@@ -4415,6 +4478,12 @@ impl MemoStore {
     pub(crate) fn counted(&self) -> (usize, u64) {
         *self.counted.lock().unwrap()
     }
+    /// Whether a record of key `key` is written (by the keys and the classes asked for).
+    fn writes(&self, key: &str) -> bool {
+        let class = |c: &String| macro_key_class(key).is_some_and(|k| c.contains(k));
+        self.only.as_ref().is_none_or(|o| o.contains(key))
+            && self.classes.as_ref().is_none_or(class)
+    }
     fn append(&self, key: &str, rec: &GroupRec) -> std::io::Result<()> {
         use std::io::Write as _;
         let b = record_bytes(rec);
@@ -4423,14 +4492,7 @@ impl MemoStore {
             c.0 += 1;
             c.1 += (key.len() + b.len()) as u64;
         }
-        if self.only.as_ref().is_some_and(|o| !o.contains(key)) {
-            return Ok(());
-        }
-        if self
-            .classes
-            .as_ref()
-            .is_some_and(|c| !macro_key_class(key).is_some_and(|k| c.contains(k)))
-        {
+        if !self.writes(key) {
             return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
@@ -4439,6 +4501,11 @@ impl MemoStore {
         g.1 += b.len() as u64;
         g.2.push((key.to_string(), at, b.len() as u64));
         Ok(())
+    }
+    /// Leaves `key`'s record out of the index (its bytes stay in the file, unread).
+    fn forget(&self, key: &str) {
+        self.counted.lock().unwrap().0 -= 1;
+        self.inner.lock().unwrap().2.retain(|(k, ..)| k != key);
     }
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
@@ -4521,7 +4588,7 @@ impl MemoIndex {
 /// The class of a stored macro's key ([`WhirBlockPlan::s2_group_key`]) by its table families: `K`
 /// (KECCAK_RND and LOCAL_BYTES tables only), `C` (CPU tables only) or `E` (ECDAS tables only);
 /// `None` otherwise.
-fn macro_key_class(key: &str) -> Option<char> {
+pub(crate) fn macro_key_class(key: &str) -> Option<char> {
     let fams: Vec<&str> = key
         .split('|')
         .next()
@@ -4559,11 +4626,12 @@ pub(crate) struct Macros {
 const MACROS_MAGIC: &[u8; 8] = b"DBMAC004";
 
 /// The width in bytes of the suite's macro digests (the header's and each record's). A file
-/// states its width (the byte after the magic); a file of another width is refused by name.
-pub(crate) const MACRO_DIGEST: usize = 32;
+/// states its width (the byte after the magic); a file of another width is refused by name. The
+/// key suite's width: 32 (BLAKE3), 40 under `blake2b-320` (BLAKE2b-320).
+pub(crate) const MACRO_DIGEST: usize = crate::lfm::verifier_key::KEY_DIGEST_BYTES;
 
-/// A macro digest of the suite.
-pub(crate) type MacroDigest = [u8; MACRO_DIGEST];
+/// A macro digest of the suite: the key suite's digest, what a verifier key pins the file by.
+pub(crate) type MacroDigest = KeyDigest;
 
 /// The bytes before a macro file's header: the magic, the digest width, the header's digest and
 /// the header's length.
@@ -4577,16 +4645,32 @@ enum MacroPart {
 }
 
 /// The suite's digest of `pieces` (concatenated) as `part`: the one place a macro file's hash is
-/// chosen (BLAKE3 in its derive-key mode, a context per part).
+/// chosen. The 128-bit suite: BLAKE3 in its derive-key mode, a context per part. The 160-bit suite
+/// (`blake2b-320`): BLAKE2b-320 of a keyed prefix, the context's length (one byte) and the context,
+/// then the pieces; the two contexts have the same length and differ, so neither part's input is
+/// a prefix of the other's.
 fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
-    let mut h = blake3::Hasher::new_derive_key(match part {
+    let context = match part {
         MacroPart::Header => "lambda-vm DBMAC004 header",
         MacroPart::Record => "lambda-vm DBMAC004 record",
-    });
-    for p in pieces {
-        h.update(p);
+    };
+    #[cfg(not(feature = "blake2b-320"))]
+    {
+        let mut h = blake3::Hasher::new_derive_key(context);
+        for p in pieces {
+            h.update(p);
+        }
+        *h.finalize().as_bytes()
     }
-    *h.finalize().as_bytes()
+    #[cfg(feature = "blake2b-320")]
+    {
+        let mut h = crate::lfm::verifier_key::KeyHasher::new();
+        h.update(&[context.len() as u8]).update(context.as_bytes());
+        for p in pieces {
+            h.update(p);
+        }
+        h.finalize()
+    }
 }
 
 /// A header's digest: of the magic, the digest width, the header's length and the header.
@@ -4834,7 +4918,7 @@ fn record4_of(d: &[u8]) -> Result<GroupRec, String> {
     let front_reads = (0..nf).map(|_| c.rc()).collect::<Result<Vec<_>, _>>()?;
     let label = c.var()?;
     let label_fixed = c.flag()?;
-    let stream: [u8; 32] = c.take(32)?.try_into().unwrap();
+    let stream: KeyDigest = c.take(MACRO_DIGEST)?.try_into().unwrap();
     if c.at != d.len() {
         return Err("bytes after a memo record".into());
     }
@@ -4850,6 +4934,7 @@ fn record4_of(d: &[u8]) -> Result<GroupRec, String> {
         label,
         label_fixed,
         stream,
+        slot_words: SlotWords::default(),
     })
 }
 
@@ -5162,7 +5247,7 @@ impl MacroFile {
             if !rec.slots.is_empty() {
                 return Err("stored literal lanes".into());
             }
-            if rec.stream == [0; 32] {
+            if rec.stream == NO_STREAM {
                 return Err("no structural stream digest".into());
             }
             Ok(Arc::new(rec))
@@ -5655,7 +5740,8 @@ mod tests {
             front_reads: vec![Rc::Carried(1), Rc::FrontEnd(3)],
             label: 5,
             label_fixed: false,
-            stream: [7; 32],
+            stream: [7; MACRO_DIGEST],
+            slot_words: SlotWords::default(),
         }
     }
 
@@ -5692,7 +5778,7 @@ mod tests {
         assert!(refused(&macros_bytes(&[(K_KEY.into(), lit)])).contains("literal lanes"));
         // No structural stream digest.
         let mut nos = rec.clone();
-        nos.stream = [0; 32];
+        nos.stream = NO_STREAM;
         assert!(refused(&macros_bytes(&[(K_KEY.into(), nos.clone())])).contains("stream digest"));
         // A key of another class (a page group, a mixed group).
         for k in [
@@ -5718,17 +5804,20 @@ mod tests {
         let mut d = good.clone();
         d[MACROS_TOP - 8] ^= 1;
         assert!(refused(&d).contains(differs));
+        // The other suite's width (40 in the 128-bit suite, 32 in the 160-bit one) is refused by
+        // name.
+        let other = if MACRO_DIGEST == 32 { 40 } else { 32 };
         let mut d = good.clone();
-        d[8] = 40;
-        assert!(refused(&d).contains("a DBMAC004 file of 40-byte digests"));
+        d[8] = other;
+        assert!(refused(&d).contains(&format!("a DBMAC004 file of {other}-byte digests")));
         // The header's digest is of its own domain: the same bytes hashed as a record (or with
-        // plain BLAKE3) are not it.
+        // the plain suite hash) are not it.
         let hl = u64::from_le_bytes(good[MACROS_TOP - 8..MACROS_TOP].try_into().unwrap()) as usize;
         let head = &good[MACROS_TOP..MACROS_TOP + hl];
         let header = macro_header_digest(head);
         assert_eq!(good[9..9 + MACRO_DIGEST], header);
         assert_ne!(macro_hash(MacroPart::Record, &[head]), header);
-        assert_ne!(*blake3::hash(head).as_bytes(), header);
+        assert_ne!(crate::lfm::verifier_key::key_digest(head), header);
         let mut d = good.clone();
         d[0] = b'X';
         assert!(refused(&d).contains("not a DBMAC004 file"));
@@ -5816,6 +5905,8 @@ mod tests {
         all.slots = vec![1, u64::MAX];
         all.label = u64::MAX;
         all.label_fixed = true;
+        // A digest whose bytes all differ: the record keeps every one of them.
+        all.stream = std::array::from_fn(|i| i as u8 + 1);
         let bytes = record4_bytes(&all);
         assert_eq!(bytes[0], 2, "two bodies for three runs");
         assert_eq!(record4_of(&bytes).expect("round trip"), all);
@@ -5974,7 +6065,7 @@ mod tests {
     /// and its stream digested as it is emitted (the walk's capture); else the full emission and
     /// [`hook::StreamDigest::of_emission`] of it (the release sweep's recording). Returns the
     /// address count, the bus output (own offsets), the literal lanes and the stream digest.
-    fn toy_part(v: u64, strip: bool) -> (u64, Vec<(u64, u64)>, Vec<u64>, [u8; 32]) {
+    fn toy_part(v: u64, strip: bool) -> (u64, Vec<(u64, u64)>, Vec<u64>, KeyDigest) {
         use super::super::super::word::base_word;
         let mut b = LfmBuilder::new().with_uniform_literals(true);
         b.intern_release(&[base_word(FE::from(7u64))]);
@@ -6056,6 +6147,7 @@ mod tests {
             label: 0,
             label_fixed: false,
             stream,
+            slot_words: SlotWords::default(),
         };
         // The walk's stripped run of the same structure digests the same, whatever the value.
         for v in [2, 4, 1 << 40] {
@@ -6089,10 +6181,19 @@ mod tests {
             capture_fits(&rec, addrs, &outputs, 4, None),
             Err("structure")
         );
+        // The whole digest is compared, each of its last eight bytes too.
+        for at in MACRO_DIGEST - 8..MACRO_DIGEST {
+            let mut near = stream;
+            near[at] ^= 1;
+            assert_eq!(
+                capture_fits(&rec, addrs, &outputs, 4, Some(&near)),
+                Err("structure")
+            );
+        }
         let mut nos = rec.clone();
-        nos.stream = [0; 32];
+        nos.stream = NO_STREAM;
         assert_eq!(
-            capture_fits(&nos, addrs, &outputs, 4, Some(&[0; 32])),
+            capture_fits(&nos, addrs, &outputs, 4, Some(&NO_STREAM)),
             Err("no stream digest")
         );
     }
@@ -6871,7 +6972,7 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -7287,6 +7388,78 @@ mod tests {
         );
     }
 
+    /// ★ The release sweep keeps a key's record only when all of its recordings agree, in whatever
+    /// order they come: with one that differs among them the key has no record (its written one is
+    /// not in the index), and no error is given. Two agreeing recordings of another key, whose
+    /// labels differ, are kept.
+    #[test]
+    fn a_key_whose_recordings_disagree_has_no_record() {
+        let (good, bad) = ("CPU/(42, 3)/None;|Lx", "CPU/(42, 4)/None;|Lx");
+        let a = macro_rec();
+        let mut b = a.clone();
+        b.addrs += 1;
+        for (n, order) in [[&a, &a, &b], [&a, &b, &a], [&b, &a, &a]]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("lean-memo-{n}-{}.bin", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let path = path.to_str().unwrap();
+            let store = MemoStore::create(path, None).unwrap();
+            let mut m = HashMap::new();
+            let mut step = |key: &str, rec: &GroupRec| {
+                lean_record(&mut m, Disk::Write(&store), key, rec.clone(), true).unwrap()
+            };
+            let did: Vec<Lean> = order.into_iter().map(|r| step(bad, r)).collect();
+            assert_eq!(did[0], Lean::First);
+            assert_eq!(
+                did.iter().filter(|d| **d == Lean::Differs).count(),
+                1,
+                "{did:?}"
+            );
+            // Two agreeing recordings after a disagreement do not bring the key back.
+            assert_eq!((step(bad, &a), step(bad, &a)), (Lean::Same, Lean::Same));
+            let mut other_label = a.clone();
+            other_label.label += 7;
+            assert_eq!(step(good, &a), Lean::First);
+            assert_eq!(step(good, &other_label), Lean::Confirmed);
+            assert_eq!(step(good, &a), Lean::Same);
+            assert_eq!(store.finish().unwrap().0, 1);
+            assert_eq!(store.counted().0, 1);
+            let back = MemoIndex::open(path).unwrap();
+            assert!(!back.has(bad), "order {n}: the key kept a record");
+            let kept = back.read(good).expect("a record").expect("it reads");
+            assert_eq!((kept.addrs, &kept.runs), (a.addrs, &a.runs));
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_file(format!("{path}.idx")).unwrap();
+        }
+    }
+
+    /// A release recording holds the level-1 program of its build's posture: under `test-security`
+    /// (fewer queries) it would be another, smaller program's, so it is refused.
+    fn refuse_the_test_posture() {
+        if cfg!(feature = "test-security") {
+            panic!(
+                "a release recording in a test-security build: refused (build without that feature)"
+            );
+        }
+    }
+
+    /// A test-security build refuses to record or write the release macros, before it reads
+    /// anything.
+    #[cfg(feature = "test-security")]
+    #[test]
+    fn a_test_posture_build_records_no_release_macros() {
+        for record in [sched2_memo_release, sched2_macros_out] {
+            let why = std::panic::catch_unwind(record).unwrap_err();
+            let why = why.downcast_ref::<&str>().expect("a named refusal");
+            assert!(
+                why.contains("a release recording in a test-security build: refused"),
+                "{why}"
+            );
+        }
+    }
+
     /// Change L: the release macros of K and C groups from a release memo (`S2_MEMO`, the release
     /// sweep's confirmed records, [`sched2_memo_release`]): every record of a key of the classes
     /// `S2_MACRO_CLASSES` (default `C`; `KC` for both), its literal lanes dropped, written to
@@ -7296,6 +7469,7 @@ mod tests {
     #[test]
     #[ignore = "design B release macros: needs S2_MEMO and S2_MACRO_OUT; box CPU only"]
     fn sched2_macros_out() {
+        refuse_the_test_posture();
         let path = std::env::var("S2_MEMO").expect("S2_MEMO");
         let out = std::env::var("S2_MACRO_OUT").expect("S2_MACRO_OUT");
         let classes = std::env::var("S2_MACRO_CLASSES").unwrap_or_else(|_| "C".into());
@@ -7331,6 +7505,9 @@ mod tests {
                 &k[k.len().saturating_sub(48)..]
             );
             r.slots.clear();
+            // Nothing reads a macro's label (the walk takes the group's own), and which statement's
+            // the sweep kept follows its threads: left out, so two recordings give one file.
+            (r.label, r.label_fixed) = (0, false);
             recs.push((k.clone(), r));
         }
         // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1-all` / `1-<classes>`: every record's
@@ -7415,9 +7592,20 @@ mod tests {
     /// `S2_ROM`, with the ELF `S2_ELF`; `S2_SPEC_WORKERS` statements at once (default 8), each
     /// walked on `S2_WORKERS` threads (default 2). The confirmed records are written to
     /// `S2_MEMO_OUT` and read back (equal record for record).
+    ///
+    /// For a release: the lib test binary of a build WITHOUT `test-security`, the release's own ROM
+    /// file, and an allocator that gives freed pages back (this harness keeps them by default, and
+    /// the sweep then holds about 96 GB instead of 9):
+    /// `env -i PATH=/usr/bin:/bin HOME=$HOME CUDA_VISIBLE_DEVICES= RUST_MIN_STACK=67108864
+    /// RAYON_NUM_THREADS=16 _RJEM_MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0
+    /// S2_ROM=<ROM> S2_ELF=<guest> S2_MEMO_OUT=<memo> S2_MEMO_CLASSES=KC S2_SPEC_WORKERS=3
+    /// S2_WORKERS=5 <binary> --ignored --exact --nocapture <this test's path>`, then
+    /// [`sched2_macros_out`] with `S2_MEMO=<memo> S2_MACRO_OUT=<macros> S2_MACRO_CLASSES=KC`. The
+    /// macros file is the same whatever the worker counts.
     #[test]
     #[ignore = "design B release memo: needs S2_ROM, S2_ELF, S2_MEMO_OUT; box CPU only"]
     fn sched2_memo_release() {
+        refuse_the_test_posture();
         use super::super::tests::{Spec, mix_kinds, release_blocks, release_specs, spec_statement};
         let elf = std::fs::read(std::env::var("S2_ELF").expect("S2_ELF")).expect("elf");
         let out = std::env::var("S2_MEMO_OUT").expect("S2_MEMO_OUT");
@@ -7592,10 +7780,25 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
+        // The keys the sweep drops because their recordings disagree, by class; the ones of the
+        // classes asked for (no macro in the file) by name.
+        let mut dropped = std::collections::BTreeMap::new();
+        for (k, _) in m
+            .iter()
+            .filter(|(_, v)| matches!(v, MemoState::Inconsistent))
+        {
+            *dropped.entry(macro_key_class(k)).or_insert(0usize) += 1;
+            if store.classes.is_some() && store.writes(k) {
+                println!("S2M DROPPED {k}: its recordings disagree");
+            }
+        }
+        println!(
+            "S2M DROPPED keys whose recordings disagree, by class (None: not K, C or E): {dropped:?}"
+        );
         let key = key.into_inner().unwrap();
         let key_out = format!("{out}.key");
         std::fs::write(&key_out, key.to_bytes()).expect("write the key");
@@ -7614,17 +7817,17 @@ mod tests {
         let back = MemoIndex::open(&out).expect("read the memo index back");
         let stored = m
             .iter()
-            .filter(|(_, v)| matches!(v, MemoState::Stored))
+            .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
             .count();
         let first = m
             .iter()
-            .find(|(_, v)| matches!(v, MemoState::Stored))
+            .find(|(_, v)| matches!(v, MemoState::Stored(_)))
             .map(|(k, _)| k.clone());
         let same = back.len() == saved
             && stored == all_records
             && m.iter()
-                .filter(|(_, v)| matches!(v, MemoState::Stored))
-                .filter(|(k, _)| store.only.as_ref().is_none_or(|o| o.contains(*k)))
+                .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
+                .filter(|(k, _)| store.writes(k))
                 .all(|(k, _)| back.has(k))
             && first
                 .filter(|k| back.has(k))

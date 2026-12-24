@@ -230,7 +230,9 @@ pub(crate) fn changed_frontier(parts: &Parts, at: usize) -> Vec<Tamper> {
 fn short_grinds(parts: &Parts, at: &[usize], elf: &[u8], key: &VerifierKey) -> Vec<Tamper> {
     use crypto::grinding::is_valid_nonce;
     use multilinear::{whir_chain::REJECTED_GRIND_STATE, whir_hash::GrindingDigest};
-    let bits = W_LAST_GRIND.expect("a build whose design W has its own query grind");
+    let bits = W_LAST_GRIND
+        .or(super::last_level::SEC160_LAST_GRIND)
+        .expect("a build whose compression 3 has its own query grind");
     let old = crate::zf_format::PRODUCTION_WHIR_GRIND_BITS;
     assert_eq!((bits, old), (27, 18));
     let check = Some("GrindingRejected { bits: 27 }");
@@ -514,14 +516,21 @@ fn every_tamper_is_refused(
     if range {
         tampers.push(exchanged_sets(&parts));
     }
-    if W_LAST_GRIND.is_some() && parts.level == ProofCompression::Three {
+    // Compression 3's own query grind: design W's at 128, the 160-bit last level's under change U.
+    let own_grind = W_LAST_GRIND.is_some() || super::last_level::SEC160_LAST_GRIND.is_some();
+    if own_grind && parts.level == ProofCompression::Three {
         assert_eq!(nonces.len(), 5, "a query grind in every round that opens");
         tampers.extend(short_grinds(&parts, &nonces, &elf, &key));
     }
     // A round with one opening too few: no count is sent, so the decoder leaves it out
     // ([`super::wire::DROP_AN_OPENING`]) and the verifier's own count must refuse the proof.
-    if W_LAST_GRIND.is_some() && parts.level == ProofCompression::Three {
-        for (round, queries) in [70usize, 42, 31, 24, 20].into_iter().enumerate() {
+    if own_grind && parts.level == ProofCompression::Three {
+        let counts: [usize; 5] = if super::last_level::SEC160_LAST_GRIND.is_some() {
+            [138, 69, 46, 35, 28]
+        } else {
+            [70, 42, 31, 24, 20]
+        };
+        for (round, queries) in counts.into_iter().enumerate() {
             super::wire::DROP_AN_OPENING.set(Some(round));
             let verdict = parts.verify(&elf, key.read_mode());
             super::wire::DROP_AN_OPENING.set(None);
@@ -576,6 +585,20 @@ fn every_tamper_is_refused(
                 format!(
                     "refused ({sets} point sets), its profile's check NOT TESTABLE here (no tier \
                      rule under two levels): {why}"
+                )
+            }
+            // The 160-bit suite has no two-card files: a one-card file sent as a range file of no
+            // leaf goes to the range reader, which needs a range tier file no 160 release has. Named
+            // and counted, never dropped: it must still be refused.
+            (Err(why), Some(_))
+                if cfg!(feature = "blake2b-320")
+                    && !range
+                    && name.as_str() == "an empty leaf map" =>
+            {
+                not_testable += 1;
+                format!(
+                    "refused ({sets} point sets), its check NOT TESTABLE here (the range reader \
+                     needs a range tier file; two cards are not ported to the 160-bit suite): {why}"
                 )
             }
             (verdict, check) => {

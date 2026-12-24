@@ -8,20 +8,88 @@
 //!   `LP_FAULTS=0` skips the faults; `LP_CANONICAL=1` is the mutation run (instance tables read
 //!   their canonical bus and digest: the comparison must report the difference).
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 use std::collections::HashMap;
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 use lambda_vm_prover::lfm::whir_block::lean_plan;
 
-/// Design B's release tool: a BLAKE2b-320 build has no key path, so nothing to make or check.
-#[cfg(feature = "blake2b-320")]
+/// Design B's release tool: a BLAKE2b-320 build without design B has no key path, so nothing to
+/// make or check.
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 fn main() {
     eprintln!("lean_plan: design B is not in a blake2b-320 build");
     std::process::exit(1);
 }
 
-#[cfg(not(feature = "blake2b-320"))]
+/// Design B's 160-bit build: the ROM pin alone so far (the other release tools are the 128-bit
+/// build's until they are ported).
+#[cfg(all(
+    feature = "blake2b-320",
+    feature = "canon-tiers",
+    not(feature = "designb-v3")
+))]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("rompin") => rompin(&args),
+        _ => {
+            eprintln!("lean_plan: a blake2b-320 build makes `rompin` only");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design B level-1
+/// ROM file's index digest (`LAMBDA_DESIGNB_KEY`, `DBROM003`, a version-6 key; its other pins kept).
+fn rompin(args: &[String]) {
+    let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+        &std::fs::read(&args[2]).expect("the key reads"),
+    )
+    .expect("a verifier key");
+    let rom = std::fs::read(&args[3]).expect("the ROM file reads");
+    let pin =
+        lambda_vm_prover::lfm::kc_release::designb_rom_pin(&rom).expect("a DBROM003 ROM file");
+    pinned_as(
+        "ROMPIN rom index digest",
+        &args[4],
+        vk.with_designb_rom(pin),
+        &pin,
+    );
+}
+
+/// [`pinned_as`] with the key suite's digest of `file` as the pin.
+fn pinned(
+    what: &str,
+    out: &str,
+    vk: lambda_vm_prover::lfm::verifier_key::VerifierKey,
+    file: &[u8],
+) {
+    pinned_as(what, out, vk, &key_digest(file));
+}
+
+/// Writes the pinned key `vk` to `out` and prints `what`, the pin, the key's size and the key's own
+/// digest in the key suite.
+fn pinned_as(
+    what: &str,
+    out: &str,
+    vk: lambda_vm_prover::lfm::verifier_key::VerifierKey,
+    pin: &[u8],
+) {
+    use lambda_vm_prover::lfm::verifier_key::key_hex;
+    let bytes = vk.to_bytes();
+    std::fs::write(out, &bytes).expect("the key writes");
+    println!(
+        "{what} {} -> key {} bytes, digest {}",
+        key_hex(pin),
+        bytes.len(),
+        key_hex(&key_digest(&bytes))
+    );
+}
+
+use lambda_vm_prover::lfm::verifier_key::key_digest;
+
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -463,10 +531,16 @@ fn main() {
                     seeds.push(e.path());
                 }
             }
+            // A seed that does not read or parse is skipped with a warning: one bad file in the
+            // out dir must not stop every later job (it only costs a rebuild of its tiers).
             for s in &seeds {
-                builder
-                    .seed(&std::fs::read(s).expect("a seed reads"))
-                    .expect("a seed tier file");
+                match std::fs::read(s)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| builder.seed(&b))
+                {
+                    Ok(_) => {}
+                    Err(e) => eprintln!("WARN skipping seed tier file {}: {e}", s.display()),
+                }
             }
             let t = std::time::Instant::now();
             match builder.build_one(c) {
@@ -492,8 +566,8 @@ fn main() {
             }
         }
         Some("tiertamper") => {
-            // `lean_plan tiertamper <verifier key> <elf> <proof> <tiers in> <mode> <out>`: the refusal
-            // tests' tier files (compression 4).
+            // `lean_plan tiertamper <verifier key> <elf> <proof> <tiers in> <mode> <out> [compression]`:
+            // the refusal tests' tier files (compression 4 unless given).
             let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
                 .expect("a verifier key");
@@ -501,7 +575,10 @@ fn main() {
             let bytes = std::fs::read(&args[4]).expect("the proof reads");
             let st = lean_plan::statement_of_published(&bytes).expect("a statement");
             let file = std::fs::read(&args[5]).expect("the tier file reads");
-            let out = lean_plan::tier_tamper(&elf, st.view(), &vk, &file, &args[6], 4)
+            let code: u8 = args
+                .get(8)
+                .map_or(4, |c| c.parse().expect("a compression code"));
+            let out = lean_plan::tier_tamper(&elf, st.view(), &vk, &file, &args[6], code)
                 .expect("the tampered file");
             std::fs::write(&args[7], &out).expect("writes");
             println!("TIERTAMPER {} -> {} bytes", args[6], out.len());
@@ -578,15 +655,11 @@ fn main() {
             )
             .expect("a verifier key");
             let tiers = std::fs::read(&args[3]).expect("the tier file reads");
-            let out = vk
-                .with_designb_tiers(*blake3::hash(&tiers).as_bytes())
-                .to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
-            println!(
-                "KEYPIN tiers {} -> key {} bytes, blake3 {}",
-                blake3::hash(&tiers).to_hex(),
-                out.len(),
-                blake3::hash(&out).to_hex()
+            pinned(
+                "KEYPIN tiers",
+                &args[4],
+                vk.with_designb_tiers(key_digest(&tiers)),
+                &tiers,
             );
         }
         Some(cmd @ ("rangetier" | "wrangetier")) => {
@@ -649,6 +722,7 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wrangetierrows") => {
             // `lean_plan wrangetierrows <verifier key> <elf> <out> <topology> <anchor input>
             // <rows file> <rungs> <step> <files|bits> <range proof>...`: `wrangetier` with the W
@@ -709,6 +783,7 @@ fn main() {
                 t.elapsed().as_secs_f64()
             );
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wlistcheck") => {
             // `lean_plan wlistcheck <W list>`: each entry's check as the verifier runs it on a
             // used entry (its wrap identity rebuilt from its shape and roots), timed.
@@ -729,6 +804,7 @@ fn main() {
                 times.iter().map(|t| t.0).max().unwrap_or(0)
             );
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wleaftiers") => {
             // `lean_plan wleaftiers <verifier key> <elf> <topology> <anchor input> <rows file>`:
             // each rows line's range leaf tier on the anchor's plan (design W's coverage census
@@ -758,6 +834,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangecensus") => {
             // `lean_plan rangecensus <verifier key> <elf> <topology> <compression> <input>...`:
             // design B change U on two cards, each block's cut, leaves and range join tier under
@@ -783,6 +860,7 @@ fn main() {
                 }
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangeceilrows") => {
             // `lean_plan rangeceilrows <rungs> <step> <rows file>`: the ceiling candidates (rows by
             // chip, one a line) of the join rows in <rows file> (one `a,b,..` a line).
@@ -801,6 +879,7 @@ fn main() {
                 );
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangerows") => {
             // `lean_plan rangerows <verifier key> <elf> <topology> <anchor input> <compression>
             // <leaves> <rows file> all -`: each line's join tier on the anchor's plan, under
@@ -847,6 +926,7 @@ fn main() {
                 Err(e) => println!("RANGECEIL {i} ERROR {e}"),
             }
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangecovfile") => {
             // `lean_plan rangecovfile <compression> <leaves> <out> <tier hex file>`: a COVERAGE-ONLY
             // range tier file (placeholder chains; never pinned) for the census's cover check.
@@ -866,6 +946,7 @@ fn main() {
             std::fs::write(&args[4], &out).expect("writes");
             println!("RANGECOVFILE tiers {} bytes {}", tiers.len(), out.len());
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("rangetamper") => {
             // `lean_plan rangetamper <verifier key> <elf> <range proof> <range tiers in> <mode> <out>`.
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
@@ -880,6 +961,7 @@ fn main() {
             std::fs::write(&args[7], &out).expect("writes");
             println!("RANGETAMPER {} -> {} bytes", args[6], out.len());
         }
+        #[cfg(not(feature = "blake2b-320"))]
         Some("wlisttamper") => {
             // `lean_plan wlisttamper <key> <elf> <proof> <W list> <range tier file> <mode> <out>`:
             // design W's refusal fixtures (`<out>.wlist`, `<out>.tiers`; modes id, root, swap).
@@ -909,37 +991,14 @@ fn main() {
             )
             .expect("a verifier key");
             let tiers = std::fs::read(&args[3]).expect("the range tier file reads");
-            let out = vk
-                .with_designb_range_tiers(*blake3::hash(&tiers).as_bytes())
-                .to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
-            println!(
-                "RANGEPIN range tiers {} -> key {} bytes, blake3 {}",
-                blake3::hash(&tiers).to_hex(),
-                out.len(),
-                blake3::hash(&out).to_hex()
+            pinned(
+                "RANGEPIN range tiers",
+                &args[4],
+                vk.with_designb_range_tiers(key_digest(&tiers)),
+                &tiers,
             );
         }
-        Some("rompin") => {
-            // `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design
-            // B level-1 ROM file's index digest (`LAMBDA_DESIGNB_KEY`, `DBROM003`, a version-6 key;
-            // its other pins kept).
-            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
-                &std::fs::read(&args[2]).expect("the key reads"),
-            )
-            .expect("a verifier key");
-            let rom = std::fs::read(&args[3]).expect("the ROM file reads");
-            let pin = lambda_vm_prover::lfm::kc_release::designb_rom_pin(&rom)
-                .expect("a DBROM003 ROM file");
-            let out = vk.with_designb_rom(pin).to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
-            println!(
-                "ROMPIN rom index digest {} -> key {} bytes, blake3 {}",
-                pin.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                out.len(),
-                blake3::hash(&out).to_hex()
-            );
-        }
+        Some("rompin") => rompin(&args),
         Some("kcbundle") => {
             // `lean_plan kcbundle <key> <elf> <out> <proof>...` (built with `--features
             // designb-v3`; the design B environment set as for a verify: LAMBDA_DESIGNB_KEY,
@@ -968,15 +1027,33 @@ fn main() {
             )
             .expect("a verifier key");
             let bundle = std::fs::read(&args[3]).expect("the bundle reads");
-            let out = vk
-                .with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes())
-                .to_bytes();
-            std::fs::write(&args[4], &out).expect("the key writes");
+            pinned(
+                "KCPIN bundle",
+                &args[4],
+                vk.with_designb_kc_bundle(key_digest(&bundle)),
+                &bundle,
+            );
+        }
+        #[cfg(feature = "canon-tiers")]
+        Some("macpin") => {
+            // `lean_plan macpin <key in> <macro file> <key out>`: the verifier key pinning the
+            // design B release macros (`LAMBDA_DESIGNB_MACROS`, `DBMAC004`: its header digest; its
+            // other pins kept).
+            use lambda_vm_prover::lfm::verifier_key::key_hex;
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let macros = std::fs::read(&args[3]).expect("the macro file reads");
+            let pin = lambda_vm_prover::lfm::verifier_key::macro_file_pin(&macros)
+                .expect("a release macro file");
+            let bytes = vk.with_designb_macros(pin).to_bytes();
+            std::fs::write(&args[4], &bytes).expect("the key writes");
             println!(
-                "KCPIN bundle {} -> key {} bytes, blake3 {}",
-                blake3::hash(&bundle).to_hex(),
-                out.len(),
-                blake3::hash(&out).to_hex()
+                "MACPIN macros {} -> key {} bytes, digest {}",
+                key_hex(&pin),
+                bytes.len(),
+                key_hex(&key_digest(&bytes))
             );
         }
         Some("tiermerge") => {
@@ -1037,7 +1114,7 @@ fn main() {
 }
 
 /// Rows by chip, one `a,b,..` (or `[a, b, ..]`) a line.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 fn read_rows(path: &str) -> Vec<[usize; 13]> {
     std::fs::read_to_string(path)
         .expect("the rows read")

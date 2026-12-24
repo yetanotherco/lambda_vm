@@ -601,6 +601,7 @@ fn rung_target(r: usize, j: usize) -> usize {
 }
 
 /// Block 25475471's program rows (canon arm, r3d-l2host h3), levels 1, 2, 3.
+#[cfg(not(feature = "blake2b-320"))]
 const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
     [
         9658, 1010382, 3218352, 147386, 589217, 1056928, 1079444, 52, 295464, 1341045, 0, 0, 0,
@@ -610,6 +611,21 @@ const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
     ],
     [
         249, 58797, 144129, 14324, 25065, 48777, 52638, 56, 16724, 24659, 0, 0, 0,
+    ],
+];
+
+/// The 160-bit build's: block 25475471's program rows under blake2b-320 / ext4 / security-160 at
+/// compression 3, levels 1, 2, 3 (design B 160 port, the canon arm over the 128 reference).
+#[cfg(feature = "blake2b-320")]
+const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
+    [
+        75339, 1376844, 3769429, 279261, 785242, 2111039, 1443430, 54, 0, 4531170, 0, 0, 256569,
+    ],
+    [
+        311, 566886, 1050019, 137970, 164449, 801665, 529240, 57, 0, 225466, 0, 0, 100405,
+    ],
+    [
+        313, 230508, 440712, 55188, 90978, 336234, 192592, 60, 0, 90812, 0, 0, 40503,
     ],
 ];
 
@@ -711,7 +727,7 @@ fn pieces(r: usize) -> Vec<usize> {
 /// The canonical lean shape over the natural `shape` (rounds, heads, muxes, caps, cap reads);
 /// nothing when the rule is off.
 pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
-    if !CANON_TIERS || shape.heads.is_empty() {
+    if !CANON_TIERS || shape.is_empty() {
         return;
     }
     let t = match mode(rows) {
@@ -724,31 +740,22 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
             shape.muxes = st.b3l.muxes.clone();
             shape.caps = st.b3l.caps.clone();
             shape.cap_reads = st.b3l.cap_reads.clone();
+            // The 160-bit suite's stated B2L chunks too (`levels::stated_b3l` reads them).
+            #[cfg(feature = "blake2b-320")]
+            {
+                shape.b2l_rounds = st.b3l.b2l_rounds.clone();
+                shape.b2l_heads = st.b3l.b2l_heads.clone();
+            }
             return;
         }
     };
     let r = reference(rows);
     // Round tables: the full chunks, the remainder rounded up to 2^q pieces (`None`: as they are).
-    if let (Some(&full), Some(round_q)) = (shape.rounds.iter().max(), t.rounds) {
-        let mut rounds: Vec<usize> = shape
-            .rounds
-            .iter()
-            .copied()
-            .filter(|&x| x == full)
-            .collect();
-        let rem: usize = shape.rounds.iter().filter(|&&x| x != full).sum();
-        if rem > 0 {
-            let q = rem.div_ceil(1 << round_q) << round_q;
-            if q >= full {
-                rounds.push(full);
-            } else {
-                rounds.extend(pieces(q));
-            }
-        }
-        shape.rounds = rounds;
-    }
+    canon_rounds(&mut shape.rounds, t.rounds);
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    canon_rounds(&mut shape.b2l_rounds, t.rounds);
     // The lean tail: one joint tier when every family with rows has reference rows.
-    let fams = [chip::B3L, chip::MUX, chip::CAP, chip::CAP_READ];
+    let fams = [chip::B3L, chip::MUX, chip::CAP, chip::CAP_READ, chip::B2L];
     if !fams.iter().all(|&c| rows.real[c] == 0 || r[c] > 0) {
         return;
     }
@@ -756,7 +763,7 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
         let t = |c: usize| rung_target(r[c], j);
         B3lShape::of_rows_with_tail(
             t(chip::B3L),
-            0,
+            t(chip::B2L),
             t(chip::MUX),
             t(chip::CAP),
             t(chip::CAP_READ),
@@ -767,6 +774,7 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
     let sum = |v: &[usize]| v.iter().sum::<usize>();
     let fit = |sh: &B3lShape| {
         rows.real[chip::B3L] <= sum(&sh.heads)
+            && rows.real[chip::B2L] <= sum(sh.b2l_heads())
             && rows.real[chip::MUX] <= sum(&sh.muxes)
             && rows.real[chip::CAP] <= sum(&sh.caps)
             && rows.real[chip::CAP_READ] <= sum(&sh.cap_reads)
@@ -787,11 +795,19 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
         if let Some(x) = pick(&|x| rows.real[chip::CAP_READ] <= sum(&x.cap_reads)) {
             sh.cap_reads = x.cap_reads;
         }
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        if let Some(x) = pick(&|x| rows.real[chip::B2L] <= sum(x.b2l_heads())) {
+            sh.b2l_heads = x.b2l_heads;
+        }
         if fit(&sh) {
             shape.heads = sh.heads;
             shape.muxes = sh.muxes;
             shape.caps = sh.caps;
             shape.cap_reads = sh.cap_reads;
+            #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+            {
+                shape.b2l_heads = sh.b2l_heads;
+            }
             return;
         }
     }
@@ -800,6 +816,28 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
         shape.muxes = sh.muxes;
         shape.caps = sh.caps;
         shape.cap_reads = sh.cap_reads;
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        {
+            shape.b2l_heads = sh.b2l_heads;
+        }
+    }
+}
+
+/// A round family's chunks: the full chunks, the remainder rounded up to 2^q pieces (`None`: as
+/// they are).
+fn canon_rounds(rounds: &mut Vec<usize>, round_q: Option<u32>) {
+    if let (Some(full), Some(round_q)) = (rounds.iter().max().copied(), round_q) {
+        let mut out: Vec<usize> = rounds.iter().copied().filter(|&x| x == full).collect();
+        let rem: usize = rounds.iter().filter(|&&x| x != full).sum();
+        if rem > 0 {
+            let q = rem.div_ceil(1 << round_q) << round_q;
+            if q >= full {
+                out.push(full);
+            } else {
+                out.extend(pieces(q));
+            }
+        }
+        *rounds = out;
     }
 }
 

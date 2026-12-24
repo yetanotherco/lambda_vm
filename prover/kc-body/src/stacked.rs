@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::chain::{ChainPlan, ChainProbe, ChainRoundWires, Step, emit_chain};
-use crate::hint::{NODE_WORDS, RoundStorage, RoundWords, hint_group_chains};
+use crate::hint::{RoundStorage, RoundWords, hint_group_chains};
 use crate::open::RootLanes;
 use crate::poly::{emit_challenge_powers, emit_eq_eval};
 use crate::tr::Transcript;
@@ -25,6 +25,8 @@ pub struct ColumnClaim<'a, E> {
 pub struct WeightPlan {
     pub parents: Vec<Vec<usize>>,
     pub groups: Vec<WeightGroup>,
+    /// The per-bit form ([`emit_weight_per_bit`], the 160-bit suite's) in place of the tree.
+    pub per_bit: bool,
 }
 
 /// Columns sharing one claimed point: the leader's column and prefix length (its `eq` reads the
@@ -51,6 +53,11 @@ pub fn emit_weight_at<B: KcBuild>(
         b.leave("emit_weight_at");
         return zero;
     };
+    if plan.per_bit {
+        let out = emit_weight_per_bit(b, plan, claims, at);
+        b.leave("emit_weight_at");
+        return out;
+    }
     let one = b.ext_code(Code::One);
     let parents = &plan.parents;
     // `nodes[k]`: the formed depth-`k` nodes as (index, value), in increasing index order.
@@ -115,6 +122,83 @@ pub fn emit_weight_at<B: KcBuild>(
     };
     b.leave("emit_weight_at");
     out
+}
+
+/// A member's prefix bit at `position` (`< depth`): its node index's bits, the first position the
+/// most significant (`StackedPlacement::prefix_bits`).
+fn prefix_bit(depth: usize, index: usize, position: usize) -> bool {
+    (index >> (depth - 1 - position)) & 1 == 1
+}
+
+/// The per-bit form of [`emit_weight_at`] (the 160-bit suite's): each shared `1 − at_j` up front in
+/// position order (a position any member reads as a zero bit), then per group its `eq` and per
+/// member the product over its prefix bits (`at_j` or `1 − at_j`; the pooled one for a column
+/// filling the stack) times its weight. Same value as the tree.
+fn emit_weight_per_bit<B: KcBuild>(
+    b: &mut B,
+    plan: &WeightPlan,
+    claims: &[ColumnClaim<'_, B::Ext>],
+    at: &[B::Ext],
+) -> B::Ext {
+    let one = b.ext_code(Code::One);
+    let mut reads_a_zero = vec![false; at.len()];
+    for &(_, depth, index) in plan.groups.iter().flat_map(|g| &g.members) {
+        for (position, zero) in reads_a_zero.iter_mut().enumerate().take(depth) {
+            *zero |= !prefix_bit(depth, index, position);
+        }
+    }
+    let mut not_at: Vec<Option<B::Ext>> = vec![None; at.len()];
+    for (position, slot) in not_at.iter_mut().enumerate() {
+        if reads_a_zero[position] {
+            b.enter("weight_not_at");
+            *slot = Some(b.esub(one, at[position]));
+            b.leave("weight_not_at");
+        }
+    }
+    let mut total: Option<B::Ext> = None;
+    for group in &plan.groups {
+        b.enter("weight_group");
+        let eq_low = crate::poly::emit_eq_eval(b, claims[group.leader].point, &at[group.prefix..]);
+        let mut inner: Option<B::Ext> = None;
+        for &(column, depth, index) in &group.members {
+            b.enter("weight_column");
+            let mut indicator: Option<B::Ext> = None;
+            for position in 0..depth {
+                let factor = if prefix_bit(depth, index, position) {
+                    at[position]
+                } else {
+                    match not_at[position] {
+                        Some(f) => f,
+                        None => panic!("a zero bit's complement is formed up front"),
+                    }
+                };
+                indicator = Some(match indicator {
+                    None => factor,
+                    Some(acc) => b.emul(acc, factor),
+                });
+            }
+            let indicator = indicator.unwrap_or(one);
+            let weight = claims[column].weight;
+            inner = Some(match inner {
+                None => b.emul(indicator, weight),
+                Some(acc) => b.emul_add(indicator, weight, acc),
+            });
+            b.leave("weight_column");
+        }
+        let inner = match inner {
+            Some(v) => v,
+            None => panic!("a group holds at least one column"),
+        };
+        total = Some(match total {
+            None => b.emul(eq_low, inner),
+            Some(acc) => b.emul_add(eq_low, inner, acc),
+        });
+        b.leave("weight_group");
+    }
+    match total {
+        Some(v) => v,
+        None => panic!("a non-empty polynomial has at least one group"),
+    }
 }
 
 /// One chain of a stacked opening, as wires: its rounds, its round-0 trees' roots (the group's
@@ -200,17 +284,18 @@ pub fn emit_stacked_chains<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
                 poly: run.polys.start,
             },
         );
+        let nw = B::HASH.node_words();
         assert_eq!(
             chain.roots.len(),
-            NODE_WORDS * run.chain.rounds[0].trees,
+            nw * run.chain.rounds[0].trees,
             "one root per round-0 tree of the run, a node each"
         );
         let roots: Vec<RootLanes<B::Felt>> = chain
             .roots
-            .chunks(NODE_WORDS)
+            .chunks(nw)
             .map(|w| {
                 b.enter("gamma_root_unpack");
-                let lanes = [b.unpack(w[0]), b.unpack(w[1])];
+                let lanes: RootLanes<B::Felt> = w.iter().map(|c| b.unpack(*c)).collect();
                 b.leave("gamma_root_unpack");
                 lanes
             })

@@ -260,7 +260,16 @@ mod tests {
             ),
             // Under `security-160` compression 3 takes compression 2's last
             // level (`last_level::SEC160_WIDE_C3`): blowup 4, its counts.
-            if crate::lfm::last_level::SEC160_WIDE_C3 {
+            if crate::lfm::last_level::SEC160_LAST_GRIND.is_some() {
+                // Its own query grind under change U (27 bits): fewer positions, one target.
+                (
+                    "Final compression 3",
+                    final_level(ProofCompression::Three),
+                    &[2, 4, 6, 8, 10],
+                    &[105, 53, 36, 27, 22],
+                    &[138, 69, 46, 35, 28],
+                )
+            } else if crate::lfm::last_level::SEC160_WIDE_C3 {
                 (
                     "Final compression 3",
                     final_level(ProofCompression::Three),
@@ -314,8 +323,10 @@ mod tests {
             };
             assert_eq!(rounds.security_bits(), active_target, "{name} target");
             assert_eq!(rounds.union_rounds(), 7, "{name} round union");
-            let grind = match crate::lfm::last_level::W_LAST_GRIND {
-                Some(_) if name == "Final compression 3" => 27,
+            let own =
+                crate::lfm::last_level::W_LAST_GRIND.or(crate::lfm::last_level::SEC160_LAST_GRIND);
+            let grind = match own {
+                Some(bits) if name == "Final compression 3" => bits,
                 _ => 18,
             };
             assert_eq!(config.grind.query, grind, "{name} query grind");
@@ -513,7 +524,12 @@ mod tests {
                         panic!("{name} at {vars} has no round form");
                     };
                     assert_eq!(w.security_bits(), 160, "{name} at {vars}: target");
-                    assert_eq!(chain.grind.query, 18, "{name} at {vars}: query grind");
+                    // Compression 3's last level grinds its own bits under change U.
+                    let query = match crate::lfm::last_level::SEC160_LAST_GRIND {
+                        Some(bits) if name == "last c3" => bits,
+                        _ => 18,
+                    };
+                    assert_eq!(chain.grind.query, query, "{name} at {vars}: query grind");
                     assert_eq!(
                         chain.num_queries,
                         num_queries(chain.log_blowup, w.union_rounds(), 160, chain.grind.query),
@@ -736,8 +752,12 @@ mod tests {
     }
 
     /// The shipped one-card fixture, its ELF and where its first Merkle path with siblings starts
-    /// (the honest file verified first).
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    /// (the honest file verified first). Not under blake2b-320: the fixture is a BLAKE3 build's file.
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     fn published_fixture() -> (&'static [u8], crate::lfm::file_tamper_tests::Parts, usize) {
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
         let bytes = include_bytes!("lfm/testdata/basic-program-levels-v14.wproof");
@@ -747,7 +767,11 @@ mod tests {
     }
 
     /// `tamper` refused by its own check on the fixture.
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     fn refused(elf: &[u8], tamper: crate::lfm::file_tamper_tests::Tamper) {
         let why = match tamper.file.verify(elf, Default::default()) {
             Ok(()) => panic!("{}: ACCEPTED", tamper.name),
@@ -758,14 +782,22 @@ mod tests {
         println!("TAMPER {}: refused by {why}", tamper.name);
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_refuses_a_changed_level_one_point() {
         let (elf, parts, _) = published_fixture();
         refused(elf, crate::lfm::file_tamper_tests::changed_point(&parts, 0));
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_refuses_a_duplicated_or_dropped_point_set() {
         use crate::lfm::file_tamper_tests::{dropped_set, duplicated_set};
@@ -778,7 +810,11 @@ mod tests {
         refused(elf, dropped_set(&parts, none));
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_binds_the_proof_to_the_compression_parameters() {
         use crate::lfm::last_level::ProofCompression;
@@ -801,7 +837,11 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn v5_refuses_a_tampered_merkle_path() {
         use crate::lfm::file_tamper_tests::{changed_sibling, sibling_made_a_reference};
@@ -810,7 +850,11 @@ mod tests {
         refused(elf, sibling_made_a_reference(&parts, path));
     }
 
-    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[cfg(all(
+        feature = "parallel",
+        feature = "test-security",
+        not(feature = "blake2b-320")
+    ))]
     #[test]
     fn range_83_refuses_a_v5_proof_with_an_empty_map() {
         let (elf, parts, _) = published_fixture();

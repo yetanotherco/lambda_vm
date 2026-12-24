@@ -903,18 +903,17 @@ thread_local! {
 }
 
 /// The release shape table of `elf` ([`ShapeTable::from_release`]), built once a process for
-/// each ELF (by its BLAKE3 digest) and kept: design B's key-path verifier reads it in its plan
-/// ([`PreparedRootsFrom::VerifierLean`]) and its walk.
+/// each ELF and kept with the ELF's bytes, which a call's are compared with: design B's key-path
+/// verifier reads it in its plan ([`PreparedRootsFrom::VerifierLean`]) and its walk.
 pub(crate) fn release_table(elf: &[u8]) -> Result<&'static ShapeTable, String> {
-    type Held = Vec<([u8; 32], &'static ShapeTable)>;
+    type Held = Vec<(Box<[u8]>, &'static ShapeTable)>;
     static TABLES: std::sync::Mutex<Held> = std::sync::Mutex::new(Vec::new());
-    let id = *blake3::hash(elf).as_bytes();
     let mut held = TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, table)) = held.iter().find(|(d, _)| *d == id) {
+    if let Some((_, table)) = held.iter().find(|(bytes, _)| **bytes == *elf) {
         return Ok(table);
     }
     let table: &'static ShapeTable = Box::leak(Box::new(ShapeTable::from_release(elf)?));
-    held.push((id, table));
+    held.push((elf.into(), table));
     Ok(table)
 }
 
@@ -1745,7 +1744,7 @@ pub fn compare_key_plans(
 /// design B ROM `LAMBDA_DESIGNB_KEY` names: the count pass's over the full plan
 /// ([`WhirBlockPlan::count_parts`], `pieces::plan_pieces`) and the walk's schedule's over the lean
 /// plan (`LeafSchedule::totals`, the key path's): `(count, walk, count seconds, walk seconds)`.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub fn compare_key_rows(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -1790,7 +1789,7 @@ pub fn compare_key_rows(
 /// Design B change U census: level 1's rows by chip by the count pass under the strict release
 /// verifier key `key`, then its tier key ([`super::super::levels::designb_tier_key`]):
 /// `(tier key, level 1's id, rows by chip, level 2's instructions when asked, seconds)`.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 #[allow(clippy::type_complexity)]
 pub fn tier_key_census(
     elf: &[u8],
@@ -1837,7 +1836,7 @@ pub fn tier_key_census(
 /// statement's level-1 tier (level 1's rows by chip by the count pass under the strict release
 /// verifier key, its shape as the verifier's key path builds it), each new tier's chain derived,
 /// admitted and committed once.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub struct TierBuilder {
     compression: crate::lfm::last_level::ProofCompression,
     entries: Vec<crate::lfm::designb_tier::TierEntry>,
@@ -1848,7 +1847,7 @@ pub struct TierBuilder {
     anchor: Option<WhirBlockPlan>,
 }
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 impl TierBuilder {
     /// A builder under compression `code` (the cli's `--compression`).
     pub fn new(code: u8) -> Result<Self, String> {
@@ -2067,13 +2066,24 @@ impl TierBuilder {
             last: old_last,
         };
         let new = match &list {
+            #[cfg(not(feature = "blake2b-320"))]
             Some(list) => {
                 w_release_reads_no_list()?;
                 cl::set_w_release();
                 cl::w_range_entry_of_list(&bits, held, list, leaves, self.compression)?
             }
+            #[cfg(not(feature = "blake2b-320"))]
             None if file.first == 2 => {
                 cl::range_tier_entry_of_shape(plan, held, leaves, self.compression)?
+            }
+            // Design W and two cards are not ported to the 160-bit suite.
+            #[cfg(feature = "blake2b-320")]
+            Some(_) => return Err("a W list in a 160-bit build: design W is not ported".into()),
+            #[cfg(feature = "blake2b-320")]
+            None if file.first == 2 => {
+                return Err(
+                    "a range tier file in a 160-bit build: two cards are not ported".into(),
+                );
             }
             None => super::super::levels::tier_entry_of_shape(plan, held, self.compression)?,
         };
@@ -2218,7 +2228,7 @@ impl TierBuilder {
 /// has another key or moves more than the cut of the last level's lean tables. With `regrind` the
 /// rebuild also gives the last level its own query grind: its identity, which hashes the grind,
 /// must then move, in a kept shape too, and a kept shape's closing roots must not.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 fn moves_only_the_last_cut(
     old: &crate::lfm::designb_tier::TierEntry,
     new: &crate::lfm::designb_tier::TierEntry,
@@ -2266,7 +2276,7 @@ fn moves_only_the_last_cut(
 /// (`drop`: the entry removed; `root`: a byte of its last closing root flipped, its last identity
 /// kept; `rootid`: the same flip with the last identity recomputed from the shape and the flipped
 /// roots; `swap`: the entry's chain replaced by another entry's). Compression `code`.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub fn tier_tamper(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -2314,19 +2324,7 @@ fn tamper_entry(
                 );
                 let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
                 let s = &e.last;
-                // The BLAKE2b suites' shape has two more fields (empty here).
-                #[cfg_attr(
-                    not(any(feature = "blake2b-256", feature = "blake2b-320")),
-                    allow(clippy::needless_update)
-                )]
-                let b3l = crate::lfm::b3l_tables::B3lShape {
-                    rounds: u(&s.b3l[0]),
-                    heads: u(&s.b3l[1]),
-                    muxes: u(&s.b3l[2]),
-                    caps: u(&s.b3l[3]),
-                    cap_reads: u(&s.b3l[4]),
-                    ..Default::default()
-                };
+                let b3l = super::super::levels::stated_b3l(&s.b3l);
                 let a = crate::lfm::wlfm::closing_artifacts_from_shape(
                     s.lfm_chunks.iter().map(|c| u(c)).collect(),
                     b3l,
@@ -2963,7 +2961,7 @@ pub fn range_tier_tamper(
 /// chain (a check of the builds), the same chain rule in every file. With `old`, the file the
 /// shards rebuild ([`TierBuilder::rebuild_entry`]): the merged file must have that file's keys,
 /// every one and no other.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 pub fn merge_tier_files(files: &[Vec<u8>], old: Option<&[u8]>) -> Result<(Vec<u8>, usize), String> {
     use crate::lfm::designb_tier::TierFile;
     let mut rule = None;
@@ -3008,7 +3006,7 @@ pub fn merge_tier_files(files: &[Vec<u8>], old: Option<&[u8]>) -> Result<(Vec<u8
 
 /// `statement`'s plan under the strict release verifier key and level 1's rows by chip by the
 /// count pass.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
 fn level1_totals(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -3033,7 +3031,7 @@ fn level1_totals(
 }
 
 /// [`compare_key_rows`] under `blake2b-320`: design B's key path is the BLAKE3 build's.
-#[cfg(feature = "blake2b-320")]
+#[cfg(all(feature = "blake2b-320", not(feature = "designb-v3")))]
 pub fn compare_key_rows(
     _: &[u8],
     _: BlockStatement<'_>,
@@ -3148,7 +3146,7 @@ pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<
                 .collect::<Result<Vec<u8>, _>>()
                 .map_err(|e| format!("a tier's hex: {e}"))?;
             let mut r = crate::lfm::wire::Reader::new(&bytes);
-            let l1 = LastShape::get(&mut r)?;
+            let l1 = LastShape::get(&mut r, crate::lfm::l1_key::MAX_KEY_CHUNKS, "key chunks")?;
             if r.left() != 0 {
                 return Err("bytes after a tier".to_string());
             }
@@ -3375,6 +3373,18 @@ mod tests {
         // The compare sees another block's plan, and the same block's on two cards.
         assert!(!compare_verifier_plans(&plans[0], &plans[1]).is_empty());
         assert!(!compare_verifier_plans(&plans[0], &plans[2]).is_empty());
+    }
+
+    /// The kept shape table is taken for the same ELF bytes only: a copy of them finds it, the
+    /// ELF with one byte more has its own.
+    #[test]
+    fn the_release_table_is_kept_by_the_elfs_bytes() {
+        let table = release_table(ELF).expect("the release table");
+        let copy = ELF.to_vec();
+        assert!(std::ptr::eq(table, release_table(&copy).expect("kept")));
+        let longer = [ELF, &[0]].concat();
+        let other = release_table(&longer).expect("its own table");
+        assert!(!std::ptr::eq(table, other));
     }
 
     /// ★ Over two blocks that differ in every per-block input, each table's own AIR is its release

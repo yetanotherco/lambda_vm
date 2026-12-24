@@ -461,68 +461,93 @@ mod tests {
         let paths = "before each tree's canonical frontier";
         let pieces = "before the ladder's steps and the chain's rounds were piece calls";
         let grind = "before its last level's own query grind";
-        let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
-            let order = "paged in page order version 2";
-            let glue = "before the K / C groups' closed items";
-            (
-                44,
-                &[
-                    (14, tiers),
-                    (15, change_u),
-                    (21, recut),
-                    (22, glue),
-                    (23, recut),
-                    (27, paths),
-                    (28, paths),
-                    (32, order),
-                    (33, pieces),
-                    (40, order),
-                    (41, pieces),
-                ],
-            )
-        } else if cfg!(feature = "canon-tiers") {
-            (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
-        } else {
-            (14, &[(15, tiers)])
-        };
-        let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
-            let order = "paged in page order version 2";
-            (
-                0xac,
-                &[
-                    (0x88, tiers),
-                    (0x89, change_u),
-                    (0x95, recut),
-                    (0x98, recut),
-                    (0x99, recut),
-                    (0x9a, recut),
-                    (0x9b, paths),
-                    (0x9d, paths),
-                    (0x9e, paths),
-                    (0x9f, paths),
-                    (0xa0, order),
-                    (0xa1, pieces),
-                    (0xa2, grind),
-                    (0xa3, grind),
-                    (0xa5, pieces),
-                    (0xa7, pieces),
-                    (0xa8, order),
-                    (0xa9, pieces),
-                ],
-            )
-        } else if cfg!(feature = "canon-tiers") {
-            (
-                0x89,
-                &[
-                    (0x88, tiers),
-                    (0x95, recut),
-                    (0x9e, paths),
-                    (0xa0, change_u),
-                ],
-            )
-        } else {
-            (0x88, &[(0x89, tiers)])
-        };
+        let before_wm = "send counts are program text";
+        let (own, others): (_, &[(u8, &str)]) =
+            if cfg!(all(feature = "blake2b-320", feature = "canon-tiers")) {
+                let other = "160-bit file of another design B build";
+                let own = crate::lfm::last_level::LAST_FILE_VERSION_COMPRESSION;
+                let all: &[(u8, &str)] = &[
+                    (48, other),
+                    (49, other),
+                    (50, other),
+                    (51, other),
+                    (52, other),
+                ];
+                let mut v = vec![(14, tiers), (15, before_wm)];
+                v.extend(all.iter().copied().filter(|(n, _)| *n != own));
+                if crate::lfm::last_level::SEC160_LAST_GRIND.is_some() {
+                    v.push((53, "paged in page order version 2"));
+                }
+                (own, v.leak())
+            } else if cfg!(feature = "designb-v3") {
+                let order = "paged in page order version 2";
+                let glue = "before the K / C groups' closed items";
+                (
+                    44,
+                    &[
+                        (14, tiers),
+                        (15, change_u),
+                        (21, recut),
+                        (22, glue),
+                        (23, recut),
+                        (27, paths),
+                        (28, paths),
+                        (32, order),
+                        (33, pieces),
+                        (40, order),
+                        (41, pieces),
+                    ],
+                )
+            } else if cfg!(feature = "canon-tiers") {
+                (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
+            } else {
+                (14, &[(15, tiers)])
+            };
+        let (range_own, range_others): (_, &[(u8, &str)]) =
+            if cfg!(all(feature = "blake2b-320", feature = "canon-tiers")) {
+                let other = "160-bit file of another design B build";
+                let own = crate::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION;
+                let mut v = vec![(0x88, tiers), (0x89, before_wm)];
+                v.extend((0xb0..=0xb4).filter(|&n| n != own).map(|n| (n, other)));
+                (own, v.leak())
+            } else if cfg!(feature = "designb-v3") {
+                let order = "paged in page order version 2";
+                (
+                    0xac,
+                    &[
+                        (0x88, tiers),
+                        (0x89, change_u),
+                        (0x95, recut),
+                        (0x98, recut),
+                        (0x99, recut),
+                        (0x9a, recut),
+                        (0x9b, paths),
+                        (0x9d, paths),
+                        (0x9e, paths),
+                        (0x9f, paths),
+                        (0xa0, order),
+                        (0xa1, pieces),
+                        (0xa2, grind),
+                        (0xa3, grind),
+                        (0xa5, pieces),
+                        (0xa7, pieces),
+                        (0xa8, order),
+                        (0xa9, pieces),
+                    ],
+                )
+            } else if cfg!(feature = "canon-tiers") {
+                (
+                    0x89,
+                    &[
+                        (0x88, tiers),
+                        (0x95, recut),
+                        (0x9e, paths),
+                        (0xa0, change_u),
+                    ],
+                )
+            } else {
+                (0x88, &[(0x89, tiers)])
+            };
         assert_eq!(LAST_FILE_VERSION_COMPRESSION, own);
         assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_own);
         for &(version, why) in others {

@@ -2876,6 +2876,8 @@ pub(crate) fn order_fast_full(
     if !B3L_PAGED {
         order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
     }
+    // B2L too stays in emission order: its rows are tagged by ordinal (the validator's check 10).
+    order[compiler::chip::B2L] = (0..order[compiler::chip::B2L].len() as u32).collect();
     lap(
         if v3 { "page order v3" } else { "page order v2" },
         &mut stamps,
@@ -3244,7 +3246,10 @@ pub(crate) fn page_program(
         .collect();
     let pages = layout(&sched.entries, &romv);
     let mut order = page_order(&sched.entries, &romv, &pages, &sched.seg_body);
-    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
+    // B3L and B2L stay in emission order: their rows are tagged by ordinal (check 10).
+    for c in [compiler::chip::B3L, compiler::chip::B2L] {
+        order[c] = (0..order[c].len() as u32).collect();
+    }
     let order_s = t.elapsed().as_secs_f64();
     if SCHEDULE_ONLY {
         return Ok((sched_s, order_s, 0.0));
@@ -3259,7 +3264,7 @@ pub(crate) fn page_program(
         .into_par_iter()
         .enumerate()
         .map(|(c, g)| {
-            if c == compiler::chip::B3L || g.real_rows == 0 {
+            if c == compiler::chip::B3L || c == compiler::chip::B2L || g.real_rows == 0 {
                 g
             } else {
                 permute_group(&g, &order[c])

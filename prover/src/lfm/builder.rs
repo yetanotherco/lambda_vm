@@ -330,7 +330,7 @@ pub struct LfmBuilder {
     /// [`Self::closed_pool_digest`] of the index as [`Self::index_closed_pool`] built it (read only
     /// while the index is held).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-    closed_digest: [u8; 32],
+    closed_digest: Option<super::verifier_key::KeyDigest>,
     /// The body crate's pieces ([`kc_piece`]): `None` runs every piece's body as today.
     #[cfg(any(test, feature = "canon-tiers"))]
     pieces: Option<Box<kc_piece::PieceLib>>,
@@ -1075,18 +1075,19 @@ impl LfmBuilder {
         self.index_closed_pool();
     }
 
-    /// The closed pool's identity while it is indexed ([`Self::closed_words`]): BLAKE3 of its
+    /// The closed pool's identity while it is indexed ([`Self::closed_words`]): the key suite's digest of its
     /// first address and its word at every address from there (the whole pool, word by address);
     /// `None` without an index (an open pool, a sparse one, or one changed after the close).
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-    pub(crate) fn closed_pool_digest(&self) -> Option<[u8; 32]> {
-        (self.pool_closed && !self.closed_words.is_empty()).then_some(self.closed_digest)
+    pub(crate) fn closed_pool_digest(&self) -> Option<super::verifier_key::KeyDigest> {
+        self.closed_digest
+            .filter(|_| self.pool_closed && !self.closed_words.is_empty())
     }
 
-    /// The index's digest ([`Self::closed_pool_digest`]): BLAKE3 of its first address, its length
+    /// The index's digest ([`Self::closed_pool_digest`]): the key suite's of its first address, its length
     /// and its word at every address, taken once when the index is built.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-    fn closed_index_digest(lo: u64, words: &[[u64; 4]]) -> [u8; 32] {
+    fn closed_index_digest(lo: u64, words: &[[u64; 4]]) -> super::verifier_key::KeyDigest {
         let mut bytes = Vec::with_capacity(24 + 32 * words.len());
         bytes.extend_from_slice(b"KCPOOL01");
         bytes.extend_from_slice(&lo.to_le_bytes());
@@ -1096,7 +1097,7 @@ impl LfmBuilder {
                 bytes.extend_from_slice(&lane.to_le_bytes());
             }
         }
-        *blake3::hash(&bytes).as_bytes()
+        super::verifier_key::key_digest(&bytes)
     }
 
     /// [`Self::closed_words`] from the pool: every word at its address, when the addresses are
@@ -1124,7 +1125,7 @@ impl LfmBuilder {
         }
         #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
         {
-            self.closed_digest = Self::closed_index_digest(lo, &words);
+            self.closed_digest = Some(Self::closed_index_digest(lo, &words));
         }
         self.closed_words = words;
         self.closed_lo = lo;
@@ -1926,6 +1927,10 @@ impl LfmBuilder {
 /// the census marks of the production emission).
 pub(crate) mod census_hook {
     use std::cell::{Cell, RefCell};
+
+    #[cfg(any(test, feature = "canon-tiers"))]
+    use super::super::verifier_key::{KeyDigest, KeyHasher};
+
     thread_local! {
         pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
         pub(crate) static N: Cell<usize> = const { Cell::new(0) };
@@ -2271,7 +2276,7 @@ pub(crate) mod census_hook {
         /// The encoding not hashed yet: hashed once `BUF` bytes are held.
         buf: Box<[u8; StreamDigest::CAP]>,
         pos: usize,
-        h: blake3::Hasher,
+        h: KeyHasher,
         n: u64,
         undeclared: u64,
         /// The part's label table (texts by index), and a label's index by its pointer.
@@ -2344,10 +2349,10 @@ pub(crate) mod census_hook {
     #[cfg(test)]
     mod names_tests {
         use super::super::{Addr, Instr};
-        use super::{Names, StreamDigest};
+        use super::{KeyDigest, Names, StreamDigest};
         use std::collections::HashMap;
 
-        fn digest(marks: &[&'static str], outs: &[u64]) -> [u8; 32] {
+        fn digest(marks: &[&'static str], outs: &[u64]) -> KeyDigest {
             let mut d = StreamDigest::new(100, 0, 0, &[], &[], vec![false; 100].into());
             for (i, m) in marks.iter().enumerate() {
                 d.mark(m, i % 2 == 0);
@@ -2359,6 +2364,18 @@ pub(crate) mod census_hook {
                 });
             }
             d.finish(0, &[])
+        }
+
+        /// Under the 160-bit suite the stream digest is BLAKE2b-320 of its encoding, 40 bytes: an
+        /// empty part's, recomputed with the hash itself (the domain, the end item, then its zero
+        /// counts of instructions, addresses, outputs and undeclared reads).
+        #[cfg(feature = "blake2b-320")]
+        #[test]
+        fn a_160_stream_digest_is_blake2b_320() {
+            use digest::Digest;
+            let said = [&b"DBSTREAM02"[..], &[StreamDigest::END, 0, 0, 0, 0]].concat();
+            let want: [u8; 40] = crypto::hash::blake2b::Blake2b320::digest(&said).into();
+            assert_eq!(digest(&[], &[]), want);
         }
 
         /// A label is named by its text, whatever its pointer (a label table entry, its bytes
@@ -2471,7 +2488,7 @@ pub(crate) mod census_hook {
             answers: &[u64],
             absolute: std::sync::Arc<[bool]>,
         ) -> Self {
-            let mut h = blake3::Hasher::new();
+            let mut h = KeyHasher::new();
             h.update(b"DBSTREAM02");
             StreamDigest {
                 first,
@@ -2891,7 +2908,7 @@ pub(crate) mod census_hook {
 
         /// The digest, with the part's instruction and address counts and bus outputs (own
         /// offsets, in order).
-        pub(crate) fn finish(mut self, addrs: u64, outputs: &[(u64, u64)]) -> [u8; 32] {
+        pub(crate) fn finish(mut self, addrs: u64, outputs: &[(u64, u64)]) -> KeyDigest {
             self.byte(Self::END);
             self.v(self.n);
             self.v(addrs);
@@ -2906,7 +2923,7 @@ pub(crate) mod census_hook {
                 self.bytes += self.pos as u64;
             }
             self.h.update(&self.buf[..self.pos]);
-            *self.h.finalize().as_bytes()
+            self.h.finalize()
         }
 
         /// The encoding's bytes so far (test census).
@@ -2929,7 +2946,7 @@ pub(crate) mod census_hook {
             marks: &[(usize, &'static str, bool)],
             addrs: u64,
             outputs: &[(u64, u64)],
-        ) -> [u8; 32] {
+        ) -> KeyDigest {
             let mut m = 0;
             for (i, ins) in instrs.iter().enumerate() {
                 while m < marks.len() && marks[m].0 <= i {

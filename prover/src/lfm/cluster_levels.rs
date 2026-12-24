@@ -630,6 +630,8 @@ impl LeafPrebuild {
 }
 
 pub(crate) enum LeafArena {
+    /// Built by tests only: the prover fills a whole arena beside its paged program.
+    #[cfg_attr(not(test), allow(dead_code))]
     Whole(Vec<Vec<super::LfmWord>>),
     Streamed(Box<LfmFilled>),
 }
@@ -756,7 +758,6 @@ fn prepare_admitted<T, B: Send>(
     })
 }
 
-#[cfg(not(feature = "blake2b-320"))]
 /// PoC (design B piece 5 on two cards, deferred): range leaf `leaf` compiled in emission order
 /// under the census, and the census marks of its walk (its page order is derived from them).
 fn range_leaf_program_deferred(
@@ -783,7 +784,7 @@ fn range_leaf_program_deferred(
 
 /// Design B release key (test only): range leaf `leaf` in emission order and its census scopes,
 /// as the two-card prover and verifier page it ([`range_leaf_program_deferred`]).
-#[cfg(all(test, not(feature = "blake2b-320")))]
+#[cfg(test)]
 pub(crate) fn range_leaf_census(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -805,7 +806,6 @@ pub(crate) fn range_file_map(
     LeafMap::decode(body.take(size)?, groups)
 }
 
-#[cfg(not(feature = "blake2b-320"))]
 /// PoC: wait for the paged program the prebuild thread derives.
 fn wait_paged(
     slot: &std::sync::OnceLock<Result<LfmProgram, String>>,
@@ -855,11 +855,7 @@ pub(crate) fn prepare_range_leaf(
     clock: Clock,
     input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
-    // A BLAKE2b-320 build pages no leaf: the earlier preparation, emission order.
-    #[cfg(feature = "blake2b-320")]
-    return prepare_range_leaf_undeferred(plan, leaf, clock, input);
     // Layout v3: the leaf's cuts made beside its emission and handed to its page order.
-    #[cfg(not(feature = "blake2b-320"))]
     std::thread::scope(|scope| {
         let cuts = scope.spawn(move || {
             super::designb_host::v3_range_cuts(plan, leaf, super::designb_host::PagedBy::Prover)
@@ -873,7 +869,6 @@ pub(crate) fn prepare_range_leaf(
 }
 
 /// [`prepare_range_leaf`], paged (design B) by the cuts `cuts` waits for (layout v3).
-#[cfg(not(feature = "blake2b-320"))]
 fn prepare_range_leaf_paged(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -936,30 +931,6 @@ fn prepare_range_leaf_paged(
     Ok((LeafPrebuild { program, pre }, arena))
 }
 
-/// The earlier (undeferred) range leaf preparation (a BLAKE2b-320 build's).
-#[cfg_attr(not(feature = "blake2b-320"), allow(dead_code))]
-fn prepare_range_leaf_undeferred(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    clock: Clock,
-    input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
-) -> Result<(LeafPrebuild, LeafArena), String> {
-    let (program, marks) = range_leaf_program_paged(plan, leaf, clock, true)?;
-    let (pre, arena) = prepare_admitted(
-        &program,
-        (
-            level_rounds(plan),
-            1,
-            JoinFormat::leaf(),
-            range_leaf_bound(plan, leaf)?,
-        ),
-        clock,
-        Ok,
-        || fill_range_leaf(&program, &marks, clock, input),
-    )?;
-    Ok((LeafPrebuild { program, pre }, arena))
-}
-
 /// A range leaf's bound statement: a leaf of several is bound by evaluation
 /// to its own ([`cluster_bounds`]); the closed program of a one-owner plan
 /// keeps the prepared binding.
@@ -970,38 +941,8 @@ fn range_leaf_bound(plan: &WhirBlockPlan, leaf: usize) -> Result<Option<Commitme
     Ok(Some(cluster_bounds(plan)?.leaves[leaf]))
 }
 
-/// PoC (design B piece 5 on two cards): range leaf `leaf`'s program PAGED as the one-card level 1
-/// is: its walk records the census scopes, its rows are taken through the page order. `keep`:
-/// hold the order for the records gather (the prover).
-pub(crate) fn range_leaf_program_paged(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    clock: Clock,
-    keep: bool,
-) -> Result<(LfmProgram, Vec<u32>), String> {
-    use super::builder::census_hook as hook;
-    hook::ON.with(|o| o.set(true));
-    hook::N.with(|n| n.set(0));
-    hook::MARKS.with(|m| m.borrow_mut().clear());
-    let t = Instant::now();
-    // The leaf's compile pages it (`whir_block::finish_leaf_program`): the order beside its
-    // row pass, its join in page order, the order kept for the records gather.
-    let mut made = range_leaf_program(plan, leaf, clock);
-    hook::ON.with(|o| o.set(false));
-    hook::MARKS.with(|m| m.borrow_mut().clear());
-    if !keep && let Ok((program, _)) = &mut made {
-        program.page = None;
-    }
-    eprintln!(
-        "PAGED LEAF {leaf}: program (walk + paged compile) {:.3}s (keep {keep})",
-        t.elapsed().as_secs_f64()
-    );
-    made
-}
-
 /// Range leaf `leaf`'s program in emission order, paged (design B) by its census scopes and, under
 /// layout v3, its cuts: the one page order of a range leaf, the prover's and the verifier's.
-#[cfg(not(feature = "blake2b-320"))]
 fn page_range_leaf(
     program: &LfmProgram,
     leaf: usize,
@@ -1014,7 +955,6 @@ fn page_range_leaf(
 }
 
 /// Range leaf `leaf`'s level from its whole program, every body emitted, paged as the prover pages it.
-#[cfg(not(feature = "blake2b-320"))]
 fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Result<Level, String> {
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
     let cuts =
@@ -1032,9 +972,8 @@ fn paged_leaf_level(plan: &WhirBlockPlan, leaf: usize, bound: Commitment) -> Res
     )
 }
 
-#[cfg(not(feature = "blake2b-320"))]
 /// PoC: range leaf `leaf`'s columns digest at `points` from its WHOLE program, paged as the
-/// prover pages it ([`range_leaf_program_paged`]).
+/// prover pages it ([`page_range_leaf`]).
 fn paged_leaf_digest(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -1109,7 +1048,6 @@ fn range_leaf_from_keyed(
 
 /// Design B verifier, the stand-in schedule of range leaf `leaf`: its instructions as the
 /// two-card prover pages them, its address count and its census marks.
-#[cfg(not(feature = "blake2b-320"))]
 #[cfg_attr(feature = "canon-tiers", allow(dead_code))]
 pub(crate) fn range_leaf_source(
     plan: &WhirBlockPlan,
@@ -1160,6 +1098,8 @@ fn stream_opts() -> levels::StreamOpts {
     }
 }
 
+/// A range leaf's trace from `program` itself (the test of an arena of too many pieces).
+#[cfg(all(test, feature = "test-security"))]
 fn fill_range_leaf(
     program: &LfmProgram,
     marks: &[u32],
@@ -1198,8 +1138,7 @@ fn fill_range_leaf(
     Ok(LeafArena::Streamed(Box::new(filled)))
 }
 
-#[cfg(not(feature = "blake2b-320"))]
-/// [`fill_range_leaf`] executing `program` (emission order) and filling from the paged
+/// Range leaf `program` executed as it is (emission order) and its trace filled from the paged
 /// program the prebuild thread makes ([`prepare_range_leaf`]).
 fn fill_range_leaf_deferred(
     program: &LfmProgram,
@@ -1310,7 +1249,6 @@ pub(crate) fn prove_leaf_with_artifacts(
         Ok((child, proof))
     })?;
     // Layout v3: no leaf's proof is done before its program passed the full leaf check.
-    #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::join_v3_checks()?;
     Ok(proved)
 }
@@ -1918,6 +1856,20 @@ pub(super) fn verify_range_compression_using(
     )
 }
 
+/// Design B's 160-bit build verifies one-card files alone: two cards (the range join, its range
+/// tier file, design W) are not ported to the 160-bit suite, so a range file is refused by name
+/// before anything of it is read, as the release builder refuses to make one.
+fn refuse_two_cards_at_160() -> Result<(), String> {
+    if cfg!(all(feature = "blake2b-320", feature = "designb-v3")) {
+        return Err(
+            "a two-card (range) file: design B's 160-bit build verifies one-card files \
+                    alone (two cards are not ported to the 160-bit suite): refused"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn check_range_compression(
     program: BlockProgram<'_>,
     statement: BlockStatement<'_>,
@@ -1926,6 +1878,7 @@ fn check_range_compression(
     check: FileCheck<'_>,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
+    refuse_two_cards_at_160()?;
     // Design B change U on two cards: the range tier file is taken only under a verifier key that
     // pins it (a tier build reads none: it writes the entry the file will hold).
     if !matches!(check, FileCheck::TierBuild { .. }) {
@@ -1941,6 +1894,8 @@ fn check_range_compression(
     // Its pin travels down to each leaf's walk (`keyed_shape`): review R-KCREPLAY-RO C2.
     #[cfg(not(feature = "blake2b-320"))]
     let kc = super::designb_host::verify::check_kc_pin(key.verifier_key())?;
+    #[cfg(feature = "blake2b-320")]
+    super::release_files::refuse_key_files()?;
     super::last_level::refuse_w_last_without_w(compression.last(), w_on())?;
     let mut lap = super::verify_stamps::Lap::start();
     // Design W ([`w_on`]): the range tier file the key pins picks the inner version taken (a
@@ -2059,23 +2014,12 @@ fn check_range_compression(
                             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
                     // The leaf's digest from the whole PAGED leaf; the pieces fold above runs
                     // for its checks and its values are unused.
-                    #[cfg(not(feature = "blake2b-320"))]
-                    {
-                        let _ = (&tables, &values);
-                        words.extend(paged_leaf_digest(
-                            &plan,
-                            leaf,
-                            bounds.leaves[leaf],
-                            &expanded,
-                        )?);
-                    }
-                    // A BLAKE2b-320 build pages no leaf: the pieces fold's values are the digest's.
-                    #[cfg(feature = "blake2b-320")]
-                    words.extend(super::wlfm::digest_of_values(
-                        &build.artifacts,
-                        &tables,
+                    let _ = (&tables, &values);
+                    words.extend(paged_leaf_digest(
+                        &plan,
+                        leaf,
+                        bounds.leaves[leaf],
                         &expanded,
-                        &values,
                     )?);
                     build
                 }
@@ -3685,7 +3629,6 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     crate::base_only::refuse_recursion()?;
     // Before the retry and the local proof too: an attempt given up leaves its own leaf's checks.
     let forget = || {
-        #[cfg(not(feature = "blake2b-320"))]
         super::designb_host::forget_v3_checks();
     };
     let run = || {
@@ -3871,7 +3814,6 @@ fn prove_one_range<'elf>(
     )?;
     let proved_at = Instant::now();
     // Layout v3: the full check of this block's level 1, so that a failure is not the next one's.
-    #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::join_v3_checks()?;
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
@@ -4291,7 +4233,7 @@ fn w_commitment(_: [u8; 32]) -> Commitment {
 /// of the range tier file pins the list.
 pub(crate) struct WList {
     file: super::designb_tier::TierFile,
-    digest: [u8; 32],
+    digest: super::verifier_key::KeyDigest,
     catalog: super::l1_catalog::Catalog,
 }
 
@@ -4358,7 +4300,7 @@ impl WList {
         &self.file.entries
     }
 
-    pub(crate) fn digest(&self) -> [u8; 32] {
+    pub(crate) fn digest(&self) -> super::verifier_key::KeyDigest {
         self.digest
     }
 
@@ -4482,7 +4424,7 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
 
 /// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn w_list_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn w_list_digest() -> Result<Option<super::verifier_key::KeyDigest>, String> {
     if !super::designb_tier::TIER_KEY || std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() {
         return Ok(None);
     }
@@ -5186,7 +5128,7 @@ pub(crate) fn w_rule(
     stop: LevelStop,
     last: LastLevel,
     leaves: usize,
-    list: &[u8; 32],
+    list: &super::verifier_key::KeyDigest,
     bits: &WPlanBits,
 ) -> Vec<u8> {
     let mut rule = super::designb_tier::TierFile::range_rule(stop, last, leaves);
@@ -5574,9 +5516,9 @@ mod w_tests {
         let entry = |leaf: u32, id: u8, wrap: u32, root: u8| TierEntry {
             l1: shape(leaf),
             levels: 2,
-            upper_ids: vec![[id; 32]],
+            upper_ids: vec![[id; std::mem::size_of::<Commitment>()]],
             last: shape(wrap),
-            last_roots: vec![[root; 32]],
+            last_roots: vec![[root; std::mem::size_of::<Commitment>()]],
         };
         WList::new(vec![
             entry(64, 1, 8, 7),
@@ -5678,6 +5620,27 @@ mod w_tests {
         );
     }
 
+    /// Design B's 160-bit build refuses a two-card file by name, and the range check asks that
+    /// first, before the range tier file's pin or anything of the file; every other build goes on.
+    #[test]
+    fn a_160_design_b_build_refuses_a_two_card_file_by_name() {
+        let r = refuse_two_cards_at_160();
+        if cfg!(all(feature = "blake2b-320", feature = "designb-v3")) {
+            let e = r.unwrap_err();
+            assert!(e.contains("two-card") && e.ends_with("refused"), "{e}");
+        } else {
+            r.unwrap();
+        }
+        let src = include_str!("cluster_levels.rs");
+        let body = src
+            .split("fn check_range_compression(")
+            .nth(1)
+            .expect("the range check");
+        let asked = body.find("refuse_two_cards_at_160()?").expect("asked");
+        let pin = body.find("check_range_tiers_pin").expect("the pin");
+        assert!(asked < pin, "asked before the range tier file's pin");
+    }
+
     /// Design W: the range tier file's key holds every wrap's whole shape, its round form included
     /// (two wrap pairs that differ only in wrap 1's round form have two keys), and the W rule states
     /// the plan bits every W level is built under (other bits, another rule).
@@ -5710,7 +5673,7 @@ mod w_tests {
             greedy_lean_tail: false,
             rounds: Some(3),
         };
-        let list = [7u8; 32];
+        let list = [7u8; super::super::verifier_key::KEY_DIGEST_BYTES];
         let rule =
             |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
         assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
@@ -5765,7 +5728,8 @@ mod w_tests {
         };
         let stop = LevelStop::Levels(3);
         let last = LastLevel::pinned();
-        assert!(is_w_rule(&w_rule(stop, last, 2, &[1u8; 32], &bits)));
+        let list = [1u8; super::super::verifier_key::KEY_DIGEST_BYTES];
+        assert!(is_w_rule(&w_rule(stop, last, 2, &list, &bits)));
         assert!(!is_w_rule(
             &super::super::designb_tier::TierFile::range_rule(stop, last, 2)
         ));

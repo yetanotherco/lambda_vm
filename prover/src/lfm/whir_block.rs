@@ -2369,7 +2369,7 @@ impl WhirBlockPlan {
     /// Design B verifier, the schedule's stand-in ([`super::designb_host::verify`]): level 1's
     /// instructions as the prover's paged compile receives them (the closed block's walk, census
     /// marks on), its address count and the census marks. Not compiled: no row, no page order.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     pub(crate) fn closed_block_source_marked(
         &self,
     ) -> Result<
@@ -2804,7 +2804,7 @@ fn finish_leaf(b: LfmBuilder, clock: Clock) -> Result<LfmProgram, String> {
     finish_leaf_program(b, clock, true)
 }
 
-#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+#[cfg(feature = "parallel")]
 std::thread_local! {
     /// PoC (two cards): a leaf compiled under the census keeps emission order and hands its
     /// census marks to [`LEAF_CENSUS`] (the caller pages it beside the execution).
@@ -2827,7 +2827,7 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
     // PoC (design B piece 5 on two cards): a caller that turned the census on gets the leaf
     // paged as the one-card level 1 is: the order from this walk's scopes beside the parallel
     // compile's row pass, the join in that order, the order kept for the records gather.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     let program = {
         use super::builder::census_hook as hook;
         #[cfg(test)]
@@ -2851,7 +2851,7 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
             compile(source)
         }
     };
-    #[cfg(not(all(feature = "parallel", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "parallel"))]
     let program = compile(source);
     let compiled = t.elapsed().as_secs_f64();
     clock.mark("leaf-compile-done");
@@ -3970,11 +3970,12 @@ pub(crate) fn emit_commit_ood_transcript(
     n_stack: usize,
     log_size: usize,
 ) -> (Vec<Ext>, WhirTranscript) {
-    // The 160-bit suite (BLAKE2b, three-word nodes) keeps the emitter's own form; the
-    // value-blind body is BLAKE3's.
+    // A BLAKE2b suite outside design B's 160-bit build keeps the emitter's own form
+    // ([`super::kc_adapter::KC_BODY_HASH_OK`]).
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-    return legacy_emit_commit_ood_transcript(b, prefix, roots, n_stack, log_size);
-    #[allow(unreachable_code)]
+    if !super::kc_adapter::KC_BODY_HASH_OK {
+        return legacy_emit_commit_ood_transcript(b, prefix, roots, n_stack, log_size);
+    }
     {
         let mut transcript = WhirTranscript::for_builder(b);
         let point =
@@ -4024,8 +4025,9 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
 ) -> (Vec<Ext>, WhirTranscript) {
     let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
     // The value-blind body's ([`kc_body::block::emit_commit_ood_labelled`]) for a constant label;
-    // a label cell (route 2) and the 160-bit suite (BLAKE2b) keep the form below.
-    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+    // a label cell (route 2) and a BLAKE2b suite outside design B's 160-bit build keep the form
+    // below.
+    if super::kc_adapter::KC_BODY_HASH_OK
         && !kc_legacy()
         && let Some(c) = label.constant()
     {
@@ -4151,7 +4153,8 @@ struct LocalChallenges {
 /// `answers[..t] ‖ suffix` (the label and the table digests, constants) as ONE bounded tail of
 /// the local sponge's segment: each reachable `t`'s byte string built from the answer slots'
 /// halves and the suffix's, the strings muxed by `t`'s one-hot (`(t, bit)` pairs, the
-/// descriptor's opening cells), the length `24·t + |suffix|` the same one-hot's sum. A dead slot
+/// descriptor's opening cells), the length `8·EXT_DEGREE·t + |suffix|` (`24·t` under the cubic,
+/// `32·t` under the quartic) the same one-hot's sum. A dead slot
 /// enters no candidate (the answer share holds it zero).
 #[cfg(test)]
 pub(crate) fn emit_r2_local_tail(
@@ -4162,19 +4165,10 @@ pub(crate) fn emit_r2_local_tail(
     t_onehot: &[(usize, super::builder::Felt)],
 ) -> Result<(), String> {
     use super::transcript_replay::felt_be_halves;
-    const PER_EXT: usize = 24;
-    // The strings below take three coordinates (24 bytes) an answer: the cubic's. Under the
-    // quartic the native local sponge absorbs four, so this tail would draw `z_g` and `α_g` from
-    // another transcript than the prover's. The data-shape tail
-    // ([`super::route2_digests::emit_local_digest_tail`]) is the one written for both; this one
-    // is refused there by name, not emitted.
-    if crate::tables::types::EXT_DEGREE != 3 {
-        return Err(
-            "route 2: the local continuation's tail absorbs three coordinates an answer, the \
-             cubic's: not emitted under the quartic extension"
-                .into(),
-        );
-    }
+    use crate::tables::types::EXT_DEGREE;
+    // An answer absorbs its EXT_DEGREE coordinates, eight big-endian bytes each (as the native
+    // local transcript does): 24 bytes under the cubic, 32 under the quartic (`ext4`).
+    const PER_EXT: usize = 8 * EXT_DEGREE;
     if !suffix.len().is_multiple_of(4) {
         return Err(format!(
             "route 2: the local continuation's suffix of {} bytes is not whole halves",
@@ -4193,7 +4187,7 @@ pub(crate) fn emit_r2_local_tail(
         .iter()
         .map(|a| {
             let lanes = b.unpack(a.as_cell());
-            lanes[..3]
+            lanes[..EXT_DEGREE]
                 .iter()
                 .flat_map(|&c| felt_be_halves(b, c))
                 .collect()
@@ -4384,9 +4378,10 @@ fn emit_local_argue(
     label: CommitLabel,
 ) -> Result<LocalLeaf, String> {
     // The value-blind body's ([`kc_body::block::emit_local_argue`]): a constant label, a local
-    // tree, BLAKE3; a test's mutant keeps the pre-port form.
+    // tree, the build's hash ([`super::kc_adapter::KC_BODY_HASH_OK`]); a test's mutant keeps the
+    // pre-port form.
     if let Some(c) = label.constant()
-        && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        && super::kc_adapter::KC_BODY_HASH_OK
         && classes.local.plan.trees() > 0
         && !local_fault_any()
         && !kc_legacy()
@@ -5950,8 +5945,17 @@ pub(crate) fn kc_code_words(
     let mut words = super::kc_adapter::kc_code_catalog().to_vec();
     for run in runs {
         if let Some(joint) = &run.chain.joint {
-            let cv = joint.midstate;
-            words.extend((0..2).map(|w| core::array::from_fn(|l| u64::from(cv[4 * w + l]))));
+            match &joint.prefix {
+                // BLAKE2b: the prefix block's four lane words (no midstate).
+                Some(p) => {
+                    words.extend((0..4).map(|w| core::array::from_fn(|l| u64::from(p[4 * w + l]))))
+                }
+                None => {
+                    let cv = joint.midstate;
+                    words
+                        .extend((0..2).map(|w| core::array::from_fn(|l| u64::from(cv[4 * w + l]))));
+                }
+            }
         }
     }
     for &cap in totals {
@@ -6050,7 +6054,9 @@ pub(crate) fn kc_config_variants(c: &KcConfigIn) -> Vec<(&'static str, KcConfigI
     });
     with("tree_ranges", &|v| v.trees.push(0..1));
     with("logup_label", &|v| v.logup_label = [7; 32]);
-    with("digests", &|v| v.digests.push([0; 32]));
+    with("digests", &|v| {
+        v.digests.push([0; std::mem::size_of::<Commitment>()])
+    });
     out
 }
 
@@ -6170,7 +6176,7 @@ fn emit_kc_group(
     let keyed: Option<super::whir_bus::KeyBuses> = None;
     if local_fault_any()
         || kc_legacy()
-        || cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+        || !super::kc_adapter::KC_BODY_HASH_OK
         || plan.prepared.iter().any(|p| p.group == g)
         || local.is_some_and(|classes| classes.local.plan.trees() == 0)
         || !super::whir_epoch::opening_in_body(opening, chain)
@@ -7421,7 +7427,7 @@ fn commit_prepared(
     });
     match (key, digest, capture_inputs) {
         (KeyMode::Capture(entries), Some(digest), _) => {
-            entries.insert(*digest.as_bytes(), roots.clone());
+            entries.insert(digest, roots.clone());
         }
         (KeyMode::CaptureInputs(k), Some(digest), Some(by)) => {
             k.lock()
@@ -7442,8 +7448,8 @@ pub(super) fn stack_digest(
     config: &ChainConfig,
     shapes: &[(usize, usize)],
     columns: &[Mle<GoldilocksField>],
-) -> blake3::Hash {
-    let mut hash = Blake3Hasher(blake3::Hasher::new());
+) -> super::verifier_key::KeyDigest {
+    let mut hash = super::verifier_key::KeyHasher::new();
     hash.write(&[size_of::<usize>() as u8]);
     hash.write(&1u16.to_ne_bytes());
     config.hash(&mut hash);
@@ -7461,19 +7467,7 @@ pub(super) fn stack_digest(
             hash.write(bytes);
         }
     }
-    hash.0.finalize()
-}
-
-struct Blake3Hasher(blake3::Hasher);
-
-impl Hasher for Blake3Hasher {
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    fn finish(&self) -> u64 {
-        u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
-    }
+    hash.finalize()
 }
 
 /// The digest of what a prepared stack's columns are a function of: the
@@ -7495,7 +7489,7 @@ pub(super) fn stack_inputs_digest<'p>(
     config: &ChainConfig,
     shapes: &[(usize, usize)],
     pages: impl IntoIterator<Item = Option<&'p crate::tables::page::PageConfig>>,
-) -> blake3::Hash {
+) -> super::verifier_key::KeyDigest {
     // ★ BUMP RULE. A key hit skips building the columns, so a key written by
     // an older build keeps returning that build's roots. Bump this word
     // whenever the prepared columns computed from given inputs change: the
@@ -7507,8 +7501,8 @@ pub(super) fn stack_inputs_digest<'p>(
     // (`slot_plan::page_group_order`). `the_prepared_columns_of_a_fixture_elf_are_pinned`
     // (verifier_key.rs) reds on any such change.
     const DOMAIN: &[u8] = b"lambda-vm/prepared-stack-inputs/v2\0";
-    let mut hash = blake3::Hasher::new();
-    let len = |hash: &mut blake3::Hasher, n: usize| {
+    let mut hash = super::verifier_key::KeyHasher::new();
+    let len = |hash: &mut super::verifier_key::KeyHasher, n: usize| {
         hash.update(&(n as u64).to_le_bytes());
     };
     hash.update(DOMAIN);
@@ -7744,7 +7738,9 @@ pub mod lean_plan;
 pub(crate) mod kc;
 
 #[cfg(test)]
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+// PoC: built under blake2b-320 too, for the release ROM's synthetic statements (its 32-byte-node
+// tests are not run at 160).
+#[cfg_attr(feature = "blake2b-320", allow(dead_code, unused_imports))]
 #[path = "whir_block_words_tests.rs"]
 pub(crate) mod words_tests;
 
@@ -9761,7 +9757,8 @@ mod kc_port_tests {
                     .with_wrap_hash(super::super::edsl::WrapHash::Blake3)
                     .with_uniform_literals(uniform);
                 let v: Vec<Ext> = (0..6).map(|i| b.ext_lit(&fee(10 + i))).collect();
-                let roots: Vec<Cell> = (0..4)
+                // Two roots, a node's words each (three under BLAKE2b-320).
+                let roots: Vec<Cell> = (0..2 * super::super::edsl::NODE_WORDS as u64)
                     .map(|i| b.felt_lit(FE::from(90 + i)).as_cell())
                     .collect();
                 let _ = if legacy {

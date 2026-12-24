@@ -318,10 +318,18 @@ pub(crate) fn levers_bound(
 /// 1, the upper levels, the join and the last level alike ([`level1_witness_mult`]). A verifier
 /// constant of the format; `false` is the format before design B, byte for byte. Every builder of
 /// such a level reserves the sink under the same rule (the leaf, the legs, the cluster join).
-/// Not under either BLAKE2b feature (`blake2b-256`, `blake2b-320`): their `B2L_HEAD` rows are not
-/// covered (`validator::check_witness_mult`), so the lever is reviewed for the BLAKE3 suite only.
+/// Under the BLAKE2b features only in design B's 160-bit build ([`SEC160_WITNESS_MULT`]), whose
+/// `B2L_HEAD` send slots the validator counts (`validator::send_slots`); `blake2b-256` and the
+/// 160-bit build without design B keep their send counts as program text.
 pub(crate) const LEVEL1_WITNESS_MULT: bool =
-    !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
+    !cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) || SEC160_WITNESS_MULT;
+
+/// ★ FORMAT: whether the 160-bit suite (`blake2b-320`) takes witness multiplicities: in design B's
+/// build (`canon-tiers`) alone, where the release key's level-1 bodies leave the counts out, so the
+/// columns digest must too. A verifier constant; its files take versions of their own
+/// ([`super::last_level::LAST_FILE_VERSION_SEC160_WM`]) and refuse the ones before by name.
+pub(crate) const SEC160_WITNESS_MULT: bool =
+    cfg!(all(feature = "blake2b-320", feature = "canon-tiers"));
 
 /// Whether today's chain's level 1 is under witness multiplicities ([`LEVEL1_WITNESS_MULT`]).
 pub(crate) const fn level1_witness_mult_on() -> bool {
@@ -697,21 +705,9 @@ fn cover_in(
         )
     })?;
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
     let stated = ct::Stated {
         lfm: entry.l1.lfm_chunks.iter().map(|c| u(c)).collect(),
-        b3l: super::b3l_tables::B3lShape {
-            rounds: u(&entry.l1.b3l[0]),
-            heads: u(&entry.l1.b3l[1]),
-            muxes: u(&entry.l1.b3l[2]),
-            caps: u(&entry.l1.b3l[3]),
-            cap_reads: u(&entry.l1.b3l[4]),
-            ..Default::default()
-        },
+        b3l: stated_b3l(&entry.l1.b3l),
     };
     eprintln!(
         "DESIGNB TIER PAD {what}: tier rows {} not in the file; padded to an entry of {} rows \
@@ -3065,21 +3061,12 @@ pub(super) fn prepare_level_program(
 }
 
 /// Design B: level 1's records put in its program's page order
-/// ([`super::designb_host::page_records`]); a BLAKE2b-320 build pages no program.
+/// ([`super::designb_host::page_records`]).
 fn page_records(
     records: &mut super::executor::LfmRecords,
     page: Option<&std::sync::Arc<super::compiler::PageOrder>>,
 ) -> Result<f64, String> {
-    #[cfg(not(feature = "blake2b-320"))]
-    return super::designb_host::page_records(records, page);
-    #[cfg(feature = "blake2b-320")]
-    {
-        let _ = records;
-        match page {
-            None => Ok(0.0),
-            Some(_) => Err("a paged program under blake2b-320".into()),
-        }
-    }
+    super::designb_host::page_records(records, page)
 }
 
 /// Level `k + 1`'s view of level `k`: its artifacts and the top's word count.
@@ -3412,7 +3399,7 @@ pub(super) fn stream_level_over_arenas_filled_by<'p>(
         );
     }
     // PoC (design B piece 5 on two cards): a paged range leaf's records gathered by its order.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     let execution = {
         let mut execution = execution;
         let paged_s = if opts.paged {
@@ -3454,7 +3441,7 @@ pub(super) fn execute_level_filled_by<'p>(
     let mut execution = super::executor::execute(program, arenas)
         .map_err(|e| format!("the program does not execute: {e:?}"))?;
     let fill_program = fill_program()?;
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    #[cfg(feature = "parallel")]
     super::designb_host::page_records(&mut execution.records, fill_program.page.as_ref())?;
     Ok(super::proof::lfm_fill_executed_holding(
         fill_program,
@@ -3732,18 +3719,20 @@ pub(super) fn verify_blake3_block_compression_using(
     check_last_level_format(last)?;
     refuse_a_panic(|| {
         // Design B's release macros are taken only under a verifier key that pins them.
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         super::designb_host::verify::check_macros_pin(key.verifier_key())?;
         // The level-1 ROM likewise (the digest of the bytes parsed).
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         super::designb_host::verify::check_rom_pin(key.verifier_key())?;
         // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
         // Its pin travels down to the walk (`level1_schedule`): review R-KCREPLAY-RO C2.
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         let kc = Some(super::designb_host::verify::check_kc_pin(
             key.verifier_key(),
         )?);
-        #[cfg(feature = "blake2b-320")]
+        #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
+        super::release_files::refuse_key_files()?;
+        #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
         let kc = None;
         // Design B change U: the tier file likewise.
         super::designb_tier::check_tiers_pin(key.verifier_key())?;
@@ -3751,7 +3740,7 @@ pub(super) fn verify_blake3_block_compression_using(
         // Design B with the release key: the plan's lean parts and the walk read the release
         // shape table of the ELF (built once a process).
         let release = match level1_key(LastProof::Tight(body))? {
-            #[cfg(not(feature = "blake2b-320"))]
+            #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
             Some(_) => Some(super::whir_block::lean_plan::release_table(elf)?),
             _ => None,
         };
@@ -4483,22 +4472,12 @@ pub(crate) fn tier_closing_artifacts(
 ) -> Result<WlfmArtifacts, String> {
     let levers = levers_bound(last_level, ChainKind::TierClosing, index, false);
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    // A build without the BLAKE2b tables cannot state them: refused, never dropped.
+    #[cfg(not(feature = "blake2b-320"))]
     if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
         return Err("a tier entry states BLAKE2b tables: refused".into());
     }
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&s.b3l[0]),
-        heads: u(&s.b3l[1]),
-        muxes: u(&s.b3l[2]),
-        caps: u(&s.b3l[3]),
-        cap_reads: u(&s.b3l[4]),
-        ..Default::default()
-    };
+    let b3l = stated_b3l(&s.b3l);
     super::wlfm::closing_artifacts_from_shape(
         s.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
@@ -4507,6 +4486,49 @@ pub(crate) fn tier_closing_artifacts(
         s.rounds,
         roots,
     )
+}
+
+/// ★ A build without the BLAKE2b tables refuses a tier that states them (`B2L_ROUND`, `B2L_HEAD`),
+/// never drops them: a 128-bit verifier would otherwise build a closing level without the tables
+/// the prover committed. (Under a BLAKE2b hash they are read, [`stated_b3l`].)
+#[cfg(all(test, not(feature = "blake2b-320")))]
+mod blake2b_tier_tests {
+    #[test]
+    fn a_blake3_build_refuses_a_tier_stating_blake2b_tables() {
+        for at in [5, 6] {
+            let mut s = super::super::l1_key::LastShape {
+                lfm_chunks: Vec::new(),
+                b3l: Default::default(),
+                rounds: Some(2),
+            };
+            s.b3l[at] = vec![1];
+            let last = super::ProofCompression::Three.last();
+            let e = super::tier_closing_artifacts(&s, Vec::new(), last, 2).unwrap_err();
+            assert!(e.contains("states BLAKE2b tables"), "{e}");
+        }
+    }
+}
+
+/// The lean tables' shape a tier states (`LastShape::b3l`: BLAKE3's rounds, heads, muxes, caps
+/// and cap reads, then under a BLAKE2b hash `B2L_ROUND` and `B2L_HEAD`, as
+/// [`super::designb_tier::level1_tier`] writes them). The one reader of a stated shape: the closing
+/// and last levels, level 1's padding to a covering entry, the base level and the release rebuild.
+pub(crate) fn stated_b3l(b: &[Vec<u32>; 7]) -> super::b3l_tables::B3lShape {
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    // The 160-bit suite reads its B2L fields; `blake2b-256` keeps them empty, as before.
+    #[allow(clippy::needless_update)]
+    super::b3l_tables::B3lShape {
+        rounds: u(&b[0]),
+        heads: u(&b[1]),
+        muxes: u(&b[2]),
+        caps: u(&b[3]),
+        cap_reads: u(&b[4]),
+        #[cfg(feature = "blake2b-320")]
+        b2l_rounds: u(&b[5]),
+        #[cfg(feature = "blake2b-320")]
+        b2l_heads: u(&b[6]),
+        ..Default::default()
+    }
 }
 
 /// The last level of a tier entry: its stated shape and closing roots under this verifier's own
@@ -4526,22 +4548,12 @@ pub(crate) fn tier_last_artifacts(
         ));
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&s.b3l[0]),
-        heads: u(&s.b3l[1]),
-        muxes: u(&s.b3l[2]),
-        caps: u(&s.b3l[3]),
-        cap_reads: u(&s.b3l[4]),
-        ..Default::default()
-    };
+    // A build without the BLAKE2b tables cannot state them: refused, never dropped.
+    #[cfg(not(feature = "blake2b-320"))]
     if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
         return Err("a tier entry states BLAKE2b tables: refused".into());
     }
+    let b3l = stated_b3l(&s.b3l);
     let a = super::wlfm::closing_artifacts_from_shape(
         s.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
@@ -4607,7 +4619,7 @@ fn paged_level1_digest(
 /// Design B: level 1's columns digest from the release key ([`super::designb_host::verify`]):
 /// the memory premises on the block's schedule (walked before the shape: [`keyed_shape`]), the
 /// key's bodies laid out as the prover pages them, each digested table's columns at its point.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 fn level1_from_key(
     plan: &WhirBlockPlan,
     key: &super::designb_host::verify::ReleaseKey,
@@ -4671,18 +4683,18 @@ type Level1Checked<'a> = (
 );
 
 /// The design B release key a Tight proof's level 1 is checked from, if one is given.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 type Level1Key = Option<&'static super::designb_host::verify::ReleaseKey>;
-#[cfg(feature = "blake2b-320")]
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 type Level1Key = Option<std::convert::Infallible>;
 
 /// The K / C pin a verify entry hands down to its walk; a BLAKE2b-320 build has no walk.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 use super::designb_host::verify::KcPin;
-#[cfg(feature = "blake2b-320")]
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 type KcPin = std::convert::Infallible;
 
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 fn level1_key(last: LastProof<'_>) -> Result<Level1Key, String> {
     match last {
         LastProof::Tight(_) => super::designb_host::verify::release_key(),
@@ -4691,7 +4703,7 @@ fn level1_key(last: LastProof<'_>) -> Result<Level1Key, String> {
     }
 }
 
-#[cfg(feature = "blake2b-320")]
+#[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
 fn level1_key(_: LastProof<'_>) -> Result<Level1Key, String> {
     Ok(None)
 }
@@ -4707,7 +4719,7 @@ fn level1_check<'a>(
     lap: &mut Lap,
 ) -> Result<Level1Checked<'a>, String> {
     match (key, shape) {
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         (Some(key), Level1Shape::Keyed(keyed)) => {
             let words = level1_from_key(plan, key, stop, last_level, &keyed, lap)?;
             let KeyedShape {
@@ -4719,7 +4731,7 @@ fn level1_check<'a>(
             Ok(((build, tables, Vec::new()), points, Some(words)))
         }
         (None, Level1Shape::Pieces(shape)) => {
-            #[cfg(feature = "blake2b-320")]
+            #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
             let _ = (stop, last_level);
             let (pieces, points) = fold_in_pieces(plan, *shape, lap)?;
             Ok((pieces, points, None))
@@ -4732,7 +4744,7 @@ fn level1_check<'a>(
 /// ([`keyed_shape`]), else from the count pass ([`shape_in_pieces`]).
 enum Level1Shape<'a> {
     Pieces(Box<PiecesShape<'a>>),
-    #[cfg(not(feature = "blake2b-320"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
     Keyed(Box<KeyedShape<'a>>),
 }
 
@@ -4740,7 +4752,7 @@ impl Level1Shape<'_> {
     fn build(&self) -> &WlfmBuild {
         match self {
             Self::Pieces(shape) => &shape.build,
-            #[cfg(not(feature = "blake2b-320"))]
+            #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
             Self::Keyed(shape) => &shape.build,
         }
     }
@@ -4750,7 +4762,7 @@ impl Level1Shape<'_> {
 /// its shape from the schedule's rows by chip (each leaf's body's rows, the key's) and the file's
 /// points checked against it. The schedule is the verifier's derivation of level 1's program, so
 /// its rows are the program's: no count pass emits the program a second time.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 pub(crate) struct KeyedShape<'a> {
     pub(crate) build: WlfmBuild,
     pub(crate) points: PointsForTables<'a>,
@@ -4771,13 +4783,13 @@ fn level1_shape<'a>(
     lap: &mut Lap,
     kc: Option<KcPin>,
 ) -> Result<Level1Shape<'a>, String> {
-    #[cfg(feature = "blake2b-320")]
+    #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
     let _ = kc;
     match key {
-        #[cfg(not(feature = "blake2b-320"))]
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         Some(key) => keyed_shape(plan, key, level, points, grouped, lap, kc)
             .map(|shape| Level1Shape::Keyed(Box::new(shape))),
-        #[cfg(feature = "blake2b-320")]
+        #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
         Some(never) => match never {},
         None => shape_in_pieces(plan, level, points, grouped, lap)
             .map(|shape| Level1Shape::Pieces(Box::new(shape))),
@@ -4785,7 +4797,7 @@ fn level1_shape<'a>(
 }
 
 /// [`KeyedShape`]: the walk, the shape of its rows by chip, the points checked.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 pub(crate) fn keyed_shape<'a>(
     plan: &WhirBlockPlan,
     key: &super::designb_host::verify::ReleaseKey,
@@ -4824,7 +4836,7 @@ pub(crate) fn keyed_shape<'a>(
 
 /// Diagnostic (`DBV_CROSS=1`): each digested table's values from the key against the whole
 /// paged program's, at the same points; prints the tables and columns that differ.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 fn cross_check_level1(
     plan: &WhirBlockPlan,
     stop: LevelStop,
@@ -4857,7 +4869,7 @@ fn cross_check_level1(
 
 /// [`cross_check_level1`]'s comparison, also a two-card range leaf's: `a` the artifacts of program
 /// `name` built whole, `mine` the values the verifier computed.
-#[cfg(not(feature = "blake2b-320"))]
+#[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 pub(crate) fn cross_check_tables(
     name: &str,
     a: &WlfmArtifacts,
@@ -5225,23 +5237,13 @@ pub(crate) fn stated_level(
 ) -> Result<WlfmBuild, String> {
     use super::compiler::chip;
     use super::wlfm::canon_tiers::{self as ct, Mode};
+    // A build without the BLAKE2b tables cannot state them: refused, never dropped.
+    #[cfg(not(feature = "blake2b-320"))]
     if !l1.b3l[5].is_empty() || !l1.b3l[6].is_empty() {
         return Err("a base level's tier states BLAKE2b tables: refused".into());
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&l1.b3l[0]),
-        heads: u(&l1.b3l[1]),
-        muxes: u(&l1.b3l[2]),
-        caps: u(&l1.b3l[3]),
-        cap_reads: u(&l1.b3l[4]),
-        ..Default::default()
-    };
+    let b3l = stated_b3l(&l1.b3l);
     // Every table of the tier filled: which rows are real is no part of a level's shape.
     let mut totals = [0usize; super::compiler::NUM_CHIPS];
     let groups = [
@@ -5268,6 +5270,12 @@ pub(crate) fn stated_level(
     // A compression has a row in the heads and seven in the rounds: as many as both hold.
     let rounds = b3l.rounds.iter().sum::<usize>() / super::blake3_lean::ROUNDS;
     totals[chip::B3L] = totals[chip::B3L].min(rounds);
+    // BLAKE2b's likewise: a row in its heads and twelve in its rounds.
+    totals[chip::B2L] = b3l
+        .b2l_heads()
+        .iter()
+        .sum::<usize>()
+        .min(b3l.b2l_rounds().iter().sum::<usize>() / super::blake2b_lean::ROUNDS);
     let stated = ct::Stated {
         lfm: l1.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l,
@@ -5348,19 +5356,7 @@ pub(crate) fn holds_old_last(
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
     let s = &old.last;
-    // The BLAKE2b suites' shape has two more fields (empty here).
-    #[cfg_attr(
-        not(any(feature = "blake2b-256", feature = "blake2b-320")),
-        allow(clippy::needless_update)
-    )]
-    let b3l = super::b3l_tables::B3lShape {
-        rounds: u(&s.b3l[0]),
-        heads: u(&s.b3l[1]),
-        muxes: u(&s.b3l[2]),
-        caps: u(&s.b3l[3]),
-        cap_reads: u(&s.b3l[4]),
-        ..Default::default()
-    };
+    let b3l = stated_b3l(&s.b3l);
     let lfm = s.lfm_chunks.iter().map(|c| u(c)).collect();
     let mode = Mode::Stated(ct::register_stated(ct::Stated { lfm, b3l }));
     // Built as the level known to be the last. The chain takes its stop decision before the last
@@ -6392,7 +6388,6 @@ pub fn prove_blake3_block_compression(
         stream_wrap,
     )?;
     // Layout v3: no proof leaves before its level 1 passed the full leaf check.
-    #[cfg(not(feature = "blake2b-320"))]
     super::designb_host::join_v3_checks()?;
     Ok(run)
 }
@@ -8531,7 +8526,8 @@ mod canon_choice_tests {
     /// the tier a fresh process picks for compression 2 (and back again).
     #[test]
     fn compression_one_then_two_picks_fresh_tiers() {
-        let kind = ChainKind::Bound(Default::default());
+        let kind =
+            ChainKind::Bound([0; std::mem::size_of::<multilinear::whir_commit::Commitment>()]);
         // The WHIR round form the block chains use (its default shrink).
         let rounds = u8::try_from(multilinear::whir_chain::DEFAULT_SHRINK).ok();
         let (c1, c2) = (ProofCompression::One, ProofCompression::Two);

@@ -527,6 +527,35 @@ fn b2l_data_counter_tampering_is_refused() {
     }
 }
 
+/// ★ The read bound counts the data-counter word: one compression reads one zero word thirteen
+/// times (its four chaining words, its eight block words, the counter word), and those are the
+/// program's only reads. The word's count, 13, is honest, and the bound on any count (the reads
+/// the program's rows can make, `validator::mult_bound_of_rows`) must take it.
+#[test]
+fn one_compression_reading_one_word_thirteen_times_is_admitted() {
+    use crate::lfm::builder::{B2Count, B2Cv, B2Half};
+    let mut b = crate::lfm::builder::LfmBuilder::new();
+    let z = b.digest_const([FE::zero(); 4]).as_cell();
+    b.b2_compress_at(
+        crate::lfm::b3l_tables::b2l_outlen() as u8,
+        B2Cv::Words([z; 4]),
+        [B2Half::Lanes([z; 4]), B2Half::Lanes([z; 4])],
+        B2Count::Word { base: z, delta: 1 },
+        true,
+        false,
+        false,
+    );
+    let program = crate::lfm::compiler::compile(b.finish());
+    let g = &program.groups.const_;
+    assert_eq!(g.real_rows, 1, "one constant");
+    assert_eq!(
+        *g.at(0, crate::lfm::layout::const_::MULT),
+        FE::from(13u64),
+        "read thirteen times"
+    );
+    crate::lfm::validator::validate(&program).expect("an honest program is admitted");
+}
+
 /// A joint leaf (`whir_hash::joint_leaf` under BLAKE2b: its 64-byte prefix, then each value's
 /// canonical big-endian bytes) with the prefix as a lanes half and the values as felts halves;
 /// a plain leaf (felts only); the reversed digest and the tail word read back.

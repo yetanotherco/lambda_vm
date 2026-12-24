@@ -5,7 +5,7 @@ use crate::{Code, KcBuild};
 /// A byte-hash digest's two words packed for the cap comparison: each pair of `u32` lanes as
 /// `lo + 2^32·hi`, four felts in one word.
 pub fn pack_digest<B: KcBuild>(b: &mut B, d: &[B::Cell]) -> B::Cell {
-    assert_eq!(d.len(), 2, "a BLAKE3 digest is two words");
+    assert_eq!(d.len(), 2, "a packed node is a 32-byte node's two words");
     let two32 = b.felt_code(Code::Value(1u64 << 32));
     let w0 = b.unpack(d[0]);
     let w1 = b.unpack(d[1]);

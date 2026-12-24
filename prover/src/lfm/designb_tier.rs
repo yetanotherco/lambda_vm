@@ -28,16 +28,17 @@
 
 use multilinear::whir_commit::Commitment;
 
-use super::l1_key::LastShape;
+use super::l1_key::{LastShape, MAX_KEY_CHUNKS, MAX_STATED_TABLES};
+use super::verifier_key::KeyDigest;
 use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
 use super::word::LfmWord;
 
 /// Whether the build is under change U: a verifier constant (the release format, feature
-/// `designb-v3`, the 128-bit BLAKE3 suite only). The tier chain's last level is host-verified on
-/// its closing roots ([`super::wlfm::WlfmPrep::ClosingHost`]), and a tier entry states the last
-/// level itself.
-pub(crate) const TIER_KEY: bool = cfg!(all(feature = "designb-v3", not(feature = "blake2b-320")));
+/// `designb-v3`; under the 160-bit suite (`blake2b-320`) one card only: two cards and design W are
+/// the 128-bit suite's). The tier chain's last level is host-verified on its closing roots
+/// ([`super::wlfm::WlfmPrep::ClosingHost`]), and a tier entry states the last level itself.
+pub(crate) const TIER_KEY: bool = cfg!(feature = "designb-v3");
 
 /// The words level 1's identity is published as (a node's words of `u32` lanes).
 pub(crate) const ID_WORDS: usize = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
@@ -136,10 +137,10 @@ impl TierEntry {
     /// An entry of a file whose key level is level `first` (1: level 1's tier; 2: a range join's,
     /// [`TierFile::first`]): its upper identities are levels `first + 1` to its last.
     fn get(r: &mut Reader<'_>, first: u8) -> Result<Self, String> {
-        let l1 = LastShape::get(r)?;
+        let l1 = LastShape::get(r, MAX_KEY_CHUNKS, "key chunks")?;
         let levels = r.take(1)?[0];
         let upper_ids = get_nodes(r)?;
-        let last = LastShape::get(r)?;
+        let last = LastShape::get(r, MAX_STATED_TABLES, "last-level chunks")?;
         let last_roots = get_nodes(r)?;
         if usize::from(levels) != upper_ids.len() + usize::from(first)
             || !(first + 1..=8).contains(&levels)
@@ -305,7 +306,7 @@ impl TierFile {
     /// with or without the last level's recut: the only difference a rebuild of its last levels
     /// may have ([`super::lean_plan::TierBuilder::rebuild_entry`]). Never a verifier's: it holds
     /// a file to the whole rule.
-    #[cfg(not(feature = "blake2b-320"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
     pub(crate) fn is_rule_or_before_recut(old: &[u8], rule: &[u8]) -> bool {
         let words = Self::recut_words();
         let before = rule
@@ -394,9 +395,10 @@ impl TierFile {
         out
     }
 
-    /// The file's BLAKE3 digest (the release pins it).
-    pub fn digest(bytes: &[u8]) -> [u8; 32] {
-        *blake3::hash(bytes).as_bytes()
+    /// The file's digest in the key suite (the release pins it,
+    /// [`super::verifier_key::key_digest`]): BLAKE3, BLAKE2b-320 under `blake2b-320`.
+    pub fn digest(bytes: &[u8]) -> KeyDigest {
+        super::verifier_key::key_digest(bytes)
     }
 
     /// Reads a tier file: its magic, its trailing digest, every entry, the order (strictly
@@ -536,7 +538,11 @@ fn get_nodes(r: &mut Reader<'_>) -> Result<Vec<Commitment>, String> {
         return Err(format!("{n} roots, past the limit {MAX_NODES}"));
     }
     (0..n)
-        .map(|_| Ok(r.take(32)?.try_into().unwrap()))
+        .map(|_| {
+            Ok(r.take(std::mem::size_of::<Commitment>())?
+                .try_into()
+                .unwrap())
+        })
         .collect()
 }
 
@@ -549,7 +555,7 @@ const RANGE_TIERS_ENV: &str = "LAMBDA_DESIGNB_RANGE_TIERS";
 /// A tier file as this process parsed it: the file, the digest of the bytes parsed and its path.
 pub(crate) struct LoadedTiers {
     pub(crate) file: TierFile,
-    digest: [u8; 32],
+    digest: KeyDigest,
     path: String,
 }
 
@@ -612,7 +618,7 @@ fn loaded_range_tiers() -> Result<Option<&'static LoadedTiers>, String> {
 
 /// The one-card tier file's digest (of the bytes parsed) in a build that reads it under U.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn tiers_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn tiers_digest() -> Result<Option<KeyDigest>, String> {
     if !TIER_KEY {
         return Ok(None);
     }
@@ -621,7 +627,7 @@ pub(crate) fn tiers_digest() -> Result<Option<[u8; 32]>, String> {
 
 /// [`tiers_digest`] of the range tier file.
 #[cfg(feature = "canon-tiers")]
-pub(crate) fn range_tiers_digest() -> Result<Option<[u8; 32]>, String> {
+pub(crate) fn range_tiers_digest() -> Result<Option<KeyDigest>, String> {
     if !TIER_KEY {
         return Ok(None);
     }
@@ -645,12 +651,12 @@ pub(crate) fn release_range_tiers() -> Result<Option<&'static TierFile>, String>
 fn check_pin(
     env: &str,
     loaded: Option<&LoadedTiers>,
-    pin: Option<[u8; 32]>,
+    pin: Option<KeyDigest>,
     needs: &str,
 ) -> Result<(), String> {
     let loaded = loaded
         .ok_or_else(|| format!("design B change U reads the release's tier file: set {env}"))?;
-    let hex = |d: &[u8; 32]| {
+    let hex = |d: &KeyDigest| {
         d.iter()
             .take(8)
             .map(|b| format!("{b:02x}"))
@@ -734,13 +740,18 @@ mod tests {
         }
     }
 
+    /// A node of the build's width, every byte `x`.
+    fn node(x: u8) -> Commitment {
+        [x; std::mem::size_of::<Commitment>()]
+    }
+
     fn entry(x: u32) -> TierEntry {
         TierEntry {
             l1: shape(x),
             levels: 3,
-            upper_ids: vec![[x as u8; 32], [x as u8 + 1; 32]],
+            upper_ids: vec![node(x as u8), node(x as u8 + 1)],
             last: shape(x / 2),
-            last_roots: vec![[7; 32]],
+            last_roots: vec![node(7)],
         }
     }
 
@@ -761,12 +772,34 @@ mod tests {
         assert!(e.contains("not in the release's tier file"), "{e}");
         // One tier with two chains is refused.
         let mut other = entry(16);
-        other.last_roots = vec![[8; 32]];
+        other.last_roots = vec![node(8)];
         assert!(TierFile::new(b"r".to_vec(), vec![entry(16), other]).is_err());
     }
 
+    /// A key list has its own bound (`MAX_KEY_CHUNKS`): a 600-chunk key list parses (the
+    /// 160-bit ceiling rung 3 states 592), one past the bound is refused by name, and the last
+    /// level keeps `MAX_STATED_TABLES`.
+    #[test]
+    fn key_lists_and_last_level_lists_have_their_own_bounds() {
+        let with = |key: usize, last: usize| {
+            let mut e = entry(64);
+            e.l1.b3l[5] = vec![1; key];
+            e.last.b3l[5] = vec![1; last];
+            TierFile::from_bytes(&TierFile::new(b"r".to_vec(), vec![e]).unwrap().to_bytes())
+        };
+        assert_eq!(with(600, 4).unwrap().entries[0].l1.b3l[5].len(), 600);
+        assert!(with(MAX_KEY_CHUNKS, MAX_STATED_TABLES).is_ok());
+        let e = with(MAX_KEY_CHUNKS + 1, 4).unwrap_err();
+        assert!(e.contains("2049 key chunks, past the limit 2048"), "{e}");
+        let e = with(600, MAX_STATED_TABLES + 1).unwrap_err();
+        assert!(
+            e.contains("513 last-level chunks, past the limit 512"),
+            "{e}"
+        );
+    }
+
     /// The shards of a rebuild merge to a file of the old file's keys, every one and no other.
-    #[cfg(not(feature = "blake2b-320"))]
+    #[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
     #[test]
     fn a_rebuild_merges_to_the_old_files_keys() {
         let file = |e: Vec<TierEntry>| TierFile::new(b"r".to_vec(), e).unwrap().to_bytes();
@@ -819,7 +852,7 @@ mod tests {
         let two = TierEntry {
             l1: shape(4),
             levels: 2,
-            upper_ids: vec![[4; 32]],
+            upper_ids: vec![node(4)],
             last: LastShape {
                 lfm_chunks: Vec::new(),
                 b3l: Default::default(),
@@ -830,9 +863,9 @@ mod tests {
         let f = TierFile::new(b"rule".to_vec(), vec![entry(16), two.clone()]).unwrap();
         let back = TierFile::from_bytes(&f.to_bytes()).unwrap();
         assert_eq!(back.lookup(&shape(4)).unwrap(), &two);
-        assert_eq!(back.lookup(&shape(4)).unwrap().last_id().unwrap(), [4; 32]);
+        assert_eq!(back.lookup(&shape(4)).unwrap().last_id().unwrap(), node(4));
         let mut wrong = two;
-        wrong.upper_ids.push([5; 32]);
+        wrong.upper_ids.push(node(5));
         let bytes = TierFile::new(b"rule".to_vec(), vec![wrong])
             .unwrap()
             .to_bytes();
@@ -953,7 +986,7 @@ mod tests {
                 greedy_lean_tail: false,
                 lean_tail: None,
             };
-            let kind = ChainKind::Bound([7; 32]);
+            let kind = ChainKind::Bound([7; multilinear::whir_hash::WHIR_DIGEST_BYTES]);
             build_level_shape(&rows, Some(3), (profile.stop(), 2), profile.last(), kind)
                 .map(|build| build.artifacts.config.format.paths)
         };
@@ -986,7 +1019,7 @@ mod tests {
             muxes: vec![1 << 16],
             ..Default::default()
         };
-        let roots = vec![Commitment::default()];
+        let roots = vec![node(0)];
         let capped = crate::lfm::wlfm::closing_artifacts_from_shape(
             lfm.map(|n| vec![n]).to_vec(),
             b3l,
@@ -1117,7 +1150,7 @@ mod tests {
                 last.rate,
                 levers,
                 Some(2),
-                vec![Commitment::default()],
+                vec![[0u8; std::mem::size_of::<Commitment>()]],
             )
             .expect("the released shape");
             levels::fits_wrap(&a, last.rate, 2).expect("a wrap")
@@ -1137,15 +1170,19 @@ mod tests {
         assert!(f4.check_rule(c4.stop(), c4.last()).is_ok());
         // A rebuild of the last levels reads a file of this rule or of the rule before the recut
         // (a one-card and a range file's), and of no other compression or leaf count.
-        let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
-        let of_two = String::from_utf8(range(c4, 2)).unwrap();
-        let before = of_two.replace(&TierFile::recut_words(), "").into_bytes();
-        let one_before = TierFile::base_rule(c4.stop(), c4.last());
-        assert!(TierFile::is_rule_or_before_recut(&one_before, &f4.rule));
-        for old in [&before, &range(c4, 2)] {
-            assert!(TierFile::is_rule_or_before_recut(old, &range(c4, 2)));
-            for other in [range(c3, 2), range(c4, 3), f4.rule.clone()] {
-                assert!(!TierFile::is_rule_or_before_recut(old, &other));
+        // Not under blake2b-320: that build has no tier file tools.
+        #[cfg(any(not(feature = "blake2b-320"), feature = "designb-v3"))]
+        {
+            let range = |c: ProofCompression, n| TierFile::range_rule(c.stop(), c.last(), n);
+            let of_two = String::from_utf8(range(c4, 2)).unwrap();
+            let before = of_two.replace(&TierFile::recut_words(), "").into_bytes();
+            let one_before = TierFile::base_rule(c4.stop(), c4.last());
+            assert!(TierFile::is_rule_or_before_recut(&one_before, &f4.rule));
+            for old in [&before, &range(c4, 2)] {
+                assert!(TierFile::is_rule_or_before_recut(old, &range(c4, 2)));
+                for other in [range(c3, 2), range(c4, 3), f4.rule.clone()] {
+                    assert!(!TierFile::is_rule_or_before_recut(old, &other));
+                }
             }
         }
         // The rule the key pins states the last level's recut: its chunk and its line.

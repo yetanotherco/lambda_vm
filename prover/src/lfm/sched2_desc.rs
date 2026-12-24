@@ -1817,7 +1817,7 @@ fn desc_kflow() {
                 }
                 // Exactness: the structural stream digest of the plain stripped run against the
                 // node run's (each node's expansion fed to the digest).
-                let digest_of = |b: &mut LfmBuilder, desc: bool| -> [u8; 32] {
+                let digest_of = |b: &mut LfmBuilder, desc: bool| -> KeyDigest {
                     let (carried, answers, hinted_end) = plan.s2_group_args(&front, g).expect("args");
                     let first = b.next_addr();
                     b.resume_at(first, 0, &[]).expect("resume");

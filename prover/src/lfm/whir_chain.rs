@@ -926,19 +926,22 @@ fn emit_chain(
     domain: &Domain<GoldilocksField>,
     weight_at: impl FnOnce(&mut LfmBuilder, &[Ext], &[Ext]) -> Ext,
 ) {
+    // A BLAKE2b suite outside design B's 160-bit build keeps the pre-port form
+    // ([`super::kc_adapter::KC_BODY_HASH_OK`]).
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-    return legacy_emit_chain(
-        b,
-        transcript,
-        rounds,
-        roots,
-        final_value,
-        y,
-        shape,
-        domain,
-        weight_at,
-    );
-    #[allow(unreachable_code)]
+    if !super::kc_adapter::KC_BODY_HASH_OK {
+        return legacy_emit_chain(
+            b,
+            transcript,
+            rounds,
+            roots,
+            final_value,
+            y,
+            shape,
+            domain,
+            weight_at,
+        );
+    }
     {
         let plan = chain_plan(b, shape, domain);
         let roots: Vec<kc_body::open::RootLanes<Felt>> = roots.iter().map(root_words).collect();
@@ -956,11 +959,15 @@ fn emit_chain(
     }
 }
 
-/// A BLAKE3 root's two words of lanes.
+/// A root's words of lanes (the build's node width).
 fn root_words(root: &RootLanes) -> kc_body::open::RootLanes<Felt> {
     let w = root.words();
-    assert_eq!(w.len(), 2, "a BLAKE3 root is two words");
-    [w[0], w[1]]
+    assert_eq!(
+        w.len(),
+        super::kc_adapter::KC_NODE_WORDS,
+        "a root is the build's node width"
+    );
+    w.to_vec()
 }
 
 /// The value-blind chain's plan ([`kc_body::chain::ChainPlan`]): each round's structure from
@@ -1065,6 +1072,7 @@ pub(crate) fn chain_plan(
                 per_block as u64,
                 super::whir_open::BYTES_PER_BASE as u64,
             ),
+            prefix: super::whir_open::b2_joint_prefix_halves(shape.trees, per_block),
         }
     });
     kc_body::chain::ChainPlan {
@@ -2265,6 +2273,7 @@ pub(crate) fn round_layout(shape: &ChainShape) -> Vec<kc_body::hint::RoundWords>
             path: shape.current_path(r),
             next: shape.next_depth(r).is_some(),
             sent: shape.final_vars_at(r).map_or(0, |rem| 1usize << rem),
+            node: shape.digest_words,
         })
         .collect()
 }
@@ -2284,7 +2293,7 @@ impl RoundStorage {
         base: u32,
         shape: &ChainShape,
     ) -> Self {
-        if shape.digest_words != kc_body::hint::NODE_WORDS {
+        if shape.digest_words != super::kc_adapter::KC_NODE_WORDS {
             return Self::hint_any_width(b, arena, base, shape);
         }
         let mut at = super::kc_adapter::ArenaAt::new(arena, base);
@@ -3078,7 +3087,9 @@ mod kc_port_tests {
             .with_b3_lean(true);
         let vars = shape.chain_vars();
         let trees = shape.trees_at(0);
-        let head = (vars + 2 + 2 * trees) as u32;
+        // A root is a node's words (three under BLAKE2b-320).
+        let nw = super::super::edsl::NODE_WORDS;
+        let head = (vars + 2 + nw * trees) as u32;
         let total = head
             + (0..shape.rounds())
                 .map(|r| round_words(shape, r))
@@ -3093,10 +3104,9 @@ mod kc_port_tests {
         at += 1;
         let roots: Vec<RootLanes> = (0..trees)
             .map(|_| {
-                let r0 = b.hint_word(arena, at);
-                let r1 = b.hint_word(arena, at + 1);
-                at += 2;
-                RootLanes::unpack(&mut b, WrapDigest::from_pair(r0, r1))
+                let cells: Vec<_> = (0..nw as u32).map(|k| b.hint_word(arena, at + k)).collect();
+                at += nw as u32;
+                RootLanes::unpack(&mut b, WrapDigest::from_cells(&cells))
             })
             .collect();
         let final_value = b.hint_word(arena, at).as_ext();
@@ -3148,11 +3158,11 @@ mod kc_port_tests {
     /// instruction, scope mark for scope mark, with its check marks and draws at the same
     /// places: over the round-form cases (caps, coset leaves, a final polynomial, grinds), each
     /// also as a grouped run of three (one tree a polynomial, and joint), under each cap
-    /// lowering.
+    /// lowering. Under BLAKE2b-320 too (design B's 160-bit build hashes through the body).
     #[test]
     fn ported_chain_matches_the_legacy_one() {
         use super::super::merkle_cap::CapMux;
-        use super::super::whir_b3_tests::round_form;
+        use super::super::round_form_cases as round_form;
         let mut shapes = Vec::new();
         for case in round_form::cases() {
             let cfg = round_form::config(&case);
@@ -3226,11 +3236,11 @@ mod kc_port_tests {
     /// value-blind body ([`kc_body::hint`]) are the pre-port walk's, instruction for
     /// instruction, scope mark for scope mark and wire for wire: over the round-form cases (caps,
     /// coset leaves, a final polynomial, grinds), each also as a grouped run of three (one tree a
-    /// polynomial, and joint).
+    /// polynomial, and joint). Under BLAKE2b-320 too (three-word nodes).
     #[test]
     fn ported_round_storage_matches_the_legacy_one() {
         use super::super::builder::census_hook;
-        use super::super::whir_b3_tests::round_form;
+        use super::super::round_form_cases as round_form;
         use super::super::whir_epoch::{hint_group_chains_any_width, hint_group_chains_shaped};
         // (the chain's own shape, the per-polynomial shape its group is cut from)
         let mut shapes = Vec::new();

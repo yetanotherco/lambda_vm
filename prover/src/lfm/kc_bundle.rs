@@ -7,12 +7,13 @@
 //! File (`LVKCB1`, little endian, canonical): the magic, a u32 format version, the key grammar's
 //! domain string (u32 length, then its bytes), the source digest of the build that made it
 //! ([`KC_SOURCE_DIGEST`]: the chain-code stamp), the release ids it was made for (ELF, release
-//! shape table, ROM file, release macros; 32 bytes each), then three sections, each a u32 count and its entries in
+//! shape table, ROM file, release macros: the shape table's id 32 bytes, the other three the key
+//! suite's digests, [`super::verifier_key::KEY_DIGEST_BYTES`], 32 or 40 bytes), then three sections, each a u32 count and its entries in
 //! strictly increasing digest order: (a) bus decisions: digest, u32 length, the bytes (tag 8's form
 //! of one bus); (b) fixed rows: digest, u32 length, the bytes (tag 14, then the row list); (c) K / C
 //! records: a key's digest ([`super::kc_shape::KcShape::digest`]), u32 length, the record
-//! ([`KcRecord`]). An (a) or (b) digest is BLAKE3 over the domain string and the entry's bytes, as
-//! the classifier takes it; a (c) digest is the key's, and its record is what this build's K / C
+//! ([`KcRecord`]). Every entry's digest is of the key suite's width and hash. An (a) or (b) digest
+//! is taken over the domain string and the entry's bytes, as the classifier takes it; a (c) digest is the key's, and its record is what this build's K / C
 //! body emitted for that key at release: the group's structural stream digest, address count, bus
 //! outputs and its literal lanes as recipes (a constant, or the commit label's / the fork index's
 //! bytes placed and the group's affine lane, each from the plan's own functions). Then (format
@@ -21,7 +22,7 @@
 //! [`super::builder::kc_piece::PieceRelease`] (its modes, level 1's order, the replayable
 //! templates by key digest, the hint keys), parsed strictly. Then (format version 4) section (e), the
 //! release macros' closed items (layout v3): a u32 count and its entries in strictly increasing
-//! digest order, each a macro key's digest ([`closed_digest`]), u32 length, and that record's closed
+//! digest order, each a macro key's digest ([`closed_digest`], the key suite's width), u32 length, and that record's closed
 //! items in their shipped form ([`super::designb_host::sched2::kcclose::encode`]); kept as bytes and
 //! decoded at a record's first use, where the verifier holds them to the record with the same check
 //! as items it searched itself. Pinned with the rest of the file by the version-7 key's bit 4.
@@ -40,25 +41,39 @@
 //! refuses the proof unless the replay's structure, outputs and lanes are capture's.
 
 // The generation (`collect_*`) and the source field are read by `kc_release` (canon-tiers).
-#![cfg_attr(
-    not(all(feature = "canon-tiers", not(feature = "blake2b-320"))),
-    allow(dead_code)
-)]
+#![cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::kc_shape::{AffId, KC_SHAPE_DOMAIN};
+use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, KeyHasher, key_digest, key_hex};
 
 /// A process map's lookup by digest (the decoded arm's source outside a bundle).
-type Lookup<'a, T> = &'a dyn Fn(&[u8; 32]) -> Option<Arc<T>>;
+type Lookup<'a, T> = &'a dyn Fn(&KeyDigest) -> Option<Arc<T>>;
 
 /// A section's entries as parsed: each digest and its bytes.
-type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
+type Entries<'a> = Vec<(KeyDigest, &'a [u8])>;
 
-/// The bundle's magic and its format version.
+/// The bundle's magic and its format version: 4, and under `blake2b-320` 4 with 160 in its third
+/// byte (its ELF, ROM and macros ids and section (e)'s digests are the 160-bit key suite's, 40
+/// bytes), so a bundle of
+/// one key suite is refused by the other's build by name.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
-pub(crate) const KC_BUNDLE_VERSION: u32 = 4;
+pub(crate) const KC_BUNDLE_VERSION: u32 = if cfg!(feature = "blake2b-320") {
+    4 | (160 << 16)
+} else {
+    4
+};
+
+/// The key suite a bundle format version `version` names.
+fn version_suite(version: u32) -> &'static str {
+    match version >> 16 {
+        0 => "the 128-bit key suite's",
+        160 => "the 160-bit key suite's",
+        _ => "an unknown key suite's",
+    }
+}
 
 /// The bundle file the verifier reads (pinned by the version-7 key).
 pub(crate) const KC_BUNDLE_ENV: &str = "LAMBDA_DESIGNB_KC_BUNDLE";
@@ -94,12 +109,23 @@ const fn nib(c: u8) -> u8 {
 }
 
 /// The release a bundle was made for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReleaseIds {
-    pub(crate) elf: [u8; 32],
+    pub(crate) elf: KeyDigest,
     pub(crate) shape_table: [u8; 32],
-    pub(crate) rom: [u8; 32],
-    pub(crate) macros: [u8; 32],
+    pub(crate) rom: KeyDigest,
+    pub(crate) macros: KeyDigest,
+}
+
+impl Default for ReleaseIds {
+    fn default() -> Self {
+        Self {
+            elf: [0; KEY_DIGEST_BYTES],
+            shape_table: [0; 32],
+            rom: [0; KEY_DIGEST_BYTES],
+            macros: [0; KEY_DIGEST_BYTES],
+        }
+    }
 }
 
 /// A parsed bundle: its maps, its ids and the digest of the bytes parsed (the key's pin is held
@@ -107,26 +133,27 @@ pub(crate) struct ReleaseIds {
 pub(crate) struct KcBundle {
     pub(crate) ids: ReleaseIds,
     pub(crate) source: [u8; 32],
-    pub(crate) buses: HashMap<[u8; 32], Arc<Vec<u8>>>,
-    pub(crate) rows: HashMap<[u8; 32], Arc<Vec<Option<u64>>>>,
+    pub(crate) buses: HashMap<KeyDigest, Arc<Vec<u8>>>,
+    pub(crate) rows: HashMap<KeyDigest, Arc<Vec<Option<u64>>>>,
     /// Section (c): each K / C key's record, by the key's digest.
-    pub(crate) records: HashMap<[u8; 32], KcRecord>,
+    pub(crate) records: HashMap<KeyDigest, KcRecord>,
     /// Section (d): the piece library (`None`: the release has none; every piece runs its body).
     /// Decoded only by a build that takes pieces; another build keeps its length.
     #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) pieces: Option<super::builder::kc_piece::PieceRelease>,
     pub(crate) pieces_len: usize,
     /// Section (e): each release macro's closed items, shipped form, by the key's digest.
-    pub(crate) closed: HashMap<[u8; 32], Vec<u8>>,
-    pub(crate) file_digest: [u8; 32],
+    pub(crate) closed: HashMap<KeyDigest, Vec<u8>>,
+    pub(crate) file_digest: KeyDigest,
 }
 
-/// A release macro key's digest in section (e): BLAKE3 over a domain string and the key.
-pub(crate) fn closed_digest(key: &str) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+/// A release macro key's digest in section (e): the key suite's hash over a domain string and the
+/// key.
+pub(crate) fn closed_digest(key: &str) -> KeyDigest {
+    let mut h = KeyHasher::new();
     h.update(b"design-b kc closed items v1\0");
     h.update(key.as_bytes());
-    *h.finalize().as_bytes()
+    h.finalize()
 }
 
 impl KcBundle {
@@ -155,7 +182,7 @@ pub(crate) struct Derived {
 pub(crate) struct KcRecord {
     /// The structural stream digest (`DBSTREAM02`), the address count and the bus outputs (own
     /// offsets) of the group's stripped run.
-    pub(crate) stream: [u8; 32],
+    pub(crate) stream: KeyDigest,
     pub(crate) addrs: u64,
     pub(crate) outputs: Vec<(u64, u64)>,
     /// Every literal lane's constant part, in capture order (a lane with no derived part is this); 0
@@ -245,7 +272,7 @@ impl KcRecord {
     /// ([`Self::check_no_wrap`], which the generation asks too).
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Rd { b: bytes, at: 0 };
-        let stream = r.d32("").ok()?;
+        let stream = r.dkey("").ok()?;
         let u64_ = |r: &mut Rd<'_>| -> Option<u64> {
             Some(u64::from_le_bytes(r.take(8, "").ok()?.try_into().ok()?))
         };
@@ -323,12 +350,12 @@ impl KcRecord {
     }
 }
 
-/// An entry's digest: BLAKE3 over the key grammar's domain and its bytes.
-pub(crate) fn entry_digest(bytes: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
+/// An entry's digest: the key suite's over the key grammar's domain and its bytes.
+pub(crate) fn entry_digest(bytes: &[u8]) -> KeyDigest {
+    let mut h = KeyHasher::new();
     h.update(KC_SHAPE_DOMAIN);
     h.update(bytes);
-    *h.finalize().as_bytes()
+    h.finalize()
 }
 
 /// The bundle's bytes ([`KcBundle::parse`]'s inverse): entries sorted by digest (a map's order).
@@ -336,9 +363,9 @@ pub(crate) fn entry_digest(bytes: &[u8]) -> [u8; 32] {
 pub(crate) fn write_bundle(
     ids: &ReleaseIds,
     source: &[u8; 32],
-    buses: &BTreeMap<[u8; 32], Vec<u8>>,
-    rows: &BTreeMap<[u8; 32], Vec<u8>>,
-    records: &BTreeMap<[u8; 32], Vec<u8>>,
+    buses: &BTreeMap<KeyDigest, Vec<u8>>,
+    rows: &BTreeMap<KeyDigest, Vec<u8>>,
+    records: &BTreeMap<KeyDigest, Vec<u8>>,
     pieces: &[u8],
 ) -> Vec<u8> {
     write_bundle_with(ids, source, buses, rows, records, pieces, &BTreeMap::new())
@@ -348,11 +375,11 @@ pub(crate) fn write_bundle(
 pub(crate) fn write_bundle_with(
     ids: &ReleaseIds,
     source: &[u8; 32],
-    buses: &BTreeMap<[u8; 32], Vec<u8>>,
-    rows: &BTreeMap<[u8; 32], Vec<u8>>,
-    records: &BTreeMap<[u8; 32], Vec<u8>>,
+    buses: &BTreeMap<KeyDigest, Vec<u8>>,
+    rows: &BTreeMap<KeyDigest, Vec<u8>>,
+    records: &BTreeMap<KeyDigest, Vec<u8>>,
     pieces: &[u8],
-    closed: &BTreeMap<[u8; 32], Vec<u8>>,
+    closed: &BTreeMap<KeyDigest, Vec<u8>>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(KC_BUNDLE_MAGIC);
@@ -360,10 +387,10 @@ pub(crate) fn write_bundle_with(
     out.extend_from_slice(&(KC_SHAPE_DOMAIN.len() as u32).to_le_bytes());
     out.extend_from_slice(KC_SHAPE_DOMAIN);
     out.extend_from_slice(source);
-    for id in [&ids.elf, &ids.shape_table, &ids.rom, &ids.macros] {
+    for id in [&ids.elf[..], &ids.shape_table, &ids.rom, &ids.macros] {
         out.extend_from_slice(id);
     }
-    let section = |out: &mut Vec<u8>, section: &BTreeMap<[u8; 32], Vec<u8>>| {
+    fn section(out: &mut Vec<u8>, section: &BTreeMap<KeyDigest, Vec<u8>>) {
         let n = u32::try_from(section.len()).expect("a bundle section's count fits");
         out.extend_from_slice(&n.to_le_bytes());
         for (digest, bytes) in section {
@@ -372,7 +399,7 @@ pub(crate) fn write_bundle_with(
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(bytes);
         }
-    };
+    }
     for s in [buses, rows, records] {
         section(&mut out, s);
     }
@@ -405,6 +432,9 @@ impl<'a> Rd<'a> {
     fn d32(&mut self, what: &str) -> Result<[u8; 32], String> {
         Ok(self.take(32, what)?.try_into().unwrap())
     }
+    fn dkey(&mut self, what: &str) -> Result<KeyDigest, String> {
+        Ok(self.take(KEY_DIGEST_BYTES, what)?.try_into().unwrap())
+    }
 }
 
 impl KcBundle {
@@ -421,7 +451,13 @@ impl KcBundle {
         }
         let version = r.u32("version")?;
         if version != KC_BUNDLE_VERSION {
-            return Err(format!("a K / C bundle of format version {version}"));
+            return Err(format!(
+                "a K / C bundle of format version {} ({}; this build reads version {}, {})",
+                version & 0xffff,
+                version_suite(version),
+                KC_BUNDLE_VERSION & 0xffff,
+                version_suite(KC_BUNDLE_VERSION)
+            ));
         }
         let n = r.u32("domain length")? as usize;
         if r.take(n, "domain")? != KC_SHAPE_DOMAIN {
@@ -436,18 +472,18 @@ impl KcBundle {
             ));
         }
         let ids = ReleaseIds {
-            elf: r.d32("ELF id")?,
+            elf: r.dkey("ELF id")?,
             shape_table: r.d32("shape table id")?,
-            rom: r.d32("ROM id")?,
-            macros: r.d32("macros id")?,
+            rom: r.dkey("ROM id")?,
+            macros: r.dkey("macros id")?,
         };
         // `hashed`: an entry's digest is its bytes' (sections (a), (b)); a record's is its key's,
         // and so is a closed items entry's.
         fn section<'b>(r: &mut Rd<'b>, name: &str, hashed: bool) -> Result<Entries<'b>, String> {
             let n = r.u32(name)? as usize;
-            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n.min(1 << 20));
+            let mut out: Entries<'b> = Vec::with_capacity(n.min(1 << 20));
             for _ in 0..n {
-                let digest = r.d32(name)?;
+                let digest = r.dkey(name)?;
                 let len = r.u32(name)? as usize;
                 let body = r.take(len, name)?;
                 if let Some((last, _)) = out.last()
@@ -473,7 +509,7 @@ impl KcBundle {
         let record_entries = section(&mut r, "records", false)?;
         let pieces_len = r.u32("piece library length")? as usize;
         let pieces_bytes = r.take(pieces_len, "piece library")?;
-        let closed: HashMap<[u8; 32], Vec<u8>> = section(&mut r, "closed items", false)?
+        let closed: HashMap<KeyDigest, Vec<u8>> = section(&mut r, "closed items", false)?
             .into_iter()
             .map(|(d, b)| (d, b.to_vec()))
             .collect();
@@ -528,7 +564,7 @@ impl KcBundle {
             pieces,
             pieces_len,
             closed,
-            file_digest: *blake3::hash(bytes).as_bytes(),
+            file_digest: key_digest(bytes),
         })
     }
 }
@@ -568,7 +604,7 @@ pub(crate) fn loaded_name() -> Option<&'static str> {
     NAME.get_or_init(|| {
         let (path, bundle) = release_bundle().ok()??;
         let bytes = std::fs::read(path).ok()?;
-        let same = *blake3::hash(&bytes).as_bytes() == bundle.file_digest;
+        let same = key_digest(&bytes) == bundle.file_digest;
         let name = same.then(|| name_of(&bytes).ok()).flatten();
         Some(name.unwrap_or_else(|| "its file has changed since it was read".into()))
     })
@@ -603,8 +639,8 @@ pub(crate) fn same_after_the_stamp(prover: &[u8], verifier: &[u8]) -> Result<(),
     }
 }
 
-pub(crate) fn hex(d: &[u8; 32]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+pub(crate) fn hex(d: &[u8]) -> String {
+    key_hex(d)
 }
 
 /// The pinned bundle's piece library (section (d)): `None` when [`KC_BUNDLE_ENV`] is unset or the
@@ -679,21 +715,21 @@ thread_local! {
 /// with its bytes from the process maps.
 #[derive(Default)]
 pub(crate) struct Collect {
-    pub(crate) buses: BTreeMap<[u8; 32], Vec<u8>>,
-    pub(crate) rows: BTreeMap<[u8; 32], Vec<u8>>,
+    pub(crate) buses: BTreeMap<KeyDigest, Vec<u8>>,
+    pub(crate) rows: BTreeMap<KeyDigest, Vec<u8>>,
     /// Each K / C key's record as the generation builds it, by the key's digest.
-    pub(crate) records: BTreeMap<[u8; 32], GenRec>,
+    pub(crate) records: BTreeMap<KeyDigest, GenRec>,
     /// Section (d)'s release form, when the generation recorded a piece library
     /// ([`set_collected_pieces`]); empty: none.
     pub(crate) pieces: Vec<u8>,
     /// Section (e): the release macros' closed items ([`set_collected_closed`]); empty: none.
-    pub(crate) closed: BTreeMap<[u8; 32], Vec<u8>>,
+    pub(crate) closed: BTreeMap<KeyDigest, Vec<u8>>,
 }
 
 /// Hands the generation section (e) (the release macros' closed items, each searched and checked,
 /// [`super::designb_host::sched2::kcclose::ClosedLib::shipped_section`]).
 #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
-pub(crate) fn set_collected_closed(closed: BTreeMap<[u8; 32], Vec<u8>>) -> Result<(), String> {
+pub(crate) fn set_collected_closed(closed: BTreeMap<KeyDigest, Vec<u8>>) -> Result<(), String> {
     COLLECT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -741,7 +777,7 @@ pub(crate) struct Stored {
     pub(crate) label: u64,
     pub(crate) fork: u64,
     pub(crate) lanes: Vec<(AffId, [u64; 4])>,
-    pub(crate) stream: [u8; 32],
+    pub(crate) stream: KeyDigest,
     pub(crate) addrs: u64,
     pub(crate) outputs: Vec<(u64, u64)>,
     pub(crate) cap: Vec<u64>,
@@ -753,8 +789,8 @@ pub(crate) struct Stored {
 /// captured lanes). `Err` refuses the generation (no bundle is written).
 pub(crate) fn check_stored(
     parsed: &KcBundle,
-    made: &BTreeMap<[u8; 32], KcRecord>,
-    stored: &BTreeMap<[u8; 32], Stored>,
+    made: &BTreeMap<KeyDigest, KcRecord>,
+    stored: &BTreeMap<KeyDigest, Stored>,
 ) -> Result<(), String> {
     // Review R-KCREPLAY-RO ruling 2: the parsed records are the generation's own, field for
     // field (a byte place a stored group's values do not exercise is compared too).
@@ -806,7 +842,7 @@ fn placed(pairs: &[(u8, u8)], x: u64) -> u64 {
 }
 
 /// A stripped run's structure: its stream digest, address count and outputs (own offsets).
-pub(crate) type Structure<'a> = (Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
+pub(crate) type Structure<'a> = (Option<&'a KeyDigest>, u64, &'a [(u64, u64)]);
 
 /// What a key's first group gives the generation: its stripped run's structure (stream digest,
 /// address count, outputs), its literal lanes `cap`, its plan values (`label`, `fork`, `lanes`),
@@ -815,7 +851,7 @@ pub(crate) type Structure<'a> = (Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
 /// [`super::kc_shape::aff_marker_hi`], review F3), and its stream's count of reads no rule names
 /// (`undeclared`, review F2: the stream digest's `UNDECLARED` reads).
 pub(crate) struct FirstGroup<'a> {
-    pub(crate) stream: [u8; 32],
+    pub(crate) stream: KeyDigest,
     pub(crate) addrs: u64,
     pub(crate) outputs: &'a [(u64, u64)],
     pub(crate) cap: &'a [u64],
@@ -1037,13 +1073,13 @@ pub(crate) static KC_SHADOW_ARM: std::sync::atomic::AtomicBool =
 
 /// The release gate's tally: per record (by key digest) the K / C groups whose replay equalled
 /// capture, and the captured groups with no record.
-pub(crate) type GateTally = (BTreeMap<[u8; 32], u64>, u64);
+pub(crate) type GateTally = (BTreeMap<KeyDigest, u64>, u64);
 
 /// The release gate's tally while it runs ([`GateTally`]).
 pub(crate) static GATE_HITS: std::sync::Mutex<Option<GateTally>> = std::sync::Mutex::new(None);
 
 /// A shadow walk's visits, into the release gate's tally (nothing while no gate runs).
-pub(crate) fn gate_hits(hits: &[[u8; 32]], uncovered: usize) {
+pub(crate) fn gate_hits(hits: &[KeyDigest], uncovered: usize) {
     if let Some((m, u)) = GATE_HITS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1064,6 +1100,8 @@ pub(crate) struct GateWalks {
     pub(crate) misfits: [usize; 2],
     /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     pub(crate) stamped: BTreeMap<[u8; 32], u64>,
+    /// Groups that took a release macro, by the macro's key, of the same walks.
+    pub(crate) macros: BTreeMap<String, u64>,
 }
 
 /// [`GateWalks`] while the release gate runs.
@@ -1123,6 +1161,56 @@ impl GateWalks {
         Ok(lines)
     }
 
+    /// Every record of the release macros file (`keys`, its records' keys) was taken by some group
+    /// of a walk whose leaves the full-emission walk gave too, else `Err` naming the ones none took.
+    /// A record names the bodies of its leaves by their 128-bit template ids, and a verify reads
+    /// them from the ROM by those ids alone. The full emission derives each leaf of the group and
+    /// compares the body held under its id with the whole derived template: what ties a record's
+    /// ids to the templates they stand for, once for every later use of the record.
+    pub(crate) fn macros_checked<'k>(
+        &self,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> Result<String, String> {
+        let name = |key: &str| {
+            let class = super::designb_host::sched2::macro_key_class(key).unwrap_or('?');
+            let tables: String = key
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(60)
+                .collect();
+            format!("{class} {} {tables}", &hex(&closed_digest(key))[..16])
+        };
+        let keys: Vec<&str> = keys.collect();
+        let mut never: Vec<String> = keys
+            .iter()
+            .filter(|k| !self.macros.contains_key(**k))
+            .map(|k| name(k))
+            .collect();
+        never.sort();
+        let line = format!(
+            "KC RELEASE GATE: {} of {} release macros taken at least once under the full emission \
+             ({} groups)",
+            keys.len() - never.len(),
+            keys.len(),
+            self.macros.values().sum::<u64>()
+        );
+        if never.is_empty() {
+            return Ok(line);
+        }
+        Err(format!(
+            "{line}\nKC RELEASE GATE: FAIL: {} release macros that no proof here took under the \
+             full emission: add proofs with their groups, or leave them out of the file\n{}",
+            never.len(),
+            never
+                .iter()
+                .map(|n| format!("KC RELEASE GATE: never taken: {n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ))
+    }
+
     /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
     pub(crate) fn every_macro_fits(&self, name: &str) -> Result<(), String> {
         let [all, structure] = self.misfits;
@@ -1141,8 +1229,8 @@ impl GateWalks {
 /// `Err` naming the unvisited records. `Ok`: one line per record (its groups and the proofs that
 /// cover it, the first three named), then the summary.
 pub(crate) fn gate_verdict(
-    records: &[[u8; 32]],
-    visits: &[(String, BTreeMap<[u8; 32], u64>)],
+    records: &[KeyDigest],
+    visits: &[(String, BTreeMap<KeyDigest, u64>)],
     uncovered: u64,
 ) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
@@ -1202,7 +1290,7 @@ pub(crate) fn gate_verdict(
 }
 
 /// One bus's decision bytes by digest from this thread's source (a bundle miss is recorded).
-pub(crate) fn bus_bytes(digest: &[u8; 32], process: Lookup<'_, Vec<u8>>) -> Option<Arc<Vec<u8>>> {
+pub(crate) fn bus_bytes(digest: &KeyDigest, process: Lookup<'_, Vec<u8>>) -> Option<Arc<Vec<u8>>> {
     match DECODE_FROM.with(std::cell::Cell::get) {
         Some(DecodeFrom::Bundle(b)) => {
             let got = b.buses.get(digest).cloned();
@@ -1228,7 +1316,7 @@ pub(crate) fn bus_bytes(digest: &[u8; 32], process: Lookup<'_, Vec<u8>>) -> Opti
 
 /// One table's fixed rows by digest from this thread's source (a bundle miss is recorded).
 pub(crate) fn fixed_rows(
-    digest: &[u8; 32],
+    digest: &KeyDigest,
     process: Lookup<'_, Vec<Option<u64>>>,
 ) -> Option<Arc<Vec<Option<u64>>>> {
     match DECODE_FROM.with(std::cell::Cell::get) {
@@ -1297,7 +1385,7 @@ pub(crate) fn collect_finish(ids: &ReleaseIds) -> Result<Vec<u8>, String> {
     // The generation's own output passes the loader, and every record it parses to reproduces
     // its key's stored group (review F1's gate).
     let parsed = KcBundle::parse(&bytes)?;
-    let stored: BTreeMap<[u8; 32], Stored> = c
+    let stored: BTreeMap<KeyDigest, Stored> = c
         .records
         .iter()
         .filter(|(d, _)| records.contains_key(*d))
@@ -1317,14 +1405,14 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn sample() -> (
         ReleaseIds,
-        BTreeMap<[u8; 32], Vec<u8>>,
-        BTreeMap<[u8; 32], Vec<u8>>,
+        BTreeMap<KeyDigest, Vec<u8>>,
+        BTreeMap<KeyDigest, Vec<u8>>,
     ) {
         let ids = ReleaseIds {
-            elf: [1; 32],
+            elf: [1; KEY_DIGEST_BYTES],
             shape_table: [2; 32],
-            rom: [3; 32],
-            macros: [4; 32],
+            rom: [3; KEY_DIGEST_BYTES],
+            macros: [4; KEY_DIGEST_BYTES],
         };
         // One bus with no interaction (a valid tag-8 form: its count, zero) and two fixed-row
         // lists, each under its digest.
@@ -1360,7 +1448,7 @@ mod tests {
             let d = entry_digest(&super::super::whir_block::kc::fixed_rows_bytes(&list));
             assert_eq!(*b.rows[&d], list);
         }
-        assert_eq!(b.file_digest, *blake3::hash(&bytes).as_bytes());
+        assert_eq!(b.file_digest, key_digest(&bytes));
         let refused = |bad: &[u8], what: &str| {
             KcBundle::parse(bad)
                 .err()
@@ -1388,7 +1476,10 @@ mod tests {
         t[at] ^= 1;
         let tb = KcBundle::parse(&t).expect("a record's component 0 -> 1 still decodes");
         assert_ne!(tb.file_digest, b.file_digest);
-        assert_ne!(tb.records[&[7; 32]], b.records[&[7; 32]]);
+        assert_ne!(
+            tb.records[&[7; KEY_DIGEST_BYTES]],
+            b.records[&[7; KEY_DIGEST_BYTES]]
+        );
         // Another build's source digest.
         let other = write_bundle(&ids, &[9; 32], &buses, &rows, &records, &[]);
         assert!(refused(&other, "source").contains("another build"));
@@ -1401,15 +1492,41 @@ mod tests {
         t[8] = 1;
         assert!(refused(&t, "version").contains("format version"));
         // The format before section (e) (closed items), refused by name.
+        let mut t = bytes.clone();
         t[8] = 3;
         assert!(refused(&t, "version 3").contains("format version 3"));
+        // The suite's tag, byte for byte: format 4, then 160 in the third byte under blake2b-320.
+        // The other key suite's bundle (its ids another width) is refused by both suites' names,
+        // and so is a tag no suite has.
+        let (own, other, words) = if cfg!(feature = "blake2b-320") {
+            (
+                [4, 0, 0xa0, 0],
+                [4, 0, 0, 0],
+                "format version 4 (the 128-bit key suite's; this build reads version 4, the \
+                 160-bit key suite's)",
+            )
+        } else {
+            (
+                [4, 0, 0, 0],
+                [4, 0, 0xa0, 0],
+                "format version 4 (the 160-bit key suite's; this build reads version 4, the \
+                 128-bit key suite's)",
+            )
+        };
+        assert_eq!(bytes[8..12], own);
+        let mut t = bytes.clone();
+        t[8..12].copy_from_slice(&other);
+        let e = refused(&t, "suite");
+        assert!(e.contains(words), "{e}");
+        t[10] = 0x80;
+        assert!(refused(&t, "tag").contains("an unknown key suite's"));
         // Trailing bytes, and a truncation.
         let mut t = bytes.clone();
         t.push(0);
         assert!(refused(&t, "trailing").contains("trailing"));
         assert!(refused(&bytes[..bytes.len() - 1], "truncated").contains("truncated"));
         // Out of order / repeated: the fixed-row section written in reverse, then doubled.
-        let head = 8 + 4 + 4 + KC_SHAPE_DOMAIN.len() + 32 + 4 * 32;
+        let head = 8 + 4 + 4 + KC_SHAPE_DOMAIN.len() + 32 + 32 + 3 * KEY_DIGEST_BYTES;
         let mut sec_a = Vec::new();
         sec_a.extend_from_slice(&(buses.len() as u32).to_le_bytes());
         for (d, v) in &buses {
@@ -1417,7 +1534,7 @@ mod tests {
             sec_a.extend_from_slice(&(v.len() as u32).to_le_bytes());
             sec_a.extend_from_slice(v);
         }
-        let entry = |d: &[u8; 32], v: &Vec<u8>| {
+        let entry = |d: &KeyDigest, v: &Vec<u8>| {
             let mut e = d.to_vec();
             e.extend_from_slice(&(v.len() as u32).to_le_bytes());
             e.extend_from_slice(v);
@@ -1468,7 +1585,7 @@ mod tests {
             part: 3,
         };
         KcRecord {
-            stream: [5; 32],
+            stream: [5; KEY_DIGEST_BYTES],
             addrs: 77,
             outputs: vec![(1, 2), (3, 4)],
             consts: vec![10, 0, 30, 0],
@@ -1491,9 +1608,34 @@ mod tests {
         }
     }
 
-    fn sample_records() -> BTreeMap<[u8; 32], Vec<u8>> {
+    /// ★ Under the 160-bit suite everything the bundle finds an entry by is BLAKE2b-320, 40 bytes,
+    /// recomputed here with the hash itself: a group key's digest (section (c)), and the digests by
+    /// which the key names its parts, a table's fixed rows (as section (b) stores them) and the
+    /// release prologue.
+    #[cfg(feature = "blake2b-320")]
+    #[test]
+    fn a_160_group_keys_digests_are_blake2b_320() {
+        use super::super::designb_host::sched2::prologue_digest_of;
+        use super::super::whir_block::kc::{fixed_rows_bytes, fixed_rows_digest};
+        use digest::Digest;
+        let hash = |d: &[u8]| -> [u8; 40] { crypto::hash::blake2b::Blake2b320::digest(d).into() };
+        let mut w = super::super::kc_shape::KeyW::new();
+        w.u64(7);
+        let key = w.finish();
+        assert_eq!(key.digest(), hash(key.as_bytes()));
+        let rows = [None, Some(7u64)];
+        let named = [&b"KCSHAPE1"[..], &fixed_rows_bytes(&rows)].concat();
+        assert_eq!(fixed_rows_digest(&rows), hash(&named));
+        assert_eq!(entry_digest(&fixed_rows_bytes(&rows)), hash(&named));
+        let words = [1u64, 9, 4, 5, 6, 7, 8];
+        let mut said = b"KCPROLOG".to_vec();
+        said.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        assert_eq!(prologue_digest_of(&[(9, [5, 6, 7, 8])]), hash(&said));
+    }
+
+    fn sample_records() -> BTreeMap<KeyDigest, Vec<u8>> {
         let mut m = BTreeMap::new();
-        m.insert([7; 32], sample_record().encode());
+        m.insert([7; KEY_DIGEST_BYTES], sample_record().encode());
         m
     }
 
@@ -1544,7 +1686,7 @@ mod tests {
         marked_hi[2] = aff_marker_hi(id(1), 0);
         let first_with = |marked: &[u64], marked_hi: &[u64], undeclared: u64| {
             GenRec::derive(FirstGroup {
-                stream: [1; 32],
+                stream: [1; KEY_DIGEST_BYTES],
                 addrs: 9,
                 outputs: &none,
                 cap: &cap0,
@@ -1569,7 +1711,13 @@ mod tests {
             "source 1 by its marker"
         );
         let (cap1, lanes1) = group(7, 4, 800, 1_000);
-        g.narrow((Some(&[1; 32]), 9, &none), &cap1, 7, 4, &lanes1);
+        g.narrow(
+            (Some(&[1; KEY_DIGEST_BYTES]), 9, &none),
+            &cap1,
+            7,
+            4,
+            &lanes1,
+        );
         let rec = g.finish().expect("still a record");
         for (cap, label, fork, lanes) in [(&cap0, 3, 2, &lanes0), (&cap1, 7, 4, &lanes1)] {
             assert_eq!(&rec.lanes_of(label, fork, lanes).unwrap(), cap);
@@ -1580,7 +1728,7 @@ mod tests {
         let (mut marked1, mut hi1) = (cap1.clone(), cap1.clone());
         (marked1[2], hi1[2]) = (aff_marker(id(1), 0), aff_marker_hi(id(1), 0));
         let other = GenRec::derive(FirstGroup {
-            stream: [1; 32],
+            stream: [1; KEY_DIGEST_BYTES],
             addrs: 9,
             outputs: &none,
             cap: &cap1,
@@ -1614,11 +1762,23 @@ mod tests {
         // A constant lane that varies in a later group (no source moves it).
         let mut bad = cap1.clone();
         bad[0] = 43;
-        g.narrow((Some(&[1; 32]), 9, &none), &bad, 7, 4, &lanes1);
+        g.narrow(
+            (Some(&[1; KEY_DIGEST_BYTES]), 9, &none),
+            &bad,
+            7,
+            4,
+            &lanes1,
+        );
         assert!(g.finish().unwrap_err().contains("not its record's"));
         // A later group of another structure.
         let mut h = first(&marked);
-        h.narrow((Some(&[2; 32]), 9, &none), &cap1, 7, 4, &lanes1);
+        h.narrow(
+            (Some(&[2; KEY_DIGEST_BYTES]), 9, &none),
+            &cap1,
+            7,
+            4,
+            &lanes1,
+        );
         assert!(h.finish().unwrap_err().contains("structure"));
         // Review F2: a stream with a read no rule names (an absolute address) gets no record.
         assert!(
@@ -1665,7 +1825,7 @@ mod tests {
         let none: Vec<(u64, u64)> = Vec::new();
         let derive = |marked_hi: &[u64]| {
             GenRec::derive(FirstGroup {
-                stream: [1; 32],
+                stream: [1; KEY_DIGEST_BYTES],
                 addrs: 1,
                 outputs: &none,
                 cap: &cap,
@@ -1756,10 +1916,10 @@ mod tests {
             cap: rec.lanes_of(0x0302, 6, &lanes).unwrap(),
         };
         let mut st = BTreeMap::new();
-        st.insert([7; 32], stored.clone());
+        st.insert([7; KEY_DIGEST_BYTES], stored.clone());
         let parsed = |r: &KcRecord| {
             let mut m = BTreeMap::new();
-            m.insert([7; 32], r.encode());
+            m.insert([7; KEY_DIGEST_BYTES], r.encode());
             KcBundle::parse(&write_bundle(
                 &ids,
                 &KC_SOURCE_DIGEST,
@@ -1770,7 +1930,7 @@ mod tests {
             ))
             .unwrap()
         };
-        let made = |r: &KcRecord| BTreeMap::from([([7; 32], r.clone())]);
+        let made = |r: &KcRecord| BTreeMap::from([([7; KEY_DIGEST_BYTES], r.clone())]);
         check_stored(&parsed(&rec), &made(&rec), &st).expect("the honest record");
         let mut r = rec.clone();
         r.consts[0] += 1;
@@ -1825,6 +1985,44 @@ mod tests {
         for misfits in [[1, 0], [0, 1], [8, 8]] {
             let e = walks(misfits).every_macro_fits("p").unwrap_err();
             assert!(e.contains("p: ") && e.contains("don't fit it"), "{e}");
+        }
+    }
+
+    /// ★ A release macros file with one record no proof's group took fails the gate, which names
+    /// it, whatever its class; with every record taken it passes.
+    #[test]
+    fn the_gate_fails_on_a_release_macro_no_proof_took() {
+        let keys = [
+            "CPU/(42, 3)/None;|Lx",
+            "KECCAK_RND/(9, 3)/None;|Lx",
+            "ECDAS/(7, 3)/None;|Lx",
+        ];
+        let taken = |by: &[&str]| super::GateWalks {
+            macros: by.iter().map(|k| (k.to_string(), 2)).collect(),
+            ..Default::default()
+        };
+        let line = taken(&keys)
+            .macros_checked(keys.into_iter())
+            .expect("all taken");
+        assert!(
+            line.contains("3 of 3 release macros") && line.contains("(6 groups)"),
+            "{line}"
+        );
+        for (i, class) in ["C ", "K ", "E "].into_iter().enumerate() {
+            let mut some = keys.to_vec();
+            let lost = some.remove(i);
+            let why = taken(&some).macros_checked(keys.into_iter()).unwrap_err();
+            assert!(
+                why.contains("2 of 3 release macros") && why.contains("FAIL: 1 release"),
+                "{why}"
+            );
+            let named = why.lines().last().unwrap();
+            let digest = hex(&closed_digest(lost));
+            assert!(
+                named.contains(&format!("never taken: {class}{}", &digest[..16]))
+                    && named.ends_with(lost.split('|').next().unwrap()),
+                "{why}"
+            );
         }
     }
 
@@ -2287,8 +2485,8 @@ mod tests {
         assert!(matches!(mode(None, false), KcWalk::Off));
         assert!(matches!(mode(None, true), KcWalk::Off));
         assert!(KcWalk::default().bundle().is_none());
-        let recs = [[1; 32], [2; 32]];
-        let visit = |p: &str, ds: &[[u8; 32]]| {
+        let recs = [[1; KEY_DIGEST_BYTES], [2; KEY_DIGEST_BYTES]];
+        let visit = |p: &str, ds: &[KeyDigest]| {
             (
                 p.to_string(),
                 ds.iter().map(|d| (*d, 3)).collect::<BTreeMap<_, _>>(),
@@ -2296,7 +2494,10 @@ mod tests {
         };
         let ok = gate_verdict(
             &recs,
-            &[visit("a", &[[1; 32]]), visit("b", &[[2; 32], [1; 32]])],
+            &[
+                visit("a", &[[1; KEY_DIGEST_BYTES]]),
+                visit("b", &[[2; KEY_DIGEST_BYTES], [1; KEY_DIGEST_BYTES]]),
+            ],
             4,
         )
         .unwrap();
@@ -2308,9 +2509,21 @@ mod tests {
             ok[0].contains("6 groups equal in 2 proofs: a (3), b (3)"),
             "{ok:?}"
         );
-        let e = gate_verdict(&recs, &[visit("a", &[[1; 32]])], 0).unwrap_err();
+        let e = gate_verdict(&recs, &[visit("a", &[[1; KEY_DIGEST_BYTES]])], 0).unwrap_err();
         assert!(e.contains("FAIL: 1 of 2 records unvisited") && e.contains("0202020202020202"));
-        let e = gate_verdict(&recs, &[visit("a", &[[1; 32], [2; 32], [9; 32]])], 0).unwrap_err();
+        let e = gate_verdict(
+            &recs,
+            &[visit(
+                "a",
+                &[
+                    [1; KEY_DIGEST_BYTES],
+                    [2; KEY_DIGEST_BYTES],
+                    [9; KEY_DIGEST_BYTES],
+                ],
+            )],
+            0,
+        )
+        .unwrap_err();
         assert!(e.contains("does not hold"), "{e}");
         assert!(gate_verdict(&recs, &[], 0).is_err());
     }

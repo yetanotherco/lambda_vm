@@ -74,11 +74,31 @@ pub fn weight_at_rows(layout: &StackedLayout, poly: usize, group_of: &[usize]) -
     }
 
     // The prefix tree: per depth one `1 − at_j`, per formed parent two rows.
+    #[cfg(not(feature = "blake2b-320"))]
     let tree_rows: usize = weight_tree_parents(layout, &columns)
         .iter()
         .skip(1)
         .map(|parents| 1 + 2 * parents.len())
         .sum();
+    // 160 bits ([`emit_weight_per_bit`]): the per-bit form, one shared `1 − at_j` per position any column reads as a zero
+    // bit, then `max(p, 1)` rows per column (its `p − 1` products and its fold).
+    #[cfg(feature = "blake2b-320")]
+    let tree_rows: usize = {
+        let mut reads_a_zero = vec![false; layout.n_stack()];
+        for &column in &columns {
+            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                if !bit {
+                    reads_a_zero[position] = true;
+                }
+            }
+        }
+        let shared_subs = reads_a_zero.iter().filter(|seen| **seen).count();
+        let products: usize = columns
+            .iter()
+            .map(|&column| prefix_len(layout, column).max(1) - 1)
+            .sum();
+        shared_subs + products
+    };
 
     let mut seen_groups: Vec<usize> = Vec::new();
     let mut group_rows = 0;
@@ -151,6 +171,10 @@ pub fn emit_weight_at(
         "one claim per column of the layout"
     );
     let plan = weight_plan(layout, poly, |column| claims[column].point);
+    #[cfg(feature = "blake2b-320")]
+    if let Some(plan) = &plan {
+        return emit_weight_per_bit(b, layout, plan, claims, at);
+    }
     kc_body::stacked::emit_weight_at(b, plan.as_ref(), claims, at)
 }
 
@@ -340,7 +364,74 @@ fn weight_plan_by<K: PartialEq>(
     Some(kc_body::stacked::WeightPlan {
         parents: weight_tree_parents(layout, &columns),
         groups,
+        // The 160-bit suite's form ([`emit_weight_per_bit`]).
+        per_bit: cfg!(feature = "blake2b-320"),
     })
+}
+
+/// The 160-bit suite's form of [`kc_body::stacked::emit_weight_at`]: every column's corner indicator
+/// as the product over its prefix bits, with each shared `1 − at_j` emitted up front in position
+/// order, so a column's body is its `p − 1` products and its fold. Same field value as the prefix
+/// tree; more rows, but the 160-bit level-1 packing is cheaper.
+#[cfg(feature = "blake2b-320")]
+fn emit_weight_per_bit(
+    b: &mut LfmBuilder,
+    layout: &StackedLayout,
+    plan: &kc_body::stacked::WeightPlan,
+    claims: &[ColumnClaim<'_>],
+    at: &[Ext],
+) -> Ext {
+    use super::builder::census_hook::Scope;
+    let _cs = Scope::new("emit_weight_at");
+    let placements = layout.placements();
+    let one = b.ext_const(&FEE::one());
+    let mut reads_a_zero = vec![false; at.len()];
+    for &(column, _, _) in plan.groups.iter().flat_map(|group| &group.members) {
+        for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+            reads_a_zero[position] |= !bit;
+        }
+    }
+    let mut not_at: Vec<Option<Ext>> = vec![None; at.len()];
+    for (position, slot) in not_at.iter_mut().enumerate() {
+        if reads_a_zero[position] {
+            let _s = Scope::new("weight_not_at");
+            *slot = Some(b.esub(one, at[position]));
+        }
+    }
+    let mut total: Option<Ext> = None;
+    for group in &plan.groups {
+        let _s = Scope::new("weight_group");
+        let eq_low = emit_eq_eval(b, claims[group.leader].point, &at[group.prefix..]);
+        let mut inner: Option<Ext> = None;
+        for &(column, _, _) in &group.members {
+            let _s = Scope::new("weight_column");
+            let mut indicator: Option<Ext> = None;
+            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                let factor = if *bit {
+                    at[position]
+                } else {
+                    not_at[position].expect("a zero bit's complement is formed up front")
+                };
+                indicator = Some(match indicator {
+                    None => factor,
+                    Some(acc) => b.emul(acc, factor),
+                });
+            }
+            // A column filling the whole stack has an empty indicator: the interned `1`.
+            let indicator = indicator.unwrap_or(one);
+            let weight = claims[column].weight;
+            inner = Some(match inner {
+                None => b.emul(indicator, weight),
+                Some(acc) => b.emul_add(indicator, weight, acc),
+            });
+        }
+        let inner = inner.expect("a group holds at least one column");
+        total = Some(match total {
+            None => b.emul(eq_low, inner),
+            Some(acc) => b.emul_add(eq_low, inner, acc),
+        });
+    }
+    total.expect("a non-empty polynomial has at least one group")
 }
 
 /// How many high variables of the stack a column's prefix selects.
@@ -436,12 +527,12 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
 ) -> Ext {
     // The value-blind body's ([`kc_body::stacked::emit_stacked_chains`]) for a native opening
     // (route 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port
-    // form, as does the 160-bit suite).
-    let typed = !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+    // form, as does a BLAKE2b suite outside design B's 160-bit build).
+    let typed = super::kc_adapter::KC_BODY_HASH_OK
         && gamma.is_none()
         && after_gamma.is_none()
         && bounded.is_none()
-        && shape.digest_words == kc_body::hint::NODE_WORDS;
+        && shape.digest_words == super::kc_adapter::KC_NODE_WORDS;
     if !typed {
         return emit_stacked_verify_chains_any(
             b,
@@ -1621,10 +1712,15 @@ mod kc_port_tests {
                             weight: b.ext_lit(&fee(300 + column as u64)),
                         })
                         .collect();
-                    let _ = if legacy {
+                    // The older emitter: the tree form, and under BLAKE2b-320 the production
+                    // per-bit form ([`emit_weight_per_bit`]); the body takes its plan's form.
+                    let _ = if legacy && cfg!(feature = "blake2b-320") {
+                        emit_weight_at(&mut b, &layout, poly, &claims, &at)
+                    } else if legacy {
                         legacy_emit_weight_at(&mut b, &layout, poly, &claims, &at)
                     } else {
-                        emit_weight_at(&mut b, &layout, poly, &claims, &at)
+                        let plan = weight_plan(&layout, poly, |column| claims[column].point);
+                        kc_body::stacked::emit_weight_at(&mut b, plan.as_ref(), &claims, &at)
                     };
                     census_hook::ON.with(|o| o.set(false));
                     let marks = census_hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));

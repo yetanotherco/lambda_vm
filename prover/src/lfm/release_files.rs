@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
-use super::verifier_key::VerifierKey;
+use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, VerifierKey};
 
 /// Whether this build proves every chain under release files that a verifier key pins.
 pub(crate) const RELEASE_BUILD: bool = TIER_KEY;
@@ -35,9 +35,9 @@ pub fn allow_no_bundle() -> Result<(), String> {
 /// The name of the bundle this process proves with ([`super::kc_bundle::loaded_name`]), for a
 /// prover's own log; `None` without one.
 pub fn bundle_name() -> Option<&'static str> {
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     return super::kc_bundle::loaded_name();
-    #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "canon-tiers"))]
     None
 }
 
@@ -47,9 +47,9 @@ pub fn bundle_name() -> Option<&'static str> {
 /// causes and the pinned bundle's name are added there. Only words: the verdict is the caller's,
 /// and nothing is read from the file.
 pub(crate) fn last_proof_refusal(why: String) -> String {
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     let pinned = super::kc_bundle::pinned_bundle().and_then(|_| bundle_name());
-    #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+    #[cfg(not(feature = "canon-tiers"))]
     let pinned = None;
     with_both_causes(why, pinned)
 }
@@ -75,7 +75,7 @@ pub(crate) fn refuse_without_bundle() -> Result<(), String> {
 }
 
 fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
-    if !cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) || given || allowed {
+    if !cfg!(feature = "designb-v3") || given || allowed {
         return Ok(());
     }
     let (name, env) = FILES[BUNDLE];
@@ -86,6 +86,30 @@ fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
          --no-default-features`). To make a new bundle's recordings, prove with --no-kc-bundle: \
          refused"
     ))
+}
+
+/// ★ Where a BLAKE2b-320 build derives level 1 itself and has no release key path (every 160-bit
+/// two-card file; a one-card file in the build without design B's `canon-tiers`), a file of the
+/// release key given to its verifier is refused by name, never ignored.
+#[cfg(feature = "blake2b-320")]
+pub(crate) fn refuse_key_files() -> Result<(), String> {
+    key_files_rule(|env| std::env::var_os(env).is_some())
+}
+
+/// [`refuse_key_files`]'s rule over the words that are `given`.
+#[cfg(any(test, feature = "blake2b-320"))]
+fn key_files_rule(given: impl Fn(&str) -> bool) -> Result<(), String> {
+    match [ROM, MACROS, BUNDLE]
+        .map(|file| FILES[file])
+        .into_iter()
+        .find(|(_, env)| given(env))
+    {
+        Some((name, env)) => Err(format!(
+            "a {name} is given ({env}), and a blake2b-320 build verifies without a release key: \
+             refused"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The files' places in [`FILES`].
@@ -238,26 +262,27 @@ const MOST_MACHINES: usize = 16;
 /// Parses the header of the release macros given, if any: a file cut short stops a process at its
 /// start, not at its first block.
 fn parse_macros() -> Result<(), String> {
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     super::designb_host::verify::release_macros()?;
     Ok(())
 }
 
 /// A digest's first bytes, as the log names it.
-fn short(digest: &Option<[u8; 32]>) -> String {
+fn short(digest: &Option<KeyDigest>) -> String {
     match digest {
         Some(d) => d[..8].iter().map(|b| format!("{b:02x}")).collect(),
         None => "none".to_string(),
     }
 }
 
-/// A file's encoding: whether it is given, then its digest (zeros when it is not).
-const ENTRY: usize = 33;
+/// A file's encoding: whether it is given, then its digest in the key suite (zeros when it is
+/// not): 33 bytes, 41 under `blake2b-320`.
+const ENTRY: usize = 1 + KEY_DIGEST_BYTES;
 
 /// The release files of one process, in [`FILES`]' order: each one's digest, `None` when it is not
 /// given (or this build reads none).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ReleaseFiles([Option<[u8; 32]>; FILES.len()]);
+pub(crate) struct ReleaseFiles([Option<KeyDigest>; FILES.len()]);
 
 impl ReleaseFiles {
     pub(crate) const BYTES: usize = ENTRY * FILES.len();
@@ -268,10 +293,10 @@ impl ReleaseFiles {
     /// before they are parsed ([`parse_macros`], next in [`Self::hold_loaded`] and
     /// [`Self::loaded_to_prove`]). A file that does not load is an error that names it.
     pub(crate) fn loaded() -> Result<Self, String> {
-        #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+        #[cfg(feature = "canon-tiers")]
         {
             use super::{cluster_levels, designb_host::verify, designb_tier, kc_bundle};
-            type DigestRead = fn() -> Result<Option<[u8; 32]>, String>;
+            type DigestRead = fn() -> Result<Option<KeyDigest>, String>;
             let read: [DigestRead; FILES.len()] = [
                 verify::release_macros_digest,
                 || Ok(kc_bundle::release_bundle()?.map(|(_, b)| b.file_digest)),
@@ -291,7 +316,7 @@ impl ReleaseFiles {
             }
             Ok(out)
         }
-        #[cfg(not(all(feature = "canon-tiers", not(feature = "blake2b-320"))))]
+        #[cfg(not(feature = "canon-tiers"))]
         Ok(Self::default())
     }
 
@@ -309,7 +334,7 @@ impl ReleaseFiles {
     /// pins, the bundle is given exactly when the key pins one, and what every proof of this build
     /// needs is there. An error names the file.
     pub(crate) fn held_to(&self, key: &VerifierKey) -> Result<(), String> {
-        let v3 = cfg!(all(feature = "designb-v3", not(feature = "blake2b-320")));
+        let v3 = cfg!(feature = "designb-v3");
         for (file, pin, needed) in [
             (MACROS, key.designb_macros(), v3),
             (BUNDLE, key.designb_kc_bundle(), false),
@@ -352,8 +377,11 @@ impl ReleaseFiles {
         }
         let mut out = Self::default();
         for (slot, e) in out.0.iter_mut().zip(bytes.chunks_exact(ENTRY)) {
-            *slot = match (e[0], <[u8; 32]>::try_from(&e[1..]).expect("32 bytes")) {
-                (0, digest) if digest == [0; 32] => None,
+            *slot = match (
+                e[0],
+                KeyDigest::try_from(&e[1..]).expect("a digest's bytes"),
+            ) {
+                (0, digest) if digest == [0; KEY_DIGEST_BYTES] => None,
                 (1, digest) => Some(digest),
                 _ => return Err("a release file list with a malformed entry".into()),
             };
@@ -403,7 +431,7 @@ impl ReleaseFiles {
         let files = Self::loaded()?;
         files.held_to(key)?;
         parse_macros()?;
-        #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+        #[cfg(feature = "canon-tiers")]
         if let Some((path, bundle)) = super::kc_bundle::release_bundle()? {
             super::designb_host::verify::bundle_is_for(path, bundle, key)?;
         }
@@ -455,7 +483,7 @@ pub(crate) mod tests {
     /// A list with file `i` at digest `d`, the others not given.
     pub(crate) fn with(i: usize, d: u8) -> ReleaseFiles {
         let mut files = ReleaseFiles::default();
-        files.0[i] = Some([d; 32]);
+        files.0[i] = Some([d; KEY_DIGEST_BYTES]);
         files
     }
 
@@ -518,16 +546,16 @@ pub(crate) mod tests {
     #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
     fn a_key_takes_only_the_release_files_it_pins() {
         let key = VerifierKey::new(b"elf")
-            .with_designb_macros([1; 32])
-            .with_designb_kc_bundle([2; 32])
-            .with_designb_tiers([4; 32])
-            .with_designb_range_tiers([5; 32]);
+            .with_designb_macros([1; KEY_DIGEST_BYTES])
+            .with_designb_kc_bundle([2; KEY_DIGEST_BYTES])
+            .with_designb_tiers([4; KEY_DIGEST_BYTES])
+            .with_designb_range_tiers([5; KEY_DIGEST_BYTES]);
         let mut files = ReleaseFiles::default();
         for (i, d) in [(MACROS, 1), (BUNDLE, 2), (TIERS, 4), (RANGE_TIERS, 5)] {
-            files.0[i] = Some([d; 32]);
+            files.0[i] = Some([d; KEY_DIGEST_BYTES]);
         }
         files.held_to(&key).expect("the pinned files");
-        let (other, v3) = (Some([9; 32]), cfg!(feature = "designb-v3"));
+        let (other, v3) = (Some([9; KEY_DIGEST_BYTES]), cfg!(feature = "designb-v3"));
         for (i, given, refused) in [
             (MACROS, other, true),
             (MACROS, None, v3),
@@ -548,14 +576,14 @@ pub(crate) mod tests {
         }
         assert!(unchecked_without(None).unwrap().is_some());
 
-        let hex = |d: u8| format!("{d:02x}").repeat(32);
+        let hex = |d: u8| format!("{d:02x}").repeat(KEY_DIGEST_BYTES);
         let rule = |d: u8| format!("chain | design W: wraps | W list {}", hex(d)).into_bytes();
         files
             .list_is_named(b"design U")
             .expect("no W rule, no list");
-        files.0[W_LIST] = Some([6; 32]);
+        files.0[W_LIST] = Some([6; KEY_DIGEST_BYTES]);
         files.list_is_named(&rule(6)).expect("the named list");
-        for other in [Some([7; 32]), None] {
+        for other in [Some([7; KEY_DIGEST_BYTES]), None] {
             files.0[W_LIST] = other;
             let e = files.list_is_named(&rule(6)).unwrap_err();
             assert!(e.contains(FILES[W_LIST].1), "{e}");
@@ -645,13 +673,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// The rule of a BLAKE2b-320 build's verifier refuses each file of the release key by its word.
+    #[test]
+    fn a_blake2b_build_refuses_each_release_key_file() {
+        key_files_rule(|_| false).unwrap();
+        for file in [ROM, MACROS, BUNDLE] {
+            let (name, env) = FILES[file];
+            let e = key_files_rule(|word| word == env).unwrap_err();
+            assert!(e.contains(name) && e.contains(env), "{e}");
+        }
+    }
+
     /// Only a layout v3 prove needs the bundle, and only a recording may go without it.
     #[test]
     fn a_layout_v3_prove_without_a_bundle_is_refused_unless_it_records() {
         bundle_rule(true, false).unwrap();
         bundle_rule(false, true).unwrap();
         let refused = bundle_rule(false, false);
-        if cfg!(all(feature = "designb-v3", not(feature = "blake2b-320"))) {
+        if cfg!(feature = "designb-v3") {
             let e = refused.unwrap_err();
             assert!(
                 e.contains(FILES[BUNDLE].1) && e.contains("--no-kc-bundle"),
@@ -666,14 +705,25 @@ pub(crate) mod tests {
     /// process that is to prove starts. The files are read once a process, so the start is a
     /// process of its own ([`a_start_on_a_cut_file`]).
     #[test]
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     fn a_cut_macro_file_is_refused_at_startup() {
         use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
         let key = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
         let mut bytes = macros_bytes(&[(key.into(), test_rec(10))]);
         bytes.pop();
-        let path = std::env::temp_dir().join(format!("cut-macros-{}.bin", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
+        // Beside it two tier files with no entry, which a key of this build must pin too.
+        let tiers = |first| TierFile::new_at(first, b"r".to_vec(), Vec::new()).unwrap();
+        let given = [
+            (MACROS, bytes),
+            (TIERS, tiers(1).to_bytes()),
+            (RANGE_TIERS, tiers(2).to_bytes()),
+        ]
+        .map(|(file, bytes)| {
+            let name = format!("cut-macros-{file}-{}.bin", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            (FILES[file].1, path)
+        });
         let mut start = std::process::Command::new(std::env::current_exe().unwrap());
         for (_, env) in FILES {
             start.env_remove(env);
@@ -681,24 +731,35 @@ pub(crate) mod tests {
         let name = "lfm::release_files::tests::a_start_on_a_cut_file";
         let out = start
             .args(["--exact", name, "--ignored", "--nocapture"])
-            .env(FILES[MACROS].1, &path)
+            .envs(given.iter().map(|(env, path)| (*env, path)))
             .output()
             .unwrap();
-        std::fs::remove_file(&path).unwrap();
+        for (_, path) in &given {
+            std::fs::remove_file(path).unwrap();
+        }
         let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     /// [`a_cut_macro_file_is_refused_at_startup`]'s process.
     #[test]
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
     fn a_start_on_a_cut_file() {
-        ReleaseFiles::loaded().expect("the header is whole");
+        let files = ReleaseFiles::loaded().expect("the header is whole");
         let e = ReleaseFiles::loaded_to_prove().unwrap_err();
         assert!(
             e.contains("release macros") && e.contains("macro 0: truncated"),
             "{e}"
         );
+        // The verify-side start: under a key that pins these very files (so every pin holds), the
+        // parse refuses it too.
+        let mut key = VerifierKey::new(b"elf").with_designb_macros(files.0[MACROS].unwrap());
+        if let (Some(one), Some(range)) = (files.0[TIERS], files.0[RANGE_TIERS]) {
+            key = key.with_designb_tiers(one).with_designb_range_tiers(range);
+        }
+        assert_eq!(files.held_to(&key), Ok(()));
+        let e = ReleaseFiles::hold_loaded(&key).unwrap_err();
+        assert!(e.contains("macro 0: truncated"), "{e}");
     }
 }
