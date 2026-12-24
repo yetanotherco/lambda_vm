@@ -705,7 +705,7 @@ pub(crate) mod tests {
     /// process that is to prove starts. The files are read once a process, so the start is a
     /// process of its own ([`a_start_on_a_cut_file`]).
     #[test]
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     fn a_cut_macro_file_is_refused_at_startup() {
         use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
         let key = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
@@ -730,7 +730,7 @@ pub(crate) mod tests {
 
     /// [`a_cut_macro_file_is_refused_at_startup`]'s process.
     #[test]
-    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[cfg(feature = "canon-tiers")]
     #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
     fn a_start_on_a_cut_file() {
         ReleaseFiles::loaded().expect("the header is whole");
@@ -739,5 +739,13 @@ pub(crate) mod tests {
             e.contains("release macros") && e.contains("macro 0: truncated"),
             "{e}"
         );
+        // The verify-side start: under a key that pins this very file (so the pin holds), the parse
+        // refuses it too.
+        let digest = crate::lfm::designb_host::verify::release_macros_digest()
+            .expect("the header is whole")
+            .expect("a macro file is given");
+        let key = VerifierKey::new(b"elf").with_designb_macros(digest);
+        let e = ReleaseFiles::hold_loaded(&key).unwrap_err();
+        assert!(e.contains("macro 0: truncated"), "{e}");
     }
 }
