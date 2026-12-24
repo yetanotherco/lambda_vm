@@ -321,7 +321,7 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   too. The bodies a macro names are held to the block's own emission when the
   release is made, not in a verify: the release gate runs every walk against
   its full emission, and fails unless some proof took each K / C record of the
-  bundle, each stamped template with leaves and each E macro.
+  bundle, each stamped template with leaves and each record of the macros file.
 - *Closed items of a K / C record* (layout v3's items, each a run of leaves
   repeated with an affine step) are the period search's result over the
   record's leaves (`sched2::kcclose::close`). The K / C bundle ships them
