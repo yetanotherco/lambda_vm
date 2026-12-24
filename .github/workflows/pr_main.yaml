@@ -451,10 +451,24 @@ jobs:
     name: Prover comprehensive tests
     needs: [build-prover-tests, guest-elfs]
     if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest (16 GB): the levels driver test peaks at 37 GiB and the posture step's mutants test at 16 GiB.
+    # This runner has 62.8 GiB.
+    runs-on: lambda-vm-16core
+    timeout-minutes: 25
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
+
+      - name: Setup Rust Environment
+        uses: ./.github/actions/setup-rust
+
+      # Reads the dependencies Build prover tests saved earlier in this run; saves nothing itself.
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "lambda-vm-prover-test"
+          cache-all-crates: "true"
+          save-if: "false"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -484,8 +498,19 @@ jobs:
             -E 'test(=tests::block_whir_b3_tests::a_blake3_base_proves_verifies_and_refuses_its_tampers) | test(=lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block)'
 
       - name: Check production posture and prover doctests on the host
+        # The posture list without two tests:
+        # - the levels driver test, which at this posture needs more memory on a CPU than the runner has (72 GiB
+        #   measured; the list's own comment says 85-97). The GPU suite runs it at this posture in the merge queue:
+        #   `make test-prover-comprehensive-cuda`, from gpu-tests.yml;
+        # - the two-leaf program-id pin, which only accepts its fixture ELF as clang 18.1.3 assembles it; the Guest ELFs
+        #   job's clang lays it out differently. No workflow runs that pin: run it with `make test-production-posture`
+        #   and clang 18.1.3's ELFs.
         run: |
-          make test-production-posture
+          grep -vxF \
+            -e lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block \
+            -e lfm::cluster_levels::production_pin::two_leaf_program_ids_are_pinned_at_the_production_posture \
+            .config/production-posture-tests.txt > "$RUNNER_TEMP/posture-tests.txt"
+          make test-production-posture POSTURE_TESTS="$RUNNER_TEMP/posture-tests.txt"
           cargo test --release -p lambda-vm-prover -p stark -p crypto -p ecsm --doc
 
   # Seed ELF caches on refs/heads/main so merge-queue runs can restore them.
