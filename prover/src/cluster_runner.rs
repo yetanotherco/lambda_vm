@@ -870,7 +870,8 @@ mod tests {
 
     /// A coordinator of a build without design B refuses a key that pins a design B release file, by
     /// name, before it starts a job: the one-shot prove publishes nothing, and the resident one is
-    /// refused before it reads its topology. The same calls under a key that pins none get past it.
+    /// refused before it reads its topology. The resident call under a key that pins none gets past
+    /// it, to the topology that is not there.
     #[cfg(all(not(feature = "canon-tiers"), not(feature = "blake2b-320")))]
     #[test]
     fn a_coordinator_without_design_b_refuses_a_design_b_key_at_its_start() {

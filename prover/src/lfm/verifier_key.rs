@@ -776,15 +776,16 @@ mod tests {
         let (level, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
         let key = || VerifierKey::new(elf);
         assert_eq!(key().check_build(), Ok(()));
-        // The order: a file no verifier takes, its proof one byte too long. Under a key that pins
-        // nothing the proof's own check refuses it; under a pinned one the key is named, so the key
-        // is asked first.
-        let mut long = BlockLevelsFile::from_published(bytes, None)
+        // The order: a file no verifier takes, its last proof empty. Under a key that pins nothing
+        // the proof's header refuses it, the first thing a verify reads: before any release file the
+        // environment names, and in every security posture. Under a pinned key the key is named, so
+        // the key is asked first.
+        let mut empty = BlockLevelsFile::from_published(bytes, None)
             .expect("the fixture")
             .1;
-        long.last_level.push(0);
-        let e = key().verify(elf, &long, level, false).unwrap_err();
-        assert!(e.contains("trailing bytes"), "{e}");
+        empty.last_level.clear();
+        let e = key().verify(elf, &empty, level, false).unwrap_err();
+        assert!(e.contains("truncated LVLF compression header"), "{e}");
         for (what, pinned) in [
             ("the release macros", key().with_designb_macros([1; 32])),
             ("a tier file", key().with_designb_tiers([2; 32])),
@@ -797,7 +798,7 @@ mod tests {
                  the general format only; use the build of the release the key ships with, or a key \
                  this build makes (cli verifier-key): refused"
             );
-            for file in [&file, &long] {
+            for file in [&file, &empty] {
                 let why = pinned.verify(elf, file, level, false).unwrap_err();
                 assert_eq!(why, want);
             }
