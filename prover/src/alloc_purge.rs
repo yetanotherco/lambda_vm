@@ -1553,12 +1553,14 @@ mod tests {
         // 1.25 GiB past it (more than a piece, so the pool never serves it).
         let (ordinary, pooled, past) = (512 * MIB, 256 * MIB, 1280 * MIB);
         drop(written(ordinary));
-        let list = multilinear::pinned::with_pinned(pooled, || written(pooled));
-        assert!(multilinear::pinned::is_pinned(list.as_ptr(), pooled));
-        drop(list);
-        let list = multilinear::pinned::with_pinned(past, || written(past));
-        assert!(!multilinear::pinned::is_pinned(list.as_ptr(), past));
-        drop(list);
+        let inside = multilinear::pinned::with_pinned(pooled, || written(pooled));
+        assert!(multilinear::pinned::is_pinned(inside.as_ptr(), pooled));
+        let outside = multilinear::pinned::with_pinned(past, || written(past));
+        assert!(!multilinear::pinned::is_pinned(outside.as_ptr(), past));
+        drop(outside);
+        drop(inside);
+        let free = multilinear::pinned::arena_free_bytes();
+        assert!(free >= (past + pooled) as u64, "both are free: {free}");
 
         let without = purgeable(&stats().expect("the allocator's figures"));
         let kept = kept_bytes().expect("the allocator's figures");
