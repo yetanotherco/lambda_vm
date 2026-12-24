@@ -4451,6 +4451,12 @@ impl MemoStore {
     pub(crate) fn counted(&self) -> (usize, u64) {
         *self.counted.lock().unwrap()
     }
+    /// Whether a record of key `key` is written (by the keys and the classes asked for).
+    fn writes(&self, key: &str) -> bool {
+        let class = |c: &String| macro_key_class(key).is_some_and(|k| c.contains(k));
+        self.only.as_ref().is_none_or(|o| o.contains(key))
+            && self.classes.as_ref().is_none_or(class)
+    }
     fn append(&self, key: &str, rec: &GroupRec) -> std::io::Result<()> {
         use std::io::Write as _;
         let b = record_bytes(rec);
@@ -4459,14 +4465,7 @@ impl MemoStore {
             c.0 += 1;
             c.1 += (key.len() + b.len()) as u64;
         }
-        if self.only.as_ref().is_some_and(|o| !o.contains(key)) {
-            return Ok(());
-        }
-        if self
-            .classes
-            .as_ref()
-            .is_some_and(|c| !macro_key_class(key).is_some_and(|k| c.contains(k)))
-        {
+        if !self.writes(key) {
             return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
@@ -7660,7 +7659,7 @@ mod tests {
             && stored == all_records
             && m.iter()
                 .filter(|(_, v)| matches!(v, MemoState::Stored))
-                .filter(|(k, _)| store.only.as_ref().is_none_or(|o| o.contains(*k)))
+                .filter(|(k, _)| store.writes(k))
                 .all(|(k, _)| back.has(k))
             && first
                 .filter(|k| back.has(k))
