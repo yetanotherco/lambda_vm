@@ -2640,7 +2640,48 @@ mod tests {
         assert!(e.contains("pins no ROM"), "{e}");
         let e = rom_pin_holds("rom.bin", &parsed, Some(other)).unwrap_err();
         assert!(e.contains("is not the one the verifier key pins"), "{e}");
+        for near in near_pins(&parsed) {
+            let e = rom_pin_holds("rom.bin", &parsed, Some(near)).unwrap_err();
+            assert!(e.contains("is not the one the verifier key pins"), "{e}");
+        }
         assert!(rom_pin_holds("rom.bin", &parsed, Some(parsed)).is_ok());
+    }
+
+    /// `pin` with one bit changed in one of its last eight bytes (bytes 33 to 40 of a 40-byte
+    /// digest), each in turn: a pin that only a comparison of the whole digest refuses.
+    fn near_pins(pin: &KeyDigest) -> impl Iterator<Item = KeyDigest> {
+        let pin = *pin;
+        (KEY_DIGEST_BYTES - 8..KEY_DIGEST_BYTES).map(move |at| {
+            let mut near = pin;
+            near[at] ^= 1;
+            near
+        })
+    }
+
+    /// ★ Under the 160-bit suite the ROM's index digest and its bodies' digests are BLAKE2b-320 of
+    /// all their input, 40 bytes: each recomputed here from the bytes with the hash itself.
+    #[cfg(feature = "blake2b-320")]
+    #[test]
+    fn a_160_roms_digests_are_blake2b_320() {
+        use digest::Digest;
+        let hash = |d: &[u8]| -> [u8; 40] { crypto::hash::blake2b::Blake2b320::digest(d).into() };
+        let a = body(&[(0, 0), (1, 0)], 3);
+        let rom = rom_file([(body_id(&a), &a)].into_iter());
+        assert_eq!(rom[48..56], 1u64.to_le_bytes());
+        // The one index entry: the id, the body's length, the body's digest; then the body.
+        let (entry, bytes) = rom[56..].split_at(16 + 8 + 40);
+        assert_eq!(bytes, body_bytes(&a));
+        assert_eq!(entry[24..], hash(bytes));
+        let release = super::super::super::l1_release::release_words();
+        let mut all = b"design-b release rom v3".to_vec();
+        all.extend_from_slice(&rom[48..56]);
+        all.extend_from_slice(entry);
+        all.extend_from_slice(&super::super::super::wlfm::canon_tiers::rule_digest());
+        all.extend_from_slice(&(release.len() as u64).to_le_bytes());
+        for x in release.iter().flat_map(|w| w.iter()) {
+            all.extend_from_slice(&super::super::canon(x).to_le_bytes());
+        }
+        assert_eq!(rom[8..48], hash(&all));
     }
 
     /// ★ The K / C bundle's rule under a key that pins one, as the verify entries and the release
@@ -2678,6 +2719,13 @@ mod tests {
             why.contains("is not the one the verifier key pins"),
             "{why}"
         );
+        for near in near_pins(&b.file_digest) {
+            let why = kc_pin_holds("kc.bin", &b, near, &key(elf, 3)).unwrap_err();
+            assert!(
+                why.contains("is not the one the verifier key pins"),
+                "{why}"
+            );
+        }
         let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(b"another guest", 3)).unwrap_err();
         assert!(why.contains("was made for another ELF"), "{why}");
         let why = kc_pin_holds("kc.bin", &b, b.file_digest, &key(elf, 5)).unwrap_err();
@@ -3088,18 +3136,24 @@ mod tests {
         let mut two = good.clone();
         two[..8].copy_from_slice(b"DBROM002");
         assert!(refused(&two).contains("a DBROM002 file"));
-        // The other key suite's file, by its digests' width.
-        let (other, width) = if ROM_MAGIC == ROM_MAGIC_160 {
-            (ROM_MAGIC_128, 32)
+        // The suite's magic, byte for byte, and the other key suite's file, by its digests' width.
+        let (own, other, words) = if cfg!(feature = "blake2b-320") {
+            (
+                *b"DBROM3\x00\x28",
+                *b"DBROM003",
+                "a DBROM003 file of 32-byte digests: this verifier's suite takes 40",
+            )
         } else {
-            (ROM_MAGIC_160, 40)
+            (
+                *b"DBROM003",
+                *b"DBROM3\x00\x28",
+                "a DBROM003 file of 40-byte digests: this verifier's suite takes 32",
+            )
         };
-        two[..8].copy_from_slice(other);
+        assert_eq!(good[..8], own);
+        two[..8].copy_from_slice(&other);
         let e = refused(&two);
-        assert!(
-            e.contains(&format!("a DBROM003 file of {width}-byte digests")),
-            "{e}"
-        );
+        assert!(e.contains(words), "{e}");
         let mut magic = good.clone();
         magic[7] = b'9';
         assert!(refused(&magic).contains("not a DBROM003 file"));
@@ -3296,6 +3350,14 @@ mod tests {
                 "cd".repeat(KEY_DIGEST_BYTES)
             )
         );
+        for near in near_pins(&digest) {
+            let near = VerifierKey::new(b"elf").with_designb_macros(near);
+            let why = macros_pin_holds("m.bin", &digest, Some(&near)).unwrap_err();
+            assert!(
+                why.contains("are not the ones the verifier key pins"),
+                "{why}"
+            );
+        }
         let pinned = VerifierKey::new(b"elf").with_designb_macros(digest);
         assert_eq!(macros_pin_holds("m.bin", &digest, Some(&pinned)), Ok(()));
     }

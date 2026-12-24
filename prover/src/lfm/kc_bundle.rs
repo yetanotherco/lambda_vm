@@ -68,10 +68,10 @@ pub(crate) const KC_BUNDLE_VERSION: u32 = if cfg!(feature = "blake2b-320") {
 
 /// The key suite a bundle format version `version` names.
 fn version_suite(version: u32) -> &'static str {
-    if version >> 16 == 160 {
-        "the 160-bit key suite's"
-    } else {
-        "the 128-bit key suite's"
+    match version >> 16 {
+        0 => "the 128-bit key suite's",
+        160 => "the 160-bit key suite's",
+        _ => "an unknown key suite's",
     }
 }
 
@@ -1447,15 +1447,31 @@ mod tests {
         let mut t = bytes.clone();
         t[8] = 3;
         assert!(refused(&t, "version 3").contains("format version 3"));
-        // The other key suite's bundle (its ids another width): refused by both suites' names.
+        // The suite's tag, byte for byte: format 4, then 160 in the third byte under blake2b-320.
+        // The other key suite's bundle (its ids another width) is refused by both suites' names,
+        // and so is a tag no suite has.
+        let (own, other, words) = if cfg!(feature = "blake2b-320") {
+            (
+                [4, 0, 0xa0, 0],
+                [4, 0, 0, 0],
+                "format version 4 (the 128-bit key suite's; this build reads version 4, the \
+                 160-bit key suite's)",
+            )
+        } else {
+            (
+                [4, 0, 0, 0],
+                [4, 0, 0xa0, 0],
+                "format version 4 (the 160-bit key suite's; this build reads version 4, the \
+                 128-bit key suite's)",
+            )
+        };
+        assert_eq!(bytes[8..12], own);
         let mut t = bytes.clone();
-        let other = KC_BUNDLE_VERSION ^ (160 << 16);
-        t[8..12].copy_from_slice(&other.to_le_bytes());
+        t[8..12].copy_from_slice(&other);
         let e = refused(&t, "suite");
-        assert!(
-            e.contains(version_suite(other)) && e.contains(version_suite(KC_BUNDLE_VERSION)),
-            "{e}"
-        );
+        assert!(e.contains(words), "{e}");
+        t[10] = 0x80;
+        assert!(refused(&t, "tag").contains("an unknown key suite's"));
         // Trailing bytes, and a truncation.
         let mut t = bytes.clone();
         t.push(0);

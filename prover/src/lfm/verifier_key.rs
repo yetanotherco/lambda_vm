@@ -205,7 +205,7 @@ pub struct VerifierKey {
     /// pins: the index the verifier reads is held to it, and each body to its index digest
     /// ([`super::designb_host::verify::check_rom_pin`]); `None`: no ROM is accepted with it.
     designb_rom: Option<KeyDigest>,
-    /// BLAKE3 of the design B K / C bundle file (`LVKCB1`, `LAMBDA_DESIGNB_KC_BUNDLE`) this key
+    /// The key suite's digest of the design B K / C bundle file (`LVKCB1`, `LAMBDA_DESIGNB_KC_BUNDLE`) this key
     /// pins: the bytes the verifier parses are held to it
     /// ([`super::designb_host::verify::check_kc_pin`]); `None`: no bundle is accepted with it.
     designb_kc_bundle: Option<KeyDigest>,
