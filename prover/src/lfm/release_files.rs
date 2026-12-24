@@ -237,6 +237,8 @@ const MOST_MACHINES: usize = 16;
 
 /// Parses the header of the release macros given, if any: a file cut short stops a process at its
 /// start, not at its first block.
+/// Asked after a key's pin was held ([`ReleaseFiles::hold_loaded`]), or by a process that is to
+/// prove, whose own files these are ([`ReleaseFiles::loaded_to_prove`]).
 fn parse_macros() -> Result<(), String> {
     #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
     super::designb_host::verify::release_macros()?;
@@ -662,40 +664,81 @@ pub(crate) mod tests {
         }
     }
 
+    /// Runs the ignored test `name` of this module alone, in a process of its own (the release files
+    /// are read once a process), with only `files` (a place in [`FILES`], its bytes) given.
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    fn in_a_process_of_its_own(name: &str, files: &[(usize, Vec<u8>)]) {
+        let mut start = std::process::Command::new(std::env::current_exe().unwrap());
+        for (_, env) in FILES {
+            start.env_remove(env);
+        }
+        let mut paths = Vec::new();
+        for (file, bytes) in files {
+            let file_name = format!("{name}-{file}-{}.bin", std::process::id());
+            let path = std::env::temp_dir().join(file_name);
+            std::fs::write(&path, bytes).unwrap();
+            start.env(FILES[*file].1, &path);
+            paths.push(path);
+        }
+        let name = format!("lfm::release_files::tests::{name}");
+        let out = start
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
     /// ★ A release macro file cut one byte short, its header whole, is refused by name when a
-    /// process that is to prove starts. The files are read once a process, so the start is a
-    /// process of its own ([`a_start_on_a_cut_file`]).
+    /// process starts: one that is to prove ([`a_start_on_a_cut_file`]), and one that holds its
+    /// files to a verifier key that pins them ([`a_start_under_a_key_on_a_cut_file`]).
     #[test]
     #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
     fn a_cut_macro_file_is_refused_at_startup() {
         use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
         let key = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
-        let mut bytes = macros_bytes(&[(key.into(), test_rec(10))]);
-        bytes.pop();
-        let path = std::env::temp_dir().join(format!("cut-macros-{}.bin", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let mut start = std::process::Command::new(std::env::current_exe().unwrap());
-        for (_, env) in FILES {
-            start.env_remove(env);
-        }
-        let name = "lfm::release_files::tests::a_start_on_a_cut_file";
-        let out = start
-            .args(["--exact", name, "--ignored", "--nocapture"])
-            .env(FILES[MACROS].1, &path)
-            .output()
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        let mut cut = macros_bytes(&[(key.into(), test_rec(10))]);
+        cut.pop();
+        let tiers = |level| {
+            let file = TierFile::new_at(level, b"a test's".to_vec(), Vec::new()).unwrap();
+            file.to_bytes()
+        };
+        in_a_process_of_its_own("a_start_on_a_cut_file", &[(MACROS, cut.clone())]);
+        in_a_process_of_its_own(
+            "a_start_under_a_key_on_a_cut_file",
+            &[(MACROS, cut), (TIERS, tiers(1)), (RANGE_TIERS, tiers(2))],
+        );
     }
 
-    /// [`a_cut_macro_file_is_refused_at_startup`]'s process.
+    /// [`a_cut_macro_file_is_refused_at_startup`]'s process that is to prove.
     #[test]
     #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
     #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
     fn a_start_on_a_cut_file() {
         ReleaseFiles::loaded().expect("the header is whole");
         let e = ReleaseFiles::loaded_to_prove().unwrap_err();
+        assert!(
+            e.contains("release macros") && e.contains("macro 0: truncated"),
+            "{e}"
+        );
+    }
+
+    /// [`a_cut_macro_file_is_refused_at_startup`]'s process under a key that pins its files.
+    #[test]
+    #[cfg(all(feature = "canon-tiers", not(feature = "blake2b-320")))]
+    #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
+    fn a_start_under_a_key_on_a_cut_file() {
+        let files = ReleaseFiles::loaded().expect("the header is whole");
+        let pin = |file: usize| files.0[file].expect("given");
+        let key = VerifierKey::new(b"elf")
+            .with_designb_macros(pin(MACROS))
+            .with_designb_tiers(pin(TIERS))
+            .with_designb_range_tiers(pin(RANGE_TIERS));
+        files.held_to(&key).expect("the pinned files");
+        let e = ReleaseFiles::hold_loaded(&key).unwrap_err();
         assert!(
             e.contains("release macros") && e.contains("macro 0: truncated"),
             "{e}"
