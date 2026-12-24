@@ -1373,11 +1373,8 @@ impl WhirBlockPlan {
         // The trailer: the section's length ([`KcShape::config_section`]).
         let len = w.written() - section;
         w.usize(len);
-        // The commit label as the emitter takes it ([`super::group_commit_label`]): a constant.
-        let Ok(super::CommitLabel::Const(label)) = super::group_commit_label(self, Some(front), g)
-        else {
-            return Ok(KcVerdict::NotEligible("a commit label cell"));
-        };
+        // The commit label as the emitter takes it ([`super::group_commit_label`]).
+        let label = super::group_commit_label(self, Some(front), g)?;
         Ok(KcVerdict::Eligible(Box::new(KcCall {
             class,
             shape: w.finish(),

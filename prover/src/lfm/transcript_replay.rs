@@ -47,10 +47,6 @@ enum Append {
     /// Machine-computed bytes carried as `u32` halves, four bytes each
     /// little-endian: every producer appends whole halves.
     Bytes { halves: Vec<Felt> },
-    /// Route 2, B2c: halves absorbed only where `present` (a boolean cell) is one. A segment that
-    /// holds one is hashed by [`super::l1_sponge::CursorSponge`]. Built by test code only.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Cond { halves: Vec<Felt>, present: Felt },
 }
 
 impl Append {
@@ -63,9 +59,6 @@ impl Append {
                 if !halves.is_empty() {
                     out.push(SegPiece::Halves(halves.clone()));
                 }
-            }
-            Append::Cond { .. } => {
-                unreachable!("a segment with a conditional piece is hashed at a runtime cursor")
             }
         }
     }
@@ -166,33 +159,6 @@ pub(crate) fn half_read_word(out_pos: usize) -> Option<usize> {
     (i % 2 == 1 && i < CANDIDATES_PER_SQUEEZE).then(|| 2 * (CANDIDATES_PER_SQUEEZE - 1 - i) / 4)
 }
 
-/// A bounded tail of the pending segment (route 2, B2): up to `halves.len()` runtime halves of
-/// which the first `len` bytes are absorbed, `len` a cell equal to one of `reachable`. It ends the
-/// segment: nothing is appended after it before the squeeze or state read that hashes it.
-#[derive(Clone)]
-#[cfg_attr(not(test), allow(dead_code))]
-struct BoundedTail {
-    halves: Vec<Felt>,
-    len: TailLen,
-}
-
-/// How a bounded tail's live length is given.
-#[derive(Clone)]
-#[cfg_attr(not(test), allow(dead_code))]
-enum TailLen {
-    /// A cell, one of `reachable` (B2a's one-hot, capped chain, selected final, zero tail).
-    Cell { len: Felt, reachable: Vec<usize> },
-    /// One of two byte counts by a boolean cell the caller binds (`long_len` iff `long = 1`):
-    /// [`super::l1_sponge::two_case_hash_inner`].
-    #[cfg(test)]
-    TwoCase {
-        long: Felt,
-        short_len: usize,
-        long_len: usize,
-        mutation: super::l1_sponge::TwoCaseMutation,
-    },
-}
-
 /// A clone implements the host's per-table fork. It copies pending constants and cell handles
 /// without re-emitting the shared prefix.
 #[derive(Clone)]
@@ -207,9 +173,6 @@ pub struct TranscriptReplay {
     /// Bytes already handed out of the buffer; `SQUEEZE_LEN` means "empty, the
     /// next candidate forces a squeeze".
     out_pos: usize,
-    /// The segment's bounded tail, if any: its length is a cell, so `segment_len` counts only the
-    /// fixed bytes before it.
-    bounded: Option<BoundedTail>,
     /// Route 2 (D-ROUTE2-OPENINGS section 2): a boolean cell under which every field draw is
     /// LIVE. Where it is zero (a speculative body that is inert) each coordinate's chosen
     /// candidate is replaced by zero before the canonicity check, so an inactive two-miss is not a
@@ -222,7 +185,7 @@ impl TranscriptReplay {
     /// emission follows. The pending segment's appends (kind and length: constant bytes' values
     /// are literal lanes, packed by position alone), its byte length, the cursor (`out_pos`, an
     /// emit-time constant), whether a buffer is held and which of its unpacks are cached, and
-    /// whether a bounded tail or a live cell is set.
+    /// whether a live cell is set.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn kc_shape(&self, w: &mut super::kc_shape::KeyW) {
         w.usize(self.segment_len);
@@ -238,10 +201,6 @@ impl TranscriptReplay {
                     w.tag(1);
                     w.usize(halves.len());
                 }
-                Append::Cond { halves, .. } => {
-                    w.tag(2);
-                    w.usize(halves.len());
-                }
             }
         }
         match &self.buf {
@@ -253,23 +212,20 @@ impl TranscriptReplay {
                 }
             }
         }
-        w.bool(self.bounded.is_some());
+        // Were: a bounded tail and a front seed set (never, since the reference leaf that built them
+        // left); the key's bytes are kept.
+        w.bool(false);
         w.bool(self.live.is_some());
-        // Was: a front seed set (never, since the route-2 leaf left); the key's bytes are kept.
         w.bool(false);
     }
 
     /// Review R-KCREPLAY-RO N1: whether the state holds a plan value its K / C key
-    /// ([`Self::kc_shape`]) reduces to a length or a flag: constant or conditional bytes pending
-    /// in the segment, a bounded tail, a live cell or a front seed. The K / C admission refuses
+    /// ([`Self::kc_shape`]) reduces to a length or a flag: constant bytes pending in the
+    /// segment, a live cell or a front seed. The K / C admission refuses
     /// such a fork entry, so the key's tag 9 is complete by construction.
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn kc_holds_values(&self) -> bool {
-        self.segment
-            .iter()
-            .any(|a| matches!(a, Append::Const(_) | Append::Cond { .. }))
-            || self.bounded.is_some()
-            || self.live.is_some()
+        self.segment.iter().any(|a| matches!(a, Append::Const(_))) || self.live.is_some()
     }
 
     /// `DefaultTranscript::new(seed)` — an empty sponge with `seed` absorbed.
@@ -282,22 +238,15 @@ impl TranscriptReplay {
             segment_len: 0,
             buf: None,
             out_pos: SQUEEZE_LEN,
-            bounded: None,
             live: None,
         };
         t.append_const_bytes(seed);
         t
     }
 
-    /// Whether the pending segment is hashed at a runtime cursor: it holds a conditional piece.
-    fn at_cursor(&self) -> bool {
-        self.has_conditional()
-    }
-
     /// Append four little-endian bytes per half at a four-byte cursor boundary. Use
     /// [`Self::append_halves_misaligned`] to splice across that boundary.
     pub fn append_halves(&mut self, halves: &[Felt]) {
-        self.assert_no_bounded_tail();
         self.assert_appendable();
         self.segment.push(Append::Bytes {
             halves: halves.to_vec(),
@@ -349,218 +298,10 @@ impl TranscriptReplay {
     /// so a constant tail can share a half with the next append. Use the misaligned append for
     /// runtime halves that straddle this boundary.
     pub fn append_const_bytes(&mut self, bytes: &[u8]) {
-        self.assert_no_bounded_tail();
         self.segment.push(Append::Const(bytes.to_vec()));
         self.segment_len += bytes.len();
         self.out_pos = SQUEEZE_LEN;
         self.buf = None;
-    }
-
-    /// A bounded tail ends its segment: an append after it would sit at a runtime cursor, which
-    /// needs the carried pending bytes and true length (not built).
-    fn assert_no_bounded_tail(&self) {
-        assert!(
-            self.bounded.is_none(),
-            "nothing is appended after a bounded tail before the segment is hashed"
-        );
-    }
-
-    /// Whether the pending segment holds a conditional piece.
-    fn has_conditional(&self) -> bool {
-        self.segment
-            .iter()
-            .any(|a| matches!(a, Append::Cond { .. }))
-    }
-
-    /// Outside tests no segment holds a conditional piece or a bounded tail (their appends are
-    /// test code), so the runtime-cursor and bounded-tail sponges are test code too.
-    #[cfg(all(not(test), not(feature = "blake2b-320")))]
-    fn cursor_hash(&self, _: &mut LfmBuilder, _: bool) -> (edsl::WrapDigest, Option<[Cell; 2]>) {
-        unreachable!("a conditional piece is appended by test code only")
-    }
-
-    /// [`Self::cursor_hash`]'s note.
-    #[cfg(not(test))]
-    #[allow(clippy::type_complexity)]
-    fn tail_hash(
-        &self,
-        _: &mut LfmBuilder,
-        _: &BoundedTail,
-        _: bool,
-    ) -> (edsl::WrapDigest, Option<[Cell; DIGEST_WORDS]>, Option<Cell>) {
-        unreachable!("a bounded tail is appended by test code only")
-    }
-
-    /// [`Self::cursor_hash`]'s note.
-    #[cfg(all(not(test), feature = "blake2b-320"))]
-    fn b2_segment(&self, _: &mut LfmBuilder, _: bool) -> super::builder::B2Out {
-        unreachable!("a conditional piece is appended by test code only")
-    }
-
-    #[cfg(all(test, not(feature = "blake2b-320")))]
-    /// The pending segment through the runtime-cursor sponge: fixed runs packed as today (each a
-    /// whole number of halves), conditional pieces absorbed where present.
-    fn cursor_hash(
-        &self,
-        b: &mut LfmBuilder,
-        want_rev: bool,
-    ) -> (edsl::WrapDigest, Option<[Cell; 2]>) {
-        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
-            panic!("route 2's runtime-cursor and bounded-tail sponges hash BLAKE3 only");
-        }
-        use super::l1_sponge::{CursorSponge, Flag};
-        let mut sponge = CursorSponge::new(b);
-        let mut run: Vec<SegPiece> = Vec::new();
-        let flush = |b: &mut LfmBuilder, run: &mut Vec<SegPiece>, sponge: &mut CursorSponge| {
-            if run.is_empty() {
-                return;
-            }
-            let bytes: usize = run
-                .iter()
-                .map(|p| match p {
-                    SegPiece::Const(c) => c.len(),
-                    SegPiece::Halves(h) => BYTES_PER_HALF * h.len(),
-                })
-                .sum();
-            assert_eq!(
-                bytes % BYTES_PER_HALF,
-                0,
-                "a fixed run beside a conditional piece is whole halves"
-            );
-            let halves = pack_pieces(run, b);
-            sponge.absorb(b, &halves, Flag::Const(true));
-            run.clear();
-        };
-        for append in &self.segment {
-            match append {
-                Append::Cond { halves, present } => {
-                    flush(b, &mut run, &mut sponge);
-                    sponge.absorb(b, halves, Flag::Cell(*present));
-                }
-                other => other.push_pieces(&mut run),
-            }
-        }
-        flush(b, &mut run, &mut sponge);
-        sponge.finish(b, want_rev)
-    }
-
-    /// The bounded segment's digest: the fixed prefix's packed halves, then the tail's, hashed at
-    /// the tail's length (a cell over its reachable set, or one of two counts by a bit).
-    /// Under BLAKE2b ([`super::l1_b2_tails::b2_bounded_hash`], the data-counter head): one final
-    /// compression at the segment's length; the two-case tail is the bounded one over its two
-    /// lengths (`len = short + long·(long_len − short_len)`, `long` boolean by the caller). The
-    /// third value is the squeeze's carried tail word under `blake2b-320`.
-    #[allow(clippy::type_complexity)]
-    #[cfg(test)]
-    fn tail_hash(
-        &self,
-        b: &mut LfmBuilder,
-        tail: &BoundedTail,
-        want_rev: bool,
-    ) -> (edsl::WrapDigest, Option<[Cell; DIGEST_WORDS]>, Option<Cell>) {
-        let mut stream = self.pack_segment(b);
-        debug_assert_eq!(BYTES_PER_HALF * stream.len(), self.segment_len);
-        stream.extend_from_slice(&tail.halves);
-        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
-            let fixed = b.felt_const(FE::from(self.segment_len as u64));
-            let (len, reachable) = match &tail.len {
-                TailLen::Cell { len, reachable } => (*len, reachable.clone()),
-                TailLen::TwoCase {
-                    long,
-                    short_len,
-                    long_len,
-                    ..
-                } => {
-                    let short = b.felt_const(FE::from(*short_len as u64));
-                    let step = b.felt_const(FE::from((long_len - short_len) as u64));
-                    (b.mul_add(*long, step, short), vec![*short_len, *long_len])
-                }
-            };
-            let len = b.add(fixed, len);
-            let reachable: Vec<usize> = reachable.iter().map(|l| self.segment_len + l).collect();
-            // The stream holds whole blocks up to the longest case and none past it.
-            let max_blocks = reachable
-                .iter()
-                .map(|l| l.div_ceil(128).max(1))
-                .max()
-                .expect("a reachable length");
-            stream.truncate(max_blocks * 128 / BYTES_PER_HALF);
-            let o = super::l1_b2_tails::b2_bounded_hash(b, &stream, len, &reachable, want_rev);
-            return (edsl::b2_digest32(&o), o.rev, o.tail);
-        }
-        let (d, rev) = match &tail.len {
-            TailLen::Cell { len, reachable } => {
-                let fixed = b.felt_const(FE::from(self.segment_len as u64));
-                let len = b.add(fixed, *len);
-                let reachable: Vec<usize> =
-                    reachable.iter().map(|l| self.segment_len + l).collect();
-                super::l1_sponge::bounded_hash_inner(
-                    b,
-                    &stream,
-                    len,
-                    &reachable,
-                    want_rev,
-                    super::l1_sponge::Mutation::Honest,
-                )
-            }
-            TailLen::TwoCase {
-                long,
-                short_len,
-                long_len,
-                mutation,
-            } => super::l1_sponge::two_case_hash_inner(
-                b,
-                &stream,
-                *long,
-                self.segment_len + short_len,
-                self.segment_len + long_len,
-                want_rev,
-                *mutation,
-            ),
-        };
-        (d, rev, None)
-    }
-
-    /// Under `blake2b-320`: the pending segment through the BLAKE2b-320 cursor sponge
-    /// ([`super::l1_sponge::B2CursorSponge`]), resumed from the front seed when seeded: fixed
-    /// runs packed (whole halves), conditional pieces where present. The final compression's
-    /// output (`h'`, its tail word, the reversed digest). A bounded tail is [`Self::tail_hash`]'s.
-    #[cfg(all(test, feature = "blake2b-320"))]
-    fn b2_segment(&self, b: &mut LfmBuilder, want_rev: bool) -> super::builder::B2Out {
-        use super::l1_sponge::{B2CursorSponge, Flag};
-        let mut sponge = B2CursorSponge::new(b);
-        let mut run: Vec<SegPiece> = Vec::new();
-        let flush = |b: &mut LfmBuilder, run: &mut Vec<SegPiece>, sponge: &mut B2CursorSponge| {
-            if run.is_empty() {
-                return;
-            }
-            let bytes: usize = run
-                .iter()
-                .map(|p| match p {
-                    SegPiece::Const(c) => c.len(),
-                    SegPiece::Halves(h) => BYTES_PER_HALF * h.len(),
-                })
-                .sum();
-            assert_eq!(
-                bytes % BYTES_PER_HALF,
-                0,
-                "a fixed run beside a conditional piece or a tail is whole halves"
-            );
-            let halves = pack_pieces(run, b);
-            sponge.absorb(b, &halves, Flag::Const(true));
-            run.clear();
-        };
-        for append in &self.segment {
-            match append {
-                Append::Cond { halves, present } => {
-                    flush(b, &mut run, &mut sponge);
-                    sponge.absorb(b, halves, Flag::Cell(*present));
-                }
-                other => other.push_pieces(&mut run),
-            }
-        }
-        flush(b, &mut run, &mut sponge);
-        sponge.finish(b, want_rev)
     }
 
     fn assert_appendable(&self) {
@@ -578,7 +319,6 @@ impl TranscriptReplay {
     /// Append runtime halves at an unaligned cursor. [`TranscriptReplay::pack_segment`] knows the
     /// offset and calls [`split_half`] to splice across each boundary.
     pub fn append_halves_misaligned(&mut self, halves: &[Felt]) {
-        self.assert_no_bounded_tail();
         self.segment.push(Append::Bytes {
             halves: halves.to_vec(),
         });
@@ -611,36 +351,8 @@ impl TranscriptReplay {
     /// one because candidates are read off it, the reversed one because it is
     /// what `sample()` returns.
     fn squeeze(&mut self, b: &mut LfmBuilder) -> (edsl::WrapDigest, [Cell; DIGEST_WORDS]) {
-        #[cfg(feature = "blake2b-320")]
-        let (plain, rev, carry) = match self.bounded.take() {
-            Some(tail) => {
-                let (d, rev, carry) = self.tail_hash(b, &tail, true);
-                (d, rev.expect("requested"), carry)
-            }
-            None if self.at_cursor() => {
-                let o = self.b2_segment(b, true);
-                (edsl::b2_digest32(&o), o.rev.expect("requested"), o.tail)
-            }
-            None => {
-                let packed = self.pack_segment(b);
-                edsl::wrap_squeeze(b, &packed, self.segment_len)
-            }
-        };
-        #[cfg(not(feature = "blake2b-320"))]
-        let (plain, rev, carry) = match self.bounded.take() {
-            None if self.at_cursor() => {
-                let (d, rev) = self.cursor_hash(b, true);
-                (d, rev.expect("requested"), None)
-            }
-            Some(tail) => {
-                let (d, rev, carry) = self.tail_hash(b, &tail, true);
-                (d, rev.expect("requested"), carry)
-            }
-            None => {
-                let packed = self.pack_segment(b);
-                edsl::wrap_squeeze(b, &packed, self.segment_len)
-            }
-        };
+        let packed = self.pack_segment(b);
+        let (plain, rev, carry) = edsl::wrap_squeeze(b, &packed, self.segment_len);
         // The transcript absorbs the reversed bytes into a freshly reset hasher,
         // so they are the WHOLE of the next segment, not a suffix of this one.
         // Under `blake2b-320` the sponge first re-absorbs the digest's last 8 bytes
@@ -750,17 +462,6 @@ impl TranscriptReplay {
     /// Read the digest without advancing the segment or output cursor. Grinding reads this state
     /// before absorbing the nonce.
     pub fn state(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
-        if let Some(tail) = self.bounded.clone() {
-            return self.tail_hash(b, &tail, false).0;
-        }
-        #[cfg(feature = "blake2b-320")]
-        if self.at_cursor() {
-            return edsl::b2_digest32(&self.b2_segment(b, false));
-        }
-        #[cfg(not(feature = "blake2b-320"))]
-        if self.at_cursor() {
-            return self.cursor_hash(b, false).0;
-        }
         let packed = self.pack_segment(b);
         edsl::wrap_hash_bytes(b, &packed, self.segment_len)
     }
@@ -768,20 +469,6 @@ impl TranscriptReplay {
     /// [`Self::state`] at the node width ([`edsl::wrap_hash_bytes_wide`]): the binding state a
     /// statement publishes. 40 bytes under `blake2b-320`, [`Self::state`] otherwise.
     pub fn state_wide(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
-        #[cfg(feature = "blake2b-320")]
-        if let Some(tail) = self.bounded.clone() {
-            let (d, _, carry) = self.tail_hash(b, &tail, false);
-            let carry = carry.expect("a 40-byte squeeze's tail word");
-            return edsl::WrapDigest::from_cells(&[d.cells()[0], d.cells()[1], carry]);
-        }
-        #[cfg(feature = "blake2b-320")]
-        if self.at_cursor() {
-            return edsl::b2_digest(&self.b2_segment(b, false));
-        }
-        assert!(
-            self.bounded.is_none() && !self.at_cursor(),
-            "a wide state read over a bounded tail or a runtime cursor is not built"
-        );
         let packed = self.pack_segment(b);
         edsl::wrap_hash_bytes_wide(b, &packed, self.segment_len)
     }
@@ -791,9 +478,6 @@ impl TranscriptReplay {
     /// eight); `None` otherwise. With [`Self::from_squeezed_halves`] a counted routine carries the
     /// sponge between rounds as these cells.
     pub fn squeezed_halves(&self) -> Option<Vec<Felt>> {
-        if self.bounded.is_some() {
-            return None;
-        }
         match self.segment.as_slice() {
             [Append::Bytes { halves }]
                 if self.segment_len == POST_SQUEEZE_LEN && halves.len() == POST_SQUEEZE_HALVES =>
@@ -814,7 +498,6 @@ impl TranscriptReplay {
             segment_len: POST_SQUEEZE_LEN,
             buf: None,
             out_pos: SQUEEZE_LEN,
-            bounded: None,
             live: None,
         }
     }
@@ -854,7 +537,6 @@ impl TranscriptReplay {
                 lanes: [None; DIGEST_WORDS],
             }),
             out_pos: state.out_pos,
-            bounded: None,
             live: None,
         }
     }
@@ -1350,8 +1032,8 @@ mod kc_port_tests {
             .collect()
     }
 
-    /// Review R-KCREPLAY-RO N1: a fork entry holding constant or conditional bytes, a live cell
-    /// or a seed holds plan values its K / C key reduces to a length or a flag (the admission
+    /// Review R-KCREPLAY-RO N1: a fork entry holding constant bytes, a live cell or a seed
+    /// holds plan values its K / C key reduces to a length or a flag (the admission
     /// refuses it); runtime halves after a squeeze are ports and pass.
     #[test]
     fn kc_entry_values_are_flagged() {
@@ -1365,9 +1047,6 @@ mod kc_port_tests {
         let mut c = t.clone();
         c.append_const_bytes(&[1, 2, 3, 4]);
         assert!(c.kc_holds_values(), "constant bytes");
-        let mut c = t.clone();
-        c.append_halves_if(one, &h[..1]);
-        assert!(c.kc_holds_values(), "conditional halves");
         let mut c = t.clone();
         c.set_live(Some(one));
         assert!(c.kc_holds_values(), "a live cell");

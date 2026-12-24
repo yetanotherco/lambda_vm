@@ -191,79 +191,6 @@ impl CapCells {
         }
     }
 
-    /// D-160-FV-LEVERS piece 2: read the node of an opening by its index from one lookup table a
-    /// word position, in place of the Plain mux (`3·(2^c − 1)` selects an opening at 40 bytes):
-    /// one index (`c − 1` `mul_add`s) and three `LEAN_CAP_READ` rows an opening, `2^c` `LEAN_CAP`
-    /// rows a table. Each table is built from this cap's own node cells (the cells the root check
-    /// hashed, or the selection of two authenticated caps), so every word it offers is a word of
-    /// an authenticated node; [`Self::verify_walked`] compares all four lanes of each of the three
-    /// words read (the tail word's two padding lanes too) with the walked node. A no-op unless the
-    /// node is three words, the program is lean and the cap is checked Plain.
-    #[cfg(test)]
-    pub(crate) fn with_word_tables(mut self, b: &mut LfmBuilder) -> Self {
-        if edsl::NODE_WORDS == 3 && b.b3_lean() && self.packed.is_none() && self.table.is_none() {
-            let tables = (0..edsl::NODE_WORDS)
-                .map(|w| {
-                    let words: Vec<Cell> = self.cap.iter().map(|node| node[w]).collect();
-                    b.cap_table(&words)
-                })
-                .collect();
-            self.word_tables = Some(tables);
-        }
-        self
-    }
-
-    /// Route 2 (D-ROUTE2-OPENINGS, the shared final body): `live`'s cap where `bit` is one,
-    /// `fallback`'s where it is zero, each node, packed word and (indexed) table entry selected
-    /// from the two authenticated caps (each bound to its root by its own builder), so every word
-    /// the result offers is an authenticated node of the selected tree. Same height and lowering.
-    #[cfg(test)]
-    pub(crate) fn select_live(
-        b: &mut LfmBuilder,
-        bit: Bit,
-        live: &CapCells,
-        fallback: &CapCells,
-    ) -> Self {
-        assert_eq!(live.height, fallback.height, "two caps of one height");
-        assert_eq!(live.cap.len(), fallback.cap.len(), "two caps of one width");
-        let cap: Vec<WrapDigest> = live
-            .cap
-            .iter()
-            .zip(&fallback.cap)
-            .map(|(l, f)| {
-                // Every word of the node (three under `blake2b-320`), in order.
-                let cells: Vec<Cell> = f
-                    .iter()
-                    .zip(l.iter())
-                    .map(|(&x, &y)| b.select(bit, x, y).0)
-                    .collect();
-                WrapDigest::from_cells(&cells)
-            })
-            .collect();
-        let packed = match (&live.packed, &fallback.packed) {
-            (Some(l), Some(f)) => Some(
-                l.iter()
-                    .zip(f)
-                    .map(|(&x, &y)| b.select(bit, y, x).0)
-                    .collect::<Vec<Cell>>(),
-            ),
-            (None, None) => None,
-            _ => panic!("two caps of one lowering"),
-        };
-        let table = match (&packed, live.table.is_some()) {
-            (Some(words), true) => Some(b.cap_table(words)),
-            _ => None,
-        };
-        Self {
-            cap,
-            height: live.height,
-            mux_bits: live.mux_bits,
-            packed,
-            table,
-            word_tables: None,
-        }
-    }
-
     /// The cap height `c`, in the tree's own levels.
     pub fn height(&self) -> usize {
         self.height
@@ -361,58 +288,6 @@ impl CapCells {
         for (x, y) in walked.iter().zip(node.iter()) {
             edsl::assert_word_eq(b, *x, *y);
         }
-    }
-
-    /// [`Self::verify_walked`] at a cap index the caller COMPUTED (a base felt below `2^c`, e.g.
-    /// a window of a query's bits selected by a data depth). Indexed: one `cap_read_at`; packed:
-    /// the index's low `c` bits (one `BitDec`) into the same mux. With `gate`, a gate of zero
-    /// compares the node with itself (an inert site: no failure predicate). Plain (a 40-byte node):
-    /// the gate selects lane by lane, so a live site compares every `u32` lane exactly, the tail
-    /// word's two padding lanes too (canonical zero), and an inert one compares the node with
-    /// itself.
-    #[cfg(test)]
-    pub(crate) fn verify_walked_at(
-        &self,
-        b: &mut LfmBuilder,
-        walked: WrapDigest,
-        index: Felt,
-        gate: Option<Bit>,
-    ) {
-        let node = if let Some(table) = self.table {
-            b.cap_read_at(table, index)
-        } else if let Some(packed) = &self.packed {
-            let bits = b.bit_dec(index, self.mux_bits);
-            Self::select_words(b, packed.clone(), &bits)
-        } else {
-            let bits = b.bit_dec(index, self.mux_bits);
-            let node = self.select(b, &bits);
-            assert_eq!(walked.len(), node.len(), "a walked node of the cap's width");
-            match gate {
-                None => {
-                    for (x, y) in walked.iter().zip(node.iter()) {
-                        edsl::assert_word_eq(b, *x, *y);
-                    }
-                }
-                Some(g) => {
-                    // Lane-exact: `g ? walked : node` against `node`, every lane of every word.
-                    for (x, y) in walked.iter().zip(node.iter()) {
-                        let got = b.unpack(*x);
-                        let want = b.unpack(*y);
-                        for (gl, wl) in got.iter().zip(&want) {
-                            let (c, _) = b.select(g, wl.as_cell(), gl.as_cell());
-                            b.assert_eq(Felt(c.addr()), *wl);
-                        }
-                    }
-                }
-            }
-            return;
-        };
-        let walked = pack_digest(b, walked);
-        let compared = match gate {
-            Some(g) => b.select(g, node, walked).0,
-            None => walked,
-        };
-        edsl::assert_word_eq(b, compared, node);
     }
 
     /// The packed mux: `words[index]` from the top bits, low first, one

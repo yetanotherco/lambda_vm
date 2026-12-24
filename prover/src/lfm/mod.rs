@@ -46,22 +46,12 @@ pub mod keccak_host;
 pub(crate) mod l1_admit;
 pub(crate) mod l1_catalog;
 pub(crate) mod l1_counts;
-#[cfg(test)]
-pub(crate) mod l1_descriptor;
 pub(crate) mod l1_key;
 pub(crate) mod l1_kind_records;
 #[cfg(test)]
-pub(crate) mod l1_ladder_bin;
-#[cfg(test)]
-pub(crate) mod l1_open;
-#[cfg(test)]
-pub(crate) mod l1_phase_c;
+pub(crate) mod l1_kind_rules;
 /// The release constants today's level-1 leaf interns first.
 pub(crate) mod l1_release;
-#[cfg(test)]
-pub(crate) mod l1_routing;
-#[cfg(test)]
-pub(crate) mod l1_sponge;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;
@@ -108,8 +98,6 @@ mod kc_gates_tests;
 pub mod kc_release;
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod kc_shape;
-#[cfg(test)]
-pub(crate) mod l1_b2_tails;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
@@ -208,12 +196,6 @@ mod witness_mult_prove_tests;
 #[cfg(test)]
 mod witness_mult_tests;
 
-#[cfg(test)]
-mod l1_160_tests;
-#[cfg(all(test, not(feature = "blake2b-320")))]
-pub(crate) mod l1_kinds_tests;
-#[cfg(all(test, not(feature = "blake2b-320")))]
-mod l1_leverb_tests;
 #[cfg(test)]
 mod preprocessed_tests;
 #[cfg(all(test, feature = "parallel"))]
