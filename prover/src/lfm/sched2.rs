@@ -426,6 +426,68 @@ pub(crate) enum MemoState {
     Inconsistent,
 }
 
+/// What one more recording of a key did to a lean memo ([`lean_record`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lean {
+    /// The key's first recording: nothing is kept but its digest.
+    First,
+    /// It agrees with the first: the record is confirmed (and written, under [`Disk::Write`]).
+    Confirmed,
+    /// The key was confirmed already, or had disagreed already.
+    Same,
+    /// It differs from the ones before: the key has no record, whatever comes later.
+    Differs,
+}
+
+/// ★ One recording `rec` of the key `key` in a lean memo (the release sweep's): a key's record is
+/// kept only if all of its recordings agree (their digests, the label aside) and there are two or
+/// more. A key whose recordings disagree is dropped: its record, if written, leaves the index, and
+/// no later recording brings it back. It is no error: a block's group of that key is emitted in
+/// full. So what a sweep keeps does not depend on the order its statements ran in.
+fn lean_record(
+    m: &mut HashMap<String, MemoState>,
+    disk: Disk<'_>,
+    key: &str,
+    mut rec: GroupRec,
+    instance: bool,
+) -> Result<Lean, String> {
+    let (d, label) = (rec.digest_wo_label(), rec.label);
+    let (state, did) = match m.remove(key) {
+        None => (MemoState::Seen(d, label), Lean::First),
+        Some(MemoState::Seen(d0, l0)) if d0 == d => {
+            rec.label_fixed = !instance && l0 == label;
+            let state = match disk {
+                Disk::Write(store) => {
+                    store.append(key, &rec).map_err(|e| e.to_string())?;
+                    MemoState::Stored(d)
+                }
+                _ => MemoState::Confirmed(Arc::new(rec)),
+            };
+            (state, Lean::Confirmed)
+        }
+        Some(MemoState::Stored(d0)) if d0 == d => (MemoState::Stored(d), Lean::Same),
+        Some(MemoState::Confirmed(c)) if c.digest_wo_label() == d => {
+            let c = if c.label_fixed && c.label != label {
+                let mut n = (*c).clone();
+                n.label_fixed = false;
+                Arc::new(n)
+            } else {
+                c
+            };
+            (MemoState::Confirmed(c), Lean::Same)
+        }
+        Some(MemoState::Inconsistent) => (MemoState::Inconsistent, Lean::Same),
+        Some(prev) => {
+            if let (MemoState::Stored(_), Disk::Write(store)) = (&prev, disk) {
+                store.forget(key);
+            }
+            (MemoState::Inconsistent, Lean::Differs)
+        }
+    };
+    m.insert(key.to_string(), state);
+    Ok(did)
+}
+
 /// The macro memo: shape projection -> state. Persists across blocks (the release ROM's stand-in).
 pub(crate) type Memo = Mutex<HashMap<String, MemoState>>;
 /// Structural leaf digest -> the leaves met under it: each one's whole structural stream and its
@@ -3212,67 +3274,12 @@ fn walk_parts(
                             {
                                 norm.slots.clear();
                             }
-                            let d = norm.digest_wo_label();
                             let mut m = ctx.memo.lock().unwrap();
-                            match m.remove(key) {
-                                None => {
-                                    m.insert(key.clone(), MemoState::Seen(d, rec.label));
-                                    gst.recorded += 1;
-                                }
-                                Some(MemoState::Seen(d0, l0)) if d0 == d => {
-                                    norm.label_fixed = !instance && l0 == rec.label;
-                                    match ctx.disk {
-                                        Disk::Write(store) => {
-                                            store.append(key, &norm).map_err(|e| e.to_string())?;
-                                            m.insert(key.clone(), MemoState::Stored(d));
-                                        }
-                                        _ => {
-                                            m.insert(
-                                                key.clone(),
-                                                MemoState::Confirmed(Arc::new(norm)),
-                                            );
-                                        }
-                                    }
-                                    gst.confirmed_now += 1;
-                                }
-                                Some(MemoState::Stored(d0)) if d0 == d => {
-                                    m.insert(key.clone(), MemoState::Stored(d));
-                                }
-                                Some(MemoState::Confirmed(c)) => {
-                                    let c = if c.label_fixed
-                                        && c.label != rec.label
-                                        && c.digest_wo_label() == d
-                                    {
-                                        let mut n = (*c).clone();
-                                        n.label_fixed = false;
-                                        Arc::new(n)
-                                    } else {
-                                        c
-                                    };
-                                    m.insert(key.clone(), MemoState::Confirmed(c));
-                                }
-                                Some(prev) => {
-                                    #[cfg(test)]
-                                    if let MemoState::Seen(_, l0) = &prev
-                                        && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
-                                    {
-                                        println!(
-                                            "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
-                                            classes_of.get(i).copied().unwrap_or('?'),
-                                            rec.label,
-                                            rec.runs.len(),
-                                            rec.addrs,
-                                            key.split('|').next().unwrap_or("")
-                                        );
-                                    }
-                                    if let (MemoState::Stored(_), Disk::Write(store)) =
-                                        (&prev, ctx.disk)
-                                    {
-                                        store.forget(key);
-                                    }
-                                    m.insert(key.clone(), MemoState::Inconsistent);
-                                    gst.inconsistent += 1;
-                                }
+                            match lean_record(&mut m, ctx.disk, key, norm, instance)? {
+                                Lean::First => gst.recorded += 1,
+                                Lean::Confirmed => gst.confirmed_now += 1,
+                                Lean::Same => {}
+                                Lean::Differs => gst.inconsistent += 1,
                             }
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
@@ -7381,6 +7388,53 @@ mod tests {
         );
     }
 
+    /// ★ The release sweep keeps a key's record only when all of its recordings agree, in whatever
+    /// order they come: with one that differs among them the key has no record (its written one is
+    /// not in the index), and no error is given. Two agreeing recordings of another key, whose
+    /// labels differ, are kept.
+    #[test]
+    fn a_key_whose_recordings_disagree_has_no_record() {
+        let (good, bad) = ("CPU/(42, 3)/None;|Lx", "CPU/(42, 4)/None;|Lx");
+        let a = macro_rec();
+        let mut b = a.clone();
+        b.addrs += 1;
+        for (n, order) in [[&a, &a, &b], [&a, &b, &a], [&b, &a, &a]]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("lean-memo-{n}-{}.bin", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let path = path.to_str().unwrap();
+            let store = MemoStore::create(path, None).unwrap();
+            let mut m = HashMap::new();
+            let mut step = |key: &str, rec: &GroupRec| {
+                lean_record(&mut m, Disk::Write(&store), key, rec.clone(), true).unwrap()
+            };
+            let did: Vec<Lean> = order.into_iter().map(|r| step(bad, r)).collect();
+            assert_eq!(did[0], Lean::First);
+            assert_eq!(
+                did.iter().filter(|d| **d == Lean::Differs).count(),
+                1,
+                "{did:?}"
+            );
+            // Two agreeing recordings after a disagreement do not bring the key back.
+            assert_eq!((step(bad, &a), step(bad, &a)), (Lean::Same, Lean::Same));
+            let mut other_label = a.clone();
+            other_label.label += 7;
+            assert_eq!(step(good, &a), Lean::First);
+            assert_eq!(step(good, &other_label), Lean::Confirmed);
+            assert_eq!(step(good, &a), Lean::Same);
+            assert_eq!(store.finish().unwrap().0, 1);
+            assert_eq!(store.counted().0, 1);
+            let back = MemoIndex::open(path).unwrap();
+            assert!(!back.has(bad), "order {n}: the key kept a record");
+            let kept = back.read(good).expect("a record").expect("it reads");
+            assert_eq!((kept.addrs, &kept.runs), (a.addrs, &a.runs));
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_file(format!("{path}.idx")).unwrap();
+        }
+    }
+
     /// A release recording holds the level-1 program of its build's posture: under `test-security`
     /// (fewer queries) it would be another, smaller program's, so it is refused.
     fn refuse_the_test_posture() {
@@ -7538,6 +7592,16 @@ mod tests {
     /// `S2_ROM`, with the ELF `S2_ELF`; `S2_SPEC_WORKERS` statements at once (default 8), each
     /// walked on `S2_WORKERS` threads (default 2). The confirmed records are written to
     /// `S2_MEMO_OUT` and read back (equal record for record).
+    ///
+    /// For a release: the lib test binary of a build WITHOUT `test-security`, the release's own ROM
+    /// file, and an allocator that gives freed pages back (this harness keeps them by default, and
+    /// the sweep then holds about 96 GB instead of 9):
+    /// `env -i PATH=/usr/bin:/bin HOME=$HOME CUDA_VISIBLE_DEVICES= RUST_MIN_STACK=67108864
+    /// RAYON_NUM_THREADS=16 _RJEM_MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0
+    /// S2_ROM=<ROM> S2_ELF=<guest> S2_MEMO_OUT=<memo> S2_MEMO_CLASSES=KC S2_SPEC_WORKERS=3
+    /// S2_WORKERS=5 <binary> --ignored --exact --nocapture <this test's path>`, then
+    /// [`sched2_macros_out`] with `S2_MEMO=<memo> S2_MACRO_OUT=<macros> S2_MACRO_CLASSES=KC`. The
+    /// macros file is the same whatever the worker counts.
     #[test]
     #[ignore = "design B release memo: needs S2_ROM, S2_ELF, S2_MEMO_OUT; box CPU only"]
     fn sched2_memo_release() {
@@ -7720,6 +7784,21 @@ mod tests {
                 MemoState::Inconsistent => inc += 1,
             }
         }
+        // The keys the sweep drops because their recordings disagree, by class; the ones of the
+        // classes asked for (no macro in the file) by name.
+        let mut dropped = std::collections::BTreeMap::new();
+        for (k, _) in m
+            .iter()
+            .filter(|(_, v)| matches!(v, MemoState::Inconsistent))
+        {
+            *dropped.entry(macro_key_class(k)).or_insert(0usize) += 1;
+            if store.classes.is_some() && store.writes(k) {
+                println!("S2M DROPPED {k}: its recordings disagree");
+            }
+        }
+        println!(
+            "S2M DROPPED keys whose recordings disagree, by class (None: not K, C or E): {dropped:?}"
+        );
         let key = key.into_inner().unwrap();
         let key_out = format!("{out}.key");
         std::fs::write(&key_out, key.to_bytes()).expect("write the key");
