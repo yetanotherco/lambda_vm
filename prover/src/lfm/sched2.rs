@@ -1412,7 +1412,7 @@ fn derive_leaf(
     let val0 = body.val0;
     // A body already held under `h` (the release ROM's on the verifier) is what every later step
     // reads by `h`, and `h` is 128 bits: the held body must be the template derived here, in full
-    // (its cells, rows and widths, which `h` hashes, and the first value word and word count,
+    // (its rows and cells, which `h` hashes, and its widths, first value word and word count,
     // which it does not), or a body that only shares the id would stand in for the leaf's.
     match rom.lock().unwrap().entry(h) {
         std::collections::hash_map::Entry::Occupied(held) => {
@@ -6318,10 +6318,11 @@ mod tests {
 
     /// ★ A held body is selected by the leaf's 128-bit template id; a body held under that id that
     /// is not the derived template (another instruction's, with the same first value word and word
-    /// count; one constant or one word changed) is refused at the leaf, naming the leaf and the id.
+    /// count; one constant, word, row count or width changed) is refused at the leaf, naming the
+    /// leaf and the id.
     #[test]
     fn a_held_body_of_another_template_under_the_leafs_id_is_refused() {
-        use super::super::super::instr::BaseOp;
+        use super::super::super::instr::{BaseOp, ExtOp};
         let alu = |op| Instr::BaseAlu {
             op,
             out: Addr(10),
@@ -6330,11 +6331,20 @@ mod tests {
             c: Addr(0),
             mult: 0,
         };
-        let instrs = vec![alu(BaseOp::Add)];
-        let leaves = [(0, 1, "add")];
+        // A second instruction, of another chip.
+        let ext = Instr::ExtAlu {
+            op: ExtOp::Add,
+            out: Addr(11),
+            a: Addr(7),
+            b: Addr(8),
+            c: Addr(0),
+            mult: 0,
+        };
+        let instrs = vec![alu(BaseOp::Add), ext.clone()];
+        let leaves = [(0, 2, "add")];
         let absolute = vec![false; 16];
         let mask = mult_mask();
-        let zeros = [0u32; 1];
+        let zeros = [0u32; 2];
         let h = derive(&instrs, 0, 0, &absolute, &mask, "add").0;
         let fresh = || derive(&instrs, 0, 0, &absolute, &mask, "add").2;
         let run = |held: Body| {
@@ -6365,7 +6375,7 @@ mod tests {
         };
         // One instruction differs: the template of `mul` at the same addresses, held under `add`'s
         // id. Its first value word and word count are the same, so only the full comparison sees it.
-        let (hm, _, mul) = derive(&[alu(BaseOp::Mul)], 0, 0, &absolute, &mask, "add");
+        let (hm, _, mul) = derive(&[alu(BaseOp::Mul), ext], 0, 0, &absolute, &mask, "add");
         let add = fresh();
         assert_ne!(hm, h, "two instructions, two templates");
         assert_eq!((mul.val0, mul.n_words), (add.val0, add.n_words));
@@ -6380,6 +6390,30 @@ mod tests {
         let mut word = fresh();
         word.word[c][i] ^= 1;
         refused(word, "one word changed");
+        // The same past the chip's first cell, and in a later chip.
+        let mut past = fresh();
+        let end = past.word[c].len() - 1;
+        assert!(end > i, "a cell past the first");
+        past.word[c][end] ^= 1;
+        refused(past, "a word past the first cell changed");
+        let mut later = fresh();
+        let l = (c + 1..NUM_CHIPS)
+            .find(|&l| !later.cst[l].is_empty())
+            .expect("a later chip with cells");
+        later.cst[l][0] += FE::one();
+        refused(later, "a constant of a later chip changed");
+        let mut rows = fresh();
+        rows.rows[c] += 1;
+        refused(rows, "another row count");
+        // The id hashes a chip's rows and cells but not its width.
+        let mut wide = fresh();
+        wide.width[c] += 1;
+        assert_eq!(
+            super::super::body_id(&wide),
+            h,
+            "the width is not in the id"
+        );
+        refused(wide, "another width");
     }
 
     /// The merge of pieces gives [`super::super::affine_runs`]'s entries over the same leaves
