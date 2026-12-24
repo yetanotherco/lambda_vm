@@ -162,8 +162,9 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// verifier's and `elf`'s and pins the ROM, the release macros and the bundle this process
 /// loaded, the bundle was made for the key's release, and `prover_bundle`, the bundle the
 /// prover's build reads, equals this build's in every byte but the stamp
-/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds every
-/// record closed already, counts none as closed from the bundle and fails.
+/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds closed
+/// already the records the first one's proofs used, and fails if its own proofs use no other (none
+/// is then counted as closed from the bundle).
 pub fn kc_release_gate(
     elf: &[u8],
     key: &VerifierKey,
