@@ -34,7 +34,7 @@ const MAGIC_V4: &[u8; 8] = b"LVKEY\0\0\x04";
 /// after the tier file's. Written only for a key that pins a range tier file.
 const MAGIC_V5: &[u8; 8] = b"LVKEY\0\0\x05";
 /// Version 6 (design B's level-1 ROM pinned): version 5's layout, its flags byte with bit 3 (a ROM
-/// pin, [`VerifierKey::designb_rom`]) set and the ROM file's digest after the range tier file's;
+/// pin, [`VerifierKey::designb_rom`]) set and the ROM's index digest after the range tier file's;
 /// bits 0 to 2 as version 5's, each optional. Written only for a key that pins a ROM.
 const MAGIC_V6: &[u8; 8] = b"LVKEY\0\0\x06";
 /// Version 7 (design B's K / C bundle pinned, kcsound stage 3): version 6's layout, its flags byte
@@ -239,12 +239,15 @@ impl VerifierKey {
         self.elf
     }
 
-    /// The digest of the design B level-1 ROM file this key pins, if any.
+    /// The index digest of the design B level-1 ROM file this key pins, if any: BLAKE3 over the file's
+    /// index (each body's id, length and digest) and the format constants, not over the whole file
+    /// ([`super::designb_host::verify::rom_index`]).
     pub fn designb_rom(&self) -> Option<[u8; 32]> {
         self.designb_rom
     }
 
-    /// This key pinning the design B level-1 ROM file of BLAKE3 digest `digest` (a version-6 key).
+    /// This key pinning the design B level-1 ROM file of index digest `digest`
+    /// ([`super::kc_release::designb_rom_pin`]; a version-6 key).
     pub fn with_designb_rom(mut self, digest: [u8; 32]) -> Self {
         self.designb_rom = Some(digest);
         self
