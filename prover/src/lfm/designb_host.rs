@@ -20,9 +20,7 @@
 //! * Check: equal to the MLE of the real program's rows placed by the same layout, at a random
 //!   point per chip; four faults refused (a body cell, a repeat count, a page base, a context word).
 
-// Test-only measurement tool: lint relaxations for its analysis code.
 #![allow(
-    dead_code,
     clippy::needless_range_loop,
     clippy::type_complexity,
     clippy::too_many_arguments,
@@ -30,11 +28,14 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(any(test, feature = "canon-tiers"))]
+use std::sync::Mutex;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
+#[cfg(test)]
 use super::builder::census_hook as hook;
 use super::compiler::{self, NUM_CHIPS};
 use super::instr::{Addr, B2lCv, B2lHalf, B3lBlock, B3lCv, Instr};
@@ -59,6 +60,7 @@ thread_local! {
 }
 const W_LOCAL: u32 = 0;
 const W_B3: u32 = 1;
+#[cfg(any(test, feature = "canon-tiers"))]
 const W_B2: u32 = 2;
 const W_EXT0: u32 = 3;
 const L0: u64 = 1 << 40;
@@ -68,9 +70,12 @@ const SPAN: u64 = 1 << 24;
 /// as words. In the relocated copies its lane `j` of slot `k` holds `VB + 4k + j` (copy a) and
 /// `VB + 4k + j + VMOVE` (copy b), so its cells move by `VMOVE`.
 const VB: u64 = 1 << 50;
+#[cfg(any(test, feature = "canon-tiers"))]
 const VMOVE: u64 = 16;
 /// Rule 1 on (the default); the census turns it off to compare.
+#[cfg(any(test, feature = "canon-tiers"))]
 static VALUE_SLOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[cfg(any(test, feature = "canon-tiers"))]
 fn value_slots() -> bool {
     VALUE_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -78,52 +83,6 @@ fn value_slots() -> bool {
 /// `i128`), so the field equation the evaluator extends a run with (`base + stride·q`) holds too.
 fn aff(a: u64, b: u64, d: i64, q: i64) -> bool {
     b as i128 - a as i128 == d as i128 * q as i128
-}
-const CHIP_NAMES: [&str; NUM_CHIPS] = [
-    "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX", "CAP",
-    "CAP_READ", "B2L",
-];
-
-/// A gap's label: its scope's, then the sibling scope it follows (`^` at the start).
-fn gap_label(parent: &'static str, prev: &'static str) -> &'static str {
-    static NAMES: Mutex<Option<HashMap<(&'static str, &'static str), &'static str>>> =
-        Mutex::new(None);
-    let mut g = NAMES.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
-    if let Some(&n) = map.get(&(parent, prev)) {
-        return n;
-    }
-    let n: &'static str = Box::leak(format!("{parent}>{prev}").into_boxed_str());
-    map.insert((parent, prev), n);
-    n
-}
-
-/// An instruction kind histogram of `seg` (a diagnostic of new bodies).
-fn kinds(seg: &[Instr]) -> String {
-    let mut h: std::collections::BTreeMap<&'static str, usize> = Default::default();
-    for i in seg {
-        let k = match i {
-            Instr::Const { .. } => "const",
-            Instr::BaseAlu { .. } => "balu",
-            Instr::ExtAlu { .. } => "xalu",
-            Instr::Select { .. } => "sel",
-            Instr::Mux { .. } => "mux",
-            Instr::CapTable(_) => "cap",
-            Instr::CapRead { .. } => "capr",
-            Instr::BitDec { .. } => "bitdec",
-            Instr::Hint { .. } => "hint",
-            Instr::Pack { .. } => "pack",
-            Instr::Unpack { .. } => "unpack",
-            Instr::B3l(_) => "b3l",
-            Instr::B2l(_) => "b2l",
-            Instr::Public { .. } => "pub",
-        };
-        *h.entry(k).or_default() += 1;
-    }
-    h.iter()
-        .map(|(k, n)| format!("{k}{n}"))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 fn canon(x: &FE) -> u64 {
@@ -144,14 +103,19 @@ pub(crate) struct Body {
     n_words: u32,
     /// The first value-slot word (rule 1); `n_words` when the body has none.
     val0: u32,
+    /// Its instructions and the scope it was cut from (diagnostics of the test harnesses).
+    #[cfg(test)]
     pub(crate) n_instrs: u32,
+    #[cfg(test)]
     pub(crate) label: &'static str,
     /// Per chip, its cells that are not zero, made at first use ([`Body::cells_of`]).
+    #[cfg(any(test, feature = "canon-tiers"))]
     nz: [std::sync::OnceLock<NzCells>; NUM_CHIPS],
 }
 
 /// A body's cells of one chip that are not a zero constant: row `r`'s are `at[r]..at[r + 1]`, each
 /// its column, its constant and its word (`NONE`: none).
+#[cfg(any(test, feature = "canon-tiers"))]
 #[derive(Default)]
 pub(crate) struct NzCells {
     pub(crate) at: Vec<u32>,
@@ -160,6 +124,7 @@ pub(crate) struct NzCells {
 
 impl Body {
     /// Chip `c`'s cells that are not a zero constant.
+    #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) fn cells_of(&self, c: usize) -> &NzCells {
         self.nz[c].get_or_init(|| {
             let (n, w) = (self.rows[c] as usize, self.width[c]);
@@ -180,33 +145,6 @@ impl Body {
             out
         })
     }
-
-    /// A body known by its rows per chip only (the prover's page order reads nothing else).
-    pub(crate) fn rows_only(rows: [u32; NUM_CHIPS]) -> Self {
-        Self {
-            rows,
-            width: [0; NUM_CHIPS],
-            cst: Default::default(),
-            word: Default::default(),
-            n_words: 0,
-            val0: 0,
-            n_instrs: 0,
-            label: "",
-            nz: Default::default(),
-        }
-    }
-
-    pub(crate) fn cells(&self) -> usize {
-        self.cst.iter().map(|c| c.len()).sum()
-    }
-
-    /// A body's size line (a census report): instructions, words, value slots, rows per chip.
-    pub(crate) fn describe(&self) -> String {
-        format!(
-            "#{} words {} (values from {}) rows {:?}",
-            self.n_instrs, self.n_words, self.val0, self.rows
-        )
-    }
 }
 
 /// One schedule entry: `count` repeats of `body`, word `w` of repeat `q` = `base[w] + q·stride[w]`.
@@ -221,17 +159,8 @@ pub(crate) struct Entry {
     stride: Vec<i64>,
 }
 
-pub(crate) struct Schedule {
-    entries: Vec<Entry>,
-    /// Rows per chip (the program's).
-    rows: [usize; NUM_CHIPS],
-    /// Per segment: its body and its first row per chip (for the reference only).
-    pub(crate) seg_body: Vec<u128>,
-}
-
+#[cfg(any(test, feature = "canon-tiers"))]
 pub(crate) type Rom = Mutex<HashMap<u128, Option<Arc<Body>>>>;
-/// Scopes larger than this are always cut (never one body).
-const NODE_CAP: usize = 2_000_000;
 
 /// The multiplicity columns per chip (the columns the B1 change takes out of the digest).
 pub(crate) fn mult_mask() -> [Vec<bool>; NUM_CHIPS] {
@@ -248,110 +177,6 @@ pub(crate) fn mult_mask() -> [Vec<bool>; NUM_CHIPS] {
         }
     }
     mask
-}
-
-fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
-    match instr {
-        Instr::Const { out, .. } | Instr::Hint { out, .. } => f(out),
-        Instr::BaseAlu { out, a, b, c, .. } | Instr::ExtAlu { out, a, b, c, .. } => {
-            f(out);
-            f(a);
-            f(b);
-            f(c);
-        }
-        Instr::Select {
-            bit,
-            out_l,
-            out_r,
-            in_l,
-            in_r,
-            ..
-        } => {
-            f(bit);
-            f(out_l);
-            f(out_r);
-            f(in_l);
-            f(in_r);
-        }
-        Instr::Mux {
-            bit,
-            out,
-            in_l,
-            in_r,
-            ..
-        } => {
-            f(bit);
-            f(out);
-            f(in_l);
-            f(in_r);
-        }
-        Instr::CapTable(t) => {
-            t.nodes.iter_mut().for_each(&mut *f);
-            f(&mut t.handle);
-        }
-        Instr::CapRead {
-            handle, index, out, ..
-        } => {
-            f(handle);
-            f(index);
-            f(out);
-        }
-        Instr::BitDec {
-            input,
-            bits,
-            halves,
-        } => {
-            f(input);
-            bits.iter_mut().for_each(|(a, _)| f(a));
-            if let Some(h) = halves {
-                h.iter_mut().for_each(|(a, _)| f(a));
-            }
-        }
-        Instr::Pack { lanes, out, .. } => {
-            lanes.iter_mut().for_each(&mut *f);
-            f(out);
-        }
-        Instr::Unpack { input, outs, .. } => {
-            f(input);
-            outs.iter_mut().for_each(&mut *f);
-        }
-        Instr::B3l(k) => {
-            if let B3lCv::Words(w) = &mut k.cv {
-                w.iter_mut().for_each(&mut *f);
-            }
-            match &mut k.block {
-                B3lBlock::Lanes(w) => w.iter_mut().for_each(&mut *f),
-                B3lBlock::Felts(w) => w.iter_mut().for_each(&mut *f),
-            }
-            k.outs.iter_mut().for_each(&mut *f);
-            if let Some(rev) = &mut k.rev {
-                rev.outs.iter_mut().for_each(&mut *f);
-            }
-        }
-        Instr::B2l(k) => {
-            if let B2lCv::Words(w) = &mut k.cv {
-                w.iter_mut().for_each(&mut *f);
-            }
-            for half in &mut k.halves {
-                match half {
-                    B2lHalf::Lanes(w) => w.iter_mut().for_each(&mut *f),
-                    B2lHalf::Felts(w) => w.iter_mut().for_each(&mut *f),
-                }
-            }
-            // The data-counter mode's counter word is a read like any other.
-            if let Some(c) = &mut k.ctr {
-                f(c);
-            }
-            k.outs.iter_mut().for_each(&mut *f);
-            if let Some((a, _)) = &mut k.tail {
-                f(a);
-            }
-            if let Some(rev) = &mut k.rev {
-                rev.outs.iter_mut().for_each(&mut *f);
-            }
-        }
-        Instr::Public { addr, .. } => f(addr),
-    }
 }
 
 /// [`for_each_addr`] with an operand group per address: each scalar operand a group of its own,
@@ -537,56 +362,6 @@ pub(crate) fn body_id(b: &Body) -> u128 {
     h.fin()
 }
 
-/// Positional ROM: bodies ordered by (instructions, template bytes); one blake3 digest over
-/// every body in that order: its position, the id it is stored under and its cells, then the
-/// format constants a key carries (the canonical tier rule's, the release constant list). Also
-/// the ids in positional order. The release build writes it into the ROM file
-/// (`tests::save_rom`); the verifier's reader ([`verify::parse_rom`]) recomputes it.
-pub(crate) fn rom_digest_of<'a>(
-    bodies: impl Iterator<Item = (u128, &'a Body)>,
-) -> ([u8; 32], Vec<u128>) {
-    let ser = |b: &Body| -> Vec<u8> {
-        // No label: a template seen first under two labels keeps the first thread's
-        // (a race), so the label is a diagnostic, not ROM content.
-        let mut v = Vec::with_capacity(b.cells() * 12 + 64);
-        for c in 0..NUM_CHIPS {
-            v.extend_from_slice(&b.rows[c].to_le_bytes());
-            v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
-            for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
-                v.extend_from_slice(&canon(x).to_le_bytes());
-                v.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        v.extend_from_slice(&b.n_words.to_le_bytes());
-        v.extend_from_slice(&b.val0.to_le_bytes());
-        v
-    };
-    let mut items: Vec<(u32, Vec<u8>, u128)> =
-        bodies.map(|(h, b)| (b.n_instrs, ser(b), h)).collect();
-    items.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let mut hs = blake3::Hasher::new();
-    hs.update(b"design-b release rom v2");
-    hs.update(&(items.len() as u64).to_le_bytes());
-    for (pos, it) in items.iter().enumerate() {
-        hs.update(&(pos as u64).to_le_bytes());
-        hs.update(&it.2.to_le_bytes());
-        hs.update(&(it.1.len() as u64).to_le_bytes());
-        hs.update(&it.1);
-    }
-    hs.update(&super::wlfm::canon_tiers::rule_digest());
-    let release = super::l1_release::release_words();
-    hs.update(&(release.len() as u64).to_le_bytes());
-    for w in release.iter() {
-        for x in w.iter() {
-            hs.update(&canon(x).to_le_bytes());
-        }
-    }
-    (
-        *hs.finalize().as_bytes(),
-        items.iter().map(|x| x.2).collect(),
-    )
-}
-
 /// Keys of the Pack lanes' outside reads in [`relocate`]'s slots (above every address).
 const LANE_KEYS: u64 = u64::MAX;
 
@@ -675,6 +450,7 @@ fn relocate(
 /// an instruction's unused operands also hold 0 and are not reads), and every read either has
 /// its writer earlier in the body or is a declared argument (an outside word or an absolute
 /// release constant; a read of a cell the body writes later has no writer the body can name).
+#[cfg(any(test, feature = "canon-tiers"))]
 pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
     let mut writer: HashMap<u64, usize> = HashMap::new();
     let mut tmp = Vec::new();
@@ -713,51 +489,8 @@ pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
     Ok(())
 }
 
-/// The schedule's segments tile the program: they start at instruction 0 and follow each other,
-/// and their own write ranges (`[least, greatest]` address written) are disjoint, so two bodies
-/// placed at their write bases never write one cell.
-pub(crate) fn check_tiling(instrs: &[Instr], seg_lo: &[usize]) -> Result<(), String> {
-    if seg_lo.first().is_some_and(|&l| l != 0) {
-        return Err("the first segment does not start at instruction 0".into());
-    }
-    if let Some(w) = seg_lo.windows(2).find(|w| w[0] >= w[1]) {
-        return Err(format!("segments at {} and {} out of order", w[0], w[1]));
-    }
-    let ends: Vec<usize> = seg_lo
-        .iter()
-        .skip(1)
-        .copied()
-        .chain(std::iter::once(instrs.len()))
-        .collect();
-    let mut spans: Vec<(u64, u64, usize)> = seg_lo
-        .par_iter()
-        .zip(ends.par_iter())
-        .enumerate()
-        .filter_map(|(k, (&lo, &hi))| {
-            let mut tmp = Vec::new();
-            let (mut a, mut b) = (u64::MAX, 0u64);
-            for ins in &instrs[lo..hi] {
-                tmp.clear();
-                ins.writes_into(&mut tmp);
-                for x in &tmp {
-                    a = a.min(x.0);
-                    b = b.max(x.0);
-                }
-            }
-            (a <= b).then_some((a, b, k))
-        })
-        .collect();
-    spans.sort_unstable();
-    if let Some(w) = spans.windows(2).find(|w| w[1].0 <= w[0].1) {
-        return Err(format!(
-            "segments {} and {} write overlapping ranges [{}, {}] and [{}, {}]",
-            w[0].2, w[1].2, w[0].0, w[0].1, w[1].0, w[1].1
-        ));
-    }
-    Ok(())
-}
-
 /// A segment's body template, digest and words.
+#[cfg(any(test, feature = "canon-tiers"))]
 #[allow(clippy::too_many_arguments)]
 fn derive(
     seg: &[Instr],
@@ -862,819 +595,14 @@ fn derive(
         word,
         n_words: words.len() as u32,
         val0: w_val0,
+        #[cfg(test)]
         n_instrs: seg.len() as u32,
+        #[cfg(test)]
         label,
+        #[cfg(any(test, feature = "canon-tiers"))]
         nz: Default::default(),
     };
     (h.fin(), words, body)
-}
-
-pub(crate) struct Derived {
-    pub(crate) sched: Schedule,
-    pub(crate) instrs: Vec<Instr>,
-    pub(crate) plan_s: f64,
-    pub(crate) emit_s: f64,
-    pub(crate) tpl_s: f64,
-    pub(crate) segs: usize,
-    pub(crate) words_total: u64,
-    pub(crate) new_bodies: usize,
-    pub(crate) new_instrs: u64,
-    /// New bodies per scope label: (label, bodies, instructions), largest first.
-    pub(crate) new_by: Vec<(&'static str, usize, u64)>,
-    /// The largest new bodies: label, instructions, kinds.
-    pub(crate) new_detail: Vec<String>,
-    /// Per leaf, in program order: its body and its words (schedule v2 compares against it).
-    pub(crate) per: Vec<(u128, Vec<u64>)>,
-    /// Every body this block added to the ROM (its digest).
-    pub(crate) new_ids: Vec<u128>,
-}
-
-#[cfg(test)]
-/// Emits today's leaf of `statement` (production finish, multiplicities filled) with the census
-/// scopes on.
-fn emit(
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-) -> Result<(Vec<Instr>, Vec<(usize, &'static str, bool)>, f64, f64), String> {
-    use crate::block_whir::BlockFormat;
-    let format = BlockFormat::DEFAULT;
-    let presets = super::whir_block::verifier_presets(format);
-    let opts = presets.base_options.clone();
-    let t = Instant::now();
-    let plan = super::levels::level_plan_with(
-        elf.into(),
-        &opts,
-        &format,
-        statement.view(),
-        super::whir_block::PreparedRootsFrom::Commit,
-        None,
-        false,
-    )?;
-    let plan_s = t.elapsed().as_secs_f64();
-    PREP_DUMP.with(|d| *d.borrow_mut() = prep_dump(&plan, statement, None));
-    // The base proof's prepared (fixed) columns: what binding their roots costs the host.
-    let split = super::whir_block::take_plan_split().unwrap_or_default();
-    let names = plan.table_names();
-    KINDS.with(|k| {
-        let mut v: Vec<String> = names
-            .iter()
-            .map(|n| n.split('[').next().unwrap_or(n).to_string())
-            .collect();
-        v.sort();
-        v.dedup();
-        *k.borrow_mut() = v;
-    });
-    let (mut stacks, mut dec, mut pages, mut cells, mut dec_cells) =
-        (0usize, 0usize, 0usize, 0u64, 0u64);
-    let mut heights: HashMap<(String, usize, usize), usize> = HashMap::new();
-    PREP_ROOTS.with(|r| {
-        *r.borrow_mut() = plan
-            .prepared()
-            .iter()
-            .flat_map(|p| p.roots.iter().map(|c| c.to_vec()))
-            .collect()
-    });
-    for p in plan.prepared() {
-        stacks += 1;
-        for (i, &(_, air, prefix)) in p.tables.iter().enumerate() {
-            let c = (1u64 << p.vars[i]) * prefix as u64;
-            cells += c;
-            let name = names.get(air).cloned().unwrap_or_default();
-            if name.contains("DECODE") {
-                dec += 1;
-                dec_cells += c;
-            } else {
-                pages += 1;
-            }
-            *heights.entry((name, p.vars[i], prefix)).or_default() += 1;
-        }
-    }
-    let mut hv: Vec<_> = heights.into_iter().collect();
-    hv.sort();
-    PREP.with(|x| {
-        *x.borrow_mut() = format!(
-            "base fixed columns {:.3}s (plan {plan_s:.3}s) | prepared stacks {stacks}, decode tables {dec} \
-             ({dec_cells} cells), page tables {pages}, prepared cells {cells} | (air, vars, cols) x n: {}",
-            split[2],
-            hv.iter()
-                .map(|((n, v, c), k)| format!("{n}/{v}/{c}x{k}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
-    });
-    let t = Instant::now();
-    let mut b = plan.closed_block_builder();
-    if !b.uniform_literals() {
-        return Err("today's leaf without the uniform literals".into());
-    }
-    hook::ON.with(|o| o.set(true));
-    hook::N.with(|n| n.set(0));
-    hook::MARKS.with(|m| m.borrow_mut().clear());
-    hook::NOTES.with(|m| m.borrow_mut().clear());
-    let r = plan.emit_closed_block_parts(&mut b, |_, _| Ok(()));
-    hook::ON.with(|o| o.set(false));
-    r?;
-    let counted = hook::N.with(|n| n.get());
-    let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    if counted != b.emitted() || b.instrs().len() != b.emitted() {
-        return Err("census count differs from the emitted program".into());
-    }
-    // Production finish (the readers' one-output pass as the prover runs it), then the
-    // multiplicity backfill exactly as `compiler::compile` does it.
-    let source = b.finish();
-    let mut instrs = source.instrs;
-    let mut counts = source.read_counts;
-    let mut written = vec![false; counts.len()];
-    {
-        let mut take = |addr: Addr| -> u64 {
-            let slot = &mut written[addr.0 as usize];
-            assert!(!*slot, "address {} written twice", addr.0);
-            *slot = true;
-            core::mem::take(&mut counts[addr.0 as usize])
-        };
-        for ins in &mut instrs {
-            compiler::backfill(ins, &mut take);
-        }
-    }
-    let emit_s = t.elapsed().as_secs_f64();
-    Ok((instrs, marks, plan_s, emit_s))
-}
-
-#[cfg(test)]
-/// `schedule_of`: the schedule (and the ROM bodies it uses, added to `rom`) of `statement`.
-pub(crate) fn schedule_of(
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-    rom: &Rom,
-    mask: &[Vec<bool>; NUM_CHIPS],
-    hier: bool,
-) -> Result<Derived, String> {
-    let (instrs, marks, plan_s, emit_s) = emit(elf, statement)?;
-    let notes = hook::NOTES.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    LAST_NOTES.with(|l| {
-        let mut v: Vec<String> = notes.iter().map(|n| n.1.clone()).collect();
-        v.sort();
-        v.dedup();
-        *l.borrow_mut() = v;
-    });
-    let release_pos = release_mark(&marks)?;
-    schedule_of_program_notes(
-        instrs,
-        &marks,
-        release_pos,
-        (plan_s, emit_s),
-        rom,
-        mask,
-        hier,
-        &notes,
-    )
-}
-
-#[cfg(test)]
-/// Design B release key, two cards: the schedules of a statement's range leaves under the leaf map
-/// `map` (the two-card verifier's plan, `cluster_levels::cluster_plan_from`; each leaf in emission
-/// order with its census scopes, as `cluster_levels::paged_leaf_digest` pages it), their bodies
-/// added to `rom`, the plan's prepared roots in `PREP_ROOTS`, and a dump of its prepared stacks.
-pub(crate) fn schedule_range_leaves(
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-    map: &super::cluster_levels::LeafMap,
-    rom: &Rom,
-    mask: &[Vec<bool>; NUM_CHIPS],
-) -> Result<(Vec<Derived>, String), String> {
-    use crate::block_whir::BlockFormat;
-    let format = BlockFormat::DEFAULT;
-    let opts = super::proof::block_base_options_under(&format.zf);
-    let plan = super::cluster_levels::cluster_plan_from(
-        elf.into(),
-        &opts,
-        &format,
-        statement.view(),
-        super::whir_block::PreparedRootsFrom::Commit,
-        Some(map),
-    )?;
-    let roots: Vec<Vec<u8>> = plan
-        .prepared()
-        .iter()
-        .flat_map(|p| p.roots.iter().map(|c| c.to_vec()))
-        .collect();
-    let dump = prep_dump(&plan, statement, Some(map.as_bytes()));
-    PREP_DUMP.with(|d| *d.borrow_mut() = dump.clone());
-    let mut out = Vec::new();
-    for leaf in 0..map.num_leaves() {
-        let (program, census) = super::cluster_levels::range_leaf_census(&plan, leaf)?;
-        let release_pos = release_mark(&census)?;
-        hook::NOTES.with(|m| m.borrow_mut().clear());
-        out.push(schedule_of_program_notes(
-            program.instrs,
-            &census,
-            release_pos,
-            (0.0, 0.0),
-            rom,
-            mask,
-            true,
-            &[],
-        )?);
-    }
-    PREP_ROOTS.with(|r| *r.borrow_mut() = roots);
-    Ok((out, dump))
-}
-
-#[cfg(test)]
-/// A plan's prepared stacks: per stack its group (and leaf, under a map), its tables (name / vars
-/// / prefix) and its roots' first bytes; then the statement's group count and the map.
-pub(crate) fn prep_dump(
-    plan: &super::whir_block::WhirBlockPlan,
-    statement: &crate::block_whir::OwnedBlockStatement,
-    map: Option<&[u8]>,
-) -> String {
-    let names = plan.table_names();
-    let stacks: Vec<String> = plan
-        .prepared()
-        .iter()
-        .map(|p| {
-            let tabs: Vec<String> = p
-                .tables
-                .iter()
-                .zip(&p.vars)
-                .map(|(&(_, air, prefix), v)| {
-                    format!(
-                        "{}/{v}/{prefix}",
-                        names.get(air).map_or("?", |n| n.as_str())
-                    )
-                })
-                .collect();
-            let roots: Vec<String> = p
-                .roots
-                .iter()
-                .map(|c| c.iter().take(6).map(|b| format!("{b:02x}")).collect())
-                .collect();
-            format!(
-                "g{}{} [{}] roots {}",
-                p.group,
-                map.map_or(String::new(), |m| format!("@L{}", m[p.group])),
-                tabs.join(" "),
-                roots.join(",")
-            )
-        })
-        .collect();
-    let leaves: String = map.map_or("-".into(), |m| {
-        let mut v = vec![0usize; m.iter().map(|&x| x as usize + 1).max().unwrap_or(0)];
-        for &x in m {
-            v[x as usize] += 1;
-        }
-        format!("{v:?}")
-    });
-    let groups: Vec<String> = statement
-        .groups
-        .iter()
-        .enumerate()
-        .map(|(g, tabs)| {
-            let t: Vec<String> = tabs
-                .iter()
-                .map(|&i| {
-                    format!(
-                        "{}/{}",
-                        names.get(i as usize).map_or("?", |n| n.as_str()),
-                        statement
-                            .table_num_vars
-                            .get(i as usize)
-                            .copied()
-                            .unwrap_or(255)
-                    )
-                })
-                .collect();
-            format!(
-                "g{g}{}[{}]",
-                map.map_or(String::new(), |m| format!("@L{}", m[g])),
-                t.join(" ")
-            )
-        })
-        .collect();
-    format!(
-        "groups {} map leaves {leaves} split {:?} | stacks {}: {} || GROUPS {}",
-        statement.groups.len(),
-        statement.split,
-        stacks.len(),
-        stacks.join(" | "),
-        groups.join(" ")
-    )
-}
-
-fn release_mark(marks: &[(usize, &'static str, bool)]) -> Result<usize, String> {
-    Ok(marks
-        .iter()
-        .find(|m| m.1 == "release_end")
-        .map(|m| m.0)
-        .ok_or("no release mark")?)
-}
-
-/// [`schedule_of`] over an emitted level-1 stream and its census marks (the paged prover).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn schedule_from(
-    instrs: Vec<Instr>,
-    marks: Vec<(usize, &'static str, bool)>,
-    plan_s: f64,
-    emit_s: f64,
-    rom: &Rom,
-    mask: &[Vec<bool>; NUM_CHIPS],
-    hier: bool,
-) -> Result<Derived, String> {
-    let release_pos = release_mark(&marks)?;
-    schedule_of_program_notes(
-        instrs,
-        &marks,
-        release_pos,
-        (plan_s, emit_s),
-        rom,
-        mask,
-        hier,
-        &[],
-    )
-}
-
-/// The schedule of an emitted program `instrs` cut by its census `marks`: the constants written
-/// before `release_pos` are absolute (part of a body), every other outside read is a word. Level 1
-/// passes its release mark; the upper levels (L2 / L3 legs) pass 0.
-pub(crate) fn schedule_of_program(
-    instrs: Vec<Instr>,
-    marks: &[(usize, &'static str, bool)],
-    release_pos: usize,
-    (plan_s, emit_s): (f64, f64),
-    rom: &Rom,
-    mask: &[Vec<bool>; NUM_CHIPS],
-    hier: bool,
-) -> Result<Derived, String> {
-    let notes = hook::NOTES.with(|m| std::mem::take(&mut *m.borrow_mut()));
-    LAST_NOTES.with(|l| {
-        let mut v: Vec<String> = notes.iter().map(|n| n.1.clone()).collect();
-        v.sort();
-        v.dedup();
-        *l.borrow_mut() = v;
-    });
-    schedule_of_program_notes(
-        instrs,
-        marks,
-        release_pos,
-        (plan_s, emit_s),
-        rom,
-        mask,
-        hier,
-        &notes,
-    )
-}
-
-/// [`schedule_of_program`] with the census notes of the emission (a report only).
-#[allow(clippy::too_many_arguments)]
-fn schedule_of_program_notes(
-    instrs: Vec<Instr>,
-    marks: &[(usize, &'static str, bool)],
-    release_pos: usize,
-    (plan_s, emit_s): (f64, f64),
-    rom: &Rom,
-    mask: &[Vec<bool>; NUM_CHIPS],
-    hier: bool,
-    notes: &[(usize, String)],
-) -> Result<Derived, String> {
-    let note_at = |lo: usize| -> String {
-        let k = notes.partition_point(|n| n.0 <= lo);
-        if k == 0 {
-            String::new()
-        } else {
-            format!(" <{}>", notes[k - 1].1)
-        }
-    };
-    let t = Instant::now();
-    let mut n_addr = 0u64;
-    let mut tmp = Vec::new();
-    for ins in &instrs {
-        tmp.clear();
-        ins.writes_into(&mut tmp);
-        for a in &tmp {
-            n_addr = n_addr.max(a.0 + 1);
-        }
-    }
-    let mut absolute = vec![false; n_addr as usize];
-    for ins in &instrs[..release_pos] {
-        if let Instr::Const { out, .. } = ins {
-            absolute[out.0 as usize] = true;
-        }
-    }
-    // B3L / B2L rows before every instruction.
-    let mut pre3 = Vec::with_capacity(instrs.len() + 1);
-    let mut pre2 = Vec::with_capacity(instrs.len() + 1);
-    let (mut b3, mut b2) = (0u32, 0u32);
-    for ins in &instrs {
-        pre3.push(b3);
-        pre2.push(b2);
-        match ins {
-            Instr::B3l(_) => b3 += 1,
-            Instr::B2l(_) => b2 += 1,
-            _ => {}
-        }
-    }
-    pre3.push(b3);
-    pre2.push(b2);
-    // Outside reads: grouping them by producer segment was measured to split bodies (576 -> 49,588
-    // on 25481021: the offsets inside a producer vary per instance); a contiguous run is one word.
-    // The scope tree.
-    struct Node {
-        lo: usize,
-        hi: usize,
-        label: &'static str,
-        kids: Vec<usize>,
-    }
-    let mut nodes = vec![Node {
-        lo: 0,
-        hi: instrs.len(),
-        label: "root",
-        kids: Vec::new(),
-    }];
-    let mut stack = vec![0usize];
-    for &(pos, label, enter) in marks {
-        if enter {
-            let id = nodes.len();
-            nodes.push(Node {
-                lo: pos,
-                hi: pos,
-                label,
-                kids: Vec::new(),
-            });
-            let parent = *stack.last().unwrap();
-            nodes[parent].kids.push(id);
-            stack.push(id);
-        } else {
-            let id = stack.pop().ok_or("unbalanced scopes")?;
-            nodes[id].hi = pos;
-        }
-    }
-    let new = Mutex::new((0usize, 0u64));
-    let new_by = Mutex::new(HashMap::<&'static str, (usize, u64)>::new());
-    let new_detail = Mutex::new(Vec::<(u32, String)>::new());
-    let new_ids = Mutex::new(Vec::<u128>::new());
-    let der = |lo: usize, hi: usize, label: &'static str| {
-        derive(
-            &instrs[lo..hi],
-            pre3[lo] as usize,
-            pre2[lo] as usize,
-            &absolute,
-            mask,
-            label,
-        )
-    };
-    // A gap's runs of hints are cut one hint a leaf (a hint is a call: it advances the address
-    // and the arena cursor by one); the rest of the gap stays one leaf per run.
-    let gap = |lo: usize, hi: usize| -> Vec<(usize, usize, bool)> {
-        let mut v = Vec::new();
-        let mut i = lo;
-        while i < hi {
-            if matches!(instrs[i], Instr::Hint { .. }) {
-                v.push((i, i + 1, true));
-                i += 1;
-            } else {
-                let mut j = i + 1;
-                while j < hi && !matches!(instrs[j], Instr::Hint { .. }) {
-                    j += 1;
-                }
-                v.push((i, j, false));
-                i = j;
-            }
-        }
-        v
-    };
-    let leaf = |lo: usize, hi: usize, label: &'static str| -> (usize, u128, Vec<u64>) {
-        let (h, words, body) = der(lo, hi, label);
-        let mut r = rom.lock().unwrap();
-        if !matches!(r.get(&h), Some(Some(_))) {
-            let mut n = new.lock().unwrap();
-            n.0 += 1;
-            n.1 += body.n_instrs as u64;
-            let mut nb = new_by.lock().unwrap();
-            let e = nb.entry(label).or_default();
-            e.0 += 1;
-            e.1 += body.n_instrs as u64;
-            new_detail.lock().unwrap().push((
-                body.n_instrs,
-                format!(
-                    "{label}#{} [{}] words {} (outside {}, values {}) abs-reads {}{}",
-                    body.n_instrs,
-                    kinds(&instrs[lo..hi]),
-                    body.n_words,
-                    body.val0 - W_EXT0,
-                    body.n_words - body.val0,
-                    {
-                        let mut v = Vec::new();
-                        let mut n = 0usize;
-                        for ins in &instrs[lo..hi] {
-                            let mut i2 = ins.clone();
-                            for_each_addr(&mut i2, &mut |x: &mut Addr| {
-                                if x.0 == 0 || absolute.get(x.0 as usize).copied().unwrap_or(false)
-                                {
-                                    n += 1;
-                                }
-                            });
-                        }
-                        v.push(n);
-                        v[0]
-                    },
-                    note_at(lo)
-                ) + &if body.n_instrs <= 6 {
-                    format!(" INSTRS {:?}", &instrs[lo..hi])
-                } else {
-                    String::new()
-                },
-            ));
-            new_ids.lock().unwrap().push(h);
-            r.insert(h, Some(Arc::new(body)));
-        }
-        (lo, h, words)
-    };
-    // Hierarchical: a scope whose whole template is known (seen before, in this block or an
-    // earlier one) is one segment; otherwise it is registered and cut into its scopes and gaps.
-    fn visit<'a>(
-        id: usize,
-        nodes: &[Node],
-        hier: bool,
-        rom: &Rom,
-        der: &(dyn Fn(usize, usize, &'static str) -> (u128, Vec<u64>, Body) + Sync),
-        leaf: &(dyn Fn(usize, usize, &'static str) -> (usize, u128, Vec<u64>) + Sync),
-        gap: &(dyn Fn(usize, usize) -> Vec<(usize, usize, bool)> + Sync),
-        new: &Mutex<(usize, u64)>,
-        _p: std::marker::PhantomData<&'a ()>,
-    ) -> Vec<(usize, u128, Vec<u64>)> {
-        let gap_leaves = |lo: usize, hi: usize, label: &'static str| {
-            gap(lo, hi)
-                .into_iter()
-                .map(|(a, z, h)| leaf(a, z, if h { "hint" } else { label }))
-                .collect::<Vec<_>>()
-        };
-        let n = &nodes[id];
-        if n.hi == n.lo {
-            return Vec::new();
-        }
-        if n.kids.is_empty() {
-            return vec![leaf(n.lo, n.hi, n.label)];
-        }
-        if hier && id != 0 && n.hi - n.lo <= NODE_CAP {
-            let (h, words, body) = der(n.lo, n.hi, n.label);
-            let mut r = rom.lock().unwrap();
-            match r.get(&h) {
-                Some(Some(_)) => return vec![(n.lo, h, words)],
-                Some(None) => {
-                    let mut c = new.lock().unwrap();
-                    c.0 += 1;
-                    c.1 += body.n_instrs as u64;
-                    r.insert(h, Some(Arc::new(body)));
-                    return vec![(n.lo, h, words)];
-                }
-                None => {
-                    r.insert(h, None);
-                }
-            }
-        }
-        let kids: Vec<Vec<(usize, u128, Vec<u64>)>> = n
-            .kids
-            .par_iter()
-            .map(|&k| {
-                visit(
-                    k,
-                    nodes,
-                    hier,
-                    rom,
-                    der,
-                    leaf,
-                    gap,
-                    new,
-                    std::marker::PhantomData,
-                )
-            })
-            .collect();
-        let mut out = Vec::new();
-        let mut at = n.lo;
-        let mut prev: &'static str = "^";
-        for (&k, ko) in n.kids.iter().zip(kids) {
-            let kn = &nodes[k];
-            if kn.hi == kn.lo {
-                continue;
-            }
-            if kn.lo > at {
-                out.extend(gap_leaves(at, kn.lo, gap_label(n.label, prev)));
-            }
-            out.extend(ko);
-            at = kn.hi;
-            prev = kn.label;
-        }
-        if n.hi > at {
-            out.extend(gap_leaves(at, n.hi, gap_label(n.label, prev)));
-        }
-        out
-    }
-    // Leaves: the innermost scopes and the gaps between them (no composite bodies: measured, a
-    // composite body costs its cells at every point and most repeat only twice).
-    let per: Vec<(usize, u128, Vec<u64>)> = visit(
-        0,
-        &nodes,
-        false,
-        rom,
-        &der,
-        &leaf,
-        &gap,
-        &new,
-        std::marker::PhantomData,
-    );
-    debug_assert!(per.windows(2).all(|w| w[0].0 < w[1].0));
-    let seg_lo: Vec<usize> = per.iter().map(|p| p.0).collect();
-    check_tiling(&instrs, &seg_lo)?;
-    let per: Vec<(u128, Vec<u64>)> = per.into_iter().map(|p| (p.1, p.2)).collect();
-    let segs_n = per.len();
-    // Each scope's leaf range and key (its leaves' bodies in order).
-    let range = |lo: usize, hi: usize| {
-        (
-            seg_lo.partition_point(|&x| x < lo),
-            seg_lo.partition_point(|&x| x < hi),
-        )
-    };
-    let keyed: Vec<(usize, usize, u128)> = nodes
-        .par_iter()
-        .map(|n| {
-            let (a, b) = range(n.lo, n.hi);
-            let mut h = H2::new();
-            for p in &per[a..b] {
-                h.u(p.0 as u64);
-                h.u((p.0 >> 64) as u64);
-            }
-            (a, b, h.fin())
-        })
-        .collect();
-    // Entries. Hierarchical (transposed): a run of sibling scopes with one key is laid out position
-    // by position, one entry per position over the run (count = run length, segment stride = the
-    // scope's leaves); everything else is cut into runs of one body with affine words.
-    let mut entries = Vec::new();
-    let mut words_total = 0u64;
-    let affine_runs = |idx: &[usize], seg_stride: usize, out: &mut Vec<Entry>, wt: &mut u64| {
-        let mut i = 0usize;
-        while i < idx.len() {
-            let (h, w0) = &per[idx[i]];
-            let mut count = 1usize;
-            let mut stride: Vec<i64> = vec![0; w0.len()];
-            if i + 1 < idx.len() && per[idx[i + 1]].0 == *h {
-                let d: Vec<i64> = per[idx[i + 1]]
-                    .1
-                    .iter()
-                    .zip(w0)
-                    .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
-                    .collect();
-                let fits = |q: usize, ws: &[u64]| {
-                    ws.iter()
-                        .zip(w0)
-                        .zip(&d)
-                        .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
-                };
-                if fits(1, &per[idx[i + 1]].1) {
-                    stride = d.clone();
-                    count = 2;
-                    while i + count < idx.len()
-                        && per[idx[i + count]].0 == *h
-                        && fits(count, &per[idx[i + count]].1)
-                    {
-                        count += 1;
-                    }
-                }
-            }
-            *wt += w0.len() as u64;
-            out.push(Entry {
-                body: *h,
-                first_seg: idx[i],
-                count: count as u32,
-                seg_stride: if count > 1 { seg_stride as u32 } else { 1 },
-                base: w0.clone(),
-                stride,
-            });
-            i += count;
-        }
-    };
-    if !hier {
-        let all: Vec<usize> = (0..per.len()).collect();
-        affine_runs(&all, 1, &mut entries, &mut words_total);
-    } else {
-        // Items of a scope: its child scopes and the leaves between them, in order.
-        fn plan(
-            id: usize,
-            nodes: &[Node],
-            keyed: &[(usize, usize, u128)],
-            per: &[(u128, Vec<u64>)],
-            affine_runs: &dyn Fn(&[usize], usize, &mut Vec<Entry>, &mut u64),
-            out: &mut Vec<Entry>,
-            wt: &mut u64,
-        ) {
-            let (a, b, _) = keyed[id];
-            // (leaf lo, leaf hi, key, child scope)
-            let mut items: Vec<(usize, usize, u128, Option<usize>)> = Vec::new();
-            let mut at = a;
-            for &k in &nodes[id].kids {
-                let (ka, kb, kk) = keyed[k];
-                if kb == ka {
-                    continue;
-                }
-                for s in at..ka {
-                    items.push((s, s + 1, per[s].0, None));
-                }
-                items.push((ka, kb, kk, Some(k)));
-                at = kb;
-            }
-            for s in at..b {
-                items.push((s, s + 1, per[s].0, None));
-            }
-            let mut i = 0usize;
-            while i < items.len() {
-                let (lo, hi, key, kid) = items[i];
-                let n = hi - lo;
-                let mut j = i + 1;
-                while j < items.len() && items[j].2 == key && items[j].1 - items[j].0 == n {
-                    j += 1;
-                }
-                let r = j - i;
-                if r >= 2 && n > 1 {
-                    for pos in 0..n {
-                        let idx: Vec<usize> = (0..r).map(|q| lo + pos + q * n).collect();
-                        affine_runs(&idx, n, out, wt);
-                    }
-                } else if r >= 2 {
-                    let idx: Vec<usize> = (lo..lo + r).collect();
-                    affine_runs(&idx, 1, out, wt);
-                } else if let Some(k) = kid {
-                    plan(k, nodes, keyed, per, affine_runs, out, wt);
-                } else {
-                    affine_runs(&[lo], 1, out, wt);
-                }
-                i = j;
-            }
-        }
-        plan(
-            0,
-            &nodes,
-            &keyed,
-            &per,
-            &affine_runs,
-            &mut entries,
-            &mut words_total,
-        );
-    }
-    // Every segment in exactly one entry instance.
-    {
-        let mut seen = vec![false; per.len()];
-        for e in &entries {
-            for q in 0..e.count as usize {
-                let s = e.first_seg + q * e.seg_stride as usize;
-                if std::mem::replace(&mut seen[s], true) {
-                    return Err(format!("segment {s} in two entries"));
-                }
-            }
-        }
-        if seen.iter().any(|x| !x) {
-            return Err("a segment in no entry".into());
-        }
-    }
-    let tpl_s = t.elapsed().as_secs_f64();
-    let r = rom.lock().unwrap();
-    let mut rows = [0usize; NUM_CHIPS];
-    for e in &entries {
-        let b = r[&e.body].as_ref().expect("a used body is held");
-        for c in 0..NUM_CHIPS {
-            rows[c] += b.rows[c] as usize * e.count as usize;
-        }
-    }
-    drop(r);
-    let (new_bodies, new_instrs) = *new.lock().unwrap();
-    let mut new_by: Vec<(&'static str, usize, u64)> = new_by
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|(l, (n, i))| (l, n, i))
-        .collect();
-    new_by.sort_by_key(|x| std::cmp::Reverse(x.2));
-    let mut new_detail = new_detail.into_inner().unwrap();
-    new_detail.sort_by_key(|x| std::cmp::Reverse(x.0));
-    let new_detail: Vec<String> = new_detail.into_iter().take(8).map(|x| x.1).collect();
-    Ok(Derived {
-        sched: Schedule {
-            entries,
-            rows,
-            seg_body: per.iter().map(|p| p.0).collect(),
-        },
-        per,
-        instrs,
-        plan_s,
-        emit_s,
-        tpl_s,
-        segs: segs_n,
-        words_total,
-        new_bodies,
-        new_instrs,
-        new_by,
-        new_detail,
-        new_ids: new_ids.into_inner().unwrap(),
-    })
 }
 
 /// A page of one chip: entry `e`'s piece (`d`, rows from `start`), repeats `q0..q0 + 2^k`.
@@ -1698,46 +626,6 @@ fn bits_desc(r: usize) -> impl Iterator<Item = (usize, usize)> {
         left ^= 1 << bit;
         Some((start, bit))
     })
-}
-
-/// Every chip's pages, largest first (each page aligned to its size).
-fn layout(entries: &[Entry], rom: &RomMap) -> Vec<Vec<Page>> {
-    let bodies: Vec<&Body> = entries.iter().map(|e| &*rom[&e.body]).collect();
-    (0..NUM_CHIPS)
-        .into_par_iter()
-        .map(|c| {
-            // Largest first, stable: a bucket per page size.
-            let mut buckets: Vec<Vec<Page>> = vec![Vec::new(); 64];
-            for (ei, e) in entries.iter().enumerate() {
-                let r = bodies[ei].rows[c] as usize;
-                if r == 0 {
-                    continue;
-                }
-                for (start, d) in bits_desc(r) {
-                    for (q0, k) in bits_desc(e.count as usize) {
-                        buckets[63 - (k + d)].push(Page {
-                            e: ei as u32,
-                            d: d as u8,
-                            k: k as u8,
-                            start: start as u32,
-                            q0: q0 as u32,
-                            offset: 0,
-                        });
-                    }
-                }
-            }
-            let mut pages = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
-            let mut at = 0u64;
-            for b in buckets {
-                for mut p in b {
-                    p.offset = at;
-                    at += 1u64 << (p.k + p.d);
-                    pages.push(p);
-                }
-            }
-            pages
-        })
-        .collect()
 }
 
 /// Level 1's page order version: 2 = every group one unit (change L3); 3 = layout v3 (feature
@@ -2003,6 +891,7 @@ pub(crate) fn page_order_v2<T: Sync>(
 /// covering every leaf (checked, with every repeat's rows); an item's repeats hold consecutive
 /// leaves of one template, so its emission rows are contiguous and a page's rows are its first
 /// row + (q0 + q) x rows per repeat + start + r ([`layout_items`]).
+#[cfg(feature = "canon-tiers")]
 pub(crate) fn page_order_v3(
     items: &[(usize, usize, [u64; NUM_CHIPS], u32)],
     seg_rows: &[[u32; NUM_CHIPS]],
@@ -2078,41 +967,6 @@ pub(crate) fn page_order_v3(
             Ok(order)
         })
         .collect()
-}
-
-/// [`affine_runs`] of each stretch between the units and of each unit on its own (leaf indices of
-/// the whole program): no entry crosses a unit edge, and those outside the units are EXACTLY each
-/// stretch's affine runs, as [`page_order_v2`] pages them.
-pub(crate) fn affine_runs_v2<T: Sync>(
-    per: &[T],
-    class: impl Fn(&T) -> u128 + Sync + Copy,
-    words: impl Fn(&T) -> &[u64] + Sync + Copy,
-    units: &[(usize, usize)],
-) -> Result<Vec<Entry>, String> {
-    let mut cuts: Vec<(usize, usize)> = Vec::with_capacity(2 * units.len() + 1);
-    let mut at = 0usize;
-    for &(lo, hi) in units {
-        if lo < at || hi < lo || hi > per.len() {
-            return Err(format!(
-                "a unit ({lo}..{hi}) is not after the leaves before it"
-            ));
-        }
-        cuts.push((at, lo));
-        cuts.push((lo, hi));
-        at = hi;
-    }
-    cuts.push((at, per.len()));
-    let parts: Vec<Vec<Entry>> = cuts
-        .par_iter()
-        .map(|&(lo, hi)| {
-            let mut es = affine_runs(&per[lo..hi], class, words);
-            for e in &mut es {
-                e.first_seg += lo;
-            }
-            es
-        })
-        .collect();
-    Ok(parts.concat())
 }
 
 /// ★ Version 2's pages as ENTRY pages (the verifier's flat path, any schedule): `entries` are
@@ -2278,23 +1132,6 @@ pub(crate) fn layout_v2_entries(
         .collect()
 }
 
-fn log2_ceil(n: usize) -> usize {
-    n.max(2).next_power_of_two().trailing_zeros() as usize
-}
-
-fn random_point(n: usize, seed: u64) -> Vec<FEE> {
-    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let mut next = move || {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        FE::from(x)
-    };
-    (0..n)
-        .map(|_| FEE::new(core::array::from_fn(|_| next())))
-        .collect()
-}
-
 fn fe_i64(x: i64) -> FE {
     if x >= 0 {
         FE::from(x as u64)
@@ -2447,158 +1284,7 @@ fn eval_chip(
         )
 }
 
-/// The reference: the real program's rows of chip `c`, placed by the true layout, at `r`.
-fn reference_chip(
-    c: usize,
-    real: &compiler::ColumnGroup,
-    seg_first: &[usize],
-    entries: &[Entry],
-    pages: &[Page],
-    r: &[FEE],
-    mask: &[bool],
-) -> Vec<FEE> {
-    let eq = multilinear::eq::eq_evals(r);
-    let w = real.width;
-    pages
-        .par_iter()
-        .map(|p| {
-            let e = &entries[p.e as usize];
-            let mut out = vec![FEE::zero(); w];
-            let rows_d = 1usize << p.d;
-            for q in 0..(1usize << p.k) {
-                let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
-                let base_row = seg_first[seg] + p.start as usize;
-                for j in 0..rows_d {
-                    let i = p.offset as usize + q * rows_d + j;
-                    let row = base_row + j;
-                    for col in 0..w {
-                        if mask[col] {
-                            continue;
-                        }
-                        let v = &real.data[row * w + col];
-                        if *v != FE::zero() {
-                            out[col] += v * &eq[i];
-                        }
-                    }
-                }
-            }
-            let _ = c;
-            out
-        })
-        .reduce(
-            || vec![FEE::zero(); w],
-            |mut x, y| {
-                for (a, b) in x.iter_mut().zip(y) {
-                    *a += b;
-                }
-                x
-            },
-        )
-}
-
-/// Piece 5 (the prover's side of the paged level 1): each chip's row order, `order[c][i]` = the
-/// emission-order row the layout places at row `i` (pages instance-major, as `reference_chip` reads
-/// them). Real rows only; padding rows stay where they are.
-pub(crate) fn page_order(
-    entries: &[Entry],
-    rom: &RomMap,
-    pages: &[Vec<Page>],
-    seg_body: &[u128],
-) -> Vec<Vec<u32>> {
-    let mut seg_first: Vec<Vec<u32>> = (0..NUM_CHIPS)
-        .map(|_| Vec::with_capacity(seg_body.len()))
-        .collect();
-    let mut at = [0u32; NUM_CHIPS];
-    let mut last: Option<(u128, &Body)> = None;
-    for h in seg_body {
-        let b = match last {
-            Some((lh, lb)) if lh == *h => lb,
-            _ => {
-                let b: &Body = &rom[h];
-                last = Some((*h, b));
-                b
-            }
-        };
-        for c in 0..NUM_CHIPS {
-            seg_first[c].push(at[c]);
-            at[c] += b.rows[c];
-        }
-    }
-    (0..NUM_CHIPS)
-        .into_par_iter()
-        .map(|c| {
-            let mut order = vec![u32::MAX; at[c] as usize];
-            // Pages are placed back to back in offset order: cut the order into one slice a page
-            // and fill the pages in parallel.
-            let mut slices: Vec<(&Page, &mut [u32])> = Vec::with_capacity(pages[c].len());
-            let mut rest: &mut [u32] = &mut order;
-            let mut next = 0u64;
-            for p in &pages[c] {
-                assert_eq!(p.offset, next, "pages back to back");
-                let len = 1usize << (p.k + p.d);
-                let (s, tail) = rest.split_at_mut(len);
-                slices.push((p, s));
-                rest = tail;
-                next += len as u64;
-            }
-            slices.into_par_iter().with_min_len(64).for_each(|(p, s)| {
-                let e = &entries[p.e as usize];
-                let rows_d = 1usize << p.d;
-                for q in 0..(1usize << p.k) {
-                    let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
-                    let base = seg_first[c][seg] + p.start;
-                    for (j, o) in s[q * rows_d..(q + 1) * rows_d].iter_mut().enumerate() {
-                        *o = base + j as u32;
-                    }
-                }
-            });
-            order
-        })
-        .collect()
-}
-
-/// [`page_order`] with each segment's rows per chip given (no body lookups), each chip's segment
-/// starts made inside its own task.
-pub(crate) fn page_order_rows(
-    entries: &[Entry],
-    pages: &[Vec<Page>],
-    seg_rows: &[[u32; NUM_CHIPS]],
-) -> Vec<Vec<u32>> {
-    (0..NUM_CHIPS)
-        .into_par_iter()
-        .map(|c| {
-            let mut seg_first: Vec<u32> = Vec::with_capacity(seg_rows.len());
-            let mut at = 0u32;
-            for r in seg_rows {
-                seg_first.push(at);
-                at += r[c];
-            }
-            let mut order = vec![u32::MAX; at as usize];
-            let mut slices: Vec<(&Page, &mut [u32])> = Vec::with_capacity(pages[c].len());
-            let mut rest: &mut [u32] = &mut order;
-            for p in &pages[c] {
-                let len = 1usize << (p.k + p.d);
-                let (s, tail) = rest.split_at_mut(len);
-                slices.push((p, s));
-                rest = tail;
-            }
-            slices.into_par_iter().with_min_len(64).for_each(|(p, s)| {
-                let e = &entries[p.e as usize];
-                let rows_d = 1usize << p.d;
-                for q in 0..(1usize << p.k) {
-                    let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
-                    let base = seg_first[seg] + p.start;
-                    for (j, o) in s[q * rows_d..(q + 1) * rows_d].iter_mut().enumerate() {
-                        *o = base + j as u32;
-                    }
-                }
-            });
-            order
-        })
-        .collect()
-}
-
-/// Prover's schedule (piece 5, feature 1): the leaves cut as [`schedule_from`] cuts them (the
+/// Prover's schedule (piece 5, feature 1): the leaves cut as `schedule_of` cuts them (the
 /// innermost census scopes, the gaps between them, a gap's hints one a leaf), each leaf relocated
 /// ONCE (copy a of [`derive`]) and compiled once into unpadded rows, its body id a digest of those
 /// rows' non-multiplicity cells and its rows per chip read off them: no second copy, no per-cell
@@ -2821,10 +1507,6 @@ fn order_v3(
 ) -> Result<Vec<Vec<u32>>, String> {
     Err("layout v3: not in this build".into())
 }
-
-/// The leaves (instruction ranges, a partition of the program in order) and each leaf's rows per
-/// chip, beside the page order: what lever (a)'s row pass needs to place each row.
-pub(crate) type LeafRows = (Vec<(usize, usize)>, Vec<[u32; NUM_CHIPS]>);
 
 /// [`order_fast`] with the leaves and their rows per chip.
 pub(crate) fn order_fast_full(
@@ -3212,104 +1894,6 @@ fn derive_fast(
     (h, words, rows)
 }
 
-/// PoC A/B arm: derive the order but leave level 1 in emission order (prices the schedule alone).
-const SCHEDULE_ONLY: bool = false;
-
-/// PoC: level 1's program paged in place of its emission order, from the census marks its walk
-/// recorded: every chip's real rows placed by the host layout, except `B3L` (kept in emission
-/// order: its head values come from the lean fill in emission order). The order is kept for
-/// [`page_records`]. Returns the seconds of the schedule, layout + order, and the permute.
-pub(crate) fn page_program(
-    program: &mut compiler::LfmProgram,
-    marks: Vec<(usize, &'static str, bool)>,
-) -> Result<(f64, f64, f64), String> {
-    let t = Instant::now();
-    let rom: Rom = Mutex::new(HashMap::new());
-    let mask = mult_mask();
-    let instrs = std::mem::take(&mut program.instrs);
-    let d = schedule_from(instrs, marks, 0.0, 0.0, &rom, &mask, false);
-    let d = match d {
-        Ok(d) => d,
-        Err(e) => return Err(format!("paged level 1: {e}")),
-    };
-    let Derived { sched, instrs, .. } = d;
-    program.instrs = instrs;
-    let sched_s = t.elapsed().as_secs_f64();
-    let t = Instant::now();
-    let romv: RomMap = rom
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|b| (k, b)))
-        .collect();
-    let pages = layout(&sched.entries, &romv);
-    let mut order = page_order(&sched.entries, &romv, &pages, &sched.seg_body);
-    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
-    let order_s = t.elapsed().as_secs_f64();
-    if SCHEDULE_ONLY {
-        return Ok((sched_s, order_s, 0.0));
-    }
-    let t = Instant::now();
-    let groups = std::mem::replace(
-        &mut program.groups,
-        compiler::emit_rows(&[], 0, 0).take_groups(),
-    );
-    let arr = groups.into_array_owned();
-    let paged: Vec<compiler::ColumnGroup> = arr
-        .into_par_iter()
-        .enumerate()
-        .map(|(c, g)| {
-            if c == compiler::chip::B3L || g.real_rows == 0 {
-                g
-            } else {
-                permute_group(&g, &order[c])
-            }
-        })
-        .collect();
-    let paged: [compiler::ColumnGroup; NUM_CHIPS] =
-        paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
-    program.groups = compiler::LfmColumnGroups::from_array(paged);
-    program.page = Some(Arc::new(compiler::PageOrder { order, inv: None }));
-    Ok((sched_s, order_s, t.elapsed().as_secs_f64()))
-}
-
-/// PoC (two cards): a compiled level-1 range leaf paged as the closed level 1 is: the order
-/// [`order_fast`] derives from the census marks of its walk, every chip's real rows taken through
-/// it exactly as `compiler::join_slices_paged` does (a chip whose order does not cover its real
-/// rows, or of no width, is kept). `keep`: hold the order for [`page_records`] (the prover; a
-/// verifier passes false).
-pub(crate) fn page_compiled(
-    program: &mut compiler::LfmProgram,
-    marks: &[(usize, &'static str, bool)],
-    keep: bool,
-) -> Result<f64, String> {
-    let t = Instant::now();
-    let order = order_fast(&program.instrs, marks, program.num_addrs, None)?;
-    let groups = std::mem::replace(
-        &mut program.groups,
-        compiler::emit_rows(&[], 0, 0).take_groups(),
-    );
-    let arr = groups.into_array_owned();
-    let paged: Vec<compiler::ColumnGroup> = arr
-        .into_par_iter()
-        .enumerate()
-        .map(|(c, g)| {
-            if g.width == 0 || order[c].len() != g.real_rows {
-                g
-            } else {
-                permute_group(&g, &order[c])
-            }
-        })
-        .collect();
-    let paged: [compiler::ColumnGroup; NUM_CHIPS] =
-        paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
-    program.groups = compiler::LfmColumnGroups::from_array(paged);
-    if keep {
-        program.page = Some(Arc::new(compiler::PageOrder { order, inv: None }));
-    }
-    Ok(t.elapsed().as_secs_f64())
-}
-
 /// PoC (two cards, deferred paging): `program` paged by `order` into a new program that owns the
 /// order (for the records gather): its instructions copied, every chip's real rows taken through
 /// the order by `compiler::join_slices_paged`'s rule (a chip the order does not cover, or of no
@@ -3489,155 +2073,6 @@ pub(crate) fn permute_group(group: &compiler::ColumnGroup, order: &[u32]) -> com
     }
 }
 
-/// `group`'s columns with its real rows taken through `order` (the paged form of
-/// `wlfm::group_columns_tiled_par`: tiles of rows, each tile writing its rows of every column),
-/// zero padded to `padded_rows`.
-pub(crate) fn columns_paged(group: &compiler::ColumnGroup, order: &[u32]) -> Vec<Vec<FE>> {
-    const TILE: usize = 1 << 12;
-    let (w, real, padded) = (group.width, order.len(), group.padded_rows);
-    if w == 0 {
-        return Vec::new();
-    }
-    let mut columns: Vec<Vec<FE>> = (0..w).map(|_| vec![FE::zero(); padded]).collect();
-    let mut tiles: Vec<Vec<&mut [FE]>> = (0..real.div_ceil(TILE))
-        .map(|_| Vec::with_capacity(w))
-        .collect();
-    for column in columns.iter_mut() {
-        for (t, cells) in column[..real].chunks_mut(TILE).enumerate() {
-            tiles[t].push(cells);
-        }
-    }
-    tiles.into_par_iter().enumerate().for_each(|(t, mut outs)| {
-        let rows = &order[t * TILE..((t + 1) * TILE).min(real)];
-        for (i, &r) in rows.iter().enumerate() {
-            let row = &group.data[r as usize * w..(r as usize + 1) * w];
-            for (column, out) in outs.iter_mut().enumerate() {
-                out[i] = row[column];
-            }
-        }
-    });
-    columns
-}
-
-#[cfg(test)]
-/// The level-1 program as the PROVER builds it (production emission, the parallel compile, the
-/// admission validator in emission order), with its walk and compile seconds.
-fn prover_program(
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-) -> Result<(compiler::LfmProgram, f64, f64), String> {
-    use crate::block_whir::BlockFormat;
-    let format = BlockFormat::DEFAULT;
-    let presets = super::whir_block::verifier_presets(format);
-    let opts = presets.base_options.clone();
-    let plan = super::levels::level_plan_with(
-        elf.into(),
-        &opts,
-        &format,
-        statement.view(),
-        super::whir_block::PreparedRootsFrom::Commit,
-        None,
-        false,
-    )?;
-    let (program, _, (walk, compiled)) = plan.closed_block_program_marked_timed(true)?;
-    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
-    Ok((program, walk, compiled))
-}
-
-fn vm_hwm_kb() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
-        })
-        .unwrap_or(0)
-}
-
-fn pct(v: &mut [f64], q: f64) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    if v.is_empty() {
-        return 0.0;
-    }
-    v[((v.len() as f64 - 1.0) * q).round() as usize]
-}
-
-/// A level's evaluation, prepared: the bodies it uses, its entries, its pages and one point per
-/// chip ([`eval_job`]); [`eval_jobs`] evaluates several levels at once on the caller's pool.
-pub(crate) struct EvalJob {
-    romv: RomMap,
-    entries: Vec<Entry>,
-    pages: Vec<Vec<Page>>,
-    points: Vec<Vec<FEE>>,
-    widths: Vec<usize>,
-}
-
-pub(crate) fn eval_job(d: &Derived, rom: &Rom, seed: u64) -> EvalJob {
-    let romg = rom.lock().unwrap();
-    let romv: RomMap = d
-        .sched
-        .entries
-        .iter()
-        .map(|e| (e.body, romg[&e.body].clone().expect("a used body is held")))
-        .collect();
-    drop(romg);
-    let entries = d.sched.entries.clone();
-    let pages = layout(&entries, &romv);
-    let real = compiler::emit_rows(&d.instrs, 0, 0).take_groups();
-    let real = real.as_array();
-    EvalJob {
-        points: (0..NUM_CHIPS)
-            .map(|c| random_point(log2_ceil(real[c].real_rows), seed ^ (c as u64 * 7919)))
-            .collect(),
-        widths: (0..NUM_CHIPS).map(|c| real[c].width).collect(),
-        romv,
-        entries,
-        pages,
-    }
-}
-
-/// Every level's layout and columns, all levels' chips as one parallel set: (layout ms, eval ms).
-pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
-    let t = Instant::now();
-    let _pages: Vec<Vec<Vec<Page>>> = jobs
-        .par_iter()
-        .map(|j| layout(&j.entries, &j.romv))
-        .collect();
-    let lay = t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
-    let tasks: Vec<(usize, usize)> = (0..jobs.len())
-        .flat_map(|j| (0..NUM_CHIPS).map(move |c| (j, c)))
-        .collect();
-    let flat: Vec<Vec<FEE>> = tasks
-        .par_iter()
-        .map(|&(j, c)| {
-            let jb = &jobs[j];
-            if jb.pages[c].is_empty() {
-                vec![FEE::zero(); jb.widths[c]]
-            } else {
-                eval_chip(
-                    c,
-                    &jb.entries,
-                    &jb.pages[c],
-                    &jb.romv,
-                    &jb.points[c],
-                    jb.widths[c],
-                )
-            }
-        })
-        .collect();
-    let ev = t.elapsed().as_secs_f64() * 1e3;
-    let mut out: Vec<Vec<Vec<FEE>>> = Vec::new();
-    for (k, v) in flat.into_iter().enumerate() {
-        if k % NUM_CHIPS == 0 {
-            out.push(Vec::new());
-        }
-        out.last_mut().unwrap().push(v);
-    }
-    (lay, ev, out)
-}
-
 /// The test and gate arm: the verifier also builds level 1's items from every group's expanded
 /// leaves and refuses unless they are its direct items and those expand to every leaf
 /// (`sched2::items::verifier_v3`), and checks level 1's digested columns against its whole paged
@@ -3658,6 +2093,11 @@ pub(crate) fn full_check() -> bool {
 #[cfg(any(test, feature = "canon-tiers"))]
 #[path = "sched2.rs"]
 pub(crate) mod sched2;
+
+#[cfg(test)]
+mod testkit;
+#[cfg(test)]
+pub(crate) use testkit::*;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3727,9 +2167,11 @@ pub(crate) mod tests {
 
     pub(crate) struct Out {
         pub(crate) block: u64,
+        #[allow(dead_code)]
         pub(crate) line: String,
         pub(crate) eval12_ms: f64,
         pub(crate) eval1_ms: f64,
+        #[allow(dead_code)]
         pub(crate) lay_ms: f64,
         pub(crate) ew: u64,
         pub(crate) pages: u64,

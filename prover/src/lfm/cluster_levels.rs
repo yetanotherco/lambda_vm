@@ -1107,10 +1107,10 @@ fn range_leaf_from_keyed(
     Ok(words)
 }
 
-/// Design B verifier, the stand-in schedule of range leaf `leaf`: its instructions as the
-/// two-card prover pages them, its address count and its census marks.
+/// Tests: range leaf `leaf`'s instructions as the two-card prover pages them, its address count and
+/// its census marks.
+#[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))]
-#[cfg_attr(feature = "canon-tiers", allow(dead_code))]
 pub(crate) fn range_leaf_source(
     plan: &WhirBlockPlan,
     leaf: usize,

@@ -548,6 +548,15 @@ fn stamp_at(bytes: &[u8]) -> Result<std::ops::Range<usize>, String> {
     Ok(at..r.at)
 }
 
+/// Tests' release tool: the ids of the ROM and the macros a bundle states ([`ReleaseIds`], after the
+/// stamp: the ELF's, the shape table's, the ROM's, the macros') set to `rom` and `macros`.
+#[cfg(test)]
+pub(crate) fn set_release_files(bytes: &mut [u8], rom: &[u8; 32], macros: &[u8; 32]) {
+    let ids = stamp_at(bytes).expect("a bundle").end;
+    bytes[ids + 64..ids + 96].copy_from_slice(rom);
+    bytes[ids + 96..ids + 128].copy_from_slice(macros);
+}
+
 /// A bundle's name for people: the first 8 bytes of the BLAKE3 of its bytes without the stamp. A
 /// release's two bundles differ in the stamp alone ([`same_after_the_stamp`]), so the prover that
 /// made a file and the verifier that refuses it print one name, or two when their releases differ.
@@ -1355,6 +1364,12 @@ mod tests {
         assert!(e.contains("the piece library"), "{e}");
         assert_eq!(b.ids, ids);
         assert_eq!(b.buses.len(), buses.len());
+        // The test tool's edit of the ROM's and the macros' ids touches those two alone.
+        let mut t = bytes.clone();
+        set_release_files(&mut t, &[8; 32], &[9; 32]);
+        let mut want = ids;
+        (want.rom, want.macros) = ([8; 32], [9; 32]);
+        assert_eq!(KcBundle::parse(&t).expect("parses").ids, want);
         assert_eq!(b.rows.len(), rows.len());
         for list in [vec![None, Some(7u64)], vec![Some(1), Some(2), None]] {
             let d = entry_digest(&super::super::whir_block::kc::fixed_rows_bytes(&list));
@@ -2226,9 +2241,15 @@ mod tests {
             vec![
                 ("lfm/sched2.rs".to_string(), "full_emission".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
-                ("lfm/sched2.rs".to_string(), "schedule_of_v2_of".to_string()),
-                ("lfm/sched2.rs".to_string(), "schedule_plan".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
+                (
+                    "lfm/sched2_testkit.rs".to_string(),
+                    "schedule_of_v2_of".to_string(),
+                ),
+                (
+                    "lfm/sched2_testkit.rs".to_string(),
+                    "schedule_plan".to_string(),
+                ),
             ]
         );
         // The full check's second walk takes no record, replay or stamp.

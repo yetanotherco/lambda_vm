@@ -1741,16 +1741,32 @@ pub fn compare_key_plans(
     (today.map(|_| ()), lean.map(|_| ()), diffs, today_s, lean_s)
 }
 
+/// Whether this build can compare level 1's rows ([`compare_key_rows`], `lean_plan keyplan` with
+/// `LP_ROWS=1`): one side is the level-1 walk's, which only a build with the design B features has.
+/// A tool asks it before its first job.
+pub fn key_rows_have_the_walk() -> Result<(), String> {
+    if cfg!(all(feature = "canon-tiers", not(feature = "blake2b-320"))) {
+        return Ok(());
+    }
+    Err(
+        "level 1's rows by the walk (LP_ROWS=1) need design B's walk, which only a BLAKE3 build \
+         with the feature designb-v3 has (no blake2b-320 build does): refused"
+            .into(),
+    )
+}
+
 /// Level 1's rows by chip both ways on `statement` under the release verifier key `key` and the
 /// design B ROM `LAMBDA_DESIGNB_KEY` names: the count pass's over the full plan
 /// ([`WhirBlockPlan::count_parts`], `pieces::plan_pieces`) and the walk's schedule's over the lean
 /// plan (`LeafSchedule::totals`, the key path's): `(count, walk, count seconds, walk seconds)`.
+/// Refused before any work in a build without the walk ([`key_rows_have_the_walk`]).
 #[cfg(not(feature = "blake2b-320"))]
 pub fn compare_key_rows(
     elf: &[u8],
     statement: BlockStatement<'_>,
     key: &crate::lfm::verifier_key::VerifierKey,
 ) -> Result<(Vec<usize>, Vec<usize>, f64, f64), String> {
+    key_rows_have_the_walk()?;
     let format = BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let rom = super::super::designb_host::verify::release_key()?
@@ -3176,6 +3192,22 @@ pub fn range_coverage_file(tiers: &[String], leaves: usize, code: u8) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a build with the walk compares level 1's rows; another says so before any work: the
+    /// comparison itself is refused for that, whatever ELF, statement or ROM it is given.
+    #[test]
+    fn a_build_without_the_walk_refuses_the_row_comparison_first() {
+        let walk = cfg!(all(feature = "canon-tiers", not(feature = "blake2b-320")));
+        assert_eq!(key_rows_have_the_walk().is_ok(), walk);
+        #[cfg(not(any(feature = "canon-tiers", feature = "blake2b-320")))]
+        {
+            let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
+            let statement = statement_of_published(bytes).expect("the fixture's statement");
+            let key = crate::lfm::verifier_key::VerifierKey::new(b"no guest");
+            let e = compare_key_rows(b"no guest", statement.view(), &key).unwrap_err();
+            assert!(e.contains("LP_ROWS=1") && e.contains("designb-v3"), "{e}");
+        }
+    }
 
     /// ★ The release shape table, which builds a kind once and shares it across the heights, holds
     /// what building every (kind, height) on its own gives: the same heights held and left out,

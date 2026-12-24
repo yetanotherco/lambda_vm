@@ -121,7 +121,9 @@ struct Frozen {
     rec: Arc<GroupRec>,
     vars: Vec<LitR>,
     /// Per literal slot: its recipe (for the literal-lane check).
+    #[allow(dead_code)]
     slot_rec: Vec<LitR>,
+    #[allow(dead_code)]
     nodes: usize,
 }
 
@@ -633,6 +635,7 @@ fn kcreplay() {
     // One oracle walk (every group emitted) per program of a job: the closed block, or each
     // range leaf of a two-card file.
     struct Oracle {
+        #[allow(dead_code)]
         block: u64,
         of: PartsOf,
         plan: Arc<WhirBlockPlan>,
