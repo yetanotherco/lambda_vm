@@ -155,19 +155,24 @@ verifies with `cli verify`.
 
 #### Release files
 
-`cargo build --release -p cli` builds the released program: design B's proof format (the `designb-v3` feature is the cli's default; add `--features cuda` for the card). Its prove and verify read release files that are not in the repository: the K / C and piece bundle, the release macros, the ROM, the tier files and, for design W, its list. Each release's folder holds them with a README.md that names every file and the words that point at them (`LAMBDA_DESIGNB_KC_BUNDLE`, `LAMBDA_DESIGNB_MACROS`, `LAMBDA_DESIGNB_KEY`, `LAMBDA_DESIGNB_TIERS`, `LAMBDA_DESIGNB_RANGE_TIERS`, `LAMBDA_DESIGNB_W_LIST`), and the verifier keys that pin them. The release files are made for the Ethereum guest (`ethrex_gp2`): a prove without them is refused by name.
+`cargo build --release -p cli` builds the released program: design B's proof format (the `designb-v3` feature is the cli's default; add `--features cuda` for the card). Its prove and verify read release files that are not in the repository: the K / C and piece bundle, the release macros, the ROM, the tier files and, for design W, its list. Each release's folder holds them with a README.md that names every file and the words that point at them (`LAMBDA_DESIGNB_KC_BUNDLE`, `LAMBDA_DESIGNB_MACROS`, `LAMBDA_DESIGNB_KEY`, `LAMBDA_DESIGNB_TIERS`, `LAMBDA_DESIGNB_RANGE_TIERS`, `LAMBDA_DESIGNB_W_LIST`), and the verifier keys that pin them. The release files are made for the Ethereum guest (`ethrex_gp2`): `cli prove` without them is refused by name.
 
-**Another program** has no release files. Build the cli without design B, which needs none:
+**Another program** needs no release files. One command makes its package from its ELF, and the package is all its prover and its verifier read beside the VM's own key:
 
 ```sh
-cargo build --release -p cli --no-default-features
+cli vm-key -o vm                                              # once a build: names no program
+cli program-key vm guest.elf --output-len 32 -o guest.pkg     # the program's half, from its ELF
+cli prove-program vm guest.pkg -o guest.proof                 # --input for a private input
+cli verify-program vm guest.pkg guest.proof
 ```
 
-Its prove and verify take the commands above with no release word (the format the prover crate's own tests prove). A file it makes is refused by a design B build, and the other way round.
+`vm` holds the VM's key: the format and the pins of the VM's own files. `guest.pkg` holds the program's key (the digest of its ELF, its prepared roots, its output length), the ELF and its tier file. `verify-program` binds both once and prints the program each proof was checked against, so there is no digest to compare by hand. Trust a package as you trust the ELF: make it yourself, or check the program key's digest, which `program-key` prints, with whoever published it.
 
-The verifier key of this release is tied to the Ethereum block guest: it pins that program and the release files made from it. The key API will change soon so that one generic verifying key plus a small program-specific part works for other guest programs; the caller then checks that the proof's program hash is the one it expects.
+`program-key` runs the program to size its tier entries: once with no input, or once for each `--input`. A proof of a larger shape is refused by name, by the prover and by the verifier; `--tier-rungs N` adds N entries above the largest run. The public output is 0, 32 or 192 bytes long. A process serves one program, and these packages take one-card proofs only.
 
-How verifier keys are made is temporary: today a design B key is made by `lean_plan kcpin` from a key without a bundle, and `cli verifier-key` makes general-format keys. Both will be replaced within days by one generic verifying key plus a small program-specific part; expect the key files and these commands to change.
+`cli import-release` makes the same kind of package from the Ethereum guest's release files, each held to the release's verifier key, and `verify-program` then checks its blocks at the same speed as `verify`.
+
+The general format, which design B builds refuse and which refuses theirs, is still there: `cargo build --release -p cli --no-default-features`.
 
 A design B verify needs a verifier key that pins the release files: the release folder ships one per arm and side (`<arm>-verifier-<1card|2card>.key`, arm `w` = compression 3, `u` = compression 4). Such a key is made from a key without a bundle by `lean_plan kcpin <key without a bundle> <bundle> <key>` (the prover's `lean_plan` example, as the release folder's README says); `cli verifier-key` and `make .../ethrex_gp2.vkey` make keys of the general format, which pin no release file. Take the key of whoever proved the file: a pair's coordinator proves a small block on its own card, and that file needs the 2card key. Current file versions: one card 44 (compression 4) and 45 (compression 3), two cards 0xac, with 0xad on W's last level; older numbers are refused by name.
 
