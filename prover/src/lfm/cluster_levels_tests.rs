@@ -131,8 +131,10 @@ fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
         .map(|(i, word)| Ok((i, vec![word])));
     let pieces = LeafInput::Pieces(pieces);
     let fallback = fill_range_leaf(&level.program, &marks, Clock::reference(), pieces).unwrap();
-    assert!(matches!(fallback, LeafArena::Whole(_)));
-    let proof = fallback.prove(&level, Clock::default()).unwrap();
+    let LeafArena::Whole(arena) = fallback else {
+        panic!("the whole arena");
+    };
+    let proof = prove_level(&level, &arena).unwrap();
     assert_eq!(
         super::super::wire::encode(&control),
         super::super::wire::encode(&proof)
