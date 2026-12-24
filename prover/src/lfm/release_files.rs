@@ -711,8 +711,19 @@ pub(crate) mod tests {
         let key = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
         let mut bytes = macros_bytes(&[(key.into(), test_rec(10))]);
         bytes.pop();
-        let path = std::env::temp_dir().join(format!("cut-macros-{}.bin", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
+        // Beside it two tier files with no entry, which a key of this build must pin too.
+        let tiers = |first| TierFile::new_at(first, b"r".to_vec(), Vec::new()).unwrap();
+        let given = [
+            (MACROS, bytes),
+            (TIERS, tiers(1).to_bytes()),
+            (RANGE_TIERS, tiers(2).to_bytes()),
+        ]
+        .map(|(file, bytes)| {
+            let name = format!("cut-macros-{file}-{}.bin", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            (FILES[file].1, path)
+        });
         let mut start = std::process::Command::new(std::env::current_exe().unwrap());
         for (_, env) in FILES {
             start.env_remove(env);
@@ -720,10 +731,12 @@ pub(crate) mod tests {
         let name = "lfm::release_files::tests::a_start_on_a_cut_file";
         let out = start
             .args(["--exact", name, "--ignored", "--nocapture"])
-            .env(FILES[MACROS].1, &path)
+            .envs(given.iter().map(|(env, path)| (*env, path)))
             .output()
             .unwrap();
-        std::fs::remove_file(&path).unwrap();
+        for (_, path) in &given {
+            std::fs::remove_file(path).unwrap();
+        }
         let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
@@ -733,18 +746,19 @@ pub(crate) mod tests {
     #[cfg(feature = "canon-tiers")]
     #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
     fn a_start_on_a_cut_file() {
-        ReleaseFiles::loaded().expect("the header is whole");
+        let files = ReleaseFiles::loaded().expect("the header is whole");
         let e = ReleaseFiles::loaded_to_prove().unwrap_err();
         assert!(
             e.contains("release macros") && e.contains("macro 0: truncated"),
             "{e}"
         );
-        // The verify-side start: under a key that pins this very file (so the pin holds), the parse
-        // refuses it too.
-        let digest = crate::lfm::designb_host::verify::release_macros_digest()
-            .expect("the header is whole")
-            .expect("a macro file is given");
-        let key = VerifierKey::new(b"elf").with_designb_macros(digest);
+        // The verify-side start: under a key that pins these very files (so every pin holds), the
+        // parse refuses it too.
+        let mut key = VerifierKey::new(b"elf").with_designb_macros(files.0[MACROS].unwrap());
+        if let (Some(one), Some(range)) = (files.0[TIERS], files.0[RANGE_TIERS]) {
+            key = key.with_designb_tiers(one).with_designb_range_tiers(range);
+        }
+        assert_eq!(files.held_to(&key), Ok(()));
         let e = ReleaseFiles::hold_loaded(&key).unwrap_err();
         assert!(e.contains("macro 0: truncated"), "{e}");
     }
