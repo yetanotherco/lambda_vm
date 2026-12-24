@@ -401,7 +401,9 @@ pub(crate) enum MemoState {
 pub(crate) type Memo = Mutex<HashMap<String, MemoState>>;
 /// Structural leaf digest -> the leaves met under it: each one's whole structural stream and its
 /// v1 body (id, first value word). A hit needs the stream equal: the digest only finds the bucket.
-pub(crate) type DMap = Mutex<IdMap<u128, Vec<ShapeEntry>>>;
+pub(crate) type DMap = Mutex<Shapes>;
+/// A [`DMap`]'s buckets.
+pub(crate) type Shapes = IdMap<u128, Vec<ShapeEntry>>;
 /// One leaf structure of a [`DMap`] bucket: its stream ([`Sh`]) and its body (id, first value word).
 pub(crate) type ShapeEntry = (Arc<[u64]>, (u128, u32));
 
@@ -4003,7 +4005,7 @@ pub(crate) struct EntryWalk {
 /// missing. An id that a macro record or a piece template NAMES was not emitted here, so it is
 /// never taken from the walk's bodies, whatever else derived it: it stays missing, and refused.
 fn local_bodies(
-    ctx: &Ctx<'_>,
+    held: &Rom,
     parts: &WalkParts,
     lacking: Vec<u128>,
     (rom, facts): (&RomMap, &FactsMap),
@@ -4020,7 +4022,7 @@ fn local_bodies(
             named.extend(c.info.rec.runs.iter().map(|r| (r.body, ())));
         }
     }
-    let held = ctx.rom.lock().unwrap();
+    let held = held.lock().unwrap();
     let (mut rom, mut facts) = (rom.clone(), facts.clone());
     let mut missing = Vec::new();
     for h in lacking {
@@ -4197,7 +4199,7 @@ pub(crate) fn schedule_entries(
     let units = units_of_parts(&parts);
     let t = Instant::now();
     let (local, missing) = match units_with {
-        Some((rom, facts, _)) => local_bodies(ctx, &parts, missing, (rom, facts)),
+        Some((rom, facts, _)) => local_bodies(ctx.rom, &parts, missing, (rom, facts)),
         None => (None, missing),
     };
     let v2 = match units_with {
@@ -5631,6 +5633,75 @@ mod tests {
         out
     }
     use super::*;
+
+    /// ★ A template the ROM lacks is taken from the walk's own bodies only when a group the walk
+    /// emitted has it and no macro record names it; else it stays missing, and the proof is refused.
+    #[test]
+    fn only_an_emitted_template_is_taken_from_the_walk() {
+        let body = |n: u64| {
+            let mut b = super::super::Body {
+                rows: [0; NUM_CHIPS],
+                width: [0; NUM_CHIPS],
+                cst: Default::default(),
+                word: Default::default(),
+                n_words: 3,
+                val0: 3,
+                n_instrs: 1,
+                label: "leaf",
+                nz: Default::default(),
+            };
+            (b.rows[0], b.width[0]) = (1, 1);
+            b.cst[0].push(crate::tables::types::FE::from(n));
+            b.word[0].push(super::super::NONE);
+            Some(Arc::new(b))
+        };
+        let held: Rom = Mutex::new([(0xa, body(1)), (0xb, body(2)), (0xc, body(3))].into());
+        let group = |captured: bool| GroupPart {
+            rec: Arc::new(kcclose::test_rec(1)),
+            args: Args {
+                label: 0,
+                carried: Vec::new(),
+                answers: Vec::new(),
+                hinted_end: 0,
+            },
+            cap: captured.then(Vec::new),
+            f: 1,
+            b3: 0,
+            b2: 0,
+            cut: None,
+            calls: Vec::new(),
+            ports: Vec::new(),
+        };
+        let parts = |groups: Vec<GroupPart>| WalkParts {
+            front: Flat::default(),
+            groups,
+            tail: Flat::default(),
+            front_end: 1,
+            absolute: Arc::from(Vec::new()),
+            keys: Vec::new(),
+        };
+        let (rom, facts) = (RomMap::default(), FactsMap::default());
+        let ids = || vec![0xa, 0xb, 0xc];
+        let take = |held: &Rom, p: &WalkParts| {
+            let (local, missing) = local_bodies(held, p, ids(), (&rom, &facts));
+            let (r, f) = local.expect("templates were lacking");
+            assert_eq!(r.len(), f.len());
+            (r.len(), missing)
+        };
+        assert_eq!(take(&held, &parts(vec![group(false)])), (3, vec![]));
+        assert_eq!(take(&held, &parts(vec![group(true)])), (0, ids()));
+        // The same templates emitted beside: the record's stay refused.
+        let both = parts(vec![group(false), group(true)]);
+        assert_eq!(take(&held, &both), (0, ids()));
+        // One this walk never derived.
+        held.lock().unwrap().remove(&0xb);
+        assert_eq!(take(&held, &parts(vec![group(false)])), (2, vec![0xb]));
+        let (none, missing) = local_bodies(&held, &both, Vec::new(), (&rom, &facts));
+        assert!(
+            none.is_none() && missing.is_empty(),
+            "a full ROM is read as before"
+        );
+    }
 
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding
     /// only empty scopes, runs before, between and after children, the root's own run.

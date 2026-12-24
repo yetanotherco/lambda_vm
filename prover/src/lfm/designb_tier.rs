@@ -795,7 +795,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("u.tiers");
         std::fs::write(&path, &a).unwrap();
-        let loaded = load_tiers(Some(path.clone().into()), "T", 1)
+        let loaded = load_tiers(Some(path.to_string_lossy().into_owned()), "T", 1)
             .unwrap()
             .expect("the file");
         std::fs::write(&path, &b).unwrap();
