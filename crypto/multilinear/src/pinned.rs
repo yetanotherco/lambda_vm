@@ -84,6 +84,16 @@ pub fn unreturnable_free_bytes() -> u64 {
     0
 }
 
+/// How many times the allocator's statistics were refreshed, for a reading
+/// that needs [`unreturnable_free_bytes`] and the allocator's own figures from
+/// one refresh. `None` without the card.
+pub fn stats_epoch() -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    return math_cuda::pinned::stats_epoch();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
 /// Whether the page-locked pool is locked and handing out its memory: an
 /// allocation in [`with_pinned`] comes from it only then. `false` without the
 /// card.

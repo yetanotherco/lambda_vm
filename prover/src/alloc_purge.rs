@@ -370,14 +370,35 @@ pub(crate) fn purgeable(stats: &AllocStats) -> u64 {
 
 /// The freed pages the process keeps and a purge could return: every
 /// [`purgeable`] page of the allocator's own figures but the page-locked
-/// pool's. Free pages the pool's arenas took past the pool count; while buffers
-/// past it are live, theirs may count too, up to the pool's free pages, which
-/// costs at most a purge. Once a one-machine prove retires the pool's netting,
-/// the pool's free pages count as well.
+/// pool's. Free pages the pool's arenas took past the pool count. While buffers
+/// past it are live this reads high, by at most what they hold resident and at
+/// most the arenas' free pages a purge cannot return (the pool's, and untouched
+/// ones past it); by all of those where the system does not say which pages are
+/// resident. That costs at most a purge. Once a one-machine prove retires the
+/// pool's netting, the pool's free pages count as well.
 pub(crate) fn kept_bytes() -> Option<u64> {
-    // The allocator's figures first: they refresh the statistics both read.
-    let all = purgeable(&(hooks()?.stats)()?);
-    Some(all.saturating_sub(multilinear::pinned::unreturnable_free_bytes()))
+    use multilinear::pinned::{stats_epoch, unreturnable_free_bytes};
+    let all = || Some(purgeable(&(hooks()?.stats)()?));
+    kept_from(stats_epoch, all, unreturnable_free_bytes)
+}
+
+/// `all`, which refreshes the allocator's statistics once, less `pool`, which
+/// reads them as they are. Another thread's refresh in between would set the
+/// two against different moments, and the figure could read low: then once
+/// more, and after that `all` whole.
+fn kept_from(
+    mut epoch: impl FnMut() -> Option<u64>,
+    all: impl Fn() -> Option<u64>,
+    pool: impl Fn() -> u64,
+) -> Option<u64> {
+    for _ in 0..2 {
+        let Some(before) = epoch() else { break };
+        let kept = all()?.saturating_sub(pool());
+        if epoch() == Some(before + 1) {
+            return Some(kept);
+        }
+    }
+    all()
 }
 
 /// What a purge returned: jemalloc's resident bytes before less after
@@ -572,25 +593,46 @@ pub(crate) const KEEP_CYCLES_MAX: u64 = 1 << 27;
 /// it keeps (`kept`: freed but resident) are at most [`kept_cap`]. Kept pages
 /// spare the next job its page faults (0.17 s a block on one card, 0.36 s on a
 /// one-host pair; a boundary keeps about 3-6 GiB on today's blocks). No
-/// target, or no headroom reading: purge.
-pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: u64) -> bool {
-    target != u64::MAX
-        && cycles < KEEP_CYCLES_MAX
-        && headroom.is_some_and(|headroom| headroom >= target / 4)
-        && kept <= kept_cap(target)
+/// target, or no reading of the headroom or the pages: purge. The error is the
+/// reason to purge.
+pub(crate) fn keep_pages(
+    cycles: u64,
+    headroom: Option<u64>,
+    kept: Option<u64>,
+    target: u64,
+) -> Result<(), &'static str> {
+    if target == u64::MAX {
+        return Err("no memory target");
+    }
+    if cycles >= KEEP_CYCLES_MAX {
+        return Err("a job of 2^27 cycles or more");
+    }
+    if headroom.is_none_or(|headroom| headroom < target / 4) {
+        return Err("headroom under a quarter of the target");
+    }
+    match kept {
+        None => Err("no reading"),
+        Some(kept) if kept > kept_cap(target) => Err("over the cap"),
+        Some(_) => Ok(()),
+    }
 }
 
 /// [`keep_pages`] on the pages the process keeps now ([`kept_bytes`]), with a
-/// line that says how close they came to the cap; no reading of them purges.
+/// line that says the decision and how close they came to the cap. Whether a
+/// purge then ran is its caller's to say.
 pub(crate) fn keeps_now(cycles: u64, headroom: Option<u64>, target: u64) -> bool {
-    let kept = kept_bytes().unwrap_or(u64::MAX);
+    let kept = kept_bytes();
     let keeps = keep_pages(cycles, headroom, kept, target);
     eprintln!(
-        "ALLOC KEEP: {kept} freed bytes, at most {}: {}",
+        "ALLOC KEEP: freed bytes {}, at most {}: {}",
+        kept.map_or("unavailable".to_string(), |kept| kept.to_string()),
         kept_cap(target),
-        if keeps { "kept" } else { "purged" }
+        keeps.map_or_else(
+            |why| format!("request purge ({why})"),
+            |()| "keep".to_string()
+        )
     );
-    keeps
+    keeps.is_ok()
 }
 
 /// The most freed pages a boundary keeps: 18 GiB, or a sixth of the memory
@@ -981,7 +1023,11 @@ pub(crate) fn purge_unless_retained() -> Option<Purge> {
 /// [`keep_pages`] keeps them.
 fn retained() -> bool {
     let cycles = JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire);
-    !PRESSURE.load(std::sync::atomic::Ordering::Relaxed) && crate::block_whir::retain_room(cycles)
+    if PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("ALLOC KEEP: request purge (memory pressure)");
+        return false;
+    }
+    crate::block_whir::retain_room(cycles)
 }
 
 /// Whether a resident job's end keeps its freed pages: only a job asked to
@@ -1114,17 +1160,39 @@ mod tests {
         ];
         for (cycles, headroom, kept, keeps) in cases {
             assert_eq!(
-                keep_pages(cycles, headroom, kept, target),
+                keep_pages(cycles, headroom, Some(kept), target).is_ok(),
                 keeps,
                 "{cycles} cycles, headroom {headroom:?}, kept {kept}"
             );
         }
-        assert!(!keep_pages(0, Some(u64::MAX), 0, u64::MAX), "no target");
+        let no_target = keep_pages(0, Some(u64::MAX), Some(0), u64::MAX);
+        assert_eq!(no_target, Err("no memory target"));
+        let unread = keep_pages(0, Some(40 * G), None, target);
+        assert_eq!(unread, Err("no reading"));
         // A small host keeps a sixth of its target.
         assert_eq!(kept_cap(48 * G), 8 * G);
         assert_eq!(kept_cap(110 * G), 18 * G);
-        assert!(keep_pages(0, Some(24 * G), 8 * G, 48 * G));
-        assert!(!keep_pages(0, Some(24 * G), 8 * G + 1, 48 * G));
+        assert!(keep_pages(0, Some(24 * G), Some(8 * G), 48 * G).is_ok());
+        let over = keep_pages(0, Some(24 * G), Some(8 * G + 1), 48 * G);
+        assert_eq!(over, Err("over the cap"));
+    }
+
+    /// The pool's pages come off only a figure of the same refresh: with
+    /// another thread's refresh in between the reading is taken again, and
+    /// after a second one nothing comes off.
+    #[test]
+    fn the_pools_pages_come_off_a_figure_of_the_same_refresh_only() {
+        let read = |epochs: &[Option<u64>]| {
+            let mut epochs = epochs.iter().copied();
+            let kept = kept_from(|| epochs.next().expect("a reading"), || Some(10), || 4);
+            assert_eq!(epochs.next(), None, "every epoch read");
+            kept
+        };
+        assert_eq!(read(&[Some(1), Some(2)]), Some(6));
+        assert_eq!(read(&[Some(1), Some(3), Some(3), Some(4)]), Some(6));
+        assert_eq!(read(&[Some(1), Some(3), Some(3), Some(5)]), Some(10));
+        assert_eq!(read(&[None]), Some(10));
+        assert_eq!(kept_from(|| Some(1), || None, || 4), None);
     }
 
     /// An admission purges only when freed pages are there to return: the
@@ -1582,7 +1650,8 @@ mod tests {
         drop(buffer(512 * MIB, 512 * MIB));
 
         let returnable = ((512 + 576) * MIB) as u64;
-        let slack = 64 * MIB as u64;
+        // The allocator's metadata grows with the host's CPU threads.
+        let slack = 128 * MIB as u64;
         let kept = kept_bytes().expect("the allocator's figures");
         assert!(
             (returnable..returnable + slack).contains(&kept),
@@ -1590,12 +1659,8 @@ mod tests {
         );
         // Neither part alone is over the cap, or over an admission's 1 GiB.
         let target = 6 * (kept - slack);
-        assert!(keep_pages(
-            0,
-            Some(target),
-            576 * MIB as u64 + slack,
-            target
-        ));
+        let ordinary = Some(576 * MIB as u64 + slack);
+        assert!(keep_pages(0, Some(target), ordinary, target).is_ok());
         assert!(!keeps_now(0, Some(target), target), "the boundary purges");
         assert!(purge_kept_before_admission());
         let left = kept_bytes().expect("the allocator's figures");

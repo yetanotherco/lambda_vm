@@ -732,6 +732,11 @@ pub fn unreturnable_free_bytes() -> u64 {
     }
 }
 
+/// How many times jemalloc's statistics were refreshed, without a refresh.
+pub fn stats_epoch() -> Option<u64> {
+    control("epoch")
+}
+
 /// A jemalloc control's value; `T` is the control's own type.
 fn control<T: Default>(name: &str) -> Option<T> {
     let name = std::ffi::CString::new(name).ok()?;
