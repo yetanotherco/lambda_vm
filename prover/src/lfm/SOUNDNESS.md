@@ -314,6 +314,14 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   release prologue by digest too. All of these are the key suite's digests
   (BLAKE3, 32 bytes; BLAKE2b-320, 40 bytes, under `blake2b-320`), so taking
   another group's record needs a collision in that hash.
+- *Release macros* (the stored K, C and E group records): a group finds its
+  macro by a text key, two parts of which are short hashes, and takes it only
+  when the structural stream digest of the group's emission (`capture_fits`), or
+  of its K / C bundle record, is the macro's. That digest is the key suite's
+  too. The bodies a macro names are held to the block's own emission when the
+  release is made, not in a verify: the release gate runs every walk against
+  its full emission, and fails unless some proof took each K / C record of the
+  bundle, each stamped template with leaves and each E macro.
 - *Closed items of a K / C record* (layout v3's items, each a run of leaves
   repeated with an affine step) are the period search's result over the
   record's leaves (`sched2::kcclose::close`). The K / C bundle ships them
