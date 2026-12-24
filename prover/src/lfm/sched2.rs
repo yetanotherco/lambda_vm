@@ -119,11 +119,14 @@ pub(crate) struct GroupRec {
     label_fixed: bool,
     /// Change L: the recording's structural stream digest ([`hook::StreamDigest`]; zeros: none,
     /// never captured). A stripped run takes the record only when its own stream has this digest.
-    stream: [u8; 32],
+    stream: KeyDigest,
     /// [`GroupRec::slot_words`], counted at its first use: a record's runs never change once it
     /// is made (they are set once, before any use, in [`record_group`]).
     slot_words: SlotWords,
 }
+
+/// The stream digest of a record that has none.
+const NO_STREAM: KeyDigest = [0; MACRO_DIGEST];
 
 /// A count made at its first use, kept beside the record. Records compare (and print) without it.
 #[derive(Clone, Default)]
@@ -1793,7 +1796,7 @@ fn record_group(
         )
         .of_emission(&instrs, &marks, piece.end_addr - first, &outputs)
     } else {
-        [0; 32]
+        NO_STREAM
     };
     st.post_parts[0] += t_post.elapsed().as_secs_f64() * 1e3;
     let tp = Instant::now();
@@ -2147,7 +2150,7 @@ pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> KeyDigest {
 
 /// What a group's capture produced: its literal lanes, its structural stream digest, its address
 /// count and its bus outputs (own offsets).
-type CaptureOut<'a> = (&'a [u64], Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
+type CaptureOut<'a> = (&'a [u64], Option<&'a KeyDigest>, u64, &'a [(u64, u64)]);
 
 /// ★ kcsound stage 3, shadow mode ([`super::super::kc_bundle`]): a K or C group the release macros
 /// captured runs again, stripped, on the decoded-key arm (its key from the shared classifier, the
@@ -2199,7 +2202,7 @@ fn kc_shadow(
 
 /// A decoded-arm run's literal lanes, structural stream digest, address count, outputs and its
 /// stream's count of reads no rule names (review F2).
-type DecodedRun = (Vec<u64>, Option<[u8; 32]>, u64, Vec<(u64, u64)>, u64);
+type DecodedRun = (Vec<u64>, Option<KeyDigest>, u64, Vec<(u64, u64)>, u64);
 
 /// One stripped run of group `g` on the decoded-key arm ([`kc_shadow`]): `None` when it is not
 /// decodable (not admitted, or a digest its source lacks).
@@ -2532,9 +2535,9 @@ fn capture_fits(
     addrs: u64,
     outputs: &[(u64, u64)],
     lanes: usize,
-    stream: Option<&[u8; 32]>,
+    stream: Option<&KeyDigest>,
 ) -> Result<(), &'static str> {
-    if rec.stream == [0; 32] {
+    if rec.stream == NO_STREAM {
         return Err("no stream digest");
     }
     if addrs != rec.addrs {
@@ -4392,7 +4395,7 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     let front_reads = c.rcs()?;
     let label = c.u64()?;
     let label_fixed = c.take(1)?[0] != 0;
-    let stream: [u8; 32] = c.take(32)?.try_into().unwrap();
+    let stream: KeyDigest = c.take(MACRO_DIGEST)?.try_into().unwrap();
     if c.at != d.len() {
         return Err("bytes after a memo record".into());
     }
@@ -4884,7 +4887,7 @@ fn record4_of(d: &[u8]) -> Result<GroupRec, String> {
     let front_reads = (0..nf).map(|_| c.rc()).collect::<Result<Vec<_>, _>>()?;
     let label = c.var()?;
     let label_fixed = c.flag()?;
-    let stream: [u8; 32] = c.take(32)?.try_into().unwrap();
+    let stream: KeyDigest = c.take(MACRO_DIGEST)?.try_into().unwrap();
     if c.at != d.len() {
         return Err("bytes after a memo record".into());
     }
@@ -5213,7 +5216,7 @@ impl MacroFile {
             if !rec.slots.is_empty() {
                 return Err("stored literal lanes".into());
             }
-            if rec.stream == [0; 32] {
+            if rec.stream == NO_STREAM {
                 return Err("no structural stream digest".into());
             }
             Ok(Arc::new(rec))
@@ -5706,7 +5709,7 @@ mod tests {
             front_reads: vec![Rc::Carried(1), Rc::FrontEnd(3)],
             label: 5,
             label_fixed: false,
-            stream: [7; 32],
+            stream: [7; MACRO_DIGEST],
             slot_words: SlotWords::default(),
         }
     }
@@ -5744,7 +5747,7 @@ mod tests {
         assert!(refused(&macros_bytes(&[(K_KEY.into(), lit)])).contains("literal lanes"));
         // No structural stream digest.
         let mut nos = rec.clone();
-        nos.stream = [0; 32];
+        nos.stream = NO_STREAM;
         assert!(refused(&macros_bytes(&[(K_KEY.into(), nos.clone())])).contains("stream digest"));
         // A key of another class (a page group, a mixed group).
         for k in [
@@ -5871,6 +5874,8 @@ mod tests {
         all.slots = vec![1, u64::MAX];
         all.label = u64::MAX;
         all.label_fixed = true;
+        // A digest whose bytes all differ: the record keeps every one of them.
+        all.stream = std::array::from_fn(|i| i as u8 + 1);
         let bytes = record4_bytes(&all);
         assert_eq!(bytes[0], 2, "two bodies for three runs");
         assert_eq!(record4_of(&bytes).expect("round trip"), all);
@@ -6029,7 +6034,7 @@ mod tests {
     /// and its stream digested as it is emitted (the walk's capture); else the full emission and
     /// [`hook::StreamDigest::of_emission`] of it (the release sweep's recording). Returns the
     /// address count, the bus output (own offsets), the literal lanes and the stream digest.
-    fn toy_part(v: u64, strip: bool) -> (u64, Vec<(u64, u64)>, Vec<u64>, [u8; 32]) {
+    fn toy_part(v: u64, strip: bool) -> (u64, Vec<(u64, u64)>, Vec<u64>, KeyDigest) {
         use super::super::super::word::base_word;
         let mut b = LfmBuilder::new().with_uniform_literals(true);
         b.intern_release(&[base_word(FE::from(7u64))]);
@@ -6145,10 +6150,19 @@ mod tests {
             capture_fits(&rec, addrs, &outputs, 4, None),
             Err("structure")
         );
+        // The whole digest is compared, each of its last eight bytes too.
+        for at in MACRO_DIGEST - 8..MACRO_DIGEST {
+            let mut near = stream;
+            near[at] ^= 1;
+            assert_eq!(
+                capture_fits(&rec, addrs, &outputs, 4, Some(&near)),
+                Err("structure")
+            );
+        }
         let mut nos = rec.clone();
-        nos.stream = [0; 32];
+        nos.stream = NO_STREAM;
         assert_eq!(
-            capture_fits(&nos, addrs, &outputs, 4, Some(&[0; 32])),
+            capture_fits(&nos, addrs, &outputs, 4, Some(&NO_STREAM)),
             Err("no stream digest")
         );
     }

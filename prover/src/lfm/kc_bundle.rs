@@ -182,7 +182,7 @@ pub(crate) struct Derived {
 pub(crate) struct KcRecord {
     /// The structural stream digest (`DBSTREAM02`), the address count and the bus outputs (own
     /// offsets) of the group's stripped run.
-    pub(crate) stream: [u8; 32],
+    pub(crate) stream: KeyDigest,
     pub(crate) addrs: u64,
     pub(crate) outputs: Vec<(u64, u64)>,
     /// Every literal lane's constant part, in capture order (a lane with no derived part is this); 0
@@ -272,7 +272,7 @@ impl KcRecord {
     /// ([`Self::check_no_wrap`], which the generation asks too).
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Rd { b: bytes, at: 0 };
-        let stream = r.d32("").ok()?;
+        let stream = r.dkey("").ok()?;
         let u64_ = |r: &mut Rd<'_>| -> Option<u64> {
             Some(u64::from_le_bytes(r.take(8, "").ok()?.try_into().ok()?))
         };
@@ -777,7 +777,7 @@ pub(crate) struct Stored {
     pub(crate) label: u64,
     pub(crate) fork: u64,
     pub(crate) lanes: Vec<(AffId, [u64; 4])>,
-    pub(crate) stream: [u8; 32],
+    pub(crate) stream: KeyDigest,
     pub(crate) addrs: u64,
     pub(crate) outputs: Vec<(u64, u64)>,
     pub(crate) cap: Vec<u64>,
@@ -842,7 +842,7 @@ fn placed(pairs: &[(u8, u8)], x: u64) -> u64 {
 }
 
 /// A stripped run's structure: its stream digest, address count and outputs (own offsets).
-pub(crate) type Structure<'a> = (Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
+pub(crate) type Structure<'a> = (Option<&'a KeyDigest>, u64, &'a [(u64, u64)]);
 
 /// What a key's first group gives the generation: its stripped run's structure (stream digest,
 /// address count, outputs), its literal lanes `cap`, its plan values (`label`, `fork`, `lanes`),
@@ -851,7 +851,7 @@ pub(crate) type Structure<'a> = (Option<&'a [u8; 32]>, u64, &'a [(u64, u64)]);
 /// [`super::kc_shape::aff_marker_hi`], review F3), and its stream's count of reads no rule names
 /// (`undeclared`, review F2: the stream digest's `UNDECLARED` reads).
 pub(crate) struct FirstGroup<'a> {
-    pub(crate) stream: [u8; 32],
+    pub(crate) stream: KeyDigest,
     pub(crate) addrs: u64,
     pub(crate) outputs: &'a [(u64, u64)],
     pub(crate) cap: &'a [u64],
@@ -1533,7 +1533,7 @@ mod tests {
             part: 3,
         };
         KcRecord {
-            stream: [5; 32],
+            stream: [5; KEY_DIGEST_BYTES],
             addrs: 77,
             outputs: vec![(1, 2), (3, 4)],
             consts: vec![10, 0, 30, 0],
@@ -1634,7 +1634,7 @@ mod tests {
         marked_hi[2] = aff_marker_hi(id(1), 0);
         let first_with = |marked: &[u64], marked_hi: &[u64], undeclared: u64| {
             GenRec::derive(FirstGroup {
-                stream: [1; 32],
+                stream: [1; KEY_DIGEST_BYTES],
                 addrs: 9,
                 outputs: &none,
                 cap: &cap0,
@@ -1659,7 +1659,13 @@ mod tests {
             "source 1 by its marker"
         );
         let (cap1, lanes1) = group(7, 4, 800, 1_000);
-        g.narrow((Some(&[1; 32]), 9, &none), &cap1, 7, 4, &lanes1);
+        g.narrow(
+            (Some(&[1; KEY_DIGEST_BYTES]), 9, &none),
+            &cap1,
+            7,
+            4,
+            &lanes1,
+        );
         let rec = g.finish().expect("still a record");
         for (cap, label, fork, lanes) in [(&cap0, 3, 2, &lanes0), (&cap1, 7, 4, &lanes1)] {
             assert_eq!(&rec.lanes_of(label, fork, lanes).unwrap(), cap);
@@ -1670,7 +1676,7 @@ mod tests {
         let (mut marked1, mut hi1) = (cap1.clone(), cap1.clone());
         (marked1[2], hi1[2]) = (aff_marker(id(1), 0), aff_marker_hi(id(1), 0));
         let other = GenRec::derive(FirstGroup {
-            stream: [1; 32],
+            stream: [1; KEY_DIGEST_BYTES],
             addrs: 9,
             outputs: &none,
             cap: &cap1,
@@ -1704,11 +1710,23 @@ mod tests {
         // A constant lane that varies in a later group (no source moves it).
         let mut bad = cap1.clone();
         bad[0] = 43;
-        g.narrow((Some(&[1; 32]), 9, &none), &bad, 7, 4, &lanes1);
+        g.narrow(
+            (Some(&[1; KEY_DIGEST_BYTES]), 9, &none),
+            &bad,
+            7,
+            4,
+            &lanes1,
+        );
         assert!(g.finish().unwrap_err().contains("not its record's"));
         // A later group of another structure.
         let mut h = first(&marked);
-        h.narrow((Some(&[2; 32]), 9, &none), &cap1, 7, 4, &lanes1);
+        h.narrow(
+            (Some(&[2; KEY_DIGEST_BYTES]), 9, &none),
+            &cap1,
+            7,
+            4,
+            &lanes1,
+        );
         assert!(h.finish().unwrap_err().contains("structure"));
         // Review F2: a stream with a read no rule names (an absolute address) gets no record.
         assert!(
@@ -1755,7 +1773,7 @@ mod tests {
         let none: Vec<(u64, u64)> = Vec::new();
         let derive = |marked_hi: &[u64]| {
             GenRec::derive(FirstGroup {
-                stream: [1; 32],
+                stream: [1; KEY_DIGEST_BYTES],
                 addrs: 1,
                 outputs: &none,
                 cap: &cap,

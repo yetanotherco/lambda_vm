@@ -1371,7 +1371,7 @@ pub(crate) fn test_rec(reps: u32) -> GroupRec {
         front_reads: Vec::new(),
         label: 0,
         label_fixed: false,
-        stream: [0; 32],
+        stream: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
         slot_words: SlotWords::default(),
     }
 }

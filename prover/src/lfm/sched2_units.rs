@@ -2154,7 +2154,7 @@ pub(crate) mod tests {
             front_reads: Vec::new(),
             label: 0,
             label_fixed: true,
-            stream: [0; 32],
+            stream: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
             slot_words: SlotWords::default(),
         }
     }
@@ -2253,7 +2253,7 @@ pub(crate) mod tests {
         const K: &str = "KECCAK_RND/(1480, 16)/None;|Ly|T1";
         let k = key2();
         let sound = || GroupRec {
-            stream: [1; 32],
+            stream: [1; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
             slot_words: SlotWords::default(),
             ..honest()
         };

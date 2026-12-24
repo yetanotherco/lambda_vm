@@ -688,7 +688,7 @@ impl StampInfo {
             front_reads: Vec::new(),
             label: 0,
             label_fixed: true,
-            stream: [0; 32],
+            stream: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
             slot_words: SlotWords::default(),
         });
         let prep = units::Prep::of(&rec, rom, facts)?;

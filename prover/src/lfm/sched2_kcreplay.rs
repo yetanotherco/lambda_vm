@@ -2104,7 +2104,7 @@ fn kcreplay() {
                     u64,
                     usize,
                     Vec<u64>,
-                    Option<[u8; 32]>,
+                    Option<KeyDigest>,
                     Vec<(u64, u64)>,
                     f64,
                 );
