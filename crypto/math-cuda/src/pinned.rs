@@ -671,8 +671,8 @@ pub fn shrink<T>(list: &mut Vec<T>) -> u64 {
 /// what they took past it. Both are resident in jemalloc's figures, and both
 /// serve the block's later allocations, so a reading that forecasts the
 /// allocator's growth takes them off, as the host's readings take
-/// [`unused_bytes`] off. A purge can give back only the part outside the pool
-/// ([`overflow_free_bytes`]). 0 without a pool, after
+/// [`unused_bytes`] off. A decision on a purge reads
+/// [`unreturnable_free_bytes`] instead. 0 without a pool, after
 /// [`retire_netting`], or where jemalloc keeps no figures.
 pub fn arena_free_bytes() -> u64 {
     if !netting() {
@@ -706,18 +706,48 @@ pub fn arena_free_bytes() -> u64 {
     resident.saturating_sub(live)
 }
 
-/// The part of [`arena_free_bytes`] outside the pool: free pages the arenas
-/// took from the default hooks once the pool was spent, still resident. A
-/// purge can give these back and never the pool's, so what decides on a purge
-/// counts them. Read from the pages themselves (jemalloc's figures do not say
-/// which of an arena's free pages lie in the pool), so while allocations past
-/// the pool are live it is an upper bound. Never more than
-/// [`arena_free_bytes`], and 0 where that is.
-pub fn overflow_free_bytes() -> u64 {
-    match arena_free_bytes() {
-        0 => 0,
-        free => free.min(overflow_resident_bytes()),
+/// The arenas' free pages that jemalloc counts resident and a purge cannot
+/// return: their dirty pages less what is resident outside the pool. The
+/// dirty pages leave out what a live allocation holds, its rounding included.
+/// Resident pages outside the pool are read from the system (jemalloc does not
+/// say where an arena's free pages lie), live ones too: while allocations
+/// outside the pool are live this can read low, never high. Of the last
+/// statistics refresh, so that it goes with the caller's own reading. 0
+/// without a pool, after [`retire_netting`], or where jemalloc keeps no figures.
+pub fn unreturnable_free_bytes() -> u64 {
+    if !netting() {
+        return 0;
     }
+    let dirty = arenas_if_made().and_then(|arenas| {
+        let page = control::<usize>("arenas.page")?;
+        let mut pages = 0;
+        for id in arenas.all() {
+            pages += control::<usize>(&format!("stats.arenas.{id}.pdirty"))?;
+        }
+        Some((pages * page) as u64)
+    });
+    match dirty {
+        None | Some(0) => 0,
+        Some(dirty) => dirty.saturating_sub(overflow_resident_bytes()),
+    }
+}
+
+/// A jemalloc control's value; `T` is the control's own type.
+fn control<T: Default>(name: &str) -> Option<T> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let (mut value, mut len) = (T::default(), std::mem::size_of::<T>());
+    // SAFETY: jemalloc writes at most `len` bytes, and refuses a `len` that is
+    // not the control's size; the name is NUL-terminated.
+    let rc = unsafe {
+        jem::mallctl(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(value)
 }
 
 /// The resident bytes of the extents the default hooks made for the arenas;

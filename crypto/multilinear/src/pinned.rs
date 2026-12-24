@@ -74,11 +74,12 @@ pub fn arena_free_bytes() -> u64 {
     0
 }
 
-/// The part of [`arena_free_bytes`] outside the pool, which a purge can give
-/// back. 0 without a pool.
-pub fn overflow_free_bytes() -> u64 {
+/// The free pages of the page-locked pool's arenas that the allocator counts
+/// resident and a purge cannot return, as of the last refresh of its
+/// statistics. 0 without a pool.
+pub fn unreturnable_free_bytes() -> u64 {
     #[cfg(feature = "cuda")]
-    return math_cuda::pinned::overflow_free_bytes();
+    return math_cuda::pinned::unreturnable_free_bytes();
     #[cfg(not(feature = "cuda"))]
     0
 }

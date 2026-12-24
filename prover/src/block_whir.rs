@@ -377,8 +377,10 @@ fn host_memory_target_bytes() -> u64 {
     memory_target_from(limit, mem_total)
 }
 
-/// Whether this resident prover keeps its freed pages at a job boundary
-/// ([`crate::alloc_purge::keep_pages`]), for a job that has seen `cycles`: the
+/// Whether this resident prover keeps its freed pages at a job's end or at one
+/// of the points inside a block that ask (its start, its base's end, level 1
+/// filled, the levels proved; [`crate::alloc_purge::keep_pages`]), for a job
+/// that has seen `cycles`: the
 /// headroom is the memory target less the host's working set (the cgroup's
 /// charge less its inactive file pages: every process in it, a one-host pair's
 /// other one included), or `MemAvailable` without a cgroup reading; the kept

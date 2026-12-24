@@ -70,7 +70,7 @@ pub fn stats() -> Option<AllocStats> {
     // The page-locked pool's arenas count in jemalloc's resident bytes what
     // they hold free, which is room for the block's later allocations: off,
     // as the host's readings take the pool's free part off. A decision on a
-    // purge adds back the part outside the pool ([`kept_bytes`]).
+    // purge reads [`kept_bytes`] instead.
     hooks().and_then(|h| (h.stats)()).map(|mut s| {
         s.resident = s
             .resident
@@ -368,12 +368,16 @@ pub(crate) fn purgeable(stats: &AllocStats) -> u64 {
     stats.resident.saturating_sub(stats.active) as u64
 }
 
-/// The freed pages the process keeps and a purge could return: the
-/// [`purgeable`] ones of [`stats`], which leaves out all the page-locked pool's
-/// arenas hold free, and what those arenas hold free outside the pool.
+/// The freed pages the process keeps and a purge could return: every
+/// [`purgeable`] page of the allocator's own figures but the page-locked
+/// pool's. Free pages the pool's arenas took past the pool count; while buffers
+/// past it are live, theirs may count too, up to the pool's free pages, which
+/// costs at most a purge. Once a one-machine prove retires the pool's netting,
+/// the pool's free pages count as well.
 pub(crate) fn kept_bytes() -> Option<u64> {
-    let outside_the_pool = multilinear::pinned::overflow_free_bytes;
-    stats().map(|s| purgeable(&s).saturating_add(outside_the_pool()))
+    // The allocator's figures first: they refresh the statistics both read.
+    let all = purgeable(&(hooks()?.stats)()?);
+    Some(all.saturating_sub(multilinear::pinned::unreturnable_free_bytes()))
 }
 
 /// What a purge returned: jemalloc's resident bytes before less after
@@ -576,10 +580,17 @@ pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: 
         && kept <= kept_cap(target)
 }
 
-/// [`keep_pages`] on the pages the process keeps now ([`kept_bytes`]); no
-/// reading of them purges.
+/// [`keep_pages`] on the pages the process keeps now ([`kept_bytes`]), with a
+/// line that says how close they came to the cap; no reading of them purges.
 pub(crate) fn keeps_now(cycles: u64, headroom: Option<u64>, target: u64) -> bool {
-    keep_pages(cycles, headroom, kept_bytes().unwrap_or(u64::MAX), target)
+    let kept = kept_bytes().unwrap_or(u64::MAX);
+    let keeps = keep_pages(cycles, headroom, kept, target);
+    eprintln!(
+        "ALLOC KEEP: {kept} freed bytes, at most {}: {}",
+        kept_cap(target),
+        if keeps { "kept" } else { "purged" }
+    );
+    keeps
 }
 
 /// The most freed pages a boundary keeps: 18 GiB, or a sixth of the memory
@@ -1524,8 +1535,9 @@ mod tests {
         );
     }
 
-    /// Freed pages the pool's arenas took past the pool count as kept: they
-    /// alone take a boundary over its cap, and an admission returns them.
+    /// Free pages the pool's arenas took past the pool count as kept, whatever
+    /// live buffers of the pool hold: they alone take a boundary over its cap
+    /// and an admission to its purge.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[test]
     fn free_overflow_past_the_pool_counts_as_kept() {
@@ -1540,47 +1552,56 @@ mod tests {
     #[test]
     #[ignore = "run in a process of its own by free_overflow_past_the_pool_counts_as_kept"]
     fn free_overflow_past_the_pool_counts_as_kept_in_a_process_of_its_own() {
+        use multilinear::pinned::{is_pinned, with_pinned};
+        assert!(
+            std::env::var_os("ALLOC_OPTIONS_CHILD").is_some(),
+            "run by its parent"
+        );
         const MIB: usize = 1 << 20;
         math_cuda::pinned::set_lock(|_, _| true);
-        assert_eq!(math_cuda::pinned::set_pool_gib_for_tests(1), 1);
+        assert_eq!(math_cuda::pinned::set_pool_gib_for_tests(3), 3);
         math_cuda::pinned::lock_pool().expect("the pool");
-        let written = |bytes: usize| {
+        let buffer = |bytes: usize, written: usize| {
             let mut list = Vec::with_capacity(bytes);
-            list.resize(bytes, 1u8);
+            list.resize(written, 1u8);
             list
         };
-        // Freed: 512 MiB of the ordinary arenas, 256 MiB of the pool and
-        // 1.25 GiB past it (more than a piece, so the pool never serves it).
-        let (ordinary, pooled, past) = (512 * MIB, 256 * MIB, 1280 * MIB);
-        drop(written(ordinary));
-        let inside = multilinear::pinned::with_pinned(pooled, || written(pooled));
-        assert!(multilinear::pinned::is_pinned(inside.as_ptr(), pooled));
-        let outside = multilinear::pinned::with_pinned(past, || written(past));
-        assert!(!multilinear::pinned::is_pinned(outside.as_ptr(), past));
-        drop(outside);
-        drop(inside);
-        let free = multilinear::pinned::arena_free_bytes();
-        assert!(free >= (past + pooled) as u64, "both are free: {free}");
+        // In the pool: 40 buffers just over 32 MiB, each given 40, so a fifth
+        // of what they hold is rounding. Past it (more than a piece, so the
+        // pool never serves it): 1.25 GiB, 576 MiB of it written.
+        let mut pooled: Vec<Vec<u8>> = (0..40)
+            .map(|_| with_pinned(32 * MIB + 1, || buffer(32 * MIB + 1, 0)))
+            .collect();
+        assert!(pooled.iter().all(|b| is_pinned(b.as_ptr(), 32 * MIB + 1)));
+        let past = with_pinned(1280 * MIB, || buffer(1280 * MIB, 576 * MIB));
+        assert!(!is_pinned(past.as_ptr(), 576 * MIB));
+        // Freed: the overflow, 4 of the pool's buffers, and 512 MiB of the
+        // ordinary arenas.
+        drop(past);
+        pooled.truncate(36);
+        drop(buffer(512 * MIB, 512 * MIB));
 
-        let without = purgeable(&stats().expect("the allocator's figures"));
+        let returnable = ((512 + 576) * MIB) as u64;
+        let slack = 64 * MIB as u64;
         let kept = kept_bytes().expect("the allocator's figures");
-        assert!(without >= ordinary as u64, "{without}");
-        assert!(without < KEPT_NOTHING, "{without}");
-        let overflow = kept - without;
         assert!(
-            (past as u64..(past + pooled / 2) as u64).contains(&overflow),
-            "the overflow, not the pool: {overflow}"
+            (returnable..returnable + slack).contains(&kept),
+            "the ordinary pages and the overflow, not the pool's: {kept}"
         );
-        // A cap between the two: the ordinary pages alone would be kept.
-        let target = 6 * (without + past as u64 / 2);
-        assert!(keep_pages(0, Some(target), without, target));
+        // Neither part alone is over the cap, or over an admission's 1 GiB.
+        let target = 6 * (kept - slack);
+        assert!(keep_pages(
+            0,
+            Some(target),
+            576 * MIB as u64 + slack,
+            target
+        ));
         assert!(!keeps_now(0, Some(target), target), "the boundary purges");
-        // Under 1 GiB without the overflow, an admission would go on at once.
         assert!(purge_kept_before_admission());
-        // What stays is the arenas' own metadata, which no purge returns.
-        let left = multilinear::pinned::overflow_free_bytes();
-        assert!(left < 4 * MIB as u64, "{left}");
+        let left = kept_bytes().expect("the allocator's figures");
+        assert!(left < slack, "the admission purged: {left}");
         assert!(keeps_now(0, Some(target), target), "nothing left to return");
+        drop(pooled);
     }
 
     /// ★ The lib's test harness runs the CLI's compiled allocator options
