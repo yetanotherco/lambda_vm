@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use clap::{Subcommand, ValueHint};
 use executor::ethrex_output::ChainConfigHash;
-use prover::cluster_runner::{publish, publish_together};
+use prover::cluster_runner::{ensure_publishable, publish, publish_new_together};
 use prover::lfm::last_level::ProofCompression;
 use prover::lfm::output_slot;
 use prover::lfm::program_key::{self, App, NewProgram, Prover, Verifier, VmKey};
@@ -129,11 +129,11 @@ pub enum ProgramCommand {
         /// Print the proving time and the levels' split
         #[arg(long)]
         time: bool,
-        /// Where to write the output of a program in digest mode, for its verifier: the program is
-        /// run once more to read it
+        /// Where to write the output of a program in digest mode, for its verifier, a new file as the
+        /// proof is: the program is run once more to read it
         #[arg(long, value_hint = ValueHint::FilePath)]
         output_file: Option<PathBuf>,
-        /// Where to write the proof
+        /// Where to write the proof, a new file: one that exists is refused before proving
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
     },
@@ -301,7 +301,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     files.push((path.as_path(), &bytes[..]));
                 }
                 files.push((output.as_path(), proof));
-                publish_together(&files).map_err(|e| format!("writing the proof: {e}"))?;
+                publish_new_together(&files).map_err(|e| format!("writing the proof: {e}"))?;
                 if let Some((path, bytes)) = &given {
                     println!("Output of {} bytes in {}", bytes.len(), path.display());
                 }
@@ -335,14 +335,11 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
     }
 }
 
-/// Refuses, before a proof is made, a place it or its output can't be written to, and one place for
-/// both, under any two names.
+/// Refuses, before a proof is made, a place that is taken or that it or its output can't be written to,
+/// and one place for both.
 fn writable(proof: &Path, output: Option<&Path>) -> Result<(), String> {
     let place = |path: &Path| -> Result<PathBuf, String> {
         let failed = |e| format!("{}: {e}", path.display());
-        if path.is_dir() {
-            return Err(format!("{}: a directory: refused", path.display()));
-        }
         let name = path
             .file_name()
             .ok_or_else(|| format!("{}: not a file's name: refused", path.display()))?;
@@ -350,6 +347,7 @@ fn writable(proof: &Path, output: Option<&Path>) -> Result<(), String> {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
         };
+        ensure_publishable(path).map_err(failed)?;
         Ok(dir.canonicalize().map_err(failed)?.join(name))
     };
     let at = place(proof)?;
@@ -497,12 +495,15 @@ mod tests {
         writable(&at("p"), None).expect("a new file");
         writable(&at("p"), Some(&at("o"))).expect("two new files");
         std::fs::create_dir(at("d")).unwrap();
+        std::fs::write(at("f"), b"a proof made before").unwrap();
         let same = "one file for the proof and for the output";
         for (proof, output, word) in [
             (at("p"), at("p"), same),
             (at("p"), at("d/../p"), same),
-            (at("d"), at("o"), "a directory"),
-            (at("p"), at("d"), "a directory"),
+            (at("d"), at("o"), "already exists"),
+            (at("p"), at("d"), "already exists"),
+            (at("f"), at("o"), "already exists"),
+            (at("p"), at("f"), "already exists"),
         ] {
             let e = writable(&proof, Some(&output)).unwrap_err();
             assert!(e.contains(word), "{e}");

@@ -799,93 +799,58 @@ pub fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-/// [`publish`] for files that go together, for one writer. Each is written whole beside its place, and
-/// the file it is to replace is kept beside it too, before the first is put there: up to then a failure
-/// changes nothing. If one can't be put in its place, the old files are put back. The renames are not
-/// one step: a reader, another writer of the same places or a crash can meet some of the new files
-/// beside old ones. An error once all are in place says so.
-pub fn publish_together(files: &[(&Path, &[u8])]) -> io::Result<()> {
-    publish_together_with(files, |a, b| fs::hard_link(a, b), |a, b| fs::rename(a, b))
+/// Whether [`publish_new`] can put a file at `output`, asked before a proof is made for it: nothing is
+/// there, and its directory takes a new file and a hard link to one.
+pub fn ensure_publishable(output: &Path) -> io::Result<()> {
+    ensure_absent(output)?;
+    let (temporary, _) = create_temporary(output)?;
+    let link = temporary.with_extension("link");
+    let linked = fs::hard_link(&temporary, &link);
+    if linked.is_ok() {
+        let _ = fs::remove_file(link);
+    }
+    let _ = fs::remove_file(temporary);
+    linked
 }
 
-fn publish_together_with(
-    files: &[(&Path, &[u8])],
-    link: impl Fn(&Path, &Path) -> io::Result<()>,
-    rename: impl Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    // The names made beside the places start with a word that no place starts with.
-    let taken = |stem: &String| {
-        let mut names = files.iter().filter_map(|(at, _)| at.file_name());
-        names.any(|n| n.to_string_lossy().to_lowercase().starts_with(stem))
-    };
-    let stem = (0..).map(|n| format!(".together-{n}")).find(|s| !taken(s));
-    let stem = stem.expect("one of them is free");
-    let beside = |output: &Path| create_temporary(&output.with_file_name(&stem));
-    let (mut new, mut old, mut placed) = (Vec::new(), Vec::new(), 0);
+/// [`publish_new`] for files that go together: each is written whole beside its place, then linked
+/// there, which never replaces a file. When one can't be, the ones this call put in their places are
+/// removed again, so a failure leaves none of them. A reader between the links can meet some alone.
+pub fn publish_new_together(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    let (mut staged, mut placed) = (Vec::new(), 0);
     let mut run = || {
         for (output, bytes) in files {
-            let (temporary, file) = beside(output)?;
-            new.push(temporary);
+            let (temporary, file) = create_temporary(output)?;
+            staged.push(temporary);
             write_synced(file, bytes)?;
         }
-        for (output, _) in files {
-            old.push(keep(output, beside(output)?.0, &link)?);
-        }
-        for ((output, _), new) in files.iter().zip(&new) {
-            rename(new, output)?;
+        for ((output, _), temporary) in files.iter().zip(&staged) {
+            fs::hard_link(temporary, output)?;
             placed += 1;
         }
         Ok(())
     };
     let mut result: io::Result<()> = run();
     if let Err(error) = &mut result {
-        for (i, (output, _)) in files.iter().enumerate() {
-            match old.get_mut(i) {
-                Some(slot @ Some(_)) => {
-                    let kept = slot.as_ref().expect("matched");
-                    if let Err(e) = fs::rename(kept, output) {
-                        let (at, kept) = (output.display(), kept.display());
-                        let said = format!("{error}; the old {at} is now {kept}: {e}");
-                        *error = io::Error::new(error.kind(), said);
-                        // The only copy: not removed below.
-                        *slot = None;
-                    }
-                }
-                _ if i < placed => drop(fs::remove_file(output)),
-                _ => {}
+        for (output, _) in &files[..placed] {
+            if let Err(e) = fs::remove_file(output) {
+                let said = format!("{error}; {} is left there: {e}", output.display());
+                *error = io::Error::new(error.kind(), said);
             }
         }
     }
-    for name in new.iter().skip(placed).chain(old.iter().flatten()) {
-        let _ = fs::remove_file(name);
+    for temporary in staged {
+        let _ = fs::remove_file(temporary);
     }
     result?;
     let synced = files.iter().try_for_each(|(at, _)| sync_directory(at));
-    synced.map_err(|e| {
-        let said = format!("the files are in place, but their directory is not synced: {e}");
-        io::Error::new(e.kind(), said)
-    })
+    synced.map_err(in_place)
 }
 
-/// Keeps the file at `output`, if there is one, under `name` too, a file of this process's own. Where
-/// the file system has no hard links it is moved there: `output` is then empty until the new file is
-/// put there or this one is put back.
-fn keep(
-    output: &Path,
-    name: PathBuf,
-    link: impl Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<Option<PathBuf>> {
-    fs::remove_file(&name)?;
-    match fs::symlink_metadata(output) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-        Ok(there) if there.is_dir() => return Err(ErrorKind::IsADirectory.into()),
-        Ok(_) => {}
-    }
-    if link(output, &name).is_err() {
-        fs::rename(output, &name)?;
-    }
-    Ok(Some(name))
+/// The words of a sync that failed once the files were in their places.
+fn in_place(error: io::Error) -> io::Error {
+    let said = format!("the files are in place, but their directory is not synced: {error}");
+    io::Error::new(error.kind(), said)
 }
 
 fn publish_with(
@@ -963,75 +928,40 @@ mod tests {
     }
 
     #[test]
-    fn files_that_go_together_are_all_replaced_or_all_old() {
+    fn files_that_go_together_are_all_new_or_none_is_left() {
         let dir = scratch("together");
-        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
-        let names = || {
-            let mut names: Vec<_> = fs::read_dir(&dir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
-                .collect();
-            names.sort();
-            names
-        };
-        fs::write(&a, b"old").unwrap();
-        publish_together(&[(&a, b"new a"), (&b, b"new b")]).unwrap();
-        assert_eq!(fs::read(&a).unwrap(), b"new a");
-        assert_eq!(fs::read(&b).unwrap(), b"new b");
-        // The last one can't be staged, or its place is a directory's: nothing is put anywhere.
-        fs::create_dir(dir.join("d")).unwrap();
-        for bad in [dir.join("absent/c"), dir.join("d")] {
-            publish_together(&[(&a, b"newer"), (&bad, b"c")]).unwrap_err();
-            assert_eq!(fs::read(&a).unwrap(), b"new a");
+        let at = |name: &str| dir.join(name);
+        let count = || fs::read_dir(&dir).unwrap().count();
+        let (a, b, d) = (at("a"), at("b"), at("d"));
+        for place in [&a, &b] {
+            ensure_publishable(place).unwrap();
         }
-        // The last rename fails, with and without hard links: the old files are back, and a place that
-        // had none has none.
-        let fails = |from: &Path, to: &Path| match to == b {
-            true => Err(io::Error::other("no")),
-            false => fs::rename(from, to),
-        };
-        let refused = |_: &Path, _: &Path| Err(io::Error::from(ErrorKind::Unsupported));
-        for linked in [true, false] {
-            let link = |from: &Path, to: &Path| match linked {
-                true => fs::hard_link(from, to),
-                false => refused(from, to),
-            };
-            let all: [(&Path, &[u8]); 3] = [(&a, b"newer"), (&c, b"c"), (&b, b"newer")];
-            let error = publish_together_with(&all, link, fails).unwrap_err();
-            assert_eq!(error.to_string(), "no");
-            assert_eq!(fs::read(&a).unwrap(), b"new a");
-            assert_eq!(fs::read(&b).unwrap(), b"new b");
-            assert_eq!(names(), ["a", "b", "d"]);
-        }
-        // Without hard links they are replaced all the same, and a directory is not moved.
-        let rename = |from: &Path, to: &Path| fs::rename(from, to);
-        publish_together_with(&[(&a, b"3"), (&b, b"3")], refused, rename).unwrap();
-        assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
-        let d = dir.join("d");
-        publish_together_with(&[(&a, b"4"), (&d, b"4")], refused, rename).unwrap_err();
-        assert_eq!(fs::read(&a).unwrap(), b"3");
-        assert_eq!(names(), ["a", "b", "d"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_place_named_like_a_temporary_file_is_kept() {
-        let dir = scratch("temporary-name");
-        let out = dir.join("out");
-        let pid = std::process::id();
-        for proof in [
-            format!(".together-0.{pid}.0.tmp"),
-            format!(".TOGETHER-0.{pid}.1.TMP"),
-        ] {
-            let proof = dir.join(proof);
-            // Twice: the second time over files that are there.
-            for text in [&b"one"[..], b"two"] {
-                publish_together(&[(&out, text), (&proof, text)]).unwrap();
-                assert_eq!(fs::read(&out).unwrap(), text);
-                assert_eq!(fs::read(&proof).unwrap(), text);
+        assert_eq!(count(), 0, "the question leaves nothing");
+        publish_new_together(&[(&a, b"a"), (&b, b"b")]).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        assert_eq!(count(), 2, "no temporary left");
+        // A place taken, by a file or by a directory, is refused before and at the write, whichever
+        // of the two it is: what was there stays, and nothing new does.
+        fs::create_dir(&d).unwrap();
+        let c = at("c");
+        for taken in [&a, &d] {
+            let kind = ensure_publishable(taken).unwrap_err().kind();
+            assert_eq!(kind, ErrorKind::AlreadyExists);
+            for pair in [[&c, taken], [taken, &c]] {
+                let files = pair.map(|place| (place.as_path(), &b"new"[..]));
+                let error = publish_new_together(&files).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                assert_eq!((fs::read(&a).unwrap(), count()), (b"a".to_vec(), 3));
             }
         }
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "no other name left");
+        // One place given twice.
+        publish_new_together(&[(&c, b"1"), (&c, b"2")]).unwrap_err();
+        assert_eq!(count(), 3);
+        ensure_publishable(&at("absent/c")).unwrap_err();
+        let error = in_place(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(error.to_string().starts_with("the files are in place"));
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         fs::remove_dir_all(dir).unwrap();
     }
 

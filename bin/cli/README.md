@@ -272,14 +272,16 @@ cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only
 ```
 
 A package is written whole or not at all, and never over another one or over a file (an empty
-directory that another process makes at its place in the last moment is replaced). `prove-program`
-writes the proof and the output's file together, once the proof states that output: if one of them
-can't be written, the files that were there before are left or put back (on a file system without hard
-links there is a short moment with no file at either place). That holds for one writer. It
-is not one atomic step: a reader, a second command writing to the same two places, or a crash between
-the two renames can meet a new file beside an old one, and `verify-program` then refuses the pair. `import-release` copies the
-release's files and refuses a release that can't do what the package claims: no one-card tier file,
-another compression, a file cut short, or two bundles not made from the same recordings.
+directory that another process makes at its place in the last moment is replaced).
+
+`prove-program` takes new files only: a proof or an output that exists is refused before proving, as is
+a file system without hard links. It writes the two together, once the proof states that output, or
+neither. They are two files, not one atomic step: a reader that looks between them, or a crash there,
+can meet one alone.
+
+`import-release` copies the release's files and refuses a release that can't do what the package claims:
+no one-card tier file, another compression, a file cut short, or two bundles not made from the same
+recordings.
 
 ### Prove across machines
 

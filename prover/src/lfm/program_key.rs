@@ -996,8 +996,9 @@ pub struct Verifier {
 
 impl Verifier {
     /// Binds this process to the program of `package`, once: the VM key inside is this build's and
-    /// the program key was made for the package's ELF. Each file is held to its pin before it is
-    /// parsed, at the first proof.
+    /// the program key was made for the package's ELF. Each file is held to its pin at the first proof:
+    /// the ROM and the macros before they are parsed, the tier files and the bundle by the digest of
+    /// the bytes parsed.
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, false)?;
         Ok(Self { program, key, elf })
