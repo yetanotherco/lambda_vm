@@ -1063,10 +1063,10 @@ pub(crate) struct GateWalks {
     /// Groups that have a release macro and didn't fit it: all of them, and those whose structure
     /// differs. Such a group is emitted in full and its proof accepted, so nothing else shows it.
     pub(crate) misfits: [usize; 2],
-    /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     /// Templates a walk took from its own derivation because the ROM holds none: a release's ROM is
     /// to hold every one, and such a proof is accepted, so nothing else shows it.
     pub(crate) local: std::collections::BTreeSet<u128>,
+    /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     pub(crate) stamped: BTreeMap<[u8; 32], u64>,
 }
 
@@ -1127,7 +1127,6 @@ impl GateWalks {
         Ok(lines)
     }
 
-    /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
     /// Refuses proof `name` when a walk of it needed a template the ROM does not hold.
     pub(crate) fn every_template_held(&self, name: &str) -> Result<(), String> {
         if self.local.is_empty() {
@@ -1142,6 +1141,7 @@ impl GateWalks {
         ))
     }
 
+    /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
     pub(crate) fn every_macro_fits(&self, name: &str) -> Result<(), String> {
         let [all, structure] = self.misfits;
         if all == 0 && structure == 0 {
@@ -1846,7 +1846,6 @@ mod tests {
         }
     }
 
-    /// The release gate counts the templates a full emission cross-checked and names the others.
     /// A proof that needed a template the ROM lacks fails the release gate, which names it.
     #[test]
     fn a_template_the_rom_lacks_fails_the_gate() {
@@ -1858,6 +1857,7 @@ mod tests {
         assert!(e.contains(&format!("{:032x}, {:032x}", 0xa, 0xb)), "{e}");
     }
 
+    /// The release gate counts the templates a full emission cross-checked and names the others.
     /// One that holds leaves and was never stamped fails it; one without leaves does not.
     #[test]
     fn the_gate_fails_on_a_template_with_leaves_it_never_stamped() {

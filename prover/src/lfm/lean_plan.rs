@@ -2084,6 +2084,36 @@ impl TierBuilder {
         Ok((line, file.to_bytes()))
     }
 
+    /// Refuses one-card tier file `file` unless every entry is, whole, the one this build makes for
+    /// its key on the anchor's program and output length.
+    pub(crate) fn holds_entries(
+        &self,
+        file: &crate::lfm::designb_tier::TierFile,
+    ) -> Result<(), String> {
+        let plan = self
+            .anchor
+            .as_ref()
+            .ok_or("no anchor: no plan for the tier")?;
+        for (i, entry) in file.entries.iter().enumerate() {
+            let held = crate::lfm::designb_tier::OldEntry {
+                entry,
+                last: self.compression.last(),
+            };
+            let rows = crate::lfm::designb_tier::tier_rows(&entry.l1);
+            let named = |e: String| format!("tier entry {i} ({rows} rows): {e}");
+            let made = super::super::levels::tier_entry_of_shape(plan, held, self.compression)
+                .map_err(named)?;
+            if made != *entry {
+                return Err(named(
+                    "not the entry this build makes for its shape and this output length: refused"
+                        .into(),
+                ));
+            }
+            eprintln!("TIER ENTRY {i} of {rows} rows: built again, equal");
+        }
+        Ok(())
+    }
+
     /// The rule a rebuild of `file` writes, its leaf count (1: one card) and the last level of the
     /// file's own rule. The rule is this build's, which the file must state with or without the last
     /// level's recut and with or without its query grind ([`LastLevel::grind`]), the two changes a

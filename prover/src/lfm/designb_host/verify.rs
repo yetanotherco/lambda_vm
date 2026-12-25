@@ -1588,12 +1588,12 @@ impl Kept {
                 }
             }
         }
-    }
-}
-
         if self.rom.len() > release.len() + LOCAL_CAP || shape_count(&self.dmap) > SHAPE_CAP {
             *self = Self::of(release);
         }
+    }
+}
+
 /// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
 #[cfg(feature = "canon-tiers")]
 fn walk_on(
@@ -3336,9 +3336,6 @@ mod tests {
         }
         lock_kept(&kept).merge(&release, many);
         assert_eq!(sizes(), (0, 0));
-    }
-
-    /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
         // Each of two walks within the cap, of bodies and then of shapes: what is kept is held to it.
         let within = lock_kept(&kept).caches();
         for i in 1..LOCAL_CAP as u128 {
@@ -3366,6 +3363,9 @@ mod tests {
         assert_eq!(shape_count(&lock_kept(&kept).dmap), SHAPE_CAP);
         lock_kept(&kept).merge(&release, shapes(1 << 40, 1));
         assert_eq!(shape_count(&lock_kept(&kept).dmap), 0);
+    }
+
+    /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
     #[cfg(feature = "canon-tiers")]
     fn eq_def(r: &[FEE], i: u64) -> FEE {
         r.iter().enumerate().fold(FEE::one(), |e, (k, x)| {

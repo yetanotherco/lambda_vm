@@ -8,7 +8,10 @@
 //!   files made for it: its tier file and its bundle, one a build; for a program with a tuned
 //!   release, also its ROM, macros, range tiers and W list, the first two in place of the VM's.
 //! * [`Verifier`]: both halves bound once to a process ([`Verifier::bind`]). It takes proof bytes
-//!   and gives back the program they were checked against, so no digest is left to the caller.
+//!   and gives back the program key they were checked against ([`Verified::key`]). Whoever takes a
+//!   package from someone else compares that digest: the ELF's alone covers neither the prepared
+//!   roots nor the tier file, and a wrong one of either can let another program's proof pass.
+//!   [`check`] derives both again from the ELF.
 //!
 //! A program package is a directory, `program.key`, `guest.elf` and `files/`, and all that a prover
 //! or a verifier of the program reads. A program with no recordings has an EMPTY bundle: valid, pinned
@@ -112,25 +115,29 @@ impl VmKey {
     /// Whether this build takes a package made for this key, as its prover or as its verifier: all
     /// of the key is what this build makes itself, but the stamp of the other role's build.
     fn held(&self, prover: bool) -> Result<(), String> {
+        self.of_this_vm()?;
+        match prover {
+            true => Self::same("prover", self.prover, KC_SOURCE_DIGEST),
+            false => Self::same("verifier", self.verifier, KC_SOURCE_DIGEST),
+        }
+    }
+
+    /// Whether the key is this build's in all but the two stamps.
+    fn of_this_vm(&self) -> Result<(), String> {
         let mine = Self::of_this_build(None)?;
-        let (role, stamp) = match prover {
-            true => ("prover", self.prover),
-            false => ("verifier", self.verifier),
-        };
-        for (what, theirs, own) in [
-            ("format", self.format, mine.format),
-            ("ROM", self.rom, mine.rom),
-            ("macro library", self.macros, mine.macros),
-            (role, stamp, KC_SOURCE_DIGEST),
-        ] {
-            if theirs != own {
-                return Err(format!(
-                    "a package made for another build's VM key (its {what} is {}.., this build's \
-                     {}..): refused",
-                    &hex(&theirs)[..16],
-                    &hex(&own)[..16]
-                ));
-            }
+        Self::same("format", self.format, mine.format)?;
+        Self::same("ROM", self.rom, mine.rom)?;
+        Self::same("macro library", self.macros, mine.macros)
+    }
+
+    fn same(what: &str, theirs: [u8; 32], own: [u8; 32]) -> Result<(), String> {
+        if theirs != own {
+            return Err(format!(
+                "a package made for another build's VM key (its {what} is {}.., this build's \
+                 {}..): refused",
+                &hex(&theirs)[..16],
+                &hex(&own)[..16]
+            ));
         }
         Ok(())
     }
@@ -317,6 +324,74 @@ impl ProgramKey {
         blake3::derive_key("lambda-vm program key v1", &self.to_bytes())
     }
 
+    /// Refuses a public output of another length than this package's.
+    fn holds_length(&self, public_output: &[u8]) -> Result<(), String> {
+        let n = public_output.len();
+        if n != self.output_len as usize {
+            return Err(format!(
+                "the proof states {n} public bytes, the program's package {}: refused",
+                self.output_len
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a verifier of this program takes a proof that states `public_output`: its length, and
+    /// the form the application gives it.
+    fn takes(&self, public_output: &[u8]) -> Result<(), String> {
+        self.holds_length(public_output)?;
+        match self.app {
+            App::Raw => Ok(()),
+            App::Ethrex => EthrexOutput::decode(public_output).map(drop),
+            App::Digest => output_slot::digest_of(public_output).map(drop),
+        }
+    }
+
+    /// [`check`] of this key, `elf`'s, and the tier file `tiers`.
+    fn check(&self, elf: &[u8], tiers: &[u8], input: Vec<u8>) -> Result<(usize, usize), String> {
+        let bundle = |stamp| -> Result<Option<[u8; 32]>, String> {
+            let bytes = self.vm.empty_bundle(elf, stamp)?;
+            Ok(Some(*blake3::hash(&bytes).as_bytes()))
+        };
+        for (what, holds) in [
+            ("ROM", self.key.designb_rom().is_none()),
+            ("macro library", self.key.designb_macros().is_none()),
+            ("range tier file", self.key.designb_range_tiers().is_none()),
+            (
+                "verifier's bundle",
+                self.key.designb_kc_bundle() == bundle(&self.vm.verifier)?,
+            ),
+            (
+                "prover's bundle",
+                self.prover_bundle == bundle(&self.vm.prover)?,
+            ),
+        ] {
+            if !holds {
+                return Err(format!(
+                    "the package pins a {what} that is not made from the ELF alone, so nothing here \
+                     can derive it again: refused"
+                ));
+            }
+        }
+        let fresh = VerifierKey::from_elf(elf)?;
+        fresh.same_stacks(&self.key)?;
+        if self.key.designb_tiers() != Some(TierFile::digest(tiers)) {
+            return Err("the tier file is not the one the program key pins: refused".into());
+        }
+        let file = TierFile::from_bytes(tiers)?;
+        file.check_rule(self.compression.stop(), self.compression.last())?;
+        let program = executor::elf::Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
+        let statement = crate::tables::trace_builder::estimate::counted_statement(&program, input)
+            .map_err(|e| format!("the program's run: {e}"))?;
+        self.takes(&statement.public_output)?;
+        let mut builder = TierBuilder::new(self.compression.code())?;
+        super::levels::on_own_tiers(|| {
+            builder.anchor_on(elf, statement.view(), &fresh)?;
+            builder.holds_entries(&file)
+        })?;
+        Ok((fresh.stack_count(), file.entries.len()))
+    }
+
     /// The one key a verifier (or, with `prover`, a prover) of this program holds its files to.
     fn joined(&self, prover: bool) -> Result<VerifierKey, String> {
         let mut key = VerifierKey::from_bytes(&self.key.to_bytes())?;
@@ -348,7 +423,8 @@ pub struct NewProgram<'a> {
     pub inputs: &'a [Vec<u8>],
     /// Entries above the largest run's, each 2^(1/4) more rows on every chip than the one before.
     pub rungs: u32,
-    /// A tier file made before for the same output length, taken as it is: the program is not run.
+    /// A tier file made before for the same output length, trusted as the ELF is ([`tiers_given`]):
+    /// the program is not run.
     pub tiers: Option<&'a [u8]>,
 }
 
@@ -360,9 +436,10 @@ struct Tiers {
     seconds: [f64; 2],
 }
 
-/// The entries of a tier file made before. An entry depends on the level-1 shape and on the public
-/// output's length, not on the program, so programs in digest mode share one. A shape it does not
-/// cover is refused by name when the program proves.
+/// The entries of a tier file made before, taken as they are: a file is trusted as the ELF is, since
+/// an entry's closing roots ARE the last level's program, and a wrong one lets a false proof pass.
+/// [`check`] builds each again. An entry depends on the level-1 shape and on the public output's
+/// length, not on the program. A shape no entry covers is refused by name when the program proves.
 fn tiers_given(new: &NewProgram<'_>, file: &[u8]) -> Result<Tiers, String> {
     let read = TierFile::from_bytes(file)?;
     if read.first != 1 {
@@ -422,6 +499,10 @@ fn tiers_of_runs(
                 statement.public_output.len(),
                 output_len
             ));
+        }
+        if new.app == App::Digest {
+            output_slot::digest_of(&statement.public_output)
+                .map_err(|e| format!("run {i} of the program: {e}"))?;
         }
         let t = std::time::Instant::now();
         let (fresh, rows, _) =
@@ -645,18 +726,73 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
     Ok(Bound { program, key, elf })
 }
 
-/// What a prover of a package's program proves with: its ELF and its compression. The process is
-/// bound to the package's files, each held to the program's key.
-pub fn bind_prover(package: &Path) -> Result<(Vec<u8>, ProofCompression, [u8; 32]), String> {
-    let b = open(package, true)?;
-    super::release_files::hold_program(&b.key)?;
-    Ok((b.elf, b.program.compression, b.program.program()))
+/// What a prover of a package's program proves with. The process is bound to the package's files,
+/// each held to the program's key.
+pub struct Prover {
+    program: ProgramKey,
+    elf: Vec<u8>,
+}
+
+impl Prover {
+    /// Binds this process to prove the program of `package`, once.
+    pub fn bind(package: &Path) -> Result<Self, String> {
+        let Bound { program, key, elf } = open(package, true)?;
+        super::release_files::hold_program(&key)?;
+        Ok(Self { program, elf })
+    }
+
+    pub fn elf(&self) -> &[u8] {
+        &self.elf
+    }
+
+    /// The compression profile the package's verifier takes.
+    pub fn compression(&self) -> ProofCompression {
+        self.program.compression
+    }
+
+    /// What the program's output is.
+    pub fn app(&self) -> App {
+        self.program.app
+    }
+
+    /// The program's identity ([`ProgramKey::program`]).
+    pub fn program(&self) -> [u8; 32] {
+        self.program.program()
+    }
+
+    /// The program key's digest ([`ProgramKey::digest`]).
+    pub fn key(&self) -> [u8; 32] {
+        self.program.digest()
+    }
+
+    /// Refuses a proof's public output that the package's verifier would: asked before a proof is
+    /// published.
+    pub fn takes(&self, public_output: &[u8]) -> Result<(), String> {
+        self.program.takes(public_output)
+    }
+}
+
+/// Derives again from the package's ELF what its key and its tier file only state, and compares:
+/// the prepared roots, the pins of the empty files, and each tier entry, under the statement of a
+/// run on `input`. A proof's verify trusts them. `Ok`: the stacks and the entries held. The files of
+/// a tuned release are not made from the ELF alone, so its package is refused here by name.
+pub fn check(package: &Path, input: Vec<u8>) -> Result<(usize, usize), String> {
+    bound_files::none_yet()?;
+    let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)?;
+    program.vm.of_this_vm()?;
+    let elf = read(&package.join("guest.elf"))?;
+    program.key.check(&elf)?;
+    let tiers = read(&package.join("files").join(NAMES[TIERS]))?;
+    program.check(&elf, &tiers, input)
 }
 
 /// A proof that verified: the program it is of, and what the program wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verified<T> {
-    /// [`ProgramKey::program`] of the bound program.
+    /// [`ProgramKey::digest`] of the bound program: all the proof was checked against, and what to
+    /// compare with the digest a package's publisher gives.
+    pub key: [u8; 32],
+    /// [`ProgramKey::program`] of the bound program: its ELF alone.
     pub program: [u8; 32],
     pub output: T,
 }
@@ -705,14 +841,17 @@ impl Verifier {
         } else {
             BlockLevelsFile::from_published(proof, want)?
         };
-        let n = file.statement.public_output.len();
-        if n != self.program.output_len as usize {
-            return Err(format!(
-                "the proof states {n} public bytes, the program's package {}: refused",
-                self.program.output_len
-            ));
-        }
+        self.program.holds_length(&file.statement.public_output)?;
         Ok((range, file))
+    }
+
+    /// `output`, of a proof that verified.
+    fn verified<T>(&self, output: T) -> Verified<T> {
+        Verified {
+            key: self.key(),
+            program: self.program(),
+            output,
+        }
     }
 
     /// Verifies a published proof of the bound program.
@@ -728,10 +867,7 @@ impl Verifier {
         let (range, file) = self.parse(proof)?;
         self.key
             .verify(&self.elf, &file, self.program.compression, range)?;
-        Ok(Verified {
-            program: self.program(),
-            output: file.statement.public_output,
-        })
+        Ok(self.verified(file.statement.public_output))
     }
 
     /// The proof's file, for a program in digest mode.
@@ -751,23 +887,18 @@ impl Verifier {
         output_slot::holds(&file.statement.public_output, output)?;
         self.key
             .verify(&self.elf, &file, self.program.compression, range)?;
-        Ok(Verified {
-            program: self.program(),
-            output: (),
-        })
+        Ok(self.verified(()))
     }
 
-    /// [`Self::verify_output`] for a caller without the output: the digest the proof states. Nothing
-    /// ties any bytes to it until the caller hashes them as [`output_slot`] says.
+    /// [`Self::verify_output`] for a caller without the output. It establishes only that the program
+    /// stated this digest under this hash: NO output is checked, and nothing ties any bytes to it
+    /// until the caller hashes them as [`output_slot`] says.
     pub fn verify_digest(&self, proof: &[u8]) -> Result<Verified<OutputDigest>, String> {
         let (range, file) = self.parse_digest(proof)?;
         let output = output_slot::digest_of(&file.statement.public_output)?;
         self.key
             .verify(&self.elf, &file, self.program.compression, range)?;
-        Ok(Verified {
-            program: self.program(),
-            output,
-        })
+        Ok(self.verified(output))
     }
 
     /// Verifies a published proof of the bound ethrex guest; its chain configuration is checked
@@ -784,10 +915,7 @@ impl Verifier {
         let output =
             self.key
                 .verify_ethrex(&self.elf, &file, self.program.compression, range, chain)?;
-        Ok(Verified {
-            program: self.program(),
-            output,
-        })
+        Ok(self.verified(output))
     }
 }
 
@@ -972,5 +1100,86 @@ mod tests {
         assert_eq!(bare.program(), tuned.program());
         assert_ne!(bare.digest(), tuned.digest());
         assert_ne!(bare.program(), program(b"elg", |k| k).program());
+    }
+
+    /// A prover publishes no proof its package's verifier refuses for its public output: one of
+    /// another length, or, in digest mode, 48 bytes that are not a slot.
+    #[test]
+    fn a_prover_takes_the_outputs_its_verifier_takes() {
+        let mut p = program(b"elf", |k| k);
+        p.takes(&[0; 32]).expect("the package's length");
+        for n in [0, 31, 33, 64] {
+            let e = p.takes(&vec![0; n]).unwrap_err();
+            assert!(e.contains("public bytes"), "{e}");
+        }
+        (p.app, p.output_len) = (App::Digest, 48);
+        let e = p.takes(&[0; 48]).unwrap_err();
+        assert!(e.contains("version 0"), "{e}");
+        let e = p.takes(&[0; 32]).unwrap_err();
+        assert!(e.contains("public bytes"), "{e}");
+    }
+
+    /// A program's package end to end but for a proof, in one process: made from the ELF alone,
+    /// checked, and then bound, which making it must not have prevented. A key with another root and
+    /// a tier file with another entry, each pinned by its key, are refused by the check alone.
+    #[test]
+    fn a_package_made_here_is_checked_and_bound_here() {
+        let name = "lfm::program_key::tests::a_package_made_here_is_checked_and_bound_here";
+        if !bound_files::alone(name, &[]) {
+            return;
+        }
+        let elf = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../executor/program_artifacts/rust/output_digest.elf"),
+        )
+        .expect("the guest ELFs are built");
+        let dir = std::env::temp_dir().join(format!("program-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let package = dir.join("guest.pkg");
+        let input = b"an output of any length".to_vec();
+        let new = NewProgram {
+            elf: &elf,
+            app: App::Digest,
+            output_len: None,
+            compression: ProofCompression::Four,
+            inputs: std::slice::from_ref(&input),
+            rungs: 0,
+            tiers: None,
+        };
+        let vm = VmKey::of_this_build(None).unwrap();
+        let made = create(&vm, &new, &package).expect("made");
+        assert_eq!(made.tiers, 1);
+        assert_eq!(check(&package, input.clone()), Ok((made.stacks, 1)));
+
+        let key = || ProgramKey::from_bytes(&read(&package.join("program.key")).unwrap()).unwrap();
+        let tiers = read(&package.join("files/one-card.tiers")).unwrap();
+        // The last bytes of the key are a prepared root's.
+        let mut root = key().to_bytes();
+        *root.last_mut().unwrap() ^= 1;
+        let root = ProgramKey::from_bytes(&root).unwrap();
+        assert_eq!(root.program(), made.program);
+        assert_ne!(root.digest(), made.key);
+        let e = root.check(&elf, &tiers, input.clone()).unwrap_err();
+        assert!(e.contains("prepared stacks are not the ELF's"), "{e}");
+        // An entry with another closing root and the identity it gives, as a verifier would take it.
+        let mut file = TierFile::from_bytes(&tiers).unwrap();
+        let entry = &mut file.entries[0];
+        entry.last_roots[0][0] ^= 1;
+        let last = new.compression.last();
+        let wrong = super::super::levels::tier_last_artifacts(entry, last);
+        assert!(wrong.is_err(), "its stated identity is still the old one");
+        let tiers = file.to_bytes();
+        let mut pinned = key();
+        pinned.key = pinned.key.with_designb_tiers(TierFile::digest(&tiers));
+        let e = pinned.check(&elf, &tiers, input).unwrap_err();
+        assert!(e.contains("tier entry 0"), "{e}");
+
+        let verifier = Verifier::bind(&package).expect("bound in the process that made it");
+        assert_eq!(
+            (verifier.key(), verifier.program()),
+            (made.key, made.program)
+        );
+        Verifier::bind(&package).expect("the same package again");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

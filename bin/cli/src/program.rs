@@ -8,7 +8,7 @@ use clap::{Subcommand, ValueHint};
 use executor::ethrex_output::ChainConfigHash;
 use prover::lfm::last_level::ProofCompression;
 use prover::lfm::output_slot;
-use prover::lfm::program_key::{self, App, NewProgram, Verifier, VmKey};
+use prover::lfm::program_key::{self, App, NewProgram, Prover, Verifier, VmKey};
 use prover::lfm::verify_stamps;
 
 use super::{
@@ -62,7 +62,8 @@ pub enum ProgramCommand {
         #[arg(long, default_value = "0")]
         tier_rungs: u32,
         /// Take this tier file, made before for the same length of public output, and do not run the
-        /// program: programs in digest mode share one
+        /// program. Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
+        /// Take only a file you made, or build its entries again with `check-package`
         #[arg(long, conflicts_with_all = ["input", "tier_rungs"], value_hint = ValueHint::FilePath)]
         tiers: Option<PathBuf>,
         /// The compression profile the program is proved at
@@ -71,6 +72,20 @@ pub enum ProgramCommand {
         /// The package's directory, which must not exist
         #[arg(short, long, value_hint = ValueHint::DirPath)]
         output: PathBuf,
+    },
+
+    /// Derive a package's prepared roots and tier entries again from its ELF, and compare
+    ///
+    /// A verify trusts both. Run it on a package someone else made, or on one made with someone
+    /// else's `--tiers` file: a difference is refused by name. Nothing is proved; an entry takes
+    /// some seconds. The package of a tuned release is refused: its files are not made from the ELF.
+    CheckPackage {
+        /// The program's package
+        #[arg(value_hint = ValueHint::DirPath)]
+        package: PathBuf,
+        /// The input the program is run on, once (default: the empty one)
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        input: Option<PathBuf>,
     },
 
     /// Make the package of the ethrex guest from its tuned release files
@@ -121,7 +136,7 @@ pub enum ProgramCommand {
         output: PathBuf,
     },
 
-    /// Verify proofs of a package's program, and print the program they are of
+    /// Verify proofs of a package's program, and print the program key they were checked against
     VerifyProgram {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
@@ -129,10 +144,13 @@ pub enum ProgramCommand {
         /// The proofs, each verified by the same verifier; the first refusal stops
         #[arg(required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
         proofs: Vec<PathBuf>,
-        /// The output each proof is of, one a proof and in their order, for a program in digest mode;
-        /// without it the digest is printed and no output is checked
+        /// The output each proof is of, one a proof and in their order, for a program in digest mode
         #[arg(long, value_hint = ValueHint::FilePath)]
         output_file: Vec<PathBuf>,
+        /// For a program in digest mode, without its outputs: establish only the digest each proof
+        /// states, and check no output
+        #[arg(long, conflicts_with = "output_file")]
+        digest_only: bool,
         /// Trusted chain configuration hash of an ethrex guest's chain outside the public table
         #[arg(long, value_name = "HEX")]
         chain_config_hash: Option<ChainConfigHash>,
@@ -193,14 +211,26 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             };
             let made = program_key::create(&vm, &new, &output)?;
             let [roots, runs, tiers] = made.seconds;
-            println!("Program: {} (BLAKE3 of the ELF)", hex(&made.program));
             println!("Program key: {}", hex(&made.key));
+            println!("Program: {} (BLAKE3 of the ELF)", hex(&made.program));
             println!(
                 "Package {}: {} prepared stacks, {} tier entries in {:.3}s (roots {roots:.3} runs \
                  {runs:.3} tiers {tiers:.3})",
                 output.display(),
                 made.stacks,
                 made.tiers,
+                t.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+        ProgramCommand::CheckPackage { package, input } => {
+            let t = Instant::now();
+            let input = read_private_input(input.as_ref())?;
+            let (stacks, tiers) = program_key::check(&package, input)?;
+            println!(
+                "Package {}: {stacks} prepared stacks and {tiers} tier entries are the ones its ELF \
+                 gives, in {:.3}s",
+                package.display(),
                 t.elapsed().as_secs_f64()
             );
             Ok(())
@@ -226,8 +256,8 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 (verifier, prover),
                 &output,
             )?;
-            println!("Program: {} (BLAKE3 of the ELF)", hex(&key.program()));
             println!("Program key: {}", hex(&key.digest()));
+            println!("Program: {} (BLAKE3 of the ELF)", hex(&key.program()));
             Ok(())
         }
         ProgramCommand::ProveProgram {
@@ -237,24 +267,29 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             output_file,
             output,
         } => {
-            let (elf, level, program) = program_key::bind_prover(&package)?;
+            let prover = Prover::bind(&package)?;
             let input = read_private_input(input.as_ref())?;
             let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
-            println!("Program: {}", hex(&program));
+            println!("Program key: {}", hex(&prover.key()));
+            println!("Program: {} (BLAKE3 of the ELF)", hex(&prover.program()));
+            if output_file.is_some() && prover.app() != App::Digest {
+                return Err("--output-file is for a program in digest mode: refused".into());
+            }
             if let Some(path) = output_file {
-                let elf = executor::elf::Elf::load(&elf).map_err(|e| format!("ELF: {e}"))?;
+                let elf =
+                    executor::elf::Elf::load(prover.elf()).map_err(|e| format!("ELF: {e}"))?;
                 let bytes = output_slot::output_of_run(&elf, input.clone())?;
                 std::fs::write(&path, &bytes)
                     .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
                 println!("Output of {} bytes in {}", bytes.len(), path.display());
             }
             prove_block_to(
-                &elf,
+                prover.elf(),
                 &input,
-                ProofOutput::Replace(&output),
+                ProofOutput::Held(&output, &|public_output| prover.takes(public_output)),
                 (time, false),
                 false,
-                level,
+                prover.compression(),
                 stream_wrap,
             )
             .map(drop)
@@ -263,9 +298,16 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             package,
             proofs,
             output_file,
+            digest_only,
             chain_config_hash,
             time,
-        } => verify(&package, &proofs, &output_file, chain_config_hash, time),
+        } => verify(
+            &package,
+            &proofs,
+            (&output_file, digest_only),
+            chain_config_hash,
+            time,
+        ),
     }
 }
 
@@ -286,16 +328,16 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 fn verify(
     package: &Path,
     proofs: &[PathBuf],
-    outputs: &[PathBuf],
+    (outputs, digest_only): (&[PathBuf], bool),
     chain: Option<ChainConfigHash>,
     time: bool,
 ) -> Result<(), String> {
     let t = Instant::now();
     let verifier = Verifier::bind(package)?;
     println!(
-        "Bound to program {} (key {}) in {:.4}s",
-        hex(&verifier.program()),
+        "Bound to program key {} (ELF {}) in {:.4}s",
         hex(&verifier.key()),
+        hex(&verifier.program()),
         t.elapsed().as_secs_f64()
     );
     if !outputs.is_empty() && (verifier.app() != App::Digest || outputs.len() != proofs.len()) {
@@ -304,6 +346,15 @@ fn verify(
             outputs.len(),
             proofs.len()
         ));
+    }
+    if digest_only != (verifier.app() == App::Digest && outputs.is_empty()) {
+        return Err(match digest_only {
+            true => "--digest-only is for a program in digest mode: refused".into(),
+            false => "the program states only a digest of its output, and no output was given to \
+                      check: give --output-file, one a proof, or --digest-only to establish the \
+                      digest alone: refused"
+                .to_string(),
+        });
     }
     for (i, path) in proofs.iter().enumerate() {
         let given = outputs.get(i).map(|path| read(path)).transpose()?;
@@ -315,23 +366,26 @@ fn verify(
         let check = || match (verifier.app(), &given) {
             (App::Raw, _) => verifier
                 .verify(&bytes)
-                .map(|v| (v.program, format!("Output: {}", hex(&v.output)))),
+                .map(|v| (v.key, v.program, format!("Output: {}", hex(&v.output)))),
             (App::Ethrex, _) => verifier.verify_ethrex(&bytes, chain).map(|v| {
                 let hash = v.output.chain_config_hash;
-                (v.program, format!("Chain configuration hash: {hash}"))
+                let said = format!("Chain configuration hash: {hash}");
+                (v.key, v.program, said)
             }),
             (App::Digest, Some(output)) => verifier.verify_output(&bytes, output).map(|v| {
                 let n = output.len();
-                (v.program, format!("Output: the {n} bytes given"))
+                (v.key, v.program, format!("Output: the {n} bytes given"))
             }),
             (App::Digest, None) => verifier.verify_digest(&bytes).map(|v| {
                 let d = v.output;
                 let said = format!(
-                    "Output digest: {} {} (no output given, none checked)",
+                    "Output digest: {} (hash id {}) {}: the digest alone is established, NO OUTPUT \
+                     WAS CHECKED",
                     d.hash,
+                    d.id,
                     hex(&d.digest)
                 );
-                (v.program, said)
+                (v.key, v.program, said)
             }),
         };
         let verdict = if time {
@@ -344,11 +398,12 @@ fn verify(
         } else {
             check()
         };
-        let (program, said) = verdict.map_err(|e| format!("Verification failed: {e}"))?;
+        let (key, program, said) = verdict.map_err(|e| format!("Verification failed: {e}"))?;
         let s = start.elapsed().as_secs_f64();
         println!(
-            "VERIFY FILE {i} {}: verified in {s:.4}s, program {}",
+            "VERIFY FILE {i} {}: verified in {s:.4}s, program key {} (ELF {})",
             path.display(),
+            hex(&key),
             hex(&program)
         );
         println!("{said}");
