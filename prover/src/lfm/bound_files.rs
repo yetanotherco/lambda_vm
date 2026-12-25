@@ -150,7 +150,7 @@ pub(crate) fn bind(id: [u8; 32], paths: [Option<PathBuf>; FILES.len()]) -> Resul
     }) {
         Source::Package(bound) if bound.id == id && bound.paths == paths => Ok(()),
         Source::Package(_) => Err(
-            "this process is bound to another program, or to this one in the other role or from \
+            "this process is bound to another program key, or to this one in the other role or from \
              another directory: refused (one program and one role a process)"
                 .into(),
         ),

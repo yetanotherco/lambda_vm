@@ -59,7 +59,8 @@ pub enum ProgramCommand {
         /// An input the program is run on (repeatable)
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Vec<PathBuf>,
-        /// Tier entries above the largest run: exactly this many, in steps of 2^(1/4) more rows
+        /// Tier entries above the largest run: exactly this many, at most 64, in steps of 2^(1/4) more
+        /// rows. With several inputs the shapes that hold the smaller ones together get entries too
         #[arg(long, default_value = "0")]
         tier_rungs: u32,
         /// Take this tier file, made before for the same length of public output, and do not run the
@@ -227,11 +228,15 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
         ProgramCommand::CheckPackage { package, input } => {
             let t = Instant::now();
             let input = read_private_input(input.as_ref())?;
-            let (stacks, tiers) = program_key::check(&package, input)?;
+            let held = program_key::check(&package, input)?;
+            println!("Program key: {}", hex(&held.key));
+            println!("Program: {} (BLAKE3 of the ELF)", hex(&held.program));
             println!(
-                "Package {}: {stacks} prepared stacks and {tiers} tier entries are the ones its ELF \
-                 gives, in {:.3}s",
+                "Package {}: {} prepared stacks and {} tier entries are the ones its ELF gives, in \
+                 {:.3}s",
                 package.display(),
+                held.stacks,
+                held.tiers,
                 t.elapsed().as_secs_f64()
             );
             Ok(())

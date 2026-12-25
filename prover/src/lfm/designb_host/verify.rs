@@ -1165,7 +1165,8 @@ pub(crate) struct EntrySchedule {
     #[cfg(feature = "canon-tiers")]
     pub(crate) lazy: OnceLock<Result<Vec<Entry>, String>>,
     /// The release key with the templates its ROM lacks that this schedule's walk derived itself
-    /// ([`super::sched2::EntryWalk::local`]); `None`: the ROM holds every template.
+    /// ([`super::sched2::EntryWalk::local`]), under the empty ROM alone; `None`: under any other ROM,
+    /// or when none was needed.
     pub(crate) local: Option<Box<ReleaseKey>>,
 }
 

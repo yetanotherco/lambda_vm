@@ -892,10 +892,10 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
             paths[W_LIST] = path(NAMES[W_LIST]);
         }
     }
-    bound_files::bind(
-        blake3::derive_key("lambda-vm bound program v1", &key.to_bytes()),
-        paths,
-    )?;
+    // The process is bound under the whole program key and the role: what a handle reports and applies
+    // beyond the files (the output's mode and length, the compression) is one for the process too.
+    let id = [&program.digest()[..], &[u8::from(prover)]].concat();
+    bound_files::bind(blake3::derive_key("lambda-vm bound program v2", &id), paths)?;
     Ok(Bound { program, key, elf })
 }
 
@@ -947,16 +947,33 @@ impl Prover {
 
 /// Derives again from the package's ELF what its key and its tier file only state, and compares:
 /// the prepared roots, the pins of the empty files, and each tier entry, under the statement of a
-/// run on `input`. A proof's verify trusts them. `Ok`: the stacks and the entries held. The files of
-/// a tuned release are not made from the ELF alone, so its package is refused here by name.
-pub fn check(package: &Path, input: Vec<u8>) -> Result<(usize, usize), String> {
+/// run on `input`. A proof's verify trusts them. `Ok` names the program key held: a package checked
+/// here is the one a verifier is bound to later only if that key's digest is the same. The files of a
+/// tuned release are not made from the ELF alone, so its package is refused here by name.
+pub fn check(package: &Path, input: Vec<u8>) -> Result<Checked, String> {
     bound_files::none_yet()?;
     let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)?;
     program.vm.of_this_vm()?;
     let elf = read(&package.join("guest.elf"))?;
     program.key.check(&elf)?;
     let tiers = read(&package.join("files").join(NAMES[TIERS]))?;
-    program.check(&elf, &tiers, input)
+    let (stacks, tiers) = program.check(&elf, &tiers, input)?;
+    Ok(Checked {
+        key: program.digest(),
+        program: program.program(),
+        stacks,
+        tiers,
+    })
+}
+
+/// What [`check`] held.
+pub struct Checked {
+    /// [`ProgramKey::digest`] of the package's key.
+    pub key: [u8; 32],
+    /// [`ProgramKey::program`] of the package's key: its ELF alone.
+    pub program: [u8; 32],
+    pub stacks: usize,
+    pub tiers: usize,
 }
 
 /// A proof that verified: the program it is of, and what the program wrote.
@@ -1362,7 +1379,9 @@ mod tests {
         let vm = VmKey::of_this_build(None).unwrap();
         let made = create(&vm, &new, &package).expect("made");
         assert_eq!(made.tiers, 1);
-        assert_eq!(check(&package, input.clone()), Ok((made.stacks, 1)));
+        let held = check(&package, input.clone()).expect("held");
+        assert_eq!((held.stacks, held.tiers), (made.stacks, 1));
+        assert_eq!((held.key, held.program), (made.key, made.program));
 
         let key = || ProgramKey::from_bytes(&read(&package.join("program.key")).unwrap()).unwrap();
         let tiers = read(&package.join("files/one-card.tiers")).unwrap();
@@ -1400,6 +1419,12 @@ mod tests {
             (made.key, made.program)
         );
         Verifier::bind(&package).expect("the same package again");
+        // The same place, files and roots under a key of another output mode: another program key.
+        let mut raw = key();
+        raw.app = App::Raw;
+        write(&package.join("program.key"), &raw.to_bytes()).unwrap();
+        let e = Verifier::bind(&package).err().expect("another key");
+        assert!(e.contains("bound to another program"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -726,7 +726,8 @@ fn cover_in(
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \
-             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
+             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it (a \
+             package of `program-key`: one more --input, or --tier-rungs)",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)
         )
