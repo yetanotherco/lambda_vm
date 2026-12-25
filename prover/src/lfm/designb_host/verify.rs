@@ -1485,8 +1485,9 @@ fn walk_schedule(
         .as_ref()
         .map_err(Clone::clone)?;
     // The walk works on its own copy of what earlier walks kept, and only one that returns gives its
-    // additions back: a file that is refused, or a walk that unwinds, leaves nothing and takes
-    // nothing from a walk beside it.
+    // additions back: a walk that is refused or unwinds leaves nothing and takes nothing from a walk
+    // beside it. A proof refused after its walk returned does leave them: each was derived and
+    // checked here, and is a function of its leaf's structure alone.
     let mine = lock_kept(&state.kept).caches();
     let walked = walk_on(state, (&mine.rom, &mine.dmap), t_state, plan, of, key, pin)?;
     lock_kept(&state.kept).merge(&key.rom, mine);
@@ -1554,19 +1555,16 @@ impl Kept {
         }
     }
 
-    /// Takes what a walk that returned added to its copy. One id names one body for
-    /// the life of the process: a walk that derived another one under an id kept since it started
-    /// gives nothing. Past a cap the caches start again from the release ROM and this walk's.
+    /// Takes what a walk that returned added to its copy. One id names one body for the life of the
+    /// process: a walk that derived another one under an id kept since it started gives nothing.
+    /// The caps hold for what is kept with the walk's additions, not for the walk alone: past one,
+    /// the caches start again from the release ROM.
     fn merge(&mut self, release: &RomMap, walk: WalkCaches) {
         let (Ok(rom), Ok(dmap)) = (walk.rom.into_inner(), walk.dmap.into_inner()) else {
             return;
         };
         // A walk only adds: with the sizes it started with, it added nothing.
         if (rom.len(), shape_count(&dmap)) == walk.from {
-            return;
-        }
-        if rom.len() > release.len() + LOCAL_CAP || shape_count(&dmap) > SHAPE_CAP {
-            *self = Self::of(release);
             return;
         }
         let differs = rom.iter().any(|(h, body)| {
@@ -1590,6 +1588,9 @@ impl Kept {
     }
 }
 
+        if self.rom.len() > release.len() + LOCAL_CAP || shape_count(&self.dmap) > SHAPE_CAP {
+            *self = Self::of(release);
+        }
 /// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
 #[cfg(feature = "canon-tiers")]
 fn walk_on(
@@ -3280,7 +3281,8 @@ mod tests {
 
     /// ★ A walk works on a copy: one that is refused or panics leaves the kept caches as they were,
     /// and one that returns hands on what it added, unless another body is kept under one of its ids.
-    /// Past a cap the caches start again from the release ROM.
+    /// Past a cap the caches start again from the release ROM, also when only two walks' additions
+    /// together pass it.
     #[test]
     fn only_a_walk_that_returns_changes_the_kept_caches() {
         let release = key().rom;
@@ -3334,6 +3336,33 @@ mod tests {
     }
 
     /// `eq(r, i)` by the definition: `r[0]` the highest bit of `i`.
+        // Each of two walks within the cap, of bodies and then of shapes: what is kept is held to it.
+        let within = lock_kept(&kept).caches();
+        for i in 1..LOCAL_CAP as u128 {
+            within.rom.lock().unwrap().insert((1 << 93) + i, None);
+        }
+        lock_kept(&kept).merge(&release, within);
+        assert_eq!(sizes(), (LOCAL_CAP - 1, 0));
+        let one = lock_kept(&kept).caches();
+        let two = lock_kept(&kept).caches();
+        one.rom.lock().unwrap().insert(1 << 94, None);
+        two.rom.lock().unwrap().insert(1 << 95, None);
+        lock_kept(&kept).merge(&release, one);
+        assert_eq!(sizes(), (LOCAL_CAP, 0));
+        lock_kept(&kept).merge(&release, two);
+        assert_eq!(sizes(), (0, 0));
+        let shapes = |from: u64, n: usize| {
+            let walk = Kept::of(&release).caches();
+            let list = (0..n as u64)
+                .map(|i| (Arc::from(vec![from + i]), (W, 0)))
+                .collect();
+            walk.dmap.lock().unwrap().insert(u128::from(from), list);
+            walk
+        };
+        lock_kept(&kept).merge(&release, shapes(0, SHAPE_CAP));
+        assert_eq!(shape_count(&lock_kept(&kept).dmap), SHAPE_CAP);
+        lock_kept(&kept).merge(&release, shapes(1 << 40, 1));
+        assert_eq!(shape_count(&lock_kept(&kept).dmap), 0);
     #[cfg(feature = "canon-tiers")]
     fn eq_def(r: &[FEE], i: u64) -> FEE {
         r.iter().enumerate().fold(FEE::one(), |e, (k, x)| {
