@@ -24,9 +24,11 @@
 
 use std::path::{Path, PathBuf};
 
+use executor::elf::Elf;
 use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 
 use super::bound_files::{self, BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST};
+use super::cluster_levels;
 use super::designb_host::{sched2, verify as host};
 use super::designb_tier::TierFile;
 use super::kc_bundle::{self, KC_SOURCE_DIGEST};
@@ -36,9 +38,14 @@ use super::output_slot::{self, OutputDigest, SLOT_BYTES};
 use super::verifier_key::VerifierKey;
 use super::whir_block::lean_plan::{TierBuilder, release_table};
 use super::wire::Reader;
+use crate::block_whir::OwnedBlockStatement;
+use crate::tables::trace_builder::estimate;
 
 const VM_MAGIC: &[u8; 8] = b"LVVMKEY\x01";
 const PROGRAM_MAGIC: &[u8; 8] = b"LVPROGK\x01";
+
+/// The most machines a range tier file is looked up for.
+const MOST_MACHINES: usize = 16;
 
 /// The raw output lengths a package is made for in this version; [`App::Digest`] takes any output.
 pub const OUTPUT_LENGTHS: [u32; 3] = [0, 32, 192];
@@ -60,6 +67,42 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Refuses a package's destination that exists: asked before the work, and again by [`publish`].
+fn absent(dst: &Path) -> Result<(), String> {
+    crate::cluster_runner::ensure_absent(dst).map_err(|e| format!("{e}: refused"))
+}
+
+/// Writes a package's `files` (by their names in it) and puts it at `dst` whole: it is made in a
+/// directory beside `dst` and renamed, so nobody ever opens part of one, and a write that fails
+/// leaves nothing in the way of the next.
+fn publish(dst: &Path, files: &[(PathBuf, &[u8])]) -> Result<(), String> {
+    struct Staged(PathBuf);
+    impl Drop for Staged {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    absent(dst)?;
+    let failed = |e: std::io::Error| format!("{}: {e}", dst.display());
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let mut name = dst
+        .file_name()
+        .ok_or_else(|| format!("{}: not a directory's name: refused", dst.display()))?
+        .to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let beside = dst.with_file_name(name);
+    std::fs::create_dir(&beside).map_err(|e| format!("{}: {e}", beside.display()))?;
+    let staged = Staged(beside);
+    std::fs::create_dir(staged.0.join("files")).map_err(failed)?;
+    for (name, bytes) in files {
+        write(&staged.0.join(name), bytes)?;
+    }
+    absent(dst)?;
+    std::fs::rename(&staged.0, dst).map_err(failed)
 }
 
 fn hex(d: &[u8]) -> String {
@@ -380,9 +423,8 @@ impl ProgramKey {
         }
         let file = TierFile::from_bytes(tiers)?;
         file.check_rule(self.compression.stop(), self.compression.last())?;
-        let program = executor::elf::Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
-        let statement = crate::tables::trace_builder::estimate::counted_statement(&program, input)
-            .map_err(|e| format!("the program's run: {e}"))?;
+        let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
+        let statement = counted(&program, input).map_err(|e| format!("the program's run: {e}"))?;
         self.takes(&statement.public_output)?;
         let mut builder = TierBuilder::new(self.compression.code())?;
         super::levels::on_own_tiers(|| {
@@ -440,17 +482,32 @@ struct Tiers {
 /// an entry's closing roots ARE the last level's program, and a wrong one lets a false proof pass.
 /// [`check`] builds each again. An entry depends on the level-1 shape and on the public output's
 /// length, not on the program. A shape no entry covers is refused by name when the program proves.
-fn tiers_given(new: &NewProgram<'_>, file: &[u8]) -> Result<Tiers, String> {
-    let read = TierFile::from_bytes(file)?;
-    if read.first != 1 {
-        return Err("a tier file of a range join, and a package is for one card: refused".into());
-    }
-    read.check_rule(new.compression.stop(), new.compression.last())?;
+fn tiers_given(new: &NewProgram<'_>, output_len: u32, file: &[u8]) -> Result<Tiers, String> {
+    let read = one_card_tiers(file, new.compression, output_len)?;
     Ok(Tiers {
         file: file.to_vec(),
         entries: read.entries.len(),
         seconds: [0.0; 2],
     })
+}
+
+/// The one-card tier file `file`, held to what a package claims with it: entries of one card's chain
+/// at `compression`, at least one, each for an output of `output_len` bytes.
+fn one_card_tiers(
+    file: &[u8],
+    compression: ProofCompression,
+    output_len: u32,
+) -> Result<TierFile, String> {
+    let read = TierFile::from_bytes(file)?;
+    if read.first != 1 {
+        return Err("a tier file of a range join, and a package is for one card: refused".into());
+    }
+    read.check_rule(compression.stop(), compression.last())?;
+    if read.entries.is_empty() {
+        return Err("a tier file with no entry, which covers no proof: refused".into());
+    }
+    read.holds_output(output_len)?;
+    Ok(read)
 }
 
 /// What [`create`] built.
@@ -463,13 +520,18 @@ pub struct Created {
     pub seconds: [f64; 3],
 }
 
-fn new_dir(dst: &Path) -> Result<PathBuf, String> {
-    if dst.exists() {
-        return Err(format!("{} exists: refused", dst.display()));
-    }
-    let files = dst.join("files");
-    std::fs::create_dir_all(&files).map_err(|e| format!("{}: {e}", files.display()))?;
-    Ok(files)
+/// The statement of a run of `program` ([`counted_statement`](estimate::counted_statement)).
+fn counted(program: &Elf, input: Vec<u8>) -> Result<OwnedBlockStatement, String> {
+    estimate::counted_statement(program, input).map_err(|e| {
+        let e = e.to_string();
+        if e.contains(crate::block_whir::GROUP_CAP_REFUSAL) {
+            return format!(
+                "{e}. A prove of such a run packs its tables another way, which is not counted \
+                 here: no tier entry can be made for it: refused"
+            );
+        }
+        e
+    })
 }
 
 /// The entries of the program's runs, and of `rungs` shapes above the largest.
@@ -478,7 +540,7 @@ fn tiers_of_runs(
     output_len: u32,
     key: &VerifierKey,
 ) -> Result<Tiers, String> {
-    let program = executor::elf::Elf::load(new.elf).map_err(|e| format!("ELF: {e}"))?;
+    let program = Elf::load(new.elf).map_err(|e| format!("ELF: {e}"))?;
     let mut builder = TierBuilder::new(new.compression.code())?;
     let (mut run_s, mut tier_s) = (0.0, 0.0);
     let empty = [Vec::new()];
@@ -489,9 +551,7 @@ fn tiers_of_runs(
     };
     for (i, input) in inputs.iter().enumerate() {
         let t = std::time::Instant::now();
-        let statement =
-            crate::tables::trace_builder::estimate::counted_statement(&program, input.clone())
-                .map_err(|e| format!("run {i}: {e}"))?;
+        let statement = counted(&program, input.clone()).map_err(|e| format!("run {i}: {e}"))?;
         run_s += t.elapsed().as_secs_f64();
         if statement.public_output.len() != output_len as usize {
             return Err(format!(
@@ -512,10 +572,8 @@ fn tiers_of_runs(
     }
     if new.rungs > 0 {
         let t = std::time::Instant::now();
-        let (candidates, made) =
-            super::levels::on_own_tiers(|| builder.ceilings(new.rungs, (0, 1)))?;
+        super::levels::on_own_tiers(|| builder.climb(new.rungs))?;
         tier_s += t.elapsed().as_secs_f64();
-        eprintln!("PROGRAM KEY ceilings: {candidates} candidates, {made} new tiers");
     }
     Ok(Tiers {
         entries: builder.len(),
@@ -525,7 +583,7 @@ fn tiers_of_runs(
 }
 
 /// Makes the package of a program at `dst` from its ELF and the VM key: its prepared roots, and one
-/// tier entry for the shape of each run and `rungs` above the largest. No proof is made or read. A
+/// tier entry for the shape of each run and `rungs` more above the largest. No proof is made or read. A
 /// block whose shape no entry covers is refused by name, by the prover and by the verifier.
 pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, String> {
     let output_len = match (new.app.output_len(), new.output_len) {
@@ -541,12 +599,14 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
         (None, None) => return Err("a raw output needs its length".into()),
     };
     bound_files::none_yet()?;
+    absent(dst)?;
+    vm.of_this_vm()?;
     let t = std::time::Instant::now();
     let key = VerifierKey::from_elf(new.elf)?;
     let roots_s = t.elapsed().as_secs_f64();
 
     let tiers = match new.tiers {
-        Some(file) => tiers_given(new, file)?,
+        Some(file) => tiers_given(new, output_len, file)?,
         None => tiers_of_runs(new, output_len, &key)?,
     };
     let bundles = [&vm.verifier, &vm.prover].map(|stamp| vm.empty_bundle(new.elf, stamp));
@@ -562,19 +622,20 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
             .with_designb_tiers(TierFile::digest(&tiers.file))
             .with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes()),
     };
-    let files = new_dir(dst)?;
     let (rom, macros) = vm_files();
-    for (name, bytes) in [
-        (NAMES[TIERS], &tiers.file),
-        (NAMES[BUNDLE], &bundle),
-        (PROVER_BUNDLE, &prover_bundle),
-        (NAMES[ROM], &rom),
-        (NAMES[MACROS], &macros),
-    ] {
-        write(&files.join(name), bytes)?;
-    }
-    write(&dst.join("guest.elf"), new.elf)?;
-    write(&dst.join("program.key"), &key.to_bytes())?;
+    let in_files = |name: &str| Path::new("files").join(name);
+    publish(
+        dst,
+        &[
+            (in_files(NAMES[TIERS]), &tiers.file),
+            (in_files(NAMES[BUNDLE]), &bundle),
+            (in_files(PROVER_BUNDLE), &prover_bundle),
+            (in_files(NAMES[ROM]), &rom),
+            (in_files(NAMES[MACROS]), &macros),
+            ("guest.elf".into(), new.elf),
+            ("program.key".into(), &key.to_bytes()),
+        ],
+    )?;
     Ok(Created {
         program: key.program(),
         key: key.digest(),
@@ -586,8 +647,9 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
 
 /// Makes the package of a program with a tuned release at `dst`: `verifier` is the release's verifier
 /// key and `prover` the prover's (the same but for the bundle, `prover_bundle`), and the files are
-/// the ones the release words name. Every file is held to its pin here, and again whenever the
-/// package is used; none is changed.
+/// the ones the release words name. Each file is read once: what is held to its pin, parsed whole and
+/// checked against what the package claims is what the package gets, a copy that no later change of
+/// the release reaches. A release that can't do what the package claims is refused before one is made.
 pub fn import(
     vm: &VmKey,
     elf: &[u8],
@@ -596,6 +658,7 @@ pub fn import(
     (verifier, prover): (VerifierKey, Option<(VerifierKey, PathBuf)>),
     dst: &Path,
 ) -> Result<ProgramKey, String> {
+    absent(dst)?;
     vm.held(false)?;
     verifier.check(elf)?;
     let pins = [
@@ -605,57 +668,26 @@ pub fn import(
         verifier.designb_tiers(),
         verifier.designb_range_tiers(),
     ];
-    let digest = |file: usize, path: &Path| -> Result<[u8; 32], String> {
-        Ok(match file {
-            MACROS => sched2::MacroTop::of_path(path)?.digest,
-            ROM => host::index_pin(&read(path)?)?,
-            _ => *blake3::hash(&read(path)?).as_bytes(),
-        })
-    };
-    let hold = |name: &str, file: usize, path: &Path, pin: [u8; 32]| {
-        if digest(file, path)? != pin {
-            return Err(format!(
-                "the {name} {} is not the one the verifier key pins: refused",
-                path.display()
-            ));
-        }
-        Ok(())
-    };
-    let mut take: Vec<(PathBuf, &str)> = Vec::new();
-    for (file, (name, env)) in FILES.iter().enumerate() {
-        let path = std::env::var_os(env).map(PathBuf::from);
-        let pin = pins.get(file).copied().flatten();
-        match (path, pin) {
-            (Some(path), Some(pin)) => {
-                hold(name, file, &path, pin)?;
-                take.push((path, NAMES[file]));
-            }
-            // The W list is named by the range tier file's rule, which a use of it holds.
-            (Some(path), None) if file == W_LIST => take.push((path, NAMES[file])),
-            (Some(_), None) => {
-                return Err(format!("the verifier key pins no {name} ({env}): refused"));
-            }
-            (None, Some(_)) => return Err(format!("the verifier key pins a {name}: set {env}")),
-            (None, None) => {}
-        }
+    if pins[TIERS].is_none() {
+        return Err(format!(
+            "the release's verifier key pins no {}, which every proof needs: refused",
+            FILES[TIERS].0
+        ));
     }
-    let prover_bundle = match prover {
+    let prover_pin = match &prover {
         None => None,
-        Some((key, path)) => {
+        Some((key, _)) => {
             let pin = key
                 .designb_kc_bundle()
                 .ok_or("the prover's key pins no bundle: refused")?;
-            let bundle = verifier
-                .designb_kc_bundle()
-                .ok_or("the verifier's key pins no bundle: refused")?;
-            if key.with_designb_kc_bundle(bundle).to_bytes() != verifier.to_bytes() {
+            let bundle = pins[BUNDLE].ok_or("the verifier's key pins no bundle: refused")?;
+            let as_verifier = VerifierKey::from_bytes(&key.to_bytes())?;
+            if as_verifier.with_designb_kc_bundle(bundle).to_bytes() != verifier.to_bytes() {
                 return Err(
                     "the prover's and the verifier's keys differ beyond their bundles: refused"
                         .into(),
                 );
             }
-            hold("prover's bundle", BUNDLE, &path, pin)?;
-            take.push((path, PROVER_BUNDLE));
             Some(pin)
         }
     };
@@ -664,27 +696,116 @@ pub fn import(
         app,
         compression,
         output_len,
-        prover_bundle,
+        prover_bundle: prover_pin,
         key: verifier,
     };
-    let files = new_dir(dst)?;
-    // Where the release has no ROM or macros of its own, the VM's.
-    let (rom, macros) = vm_files();
-    for (file, bytes) in [(ROM, rom), (MACROS, macros)] {
-        if pins[file].is_none() {
-            write(&files.join(NAMES[file]), &bytes)?;
+    // The reader's own rules for the application, its output and the compression.
+    ProgramKey::from_bytes(&key.to_bytes())?;
+    let joined = key.joined(false)?;
+
+    let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut names_list = None;
+    for (file, (name, env)) in FILES.iter().enumerate() {
+        let path = std::env::var_os(env).map(PathBuf::from);
+        let pin = pins.get(file).copied().flatten();
+        let bytes = match (path, pin) {
+            (Some(path), pin) if pin.is_some() || file == W_LIST => read(&path)?,
+            (Some(_), _) => {
+                return Err(format!("the verifier key pins no {name} ({env}): refused"));
+            }
+            (None, Some(_)) => return Err(format!("the verifier key pins a {name}: set {env}")),
+            // Where the release has no ROM or macros of its own, the VM's.
+            (None, None) if file == ROM => vm_files().0,
+            (None, None) if file == MACROS => vm_files().1,
+            (None, None) => continue,
+        };
+        let named = |e: String| format!("the {name} ({env}): {e}");
+        let digest = match file {
+            MACROS => {
+                sched2::MacroTop::of_bytes(bytes.clone())
+                    .map_err(named)?
+                    .digest
+            }
+            ROM => host::index_pin(&bytes).map_err(named)?,
+            _ => *blake3::hash(&bytes).as_bytes(),
+        };
+        if pin.is_some_and(|pin| pin != digest) {
+            return Err(format!(
+                "the {name} ({env}) is not the one the verifier key pins: refused"
+            ));
         }
+        match file {
+            MACROS => {
+                let top = sched2::MacroTop::of_bytes(bytes.clone()).map_err(named)?;
+                sched2::MacroFile::of_top(top)
+                    .and_then(|m| m.check_records())
+                    .map_err(named)?;
+            }
+            ROM => drop(host::parse_rom(&bytes).map_err(named)?),
+            BUNDLE => bundle_of(&bytes, &vm.verifier, &joined).map_err(named)?,
+            TIERS => drop(one_card_tiers(&bytes, compression, output_len).map_err(named)?),
+            RANGE_TIERS => {
+                let read = TierFile::from_bytes(&bytes).map_err(named)?;
+                let (stop, last) = (compression.stop(), compression.last());
+                let chain = |n| read.is_range_chain(stop, last, n);
+                if read.first != 2 || read.entries.is_empty() || !(2..=MOST_MACHINES).any(chain) {
+                    return Err(named(format!(
+                        "not a range join's at --compression {}, or empty: refused",
+                        compression.word()
+                    )));
+                }
+                names_list = cluster_levels::is_w_rule(&read.rule).then_some(read.rule);
+            }
+            _ => {
+                let list = cluster_levels::WList::from_bytes(&bytes).map_err(named)?;
+                let rule = names_list.take().ok_or_else(|| {
+                    named("the release's range tier file names none: unset it: refused".into())
+                })?;
+                if !rule.ends_with(hex(&list.digest()).as_bytes()) {
+                    return Err(named(
+                        "not the one the release's range tier file names: refused".into(),
+                    ));
+                }
+            }
+        }
+        files.push((NAMES[file], bytes));
     }
-    for (from, to) in take {
-        let to = files.join(to);
-        // The same bytes under one more name where the file system can, else a copy.
-        std::fs::hard_link(&from, &to)
-            .or_else(|_| std::fs::copy(&from, &to).map(drop))
-            .map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))?;
+    if names_list.is_some() {
+        return Err(format!(
+            "the release's range tier file names a {}: set {}",
+            FILES[W_LIST].0, FILES[W_LIST].1
+        ));
     }
-    write(&dst.join("guest.elf"), elf)?;
-    write(&dst.join("program.key"), &key.to_bytes())?;
+    if let (Some(pin), Some((_, path))) = (prover_pin, &prover) {
+        let bytes = read(path)?;
+        let named = |e: String| format!("the prover's bundle {}: {e}", path.display());
+        if *blake3::hash(&bytes).as_bytes() != pin {
+            return Err(named("not the one the prover's key pins: refused".into()));
+        }
+        bundle_of(&bytes, &vm.prover, &joined).map_err(named)?;
+        let mine = files.iter().find(|f| f.0 == NAMES[BUNDLE]);
+        let mine = &mine.ok_or("the verifier's bundle is not given: refused")?.1;
+        // One build in both roles has one bundle; two builds' differ in the stamp alone.
+        if bytes != *mine {
+            kc_bundle::same_after_the_stamp(&bytes, mine).map_err(named)?;
+        }
+        files.push((PROVER_BUNDLE, bytes));
+    }
+    let key_bytes = key.to_bytes();
+    let mut all: Vec<(PathBuf, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (Path::new("files").join(name), &bytes[..]))
+        .collect();
+    all.push(("guest.elf".into(), elf));
+    all.push(("program.key".into(), &key_bytes));
+    publish(dst, &all)?;
     Ok(key)
+}
+
+/// Holds a bundle to the build of stamp `stamp`, which is to read it, and to the release of `key`.
+fn bundle_of(bytes: &[u8], stamp: &[u8; 32], key: &VerifierKey) -> Result<(), String> {
+    let bundle = kc_bundle::KcBundle::parse_for(bytes, stamp)?;
+    host::bundle_is_for("given", &bundle, key)
 }
 
 /// A package opened for one use and its files bound to the process ([`bound_files::bind`]).

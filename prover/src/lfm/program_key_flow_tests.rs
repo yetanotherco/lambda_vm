@@ -33,7 +33,8 @@ fn a_package_is_made_proved_and_verified() {
     let dir = std::env::temp_dir().join(format!("program-key-flow-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let files = dir.join("guest.pkg/files");
-    let named = [MACROS, BUNDLE, ROM, TIERS].map(|f| (FILES[f].1, files.join(NAMES[f])));
+    let mut named = [MACROS, BUNDLE, ROM, TIERS].map(|f| (FILES[f].1, files.join(NAMES[f])));
+    named[2].1 = dir.join("rom-link");
     for role in ["make", "prove", "verify", "import", "verify the import"] {
         let mut vars = vec![
             (ROLE, role.as_ref()),
@@ -61,7 +62,40 @@ fn make(dir: &Path) {
         tiers: None,
     };
     let vm = VmKey::of_this_build(None).unwrap();
-    create(&vm, &new, &dir.join("guest.pkg")).expect("made");
+    let package = dir.join("guest.pkg");
+    create(&vm, &new, &package).expect("made");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("guest.pkg/files/rom.bin", dir.join("rom-link")).unwrap();
+
+    // What is refused before any work: a place taken, another VM's key, and a tier file that covers
+    // nothing or is for another length of output.
+    let elsewhere = dir.join("other.pkg");
+    let e = create(&vm, &new, &package).err().unwrap();
+    assert!(e.contains("already exists"), "{e}");
+    let stale = VmKey {
+        rom: [7; 32],
+        ..vm.clone()
+    };
+    let e = create(&stale, &new, &elsewhere).err().unwrap();
+    assert!(e.contains("its ROM is"), "{e}");
+    let file = read(&package.join("files/one-card.tiers")).unwrap();
+    let rule = TierFile::from_bytes(&file).unwrap().rule;
+    let none = TierFile::new(rule, Vec::new()).unwrap().to_bytes();
+    let with = |tiers: &[u8], app, output_len| {
+        let new = NewProgram {
+            app,
+            output_len,
+            tiers: Some(tiers),
+            ..new
+        };
+        create(&vm, &new, &elsewhere).err().unwrap()
+    };
+    let e = with(&none, App::Digest, None);
+    assert!(e.contains("no entry"), "{e}");
+    let e = with(&file, App::Raw, Some(32));
+    assert!(e.contains("made for another length of output"), "{e}");
+    let left = std::fs::read_dir(dir).unwrap().count();
+    assert_eq!(left, 2, "the package and the link alone");
 }
 
 fn prove(dir: &Path) {
@@ -141,25 +175,41 @@ fn import_it(dir: &Path) {
     let release = |prover| key.joined(prover).unwrap();
     let prover = (release(true), made.join("files").join(PROVER_BUNDLE));
     let into = dir.join("imported.pkg");
-    let take = |verifier: VerifierKey, dst: &Path| {
-        let of = (App::Digest, SLOT_BYTES as u32);
-        let prover = (release(true), prover.1.clone());
-        import(
-            &vm,
-            &guest(),
-            of,
-            key.compression,
-            (verifier, Some(prover)),
-            dst,
-        )
+    let slot = (App::Digest, SLOT_BYTES as u32);
+    let refused = |of, compression, verifier: VerifierKey, prover, word: &str| {
+        let no = dir.join("no.pkg");
+        let e = import(&vm, &guest(), of, compression, (verifier, prover), &no).unwrap_err();
+        assert!(e.contains(word), "{word}: {e}");
+        assert!(!no.exists());
     };
-    let e = take(
-        release(false).with_designb_tiers([7; 32]),
-        &dir.join("no.pkg"),
-    )
-    .unwrap_err();
-    assert!(e.contains("is not the one the verifier key pins"), "{e}");
-    assert!(!dir.join("no.pkg").exists());
-    let imported = take(release(false), &into).expect("imported");
+    let level = key.compression;
+    let other = release(false).with_designb_tiers([7; 32]);
+    refused(
+        slot,
+        level,
+        other,
+        None,
+        "is not the one the verifier key pins",
+    );
+    let bare = VerifierKey::from_elf(&guest()).unwrap();
+    refused(slot, level, bare, None, "pins no one-card tier file");
+    let three = ProofCompression::Three;
+    refused(slot, three, release(false), None, "another chain rule");
+    let raw = (App::Raw, 32);
+    refused(raw, level, release(false), None, "another length of output");
+    let short = (App::Digest, 32);
+    refused(short, level, release(false), None, "32 public bytes");
+    let wrong = (release(true), made.join("files").join(NAMES[ROM]));
+    let word = "not the one the prover's key pins";
+    refused(slot, level, release(false), Some(wrong), word);
+
+    let given = (release(false), Some(prover));
+    let imported = import(&vm, &guest(), slot, level, given, &into).expect("imported");
     assert_eq!(imported.program(), key.program());
+    // Copies, also of what a link named: the release may change under them.
+    for name in NAMES.iter().take(4) {
+        let file = into.join("files").join(name);
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+        std::fs::write(made.join("files").join(name), b"changed").unwrap();
+    }
 }

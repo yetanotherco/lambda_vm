@@ -472,6 +472,34 @@ impl TierFile {
         })
     }
 
+    /// Refuses a one-card file with an entry made for another length of public output than
+    /// `output_len` bytes. The last level publishes the block's words and level 1's columns digest
+    /// and identity, one row of its PUBLIC table each, and an entry states that table's size: the
+    /// power of two that holds them. The lengths a package is made for (0, 32, 192, and a digest
+    /// slot's 48) have four sizes; two others may share one, which a proof under the entry then shows.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn holds_output(&self, output_len: u32) -> Result<(), String> {
+        /// The PUBLIC table's place among an LFM level's groups.
+        const PUBLIC: usize = 7;
+        let halves = super::whir_block::out_halves(&vec![0; output_len as usize]).len();
+        let words = super::block_node::BlockLayout::top(super::whir_block::STATE_WORDS, halves)
+            .total()
+            + super::wlfm_leg::DIGEST_PUBLIC_WORDS
+            + ID_WORDS;
+        let want = words.next_power_of_two() as u64;
+        for (i, e) in self.entries.iter().enumerate() {
+            let rows = e.last.lfm_chunks.get(PUBLIC).into_iter().flatten();
+            let rows: u64 = rows.map(|&n| u64::from(n)).sum();
+            if rows != want {
+                return Err(format!(
+                    "tier entry {i} has {rows} rows for the public words, and a proof with \
+                     {output_len} public bytes {want}: made for another length of output: refused"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The entry of tier `t`, or a refusal by name.
     pub fn lookup(&self, t: &LastShape) -> Result<&TierEntry, String> {
         let key = tier_bytes(t);

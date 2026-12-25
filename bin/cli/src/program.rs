@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use clap::{Subcommand, ValueHint};
 use executor::ethrex_output::ChainConfigHash;
+use prover::cluster_runner::{publish, publish_together};
 use prover::lfm::last_level::ProofCompression;
 use prover::lfm::output_slot;
 use prover::lfm::program_key::{self, App, NewProgram, Prover, Verifier, VmKey};
@@ -58,7 +59,7 @@ pub enum ProgramCommand {
         /// An input the program is run on (repeatable)
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Vec<PathBuf>,
-        /// Tier entries above the largest run, each 2^(1/4) more rows than the one before
+        /// Tier entries above the largest run: exactly this many, in steps of 2^(1/4) more rows
         #[arg(long, default_value = "0")]
         tier_rungs: u32,
         /// Take this tier file, made before for the same length of public output, and do not run the
@@ -167,7 +168,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             prover_stamp,
         } => {
             let key = VmKey::of_this_build(prover_stamp.map(|s| stamp(&s)).transpose()?)?;
-            std::fs::write(&output, key.to_bytes())
+            publish(&output, &key.to_bytes())
                 .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
             println!("VM key {} in {}", hex(&key.id()), output.display());
             Ok(())
@@ -267,26 +268,43 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             output_file,
             output,
         } => {
+            writable(&output, output_file.as_deref())?;
             let prover = Prover::bind(&package)?;
             let input = read_private_input(input.as_ref())?;
             let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
             println!("Program key: {}", hex(&prover.key()));
             println!("Program: {} (BLAKE3 of the ELF)", hex(&prover.program()));
-            if output_file.is_some() && prover.app() != App::Digest {
-                return Err("--output-file is for a program in digest mode: refused".into());
-            }
-            if let Some(path) = output_file {
-                let elf =
-                    executor::elf::Elf::load(prover.elf()).map_err(|e| format!("ELF: {e}"))?;
-                let bytes = output_slot::output_of_run(&elf, input.clone())?;
-                std::fs::write(&path, &bytes)
-                    .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-                println!("Output of {} bytes in {}", bytes.len(), path.display());
-            }
+            let given = match &output_file {
+                None => None,
+                Some(_) if prover.app() != App::Digest => {
+                    return Err("--output-file is for a program in digest mode: refused".into());
+                }
+                Some(path) => {
+                    let elf =
+                        executor::elf::Elf::load(prover.elf()).map_err(|e| format!("ELF: {e}"))?;
+                    Some((path, output_slot::output_of_run(&elf, input.clone())?))
+                }
+            };
+            // The proof and the output are written together, once the proof's own statement is one
+            // the package's verifier takes and states that output.
+            let write = |public_output: &[u8], proof: &[u8]| {
+                prover.takes(public_output)?;
+                let mut files = Vec::new();
+                if let Some((path, bytes)) = &given {
+                    output_slot::holds(public_output, bytes)?;
+                    files.push((path.as_path(), &bytes[..]));
+                }
+                files.push((output.as_path(), proof));
+                publish_together(&files).map_err(|e| format!("writing it: {e}"))?;
+                if let Some((path, bytes)) = &given {
+                    println!("Output of {} bytes in {}", bytes.len(), path.display());
+                }
+                Ok(())
+            };
             prove_block_to(
                 prover.elf(),
                 &input,
-                ProofOutput::Held(&output, &|public_output| prover.takes(public_output)),
+                ProofOutput::Held(&output, &write),
                 (time, false),
                 false,
                 prover.compression(),
@@ -311,12 +329,42 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
     }
 }
 
+/// Refuses, before a proof is made, a place it or its output can't be written to, and one place for
+/// both, under any two names.
+fn writable(proof: &Path, output: Option<&Path>) -> Result<(), String> {
+    let place = |path: &Path| -> Result<PathBuf, String> {
+        let failed = |e| format!("{}: {e}", path.display());
+        if path.is_dir() {
+            return Err(format!("{}: a directory: refused", path.display()));
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("{}: not a file's name: refused", path.display()))?;
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        Ok(dir.canonicalize().map_err(failed)?.join(name))
+    };
+    let at = place(proof)?;
+    if let Some(output) = output
+        && place(output)? == at
+    {
+        return Err(format!(
+            "{}: one file for the proof and for the output: refused",
+            at.display()
+        ));
+    }
+    Ok(())
+}
+
 /// A stamp's 64 hex digits.
 fn stamp(hex: &str) -> Result<[u8; 32], String> {
-    let digit = |i: usize| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok();
-    let bytes: Option<Vec<u8>> = (0..32).map(digit).collect();
+    let digit = |i: usize| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok();
+    // Hex digits alone: a number's parser also takes a sign.
+    let digits = hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    let bytes: Option<Vec<u8>> = digits.then(|| (0..32).map(digit).collect()).flatten();
     bytes
-        .filter(|_| hex.len() == 64)
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| format!("{hex}: not a build's stamp (64 hex digits)"))
 }
@@ -346,6 +394,13 @@ fn verify(
             outputs.len(),
             proofs.len()
         ));
+    }
+    if chain.is_some() && verifier.app() != App::Ethrex {
+        return Err(
+            "--chain-config-hash is for an ethrex guest, and the package is another program's, so it \
+             would check nothing: refused"
+                .into(),
+        );
     }
     if digest_only != (verifier.app() == App::Digest && outputs.is_empty()) {
         return Err(match digest_only {
@@ -409,4 +464,43 @@ fn verify(
         println!("{said}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stamp_is_64_hex_digits() {
+        assert_eq!(stamp(&"0a".repeat(32)), Ok([10; 32]));
+        assert_eq!(stamp(&"FF".repeat(32)), Ok([255; 32]));
+        for bad in [
+            "+1".repeat(32),
+            "0a".repeat(31),
+            "0a".repeat(33),
+            "é".repeat(32),
+        ] {
+            stamp(&bad).expect_err(&bad);
+        }
+    }
+
+    #[test]
+    fn a_proof_and_its_output_go_to_two_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        writable(&at("p"), None).expect("a new file");
+        writable(&at("p"), Some(&at("o"))).expect("two new files");
+        std::fs::create_dir(at("d")).unwrap();
+        let same = "one file for the proof and for the output";
+        for (proof, output, word) in [
+            (at("p"), at("p"), same),
+            (at("p"), at("d/../p"), same),
+            (at("d"), at("o"), "a directory"),
+            (at("p"), at("d"), "a directory"),
+        ] {
+            let e = writable(&proof, Some(&output)).unwrap_err();
+            assert!(e.contains(word), "{e}");
+        }
+        writable(&at("absent/p"), None).expect_err("no such directory");
+    }
 }

@@ -1917,18 +1917,8 @@ impl TierBuilder {
             .anchor
             .take()
             .ok_or("no statement added: no plan for the ceilings")?;
-        let mut order = self.totals.clone();
-        order.sort_by_key(|t| t.iter().sum::<usize>());
-        let mut candidates: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
-        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
-        for t in &order {
-            for (a, &b) in m.iter_mut().zip(t) {
-                *a = (*a).max(b);
-            }
-            if candidates.last() != Some(&m) {
-                candidates.push(m);
-            }
-        }
+        let mut candidates = self.prefix_maxima();
+        let m = candidates.last().copied().unwrap_or_default();
         for k in 1..=rungs {
             let f = 2f64.powf(f64::from(k) / 4.0);
             candidates.push(m.map(|x| (x as f64 * f).ceil() as usize));
@@ -1947,6 +1937,61 @@ impl TierBuilder {
         }
         self.anchor = Some(plan);
         Ok((candidates.len(), new))
+    }
+
+    /// The statements' rows by chip ordered by total rows: each prefix's componentwise maximum.
+    fn prefix_maxima(&self) -> Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> {
+        let mut order = self.totals.clone();
+        order.sort_by_key(|t| t.iter().sum::<usize>());
+        let mut out: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
+        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
+        for t in &order {
+            for (a, &b) in m.iter_mut().zip(t) {
+                *a = (*a).max(b);
+            }
+            if out.last() != Some(&m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// `rungs` new tiers above the largest of the statements added, or an error: the shape that holds
+    /// each of the statements first, then steps of 2^(1/4) more rows on every chip, a step whose tier
+    /// is built already passed over.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn climb(&mut self, rungs: u32) -> Result<(), String> {
+        /// 2^16 times the largest statement's rows.
+        const MOST_STEPS: u32 = 64;
+        let plan = self
+            .anchor
+            .take()
+            .ok_or("no statement added: no plan for the ceilings")?;
+        let maxima = self.prefix_maxima();
+        for &m in &maxima {
+            self.add_totals(&plan, m)?;
+        }
+        let m = maxima.last().copied().unwrap_or_default();
+        let mut made = 0;
+        for k in 1..=MOST_STEPS {
+            if made == rungs {
+                break;
+            }
+            let f = 2f64.powf(f64::from(k) / 4.0);
+            let rows = m.map(|x| (x as f64 * f).ceil() as usize);
+            let (new, _) = self
+                .add_totals(&plan, rows)
+                .map_err(|e| format!("tier entry {} above the runs: {e}", made + 1))?;
+            made += u32::from(new);
+        }
+        self.anchor = Some(plan);
+        if made < rungs {
+            return Err(format!(
+                "{rungs} tier entries above the runs were asked for, and 2^(1/4) steps to 2^16 times \
+                 the largest give {made}: refused"
+            ));
+        }
+        Ok(())
     }
 
     /// The builder anchored on `statement`'s plan for tiers built from rows alone (the plan gives

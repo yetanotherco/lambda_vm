@@ -1249,6 +1249,9 @@ impl ProcMemory {
     }
 }
 
+/// Takes a proof's public output and its file's bytes ([`ProofOutput::Held`]).
+type WriteProof<'a> = dyn Fn(&[u8], &[u8]) -> Result<(), String> + 'a;
+
 /// Where [`prove_block_to`] writes its file.
 #[derive(Clone, Copy)]
 enum ProofOutput<'a> {
@@ -1259,10 +1262,9 @@ enum ProofOutput<'a> {
     /// synced temporary file ([`cluster_runner::publish_new`]). An earlier
     /// proof is never truncated, and an interruption leaves no partial file.
     New(&'a Path),
-    /// [`Self::Replace`], after the check given has taken the proof's public output: a proof its
-    /// verifier would refuse is never written.
+    /// Handed, with the proof's public output, to the caller, who checks and writes both.
     #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
-    Held(&'a Path, &'a dyn Fn(&[u8]) -> Result<(), String>),
+    Held(&'a Path, &'a WriteProof<'a>),
 }
 
 /// Prove one block and write its published file to `output`, with `prove`'s
@@ -1307,18 +1309,18 @@ fn prove_block_to(
         );
     }
     let file = BlockLevelsFile::of_compression(&run, level)?;
-    if let ProofOutput::Held(_, takes) = output {
-        takes(&file.statement.public_output).map_err(|e| {
-            format!("the proof is not written, its package's verifier refuses it: {e}")
-        })?;
-    }
     let bytes = file.to_published_bytes(level)?;
     println!(
         "G0 RESULT: mode control proving {end:.3} file_bytes {}",
         bytes.len()
     );
     let output = match output {
-        ProofOutput::Replace(output) | ProofOutput::Held(output, _) => {
+        ProofOutput::Held(output, write) => {
+            write(&file.statement.public_output, &bytes)
+                .map_err(|e| format!("the proof is not written: {e}"))?;
+            output
+        }
+        ProofOutput::Replace(output) => {
             std::fs::write(output, &bytes)
                 .map_err(|e| format!("Failed to write {output:?}: {e}"))?;
             output

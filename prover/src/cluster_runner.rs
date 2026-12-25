@@ -770,7 +770,7 @@ const TEMPORARY_NAMES: u32 = 1000;
 /// over `output`; the directory is synced after the rename. Readers opening
 /// `output` see the old file or the complete new one. A temporary left by an
 /// earlier process with the same pid is skipped, never reused or removed.
-fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
     publish_with(output, bytes, |temporary, output| {
         fs::rename(temporary, output)
     })
@@ -797,6 +797,37 @@ pub fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::hard_link(temporary, output)?;
         fs::remove_file(temporary)
     })
+}
+
+/// [`publish`] for files that go together: each is written whole beside its place before the first is
+/// put there, so a write that fails leaves every old file as it was. If a later one still can't be
+/// put in its place, the ones before it are removed again.
+pub fn publish_together(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    let mut staged = Vec::new();
+    let mut run = || {
+        for (output, bytes) in files {
+            let (temporary, file) = create_temporary(output)?;
+            staged.push(temporary);
+            write_synced(file, bytes)?;
+        }
+        for (i, (output, _)) in files.iter().enumerate() {
+            if let Err(error) = fs::rename(&staged[i], output) {
+                for (output, _) in &files[..i] {
+                    let _ = fs::remove_file(output);
+                }
+                return Err(error);
+            }
+        }
+        files
+            .iter()
+            .try_for_each(|(output, _)| sync_directory(output))
+    };
+    let result = run();
+    // The ones put in their places are no longer there.
+    for temporary in staged {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 fn publish_with(
@@ -871,6 +902,31 @@ mod tests {
         let error = read_limited(&mut input, 16).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(input.position(), 17);
+    }
+
+    #[test]
+    fn files_that_go_together_are_all_replaced_or_none_is_left_new() {
+        let dir = scratch("together");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, b"old").unwrap();
+        publish_together(&[(&a, b"new a"), (&b, b"new b")]).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"new a");
+        assert_eq!(fs::read(&b).unwrap(), b"new b");
+        // The second can't be staged: the first is still the old one.
+        let nowhere = dir.join("absent/c");
+        publish_together(&[(&a, b"newer"), (&nowhere, b"c")]).unwrap_err();
+        assert_eq!(fs::read(&a).unwrap(), b"new a");
+        // The second can't be put in its place, a directory's: no new file beside it.
+        let taken = dir.join("d");
+        fs::create_dir(&taken).unwrap();
+        publish_together(&[(&a, b"newer"), (&taken, b"d")]).unwrap_err();
+        assert!(!a.exists());
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "b and d alone: {left:?}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

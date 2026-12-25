@@ -5178,6 +5178,21 @@ impl MacroFile {
         self.recs.len()
     }
 
+    /// Refuses a file with a record that is not its digest's in the header.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn check_records(&self) -> Result<(), String> {
+        for m in self.recs.values() {
+            let bytes = self.record_bytes_at(&m.at)?;
+            if macro_hash(MacroPart::Record, &[&bytes]) != m.digest {
+                return Err(format!(
+                    "macro {} differs from its digest in the header",
+                    m.no
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// A record's bytes, as the file holds them.
     fn record_bytes_at(&self, at: &std::ops::Range<u64>) -> Result<Vec<u8>, String> {
         let n =
