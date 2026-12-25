@@ -919,6 +919,10 @@ impl Verifier {
     }
 }
 
+#[cfg(all(test, feature = "test-security"))]
+#[path = "program_key_flow_tests.rs"]
+mod flow_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,11 +1132,7 @@ mod tests {
         if !bound_files::alone(name, &[]) {
             return;
         }
-        let elf = std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../executor/program_artifacts/rust/output_digest.elf"),
-        )
-        .expect("the guest ELFs are built");
+        let elf = output_slot::tests::digest_guest();
         let dir = std::env::temp_dir().join(format!("program-key-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let package = dir.join("guest.pkg");
