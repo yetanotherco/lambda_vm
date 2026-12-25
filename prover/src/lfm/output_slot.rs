@@ -16,7 +16,12 @@
 use crypto::hash::platform_keccak::PlatformKeccak256;
 use digest::Digest;
 use executor::elf::Elf;
+use executor::vm::execution::InstructionCache;
 use executor::vm::fast::FastExecutor;
+use executor::vm::instruction::decoding::Instruction;
+use executor::vm::instruction::execution::{
+    KECCAK256_SYSCALL_NUMBER, SyscallNumbers, keccak256_blocks,
+};
 
 /// The bytes a slot takes, whatever the hash.
 pub const SLOT_BYTES: usize = 48;
@@ -119,37 +124,57 @@ pub fn holds(slot: &[u8], output: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The output `program` hashes into its slot on `input`: the program is run and its framed output
-/// found in its memory by the slot it committed. For whoever proves, to hand on with the proof.
+/// The output `program` hashes into its slot on `input`, for whoever proves to hand on with the proof.
+/// It is read where the program hashed it: one run finds its last hash call before it commits, and a
+/// second one stops right after that call, before the program can free the buffer or write over it.
 pub fn output_of_run(program: &Elf, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    const WINDOW: usize = 1 << 20;
+    const NONE: &str = "the program's slot is not of what it hashed last before its commit, so its \
+                        output is not known: refused";
     let failed = |e: executor::vm::execution::ExecutorError| format!("the program's run: {e}");
-    let mut vm = FastExecutor::new(program, input).map_err(failed)?;
-    while vm.resume_with_limit(1 << 20).map_err(failed)?.is_some() {}
-    let slot = vm.memory().public_output_bytes().to_vec();
-    read(&slot)?;
-    let memory = vm.snapshot();
-    let mut page = vec![0u8; 1 << 16];
-    for base in (0..1u64 << 32).step_by(page.len()) {
-        memory.read(base, &mut page);
-        // The guest frames its output at a word's address.
-        for at in (0..page.len()).step_by(8) {
-            if page[at..].starts_with(&TAG[..8]) {
-                let at = base + at as u64;
-                let mut head = [0u8; 24];
-                memory.read(at, &mut head);
-                let length = u64::from_le_bytes(head[16..].try_into().expect("8 bytes"));
-                if head[..16] != TAG[..] || at + 24 + length > 1 << 32 {
-                    continue;
-                }
-                let mut output = vec![0u8; length as usize];
-                memory.read(at + 24, &mut output);
-                if holds(&slot, &output).is_ok() {
-                    return Ok(output);
-                }
+    let code = InstructionCache::new(&program.data).map_err(|e| format!("the program: {e}"))?;
+    let mut vm = FastExecutor::new(program, input.clone()).map_err(failed)?;
+    // The last hash call, and the last one before the first commit: the cycles up to and with it, its
+    // blocks and its input's address.
+    let (mut last, mut hashed, mut cycles) = (None, None, 0usize);
+    while let Some(logs) = vm.resume_with_limit(WINDOW).map_err(failed)? {
+        for log in logs {
+            cycles += 1;
+            // Another instruction's log can hold a call's number.
+            let called = |number| {
+                log.src1_val == number
+                    && matches!(code.get(log.current_pc), Some(Instruction::EcallEbreak))
+            };
+            if called(KECCAK256_SYSCALL_NUMBER) {
+                last = Some((cycles, log.src2_val, log.dst_val));
+            } else if called(SyscallNumbers::Commit as u64) {
+                hashed = hashed.or(last);
             }
         }
     }
-    Err("the output the program hashed is not in its memory at its end".into())
+    let slot = vm.memory().public_output_bytes().to_vec();
+    read(&slot)?;
+    drop(vm);
+    let (at, blocks, address) = hashed.ok_or(NONE)?;
+    let mut vm = FastExecutor::new(program, input).map_err(failed)?;
+    let mut left = at;
+    while left > 0 {
+        let ran = vm.resume_with_limit(left.min(WINDOW)).map_err(failed)?;
+        left -= ran.ok_or("the program's second run ended early")?.len();
+    }
+    // The call took these bytes, so its range does not wrap, and its own length bounds the one the
+    // program wrote.
+    let memory = vm.snapshot();
+    let mut head = [0u8; 24];
+    memory.read(address, &mut head);
+    let length = u64::from_le_bytes(head[16..].try_into().expect("8 bytes"));
+    if head[..16] != TAG[..] || length.checked_add(24).map(keccak256_blocks) != Some(blocks) {
+        return Err(NONE.into());
+    }
+    let mut output = vec![0u8; usize::try_from(length).map_err(|e| e.to_string())?];
+    memory.read(address + 24, &mut output);
+    holds(&slot, &output).map_err(|_| NONE.to_string())?;
+    Ok(output)
 }
 
 #[cfg(test)]
