@@ -1,15 +1,18 @@
 //! The two halves of a verifying key, and the verifier made from them.
 //!
-//! * [`VmKey`]: the generic half. The format of this build and the pins of the VM's own files (an
-//!   empty level-1 ROM and an empty macro library). It names no program.
-//! * [`ProgramKey`]: a program's half. The digest of its ELF, the roots of its prepared stacks, the
-//!   length of its public output, and the pins of the files made for it: always its tier file; for a
-//!   program with a tuned release, also its ROM, macros, bundle, range tiers and W list, each in the
-//!   place of the VM's own.
+//! * [`VmKey`]: the generic half. The format, the pins of the VM's own files (an empty level-1 ROM
+//!   and an empty macro library) and the stamps of the verifier's and the prover's builds. It names
+//!   no program.
+//! * [`ProgramKey`]: a program's half, with the whole VM key it was made for inside. The digest of its
+//!   ELF, the roots of its prepared stacks, the length of its public output, and the pins of the
+//!   files made for it: its tier file and its bundle, one a build; for a program with a tuned
+//!   release, also its ROM, macros, range tiers and W list, the first two in place of the VM's.
 //! * [`Verifier`]: both halves bound once to a process ([`Verifier::bind`]). It takes proof bytes
 //!   and gives back the program they were checked against, so no digest is left to the caller.
 //!
-//! A program package is a directory: `program.key`, `guest.elf` and `files/`. Whoever makes it
+//! A program package is a directory, `program.key`, `guest.elf` and `files/`, and all that a prover
+//! or a verifier of the program reads. A program with no recordings has an EMPTY bundle: valid, pinned
+//! like any other, and the same for its prover and its verifier but for the stamp. Whoever makes it
 //! chooses the program: it is trusted as the verifier binary is, never taken from who sends a proof.
 //!
 //! No check of a proof lives here. The two halves are joined into a [`VerifierKey`] that pins every
@@ -23,16 +26,18 @@ use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use super::bound_files::{self, BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST};
 use super::designb_host::{sched2, verify as host};
 use super::designb_tier::TierFile;
+use super::kc_bundle::{self, KC_SOURCE_DIGEST};
 use super::last_level::ProofCompression;
 use super::levels_file::BlockLevelsFile;
+use super::output_slot::{self, OutputDigest, SLOT_BYTES};
 use super::verifier_key::VerifierKey;
-use super::whir_block::lean_plan::TierBuilder;
+use super::whir_block::lean_plan::{TierBuilder, release_table};
 use super::wire::Reader;
 
 const VM_MAGIC: &[u8; 8] = b"LVVMKEY\x01";
 const PROGRAM_MAGIC: &[u8; 8] = b"LVPROGK\x01";
 
-/// The output lengths a package is made for in this version.
+/// The raw output lengths a package is made for in this version; [`App::Digest`] takes any output.
 pub const OUTPUT_LENGTHS: [u32; 3] = [0, 32, 192];
 
 /// A package's file for each place of [`FILES`] (the bundle: the verifier's), and the prover's bundle.
@@ -62,42 +67,84 @@ fn array(r: &mut Reader<'_>) -> Result<[u8; 32], String> {
     Ok(r.take(32)?.try_into().expect("32 bytes"))
 }
 
-/// The generic half of a verifying key: this build's format and the VM's own files.
+/// The generic half of a verifying key: the format, the VM's own files and the two builds that read
+/// a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmKey {
     format: [u8; 32],
     rom: [u8; 32],
     macros: [u8; 32],
+    /// The chain-code stamps of the build that verifies and of the one that proves: a bundle is made
+    /// for one of them ([`super::kc_bundle`]).
+    verifier: [u8; 32],
+    prover: [u8; 32],
+}
+
+/// The VM's own files: a ROM of no body and a macro library of no record.
+fn vm_files() -> (Vec<u8>, Vec<u8>) {
+    (
+        host::rom_file(std::iter::empty()),
+        sched2::macros_bytes(&[]),
+    )
+}
+
+/// This build's chain-code stamp, which a VM key holds for the build in each role.
+pub fn build_stamp() -> [u8; 32] {
+    KC_SOURCE_DIGEST
 }
 
 impl VmKey {
-    /// This build's generic key and its two files, made from the VM alone and written to `dir`.
-    pub fn create(dir: &Path) -> Result<Self, String> {
-        let rom = host::rom_file(std::iter::empty());
-        let macros = sched2::macros_bytes(&[]);
-        let key = Self {
+    const BYTES: usize = 8 + 5 * 32;
+
+    /// The generic key of this build as the verifier, with the build of stamp `prover` as the prover
+    /// (none: this one proves too).
+    pub fn of_this_build(prover: Option<[u8; 32]>) -> Result<Self, String> {
+        let (rom, macros) = vm_files();
+        Ok(Self {
             format: super::verifier_key::format_digest(),
             rom: host::index_pin(&rom)?,
-            macros: sched2::MacroFile::open(macros.clone())?.digest,
-        };
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        write(&dir.join(NAMES[ROM]), &rom)?;
-        write(&dir.join(NAMES[MACROS]), &macros)?;
-        write(&dir.join("vm.key"), &key.to_bytes())?;
-        Ok(key)
+            macros: sched2::MacroTop::of_bytes(macros)?.digest,
+            verifier: KC_SOURCE_DIGEST,
+            prover: prover.unwrap_or(KC_SOURCE_DIGEST),
+        })
     }
 
-    /// The generic key of `dir`, refused if another build made it.
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let key = Self::from_bytes(&read(&dir.join("vm.key"))?)?;
-        if key.format != super::verifier_key::format_digest() {
-            return Err("the VM key's format differs from this verifier's: refused".into());
+    /// Whether this build takes a package made for this key, as its prover or as its verifier: all
+    /// of the key is what this build makes itself, but the stamp of the other role's build.
+    fn held(&self, prover: bool) -> Result<(), String> {
+        let mine = Self::of_this_build(None)?;
+        let (role, stamp) = match prover {
+            true => ("prover", self.prover),
+            false => ("verifier", self.verifier),
+        };
+        for (what, theirs, own) in [
+            ("format", self.format, mine.format),
+            ("ROM", self.rom, mine.rom),
+            ("macro library", self.macros, mine.macros),
+            (role, stamp, KC_SOURCE_DIGEST),
+        ] {
+            if theirs != own {
+                return Err(format!(
+                    "a package made for another build's VM key (its {what} is {}.., this build's \
+                     {}..): refused",
+                    &hex(&theirs)[..16],
+                    &hex(&own)[..16]
+                ));
+            }
         }
-        Ok(key)
+        Ok(())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        [&VM_MAGIC[..], &self.format, &self.rom, &self.macros].concat()
+        [
+            &VM_MAGIC[..],
+            &self.format,
+            &self.rom,
+            &self.macros,
+            &self.verifier,
+            &self.prover,
+        ]
+        .concat()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
@@ -117,6 +164,8 @@ impl VmKey {
             format: array(&mut r)?,
             rom: array(&mut r)?,
             macros: array(&mut r)?,
+            verifier: array(&mut r)?,
+            prover: array(&mut r)?,
         };
         match r.left() {
             0 => Ok(key),
@@ -124,9 +173,30 @@ impl VmKey {
         }
     }
 
-    /// The digest a program key names the VM key it was made for by.
+    /// The key's digest, for a log.
     pub fn id(&self) -> [u8; 32] {
         blake3::derive_key("lambda-vm VM key id v1", &self.to_bytes())
+    }
+
+    /// The empty bundle of a program for the build of stamp `stamp`: every section empty, made for
+    /// `elf`, its shape table and the VM's own ROM and macros.
+    fn empty_bundle(&self, elf: &[u8], stamp: &[u8; 32]) -> Result<Vec<u8>, String> {
+        let ids = kc_bundle::ReleaseIds {
+            elf: *blake3::hash(elf).as_bytes(),
+            shape_table: release_table(elf)?.digest(),
+            rom: self.rom,
+            macros: self.macros,
+        };
+        let none = Default::default();
+        Ok(kc_bundle::write_bundle_with(
+            &ids,
+            stamp,
+            &none,
+            &none,
+            &none,
+            &[],
+            &none,
+        ))
     }
 }
 
@@ -137,13 +207,27 @@ pub enum App {
     Raw,
     /// The ethrex guest's output, under a chain configuration ([`Verifier::verify_ethrex`]).
     Ethrex,
+    /// One digest slot, version 1 ([`output_slot`]), of an output of any length
+    /// ([`Verifier::verify_output`]).
+    Digest,
+}
+
+impl App {
+    /// The public bytes every proof of such a program states, where the application fixes them.
+    fn output_len(self) -> Option<u32> {
+        match self {
+            App::Raw => None,
+            App::Ethrex => Some(192),
+            App::Digest => Some(SLOT_BYTES as u32),
+        }
+    }
 }
 
 /// A program's half of a verifying key.
 #[derive(Debug)]
 pub struct ProgramKey {
-    /// [`VmKey::id`] of the VM key it was made for.
-    vm: [u8; 32],
+    /// The VM key it was made for.
+    vm: VmKey,
     app: App,
     compression: ProofCompression,
     output_len: u32,
@@ -156,10 +240,11 @@ pub struct ProgramKey {
 impl ProgramKey {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = PROGRAM_MAGIC.to_vec();
-        out.extend_from_slice(&self.vm);
+        out.extend(self.vm.to_bytes());
         out.push(match self.app {
             App::Raw => 0,
             App::Ethrex => 1,
+            App::Digest => 2,
         });
         out.push(self.compression.code());
         out.extend_from_slice(&self.output_len.to_le_bytes());
@@ -182,10 +267,11 @@ impl ProgramKey {
         if magic != PROGRAM_MAGIC {
             return Err("not a program key (magic or version): refused".into());
         }
-        let vm = array(&mut r)?;
+        let vm = VmKey::from_bytes(r.take(VmKey::BYTES)?)?;
         let app = match r.take(1)?[0] {
             0 => App::Raw,
             1 => App::Ethrex,
+            2 => App::Digest,
             x => {
                 return Err(format!(
                     "a program key of an unknown application {x}: refused"
@@ -208,6 +294,11 @@ impl ProgramKey {
             prover_bundle,
             key,
         };
+        if app.output_len().is_some_and(|n| n != output_len) {
+            return Err(format!(
+                "a program key of {app:?} output with {output_len} public bytes: refused"
+            ));
+        }
         if out.to_bytes() != bytes {
             return Err("a program key not in its one encoding: refused".into());
         }
@@ -227,20 +318,13 @@ impl ProgramKey {
     }
 
     /// The one key a verifier (or, with `prover`, a prover) of this program holds its files to.
-    fn over(&self, vm: &VmKey, prover: bool) -> Result<VerifierKey, String> {
-        if self.vm != vm.id() {
-            return Err(format!(
-                "the program key was made for the VM key {}.., not {}..: refused",
-                &hex(&self.vm)[..16],
-                &hex(&vm.id())[..16]
-            ));
-        }
+    fn joined(&self, prover: bool) -> Result<VerifierKey, String> {
         let mut key = VerifierKey::from_bytes(&self.key.to_bytes())?;
         if key.designb_rom().is_none() {
-            key = key.with_designb_rom(vm.rom);
+            key = key.with_designb_rom(self.vm.rom);
         }
         if key.designb_macros().is_none() {
-            key = key.with_designb_macros(vm.macros);
+            key = key.with_designb_macros(self.vm.macros);
         }
         if prover && key.designb_kc_bundle().is_some() {
             let pin = self.prover_bundle.ok_or(
@@ -257,12 +341,39 @@ impl ProgramKey {
 pub struct NewProgram<'a> {
     pub elf: &'a [u8],
     pub app: App,
-    pub output_len: u32,
+    /// The public bytes of a raw output; the other applications fix their own.
+    pub output_len: Option<u32>,
     pub compression: ProofCompression,
     /// The inputs the program is run on to size its tier entries (none: the empty input).
     pub inputs: &'a [Vec<u8>],
     /// Entries above the largest run's, each 2^(1/4) more rows on every chip than the one before.
     pub rungs: u32,
+    /// A tier file made before for the same output length, taken as it is: the program is not run.
+    pub tiers: Option<&'a [u8]>,
+}
+
+/// The tier entries of a program's runs.
+struct Tiers {
+    file: Vec<u8>,
+    entries: usize,
+    /// Seconds of the runs and of the entries.
+    seconds: [f64; 2],
+}
+
+/// The entries of a tier file made before. An entry depends on the level-1 shape and on the public
+/// output's length, not on the program, so programs in digest mode share one. A shape it does not
+/// cover is refused by name when the program proves.
+fn tiers_given(new: &NewProgram<'_>, file: &[u8]) -> Result<Tiers, String> {
+    let read = TierFile::from_bytes(file)?;
+    if read.first != 1 {
+        return Err("a tier file of a range join, and a package is for one card: refused".into());
+    }
+    read.check_rule(new.compression.stop(), new.compression.last())?;
+    Ok(Tiers {
+        file: file.to_vec(),
+        entries: read.entries.len(),
+        seconds: [0.0; 2],
+    })
 }
 
 /// What [`create`] built.
@@ -284,25 +395,12 @@ fn new_dir(dst: &Path) -> Result<PathBuf, String> {
     Ok(files)
 }
 
-/// Makes the package of a program at `dst` from its ELF and the VM key: its prepared roots, and one
-/// tier entry for the shape of each run and `rungs` above the largest. No proof is made or read. A
-/// block whose shape no entry covers is refused by name, by the prover and by the verifier.
-pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, String> {
-    if !OUTPUT_LENGTHS.contains(&new.output_len) {
-        return Err(format!(
-            "a public output of {} bytes: a package is made for {OUTPUT_LENGTHS:?}: refused",
-            new.output_len
-        ));
-    }
-    if let Some((name, env)) = FILES.iter().find(|f| bound_files::named(f.1).is_some()) {
-        return Err(format!(
-            "{env} names a {name}: a program package is made without release files: refused"
-        ));
-    }
-    let t = std::time::Instant::now();
-    let key = VerifierKey::from_elf(new.elf)?;
-    let roots_s = t.elapsed().as_secs_f64();
-
+/// The entries of the program's runs, and of `rungs` shapes above the largest.
+fn tiers_of_runs(
+    new: &NewProgram<'_>,
+    output_len: u32,
+    key: &VerifierKey,
+) -> Result<Tiers, String> {
     let program = executor::elf::Elf::load(new.elf).map_err(|e| format!("ELF: {e}"))?;
     let mut builder = TierBuilder::new(new.compression.code())?;
     let (mut run_s, mut tier_s) = (0.0, 0.0);
@@ -318,15 +416,15 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
             crate::tables::trace_builder::estimate::counted_statement(&program, input.clone())
                 .map_err(|e| format!("run {i}: {e}"))?;
         run_s += t.elapsed().as_secs_f64();
-        if statement.public_output.len() != new.output_len as usize {
+        if statement.public_output.len() != output_len as usize {
             return Err(format!(
                 "run {i} of the program wrote {} public bytes, the package is for {}: refused",
                 statement.public_output.len(),
-                new.output_len
+                output_len
             ));
         }
         let t = std::time::Instant::now();
-        let (fresh, rows, _) = builder.add(new.elf, statement.view(), &key)?;
+        let (fresh, rows, _) = builder.add(new.elf, statement.view(), key)?;
         tier_s += t.elapsed().as_secs_f64();
         eprintln!("PROGRAM KEY run {i}: tier of {rows} rows, new {fresh}");
     }
@@ -336,26 +434,74 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
         tier_s += t.elapsed().as_secs_f64();
         eprintln!("PROGRAM KEY ceilings: {candidates} candidates, {made} new tiers");
     }
-    let tiers = builder.len();
-    let file = builder.finish()?;
+    Ok(Tiers {
+        entries: builder.len(),
+        file: builder.finish()?,
+        seconds: [run_s, tier_s],
+    })
+}
+
+/// Makes the package of a program at `dst` from its ELF and the VM key: its prepared roots, and one
+/// tier entry for the shape of each run and `rungs` above the largest. No proof is made or read. A
+/// block whose shape no entry covers is refused by name, by the prover and by the verifier.
+pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, String> {
+    let output_len = match (new.app.output_len(), new.output_len) {
+        (Some(n), None) => n,
+        (None, Some(n)) if OUTPUT_LENGTHS.contains(&n) => n,
+        (None, Some(n)) => {
+            return Err(format!(
+                "a public output of {n} bytes: a package is made for a raw output of \
+                 {OUTPUT_LENGTHS:?} bytes, or for a digest of any output: refused"
+            ));
+        }
+        (Some(_), Some(_)) => return Err("the application fixes its output's length".into()),
+        (None, None) => return Err("a raw output needs its length".into()),
+    };
+    if let Some((name, env)) = FILES.iter().find(|f| bound_files::named(f.1).is_some()) {
+        return Err(format!(
+            "{env} names a {name}: a program package is made without release files: refused"
+        ));
+    }
+    let t = std::time::Instant::now();
+    let key = VerifierKey::from_elf(new.elf)?;
+    let roots_s = t.elapsed().as_secs_f64();
+
+    let tiers = match new.tiers {
+        Some(file) => tiers_given(new, file)?,
+        None => tiers_of_runs(new, output_len, &key)?,
+    };
+    let bundles = [&vm.verifier, &vm.prover].map(|stamp| vm.empty_bundle(new.elf, stamp));
+    let [bundle, prover_bundle] = bundles;
+    let (bundle, prover_bundle) = (bundle?, prover_bundle?);
     let key = ProgramKey {
-        vm: vm.id(),
+        vm: vm.clone(),
         app: new.app,
         compression: new.compression,
-        output_len: new.output_len,
-        prover_bundle: None,
-        key: key.with_designb_tiers(TierFile::digest(&file)),
+        output_len,
+        prover_bundle: Some(*blake3::hash(&prover_bundle).as_bytes()),
+        key: key
+            .with_designb_tiers(TierFile::digest(&tiers.file))
+            .with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes()),
     };
     let files = new_dir(dst)?;
-    write(&files.join(NAMES[TIERS]), &file)?;
+    let (rom, macros) = vm_files();
+    for (name, bytes) in [
+        (NAMES[TIERS], &tiers.file),
+        (NAMES[BUNDLE], &bundle),
+        (PROVER_BUNDLE, &prover_bundle),
+        (NAMES[ROM], &rom),
+        (NAMES[MACROS], &macros),
+    ] {
+        write(&files.join(name), bytes)?;
+    }
     write(&dst.join("guest.elf"), new.elf)?;
     write(&dst.join("program.key"), &key.to_bytes())?;
     Ok(Created {
         program: key.program(),
         key: key.digest(),
         stacks: key.key.stack_count(),
-        tiers,
-        seconds: [roots_s, run_s, tier_s],
+        tiers: tiers.entries,
+        seconds: [roots_s, tiers.seconds[0], tiers.seconds[1]],
     })
 }
 
@@ -371,6 +517,7 @@ pub fn import(
     (verifier, prover): (VerifierKey, Option<(VerifierKey, PathBuf)>),
     dst: &Path,
 ) -> Result<ProgramKey, String> {
+    vm.held(false)?;
     verifier.check(elf)?;
     let pins = [
         verifier.designb_macros(),
@@ -434,7 +581,7 @@ pub fn import(
         }
     };
     let key = ProgramKey {
-        vm: vm.id(),
+        vm: vm.clone(),
         app,
         compression,
         output_len,
@@ -442,6 +589,13 @@ pub fn import(
         key: verifier,
     };
     let files = new_dir(dst)?;
+    // Where the release has no ROM or macros of its own, the VM's.
+    let (rom, macros) = vm_files();
+    for (file, bytes) in [(ROM, rom), (MACROS, macros)] {
+        if pins[file].is_none() {
+            write(&files.join(NAMES[file]), &bytes)?;
+        }
+    }
     for (from, to) in take {
         let to = files.join(to);
         // The same bytes under one more name where the file system can, else a copy.
@@ -461,37 +615,29 @@ struct Bound {
     elf: Vec<u8>,
 }
 
-fn open(vm_dir: &Path, package: &Path, prover: bool) -> Result<Bound, String> {
-    let vm = VmKey::load(vm_dir)?;
-    let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)
-        .map_err(|e| format!("{}: {e}", package.display()))?;
+fn open(package: &Path, prover: bool) -> Result<Bound, String> {
+    let named = |e: String| format!("{}: {e}", package.display());
+    let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?).map_err(named)?;
+    program.vm.held(prover).map_err(named)?;
     let elf = read(&package.join("guest.elf"))?;
-    let key = program.over(&vm, prover)?;
-    key.check(&elf)
-        .map_err(|e| format!("{}: {e}", package.display()))?;
-    let own = &program.key;
+    let key = program.joined(prover)?;
+    key.check(&elf).map_err(named)?;
     let files = package.join("files");
-    let path = |dir: &Path, name: &str| Some(dir.join(name).to_string_lossy().into_owned());
+    let path = |name: &str| Some(files.join(name).to_string_lossy().into_owned());
     let mut paths: [Option<String>; FILES.len()] = Default::default();
-    paths[MACROS] = match own.designb_macros() {
-        Some(_) => path(&files, NAMES[MACROS]),
-        None => path(vm_dir, NAMES[MACROS]),
-    };
+    paths[MACROS] = path(NAMES[MACROS]);
+    paths[TIERS] = path(NAMES[TIERS]);
     // Only a verifier reads the ROM.
-    paths[ROM] = match (prover, own.designb_rom()) {
-        (true, _) => None,
-        (false, Some(_)) => path(&files, NAMES[ROM]),
-        (false, None) => path(vm_dir, NAMES[ROM]),
-    };
-    if own.designb_kc_bundle().is_some() {
-        let name = if prover { PROVER_BUNDLE } else { NAMES[BUNDLE] };
-        paths[BUNDLE] = path(&files, name);
+    if !prover {
+        paths[ROM] = path(NAMES[ROM]);
     }
-    paths[TIERS] = path(&files, NAMES[TIERS]);
-    if own.designb_range_tiers().is_some() {
-        paths[RANGE_TIERS] = path(&files, NAMES[RANGE_TIERS]);
+    if key.designb_kc_bundle().is_some() {
+        paths[BUNDLE] = path(if prover { PROVER_BUNDLE } else { NAMES[BUNDLE] });
+    }
+    if key.designb_range_tiers().is_some() {
+        paths[RANGE_TIERS] = path(NAMES[RANGE_TIERS]);
         if files.join(NAMES[W_LIST]).exists() {
-            paths[W_LIST] = path(&files, NAMES[W_LIST]);
+            paths[W_LIST] = path(NAMES[W_LIST]);
         }
     }
     bound_files::bind(
@@ -503,11 +649,8 @@ fn open(vm_dir: &Path, package: &Path, prover: bool) -> Result<Bound, String> {
 
 /// What a prover of a package's program proves with: its ELF and its compression. The process is
 /// bound to the package's files, each held to the program's key.
-pub fn bind_prover(
-    vm_dir: &Path,
-    package: &Path,
-) -> Result<(Vec<u8>, ProofCompression, [u8; 32]), String> {
-    let b = open(vm_dir, package, true)?;
+pub fn bind_prover(package: &Path) -> Result<(Vec<u8>, ProofCompression, [u8; 32]), String> {
+    let b = open(package, true)?;
     super::release_files::hold_program(&b.key)?;
     Ok((b.elf, b.program.compression, b.program.program()))
 }
@@ -520,7 +663,7 @@ pub struct Verified<T> {
     pub output: T,
 }
 
-/// The verifier of one program: the VM's key and the program's package, bound to this process.
+/// The verifier of one program: its package, bound to this process.
 pub struct Verifier {
     program: ProgramKey,
     key: VerifierKey,
@@ -528,11 +671,11 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    /// Binds this process to the program of `package` under the VM key of `vm_dir`, once: the VM
-    /// key is this build's, the program key was made for it and for the package's ELF. Each file is
-    /// held to its pin before it is parsed, at the first proof.
-    pub fn bind(vm_dir: &Path, package: &Path) -> Result<Self, String> {
-        let Bound { program, key, elf } = open(vm_dir, package, false)?;
+    /// Binds this process to the program of `package`, once: the VM key inside is this build's and
+    /// the program key was made for the package's ELF. Each file is held to its pin before it is
+    /// parsed, at the first proof.
+    pub fn bind(package: &Path) -> Result<Self, String> {
+        let Bound { program, key, elf } = open(package, false)?;
         Ok(Self { program, key, elf })
     }
 
@@ -576,12 +719,13 @@ impl Verifier {
 
     /// Verifies a published proof of the bound program.
     pub fn verify(&self, proof: &[u8]) -> Result<Verified<Vec<u8>>, String> {
-        if self.program.app != App::Raw {
-            return Err(
-                "the bound program's output is checked under a chain configuration: use \
-                 `verify_ethrex`: refused"
-                    .into(),
-            );
+        let other = match self.program.app {
+            App::Raw => None,
+            App::Ethrex => Some("checked under a chain configuration: use `verify_ethrex`"),
+            App::Digest => Some("a digest's: use `verify_output` or `verify_digest`"),
+        };
+        if let Some(other) = other {
+            return Err(format!("the bound program's output is {other}: refused"));
         }
         let (range, file) = self.parse(proof)?;
         self.key
@@ -589,6 +733,42 @@ impl Verifier {
         Ok(Verified {
             program: self.program(),
             output: file.statement.public_output,
+        })
+    }
+
+    /// The proof's file, for a program in digest mode.
+    fn parse_digest(&self, proof: &[u8]) -> Result<(bool, BlockLevelsFile), String> {
+        if self.program.app != App::Digest {
+            return Err(
+                "the bound program's public output is its own bytes, not a digest: refused".into(),
+            );
+        }
+        self.parse(proof)
+    }
+
+    /// Verifies a published proof of the bound program, in digest mode, and that `output` is the
+    /// output it states: the bytes are hashed here.
+    pub fn verify_output(&self, proof: &[u8], output: &[u8]) -> Result<Verified<()>, String> {
+        let (range, file) = self.parse_digest(proof)?;
+        output_slot::holds(&file.statement.public_output, output)?;
+        self.key
+            .verify(&self.elf, &file, self.program.compression, range)?;
+        Ok(Verified {
+            program: self.program(),
+            output: (),
+        })
+    }
+
+    /// [`Self::verify_output`] for a caller without the output: the digest the proof states. Nothing
+    /// ties any bytes to it until the caller hashes them as [`output_slot`] says.
+    pub fn verify_digest(&self, proof: &[u8]) -> Result<Verified<OutputDigest>, String> {
+        let (range, file) = self.parse_digest(proof)?;
+        let output = output_slot::digest_of(&file.statement.public_output)?;
+        self.key
+            .verify(&self.elf, &file, self.program.compression, range)?;
+        Ok(Verified {
+            program: self.program(),
+            output,
         })
     }
 
@@ -622,12 +802,14 @@ mod tests {
             format: super::super::verifier_key::format_digest(),
             rom: [1; 32],
             macros: [2; 32],
+            verifier: [3; 32],
+            prover: [9; 32],
         }
     }
 
     fn program(elf: &[u8], pins: impl FnOnce(VerifierKey) -> VerifierKey) -> ProgramKey {
         ProgramKey {
-            vm: vm().id(),
+            vm: vm(),
             app: App::Raw,
             compression: ProofCompression::Four,
             output_len: 32,
@@ -647,14 +829,14 @@ mod tests {
         for p in [p, program(b"elf", |k| k)] {
             let bytes = p.to_bytes();
             assert_eq!(ProgramKey::from_bytes(&bytes).unwrap().to_bytes(), bytes);
-            for cut in [bytes.len() - 1, 8, 20, 40, 47] {
+            for cut in [bytes.len() - 1, 8, 20, 176, 183] {
                 ProgramKey::from_bytes(&bytes[..cut]).expect_err("a key cut short");
             }
             let mut long = bytes.clone();
             long.push(0);
             ProgramKey::from_bytes(&long).expect_err("bytes past the key");
             // The application, the compression and the flags byte.
-            for at in [40, 41, 46] {
+            for at in [176, 177, 182] {
                 let mut bad = bytes.clone();
                 bad[at] = 0xee;
                 ProgramKey::from_bytes(&bad).expect_err("an unknown code");
@@ -674,7 +856,7 @@ mod tests {
     #[test]
     fn the_joined_key_pins_the_programs_files_over_the_vms() {
         let bare = program(b"elf", |k| k);
-        let key = bare.over(&vm(), false).unwrap();
+        let key = bare.joined(false).unwrap();
         assert_eq!(key.designb_rom(), Some([1; 32]));
         assert_eq!(key.designb_macros(), Some([2; 32]));
         assert_eq!(key.designb_tiers(), Some([4; 32]));
@@ -687,23 +869,99 @@ mod tests {
                 .with_designb_macros([8; 32])
                 .with_designb_kc_bundle([5; 32])
         });
-        let key = tuned.over(&vm(), false).unwrap();
+        let key = tuned.joined(false).unwrap();
         assert_eq!(key.designb_rom(), Some([7; 32]));
         assert_eq!(key.designb_macros(), Some([8; 32]));
         assert_eq!(key.designb_kc_bundle(), Some([5; 32]));
         // A prover needs its own build's bundle.
-        let e = tuned.over(&vm(), true).unwrap_err();
+        let e = tuned.joined(true).unwrap_err();
         assert!(e.contains("none for a prover"), "{e}");
         tuned.prover_bundle = Some([6; 32]);
-        let key = tuned.over(&vm(), true).unwrap();
+        let key = tuned.joined(true).unwrap();
         assert_eq!(key.designb_kc_bundle(), Some([6; 32]));
+    }
 
-        let other = VmKey {
-            rom: [3; 32],
-            ..vm()
-        };
-        let e = bare.over(&other, false).unwrap_err();
-        assert!(e.contains("made for the VM key"), "{e}");
+    /// A build takes a package only under the VM key it makes itself; the other role's build is not
+    /// its to check. Each difference is refused by its name.
+    #[test]
+    fn a_package_of_another_builds_vm_key_is_refused_by_name() {
+        let mine = VmKey::of_this_build(Some([9; 32])).unwrap();
+        mine.held(false).expect("this build verifies");
+        let e = mine.held(true).unwrap_err();
+        assert!(
+            e.contains("another build's VM key") && e.contains("its prover is"),
+            "{e}"
+        );
+        VmKey::of_this_build(None)
+            .unwrap()
+            .held(true)
+            .expect("one build in both roles");
+        let other = [7; 32];
+        for (key, what) in [
+            (
+                VmKey {
+                    format: other,
+                    ..mine.clone()
+                },
+                "its format is",
+            ),
+            (
+                VmKey {
+                    rom: other,
+                    ..mine.clone()
+                },
+                "its ROM is",
+            ),
+            (
+                VmKey {
+                    macros: other,
+                    ..mine.clone()
+                },
+                "its macro library is",
+            ),
+            (
+                VmKey {
+                    verifier: other,
+                    ..mine.clone()
+                },
+                "its verifier is",
+            ),
+        ] {
+            let e = key.held(false).unwrap_err();
+            assert!(e.contains(what), "{e}");
+        }
+    }
+
+    /// The empty bundle of each build parses under that build's stamp alone, holds nothing, and
+    /// differs from the other build's in the stamp alone.
+    #[test]
+    fn the_empty_bundles_differ_in_their_stamp_alone() {
+        let elf = include_bytes!("testdata/poc_rodata_commit.elf");
+        let vm = VmKey::of_this_build(Some([9; 32])).unwrap();
+        let mine = vm.empty_bundle(elf, &vm.verifier).unwrap();
+        let other = vm.empty_bundle(elf, &vm.prover).unwrap();
+        assert_eq!((mine.len(), other.len()), (204, 204));
+        let b = kc_bundle::KcBundle::parse(&mine).expect("this build's");
+        assert!(b.records.is_empty() && b.pieces_len == 0 && b.closed.is_empty());
+        assert_eq!((b.ids.rom, b.ids.macros), (vm.rom, vm.macros));
+        let e = kc_bundle::KcBundle::parse(&other)
+            .err()
+            .expect("the other build's");
+        assert!(e.contains("made by another build"), "{e}");
+        kc_bundle::same_after_the_stamp(&other, &mine).expect("the stamp alone");
+    }
+
+    /// The application fixes its output's length: a key that states another one is refused.
+    #[test]
+    fn a_digest_key_states_a_slots_bytes() {
+        let mut p = program(b"elf", |k| k);
+        (p.app, p.output_len) = (App::Digest, 48);
+        ProgramKey::from_bytes(&p.to_bytes()).expect("a slot");
+        for (app, n) in [(App::Digest, 32), (App::Digest, 0), (App::Ethrex, 48)] {
+            (p.app, p.output_len) = (app, n);
+            let e = ProgramKey::from_bytes(&p.to_bytes()).unwrap_err();
+            assert!(e.contains("public bytes"), "{e}");
+        }
     }
 
     /// One program has one identity whatever files its package holds; the key's digest tells the

@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::bound_files::{BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST, is_bound, named};
+use super::bound_files::{BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST, named};
 use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
 use super::verifier_key::VerifierKey;
@@ -71,8 +71,7 @@ fn with_both_causes(why: String, pinned: Option<&str>) -> String {
 pub(crate) fn refuse_without_bundle() -> Result<(), String> {
     bundle_rule(
         named(FILES[BUNDLE].1).is_some(),
-        // A bound program package whose key pins no bundle: its verifier takes none either.
-        WITHOUT_BUNDLE.load(Ordering::SeqCst) || is_bound(),
+        WITHOUT_BUNDLE.load(Ordering::SeqCst),
     )
 }
 

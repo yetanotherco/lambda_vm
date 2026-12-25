@@ -157,18 +157,22 @@ verifies with `cli verify`.
 
 `cargo build --release -p cli` builds the released program: design B's proof format (the `designb-v3` feature is the cli's default; add `--features cuda` for the card). Its prove and verify read release files that are not in the repository: the K / C and piece bundle, the release macros, the ROM, the tier files and, for design W, its list. Each release's folder holds them with a README.md that names every file and the words that point at them (`LAMBDA_DESIGNB_KC_BUNDLE`, `LAMBDA_DESIGNB_MACROS`, `LAMBDA_DESIGNB_KEY`, `LAMBDA_DESIGNB_TIERS`, `LAMBDA_DESIGNB_RANGE_TIERS`, `LAMBDA_DESIGNB_W_LIST`), and the verifier keys that pin them. The release files are made for the Ethereum guest (`ethrex_gp2`): `cli prove` without them is refused by name.
 
-**Another program** needs no release files. One command makes its package from its ELF, and the package is all its prover and its verifier read beside the VM's own key:
+**Another program** needs no release files. One command makes its package from its ELF, and the package is all its prover and its verifier read:
 
 ```sh
-cli vm-key -o vm                                              # once a build: names no program
-cli program-key vm guest.elf --output-len 32 -o guest.pkg     # the program's half, from its ELF
-cli prove-program vm guest.pkg -o guest.proof                 # --input for a private input
-cli verify-program vm guest.pkg guest.proof
+cli vm-key -o vm.key                                     # once a build: names no program
+cli program-key vm.key guest.elf --digest -o guest.pkg   # the program's package, from its ELF
+cli prove-program guest.pkg --input in.bin -o guest.proof --output-file out.bin
+cli verify-program guest.pkg guest.proof --output-file out.bin
 ```
 
-`vm` holds the VM's key: the format and the pins of the VM's own files. `guest.pkg` holds the program's key (the digest of its ELF, its prepared roots, its output length), the ELF and its tier file. `verify-program` binds both once and prints the program each proof was checked against, so there is no digest to compare by hand. Trust a package as you trust the ELF: make it yourself, or check the program key's digest, which `program-key` prints, with whoever published it.
+`--digest` is for a guest that hands its output, of any length, to the SDK's `lambda_vm_syscalls::output::commit_output`. The public output is then a 48-byte slot with the output's Keccak-256 digest, the output's bytes go with the proof, and the verifier hashes them itself. Without `--output-file`, `verify-program` prints the digest and says that no output was checked. A guest that commits its output's own bytes, 0, 32 or 192 of them, takes `--output-len` instead.
 
-`program-key` runs the program to size its tier entries: once with no input, or once for each `--input`. A proof of a larger shape is refused by name, by the prover and by the verifier; `--tier-rungs N` adds N entries above the largest run. The public output is 0, 32 or 192 bytes long. A process serves one program, and these packages take one-card proofs only.
+`vm.key` holds the format, the pins of the VM's own files and the stamps of the two builds that read a package. If another build proves (one with the card), give its stamp: `cli vm-key -o vm.key --prover-stamp $(<that cli> build-stamp)`. A package made for another build's VM key is refused by name, so make packages again after an update.
+
+`guest.pkg` holds the program's key, with the VM key inside, the ELF and a few small files. `verify-program` binds it once and prints the program each proof was checked against. Trust a package as you trust the ELF: make it yourself, or compare the program key's digest, which `program-key` prints, with the one its publisher gives.
+
+`program-key` runs the program to size its tier entries: once with no input, or once for each `--input`. A proof of a larger shape is refused by name, by the prover and by the verifier; `--tier-rungs N` adds N entries above the largest run. The entries depend on the shape and on the public output's length, not on the program, so guests in digest mode can share one file: `--tiers one-card.tiers` takes it and does not run the program. A process serves one program, and these packages take one-card proofs only.
 
 `cli import-release` makes the same kind of package from the Ethereum guest's release files, each held to the release's verifier key, and `verify-program` then checks its blocks at the same speed as `verify`.
 

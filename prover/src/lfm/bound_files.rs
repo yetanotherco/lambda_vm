@@ -86,8 +86,3 @@ pub(crate) fn bind(id: [u8; 32], paths: [Option<String>; FILES.len()]) -> Result
     }
     Ok(())
 }
-
-/// Whether this process is bound to a program ([`bind`]).
-pub(crate) fn is_bound() -> bool {
-    BOUND.get().is_some()
-}

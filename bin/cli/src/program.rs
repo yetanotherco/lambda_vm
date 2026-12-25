@@ -7,6 +7,7 @@ use std::time::Instant;
 use clap::{Subcommand, ValueHint};
 use executor::ethrex_output::ChainConfigHash;
 use prover::lfm::last_level::ProofCompression;
+use prover::lfm::output_slot;
 use prover::lfm::program_key::{self, App, NewProgram, Verifier, VmKey};
 use prover::lfm::verify_stamps;
 
@@ -17,29 +18,42 @@ use super::{
 
 #[derive(Subcommand)]
 pub enum ProgramCommand {
-    /// Write the VM's generic key and its files, which name no program
+    /// Write the VM's generic key, which names no program
+    ///
+    /// It is made by the build that will verify. Where another build proves (one with the card), its
+    /// stamp goes in too: `vm-key -o vm.key --prover-stamp $(<that cli> build-stamp)`.
     VmKey {
-        /// The directory to write (`vm.key` and the VM's own files)
-        #[arg(short, long, value_hint = ValueHint::DirPath)]
+        /// Where to write the key
+        #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
+        /// The stamp of the build that proves (default: this build proves too)
+        #[arg(long, value_name = "HEX")]
+        prover_stamp: Option<String>,
     },
+
+    /// Print this build's stamp
+    BuildStamp,
 
     /// Make a program's package from its ELF: its key, its ELF and its tier entries
     ///
     /// The program is run on each input (the empty one if none is given) to size its entries; nothing
     /// is proved. A proof whose shape no entry covers is refused by name.
     ProgramKey {
-        /// The VM key's directory
-        #[arg(value_hint = ValueHint::DirPath)]
+        /// The VM key
+        #[arg(value_hint = ValueHint::FilePath)]
         vm: PathBuf,
         /// The trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
         elf: PathBuf,
-        /// The length of the program's public output in bytes: 0, 32 or 192
-        #[arg(long)]
-        output_len: u32,
+        /// The program commits its output, of any length, with the SDK's `commit_output`: the public
+        /// output is a digest of it, and the output's bytes go with the proof
+        #[arg(long, required_unless_present_any = ["output_len", "ethrex"])]
+        digest: bool,
+        /// The program commits its output's own bytes, this many: 0, 32 or 192
+        #[arg(long, value_name = "BYTES", conflicts_with_all = ["digest", "ethrex"])]
+        output_len: Option<u32>,
         /// The output is the ethrex guest's, verified under a chain configuration
-        #[arg(long)]
+        #[arg(long, conflicts_with = "digest")]
         ethrex: bool,
         /// An input the program is run on (repeatable)
         #[arg(long, value_hint = ValueHint::FilePath)]
@@ -47,6 +61,10 @@ pub enum ProgramCommand {
         /// Tier entries above the largest run, each 2^(1/4) more rows than the one before
         #[arg(long, default_value = "0")]
         tier_rungs: u32,
+        /// Take this tier file, made before for the same length of public output, and do not run the
+        /// program: programs in digest mode share one
+        #[arg(long, conflicts_with_all = ["input", "tier_rungs"], value_hint = ValueHint::FilePath)]
+        tiers: Option<PathBuf>,
         /// The compression profile the program is proved at
         #[arg(long, value_parser = compression_parser(), default_value = "4")]
         compression: ProofCompression,
@@ -60,8 +78,8 @@ pub enum ProgramCommand {
     /// The files are the ones the release words name (`LAMBDA_DESIGNB_*`), each held to the
     /// release's verifier key.
     ImportRelease {
-        /// The VM key's directory
-        #[arg(value_hint = ValueHint::DirPath)]
+        /// The VM key
+        #[arg(value_hint = ValueHint::FilePath)]
         vm: PathBuf,
         /// The trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
@@ -85,9 +103,6 @@ pub enum ProgramCommand {
 
     /// Prove a package's program
     ProveProgram {
-        /// The VM key's directory
-        #[arg(value_hint = ValueHint::DirPath)]
-        vm: PathBuf,
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
         package: PathBuf,
@@ -97,6 +112,10 @@ pub enum ProgramCommand {
         /// Print the proving time and the levels' split
         #[arg(long)]
         time: bool,
+        /// Where to write the output of a program in digest mode, for its verifier: the program is
+        /// run once more to read it
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        output_file: Option<PathBuf>,
         /// Where to write the proof
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
@@ -104,15 +123,16 @@ pub enum ProgramCommand {
 
     /// Verify proofs of a package's program, and print the program they are of
     VerifyProgram {
-        /// The VM key's directory
-        #[arg(value_hint = ValueHint::DirPath)]
-        vm: PathBuf,
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
         package: PathBuf,
         /// The proofs, each verified by the same verifier; the first refusal stops
         #[arg(required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
         proofs: Vec<PathBuf>,
+        /// The output each proof is of, one a proof and in their order, for a program in digest mode;
+        /// without it the digest is printed and no output is checked
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        output_file: Vec<PathBuf>,
         /// Trusted chain configuration hash of an ethrex guest's chain outside the public table
         #[arg(long, value_name = "HEX")]
         chain_config_hash: Option<ChainConfigHash>,
@@ -124,35 +144,52 @@ pub enum ProgramCommand {
 
 pub fn run(command: ProgramCommand) -> Result<(), String> {
     match command {
-        ProgramCommand::VmKey { output } => {
-            let key = VmKey::create(&output)?;
+        ProgramCommand::VmKey {
+            output,
+            prover_stamp,
+        } => {
+            let key = VmKey::of_this_build(prover_stamp.map(|s| stamp(&s)).transpose()?)?;
+            std::fs::write(&output, key.to_bytes())
+                .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
             println!("VM key {} in {}", hex(&key.id()), output.display());
+            Ok(())
+        }
+        ProgramCommand::BuildStamp => {
+            println!("{}", hex(&program_key::build_stamp()));
             Ok(())
         }
         ProgramCommand::ProgramKey {
             vm,
             elf,
+            digest,
             output_len,
             ethrex,
             input,
             tier_rungs,
+            tiers,
             compression,
             output,
         } => {
             let t = Instant::now();
-            let vm = VmKey::load(&vm)?;
+            let vm = VmKey::from_bytes(&read(&vm)?)?;
             let elf = read(&elf)?;
             let inputs = input
                 .iter()
                 .map(|path| read_private_input(Some(path)))
                 .collect::<Result<Vec<_>, _>>()?;
+            let tiers = tiers.map(|path| read(&path)).transpose()?;
             let new = NewProgram {
                 elf: &elf,
-                app: if ethrex { App::Ethrex } else { App::Raw },
+                app: match (ethrex, digest) {
+                    (true, _) => App::Ethrex,
+                    (_, true) => App::Digest,
+                    _ => App::Raw,
+                },
                 output_len,
                 compression,
                 inputs: &inputs,
                 rungs: tier_rungs,
+                tiers: tiers.as_deref(),
             };
             let made = program_key::create(&vm, &new, &output)?;
             let [roots, runs, tiers] = made.seconds;
@@ -177,7 +214,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             compression,
             output,
         } => {
-            let vm = VmKey::load(&vm)?;
+            let vm = VmKey::from_bytes(&read(&vm)?)?;
             let elf = read(&elf)?;
             let verifier = read_verifier_key(Some(&verifier_key))?.ok_or("no verifier key")?;
             let prover = read_verifier_key(prover_key.as_deref())?.zip(prover_bundle);
@@ -194,16 +231,23 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             Ok(())
         }
         ProgramCommand::ProveProgram {
-            vm,
             package,
             input,
             time,
+            output_file,
             output,
         } => {
-            let (elf, level, program) = program_key::bind_prover(&vm, &package)?;
+            let (elf, level, program) = program_key::bind_prover(&package)?;
             let input = read_private_input(input.as_ref())?;
             let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
             println!("Program: {}", hex(&program));
+            if let Some(path) = output_file {
+                let elf = executor::elf::Elf::load(&elf).map_err(|e| format!("ELF: {e}"))?;
+                let bytes = output_slot::output_of_run(&elf, input.clone())?;
+                std::fs::write(&path, &bytes)
+                    .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+                println!("Output of {} bytes in {}", bytes.len(), path.display());
+            }
             prove_block_to(
                 &elf,
                 &input,
@@ -216,13 +260,23 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             .map(drop)
         }
         ProgramCommand::VerifyProgram {
-            vm,
             package,
             proofs,
+            output_file,
             chain_config_hash,
             time,
-        } => verify(&vm, &package, &proofs, chain_config_hash, time),
+        } => verify(&package, &proofs, &output_file, chain_config_hash, time),
     }
+}
+
+/// A stamp's 64 hex digits.
+fn stamp(hex: &str) -> Result<[u8; 32], String> {
+    let digit = |i: usize| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok();
+    let bytes: Option<Vec<u8>> = (0..32).map(digit).collect();
+    bytes
+        .filter(|_| hex.len() == 64)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| format!("{hex}: not a build's stamp (64 hex digits)"))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -230,30 +284,55 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn verify(
-    vm: &Path,
     package: &Path,
     proofs: &[PathBuf],
+    outputs: &[PathBuf],
     chain: Option<ChainConfigHash>,
     time: bool,
 ) -> Result<(), String> {
     let t = Instant::now();
-    let verifier = Verifier::bind(vm, package)?;
+    let verifier = Verifier::bind(package)?;
     println!(
         "Bound to program {} (key {}) in {:.4}s",
         hex(&verifier.program()),
         hex(&verifier.key()),
         t.elapsed().as_secs_f64()
     );
+    if !outputs.is_empty() && (verifier.app() != App::Digest || outputs.len() != proofs.len()) {
+        return Err(format!(
+            "--output-file is for a program in digest mode, one a proof: {} for {} proofs",
+            outputs.len(),
+            proofs.len()
+        ));
+    }
     for (i, path) in proofs.iter().enumerate() {
+        let given = outputs.get(i).map(|path| read(path)).transpose()?;
         let t = Instant::now();
         let bytes = read_block_proof(path)?;
         let read = t.elapsed().as_secs_f64();
         let start = Instant::now();
-        let check = || match verifier.app() {
-            App::Raw => verifier.verify(&bytes).map(|v| (v.program, v.output, None)),
-            App::Ethrex => verifier
-                .verify_ethrex(&bytes, chain)
-                .map(|v| (v.program, Vec::new(), Some(v.output.chain_config_hash))),
+        // What the program wrote, as this verify can state it.
+        let check = || match (verifier.app(), &given) {
+            (App::Raw, _) => verifier
+                .verify(&bytes)
+                .map(|v| (v.program, format!("Output: {}", hex(&v.output)))),
+            (App::Ethrex, _) => verifier.verify_ethrex(&bytes, chain).map(|v| {
+                let hash = v.output.chain_config_hash;
+                (v.program, format!("Chain configuration hash: {hash}"))
+            }),
+            (App::Digest, Some(output)) => verifier.verify_output(&bytes, output).map(|v| {
+                let n = output.len();
+                (v.program, format!("Output: the {n} bytes given"))
+            }),
+            (App::Digest, None) => verifier.verify_digest(&bytes).map(|v| {
+                let d = v.output;
+                let said = format!(
+                    "Output digest: {} {} (no output given, none checked)",
+                    d.hash,
+                    hex(&d.digest)
+                );
+                (v.program, said)
+            }),
         };
         let verdict = if time {
             let (verdict, stamps, census) = verify_stamps::record_with_census(check);
@@ -265,17 +344,14 @@ fn verify(
         } else {
             check()
         };
-        let (program, output, chain) = verdict.map_err(|e| format!("Verification failed: {e}"))?;
+        let (program, said) = verdict.map_err(|e| format!("Verification failed: {e}"))?;
         let s = start.elapsed().as_secs_f64();
         println!(
             "VERIFY FILE {i} {}: verified in {s:.4}s, program {}",
             path.display(),
             hex(&program)
         );
-        match chain {
-            Some(hash) => println!("Chain configuration hash: {hash}"),
-            None => println!("Output: {}", hex(&output)),
-        }
+        println!("{said}");
     }
     Ok(())
 }
