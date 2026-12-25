@@ -153,8 +153,42 @@ pub fn output_of_run(program: &Elf, input: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The guest that commits its private input in digest mode, with the SDK's call.
+    pub(crate) fn digest_guest() -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../executor/program_artifacts/rust/output_digest.elf");
+        std::fs::read(path).expect("the guest ELFs are built")
+    }
+
+    /// A build whose own commitments are wider than the hash's refuses the slot of any output.
+    fn too_narrow(slot: &[u8]) -> bool {
+        let narrow = HASHES[0].counts_as < LEAST;
+        if narrow {
+            let e = digest_of(slot).unwrap_err();
+            assert!(e.contains("too narrow for this build"), "{e}");
+        }
+        narrow
+    }
+
+    /// The guest's side of the format is this one's: the SDK's call, run in the VM, commits the slot
+    /// the verifier reads, at lengths around a word and around the hash's block.
+    #[test]
+    fn the_sdks_call_commits_the_slot_read_here() {
+        let elf = Elf::load(&digest_guest()).unwrap();
+        for n in [0usize, 1, 7, 8, 111, 112, 135, 136, 5000] {
+            let input: Vec<u8> = (0..n).map(|i| (i * 7 + 1) as u8).collect();
+            let mut vm = FastExecutor::new(&elf, input.clone()).unwrap();
+            while vm.resume_with_limit(1 << 20).unwrap().is_some() {}
+            let slot_of_run = vm.memory().public_output_bytes().to_vec();
+            assert_eq!(slot_of_run, slot(&input), "{n} bytes");
+            if !too_narrow(&slot_of_run) {
+                assert_eq!(output_of_run(&elf, input.clone()), Ok(input), "{n} bytes");
+            }
+        }
+    }
 
     fn slot(output: &[u8]) -> Vec<u8> {
         let length = (output.len() as u64).to_le_bytes();
@@ -182,6 +216,9 @@ mod tests {
     fn a_slot_takes_its_own_output_alone() {
         for output in [&b""[..], b"ab", &[7; 32], &[0; 64], &[5; 5000]] {
             let slot = slot(output);
+            if too_narrow(&slot) {
+                continue;
+            }
             holds(&slot, output).expect("its output");
             assert_eq!(digest_of(&slot).unwrap().hash, "Keccak-256");
             let longer = [output, &[0]].concat();
@@ -197,6 +234,9 @@ mod tests {
     #[test]
     fn a_slot_with_any_byte_changed_is_refused() {
         let good = slot(b"output");
+        if too_narrow(&good) {
+            return;
+        }
         for at in 0..SLOT_BYTES {
             let mut bad = good.clone();
             bad[at] ^= 0x80;
