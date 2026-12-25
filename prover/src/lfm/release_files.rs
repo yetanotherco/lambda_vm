@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::bound_files::{BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST, given};
 use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
 use super::verifier_key::VerifierKey;
@@ -22,7 +23,7 @@ static WITHOUT_BUNDLE: AtomicBool = AtomicBool::new(cfg!(test));
 /// bundle named: its cuts would be taken after all.
 pub fn allow_no_bundle() -> Result<(), String> {
     let (name, env) = FILES[BUNDLE];
-    if std::env::var_os(env).is_some() {
+    if given(env) {
         return Err(format!(
             "--no-kc-bundle with a {name} named ({env}): refused"
         ));
@@ -69,7 +70,7 @@ fn with_both_causes(why: String, pinned: Option<&str>) -> String {
 /// another one than the release's, so its file would be refused only once it is proved.
 pub(crate) fn refuse_without_bundle() -> Result<(), String> {
     bundle_rule(
-        std::env::var_os(FILES[BUNDLE].1).is_some(),
+        given(FILES[BUNDLE].1),
         WITHOUT_BUNDLE.load(Ordering::SeqCst),
     )
 }
@@ -82,19 +83,10 @@ fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
     Err(format!(
         "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. Either \
          take the release files of this guest (README.md, section \"Release files\"), or, for a \
-         program that has none, build the format without design B (`cargo build -p cli \
-         --no-default-features`). To make a new bundle's recordings, prove with --no-kc-bundle: \
-         refused"
+         program that has none, make its package with `cli program-key` and prove with \
+         `cli prove-program`. To make a new bundle's recordings, prove with --no-kc-bundle: refused"
     ))
 }
-
-/// The files' places in [`FILES`].
-const MACROS: usize = 0;
-const BUNDLE: usize = 1;
-const ROM: usize = 2;
-const TIERS: usize = 3;
-const RANGE_TIERS: usize = 4;
-const W_LIST: usize = 5;
 
 /// Why this process cannot check a file it proved, if it cannot. A verifier takes the release
 /// files only under a key that pins them, so a check without that key would refuse a good proof.
@@ -108,15 +100,13 @@ pub(crate) fn unchecked_without(key: Option<&VerifierKey>) -> Result<Option<Stri
     })
 }
 
-/// The release files by the environment word that names each, in the wire's order.
-const FILES: [(&str, &str); 6] = [
-    ("release macros", "LAMBDA_DESIGNB_MACROS"),
-    ("K / C and piece bundle", "LAMBDA_DESIGNB_KC_BUNDLE"),
-    ("level-1 ROM", "LAMBDA_DESIGNB_KEY"),
-    ("one-card tier file", "LAMBDA_DESIGNB_TIERS"),
-    ("range tier file", "LAMBDA_DESIGNB_RANGE_TIERS"),
-    ("W list", "LAMBDA_DESIGNB_W_LIST"),
-];
+/// Holds the files of the program this process is bound to prove to the program's key, before it
+/// proves: a range tier file only when the key pins one (a one-card program has none).
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn hold_program(key: &VerifierKey) -> Result<(), String> {
+    ReleaseFiles::loaded()?.held(key, key.designb_range_tiers().is_some())?;
+    parse_macros()
+}
 
 /// The profiles a tier file can be built for.
 const PROFILES: [ProofCompression; 6] = [
@@ -309,13 +299,18 @@ impl ReleaseFiles {
     /// pins, the bundle is given exactly when the key pins one, and what every proof of this build
     /// needs is there. An error names the file.
     pub(crate) fn held_to(&self, key: &VerifierKey) -> Result<(), String> {
+        self.held(key, TIER_KEY)
+    }
+
+    /// [`Self::held_to`], a range tier file needed or not.
+    fn held(&self, key: &VerifierKey, range_needed: bool) -> Result<(), String> {
         let v3 = cfg!(all(feature = "designb-v3", not(feature = "blake2b-320")));
         for (file, pin, needed) in [
             (MACROS, key.designb_macros(), v3),
             (BUNDLE, key.designb_kc_bundle(), false),
             (ROM, key.designb_rom(), false),
             (TIERS, key.designb_tiers(), TIER_KEY),
-            (RANGE_TIERS, key.designb_range_tiers(), TIER_KEY),
+            (RANGE_TIERS, key.designb_range_tiers(), range_needed),
         ] {
             let (name, env) = FILES[file];
             let given = self.0[file];

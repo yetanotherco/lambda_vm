@@ -126,6 +126,12 @@ fn verifier_format() -> blake3::Hash {
     hash.finalize()
 }
 
+/// [`verifier_format`]'s bytes, which a VM key states ([`super::program_key::VmKey`]).
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn format_digest() -> [u8; 32] {
+    *verifier_format().as_bytes()
+}
+
 /// The ELF's canonical prepared stacks under `tag` and `config`: each one's
 /// inputs digest, column digest and columns.
 fn canonical_stacks(
@@ -307,6 +313,23 @@ impl VerifierKey {
     /// The number of distinct prepared stacks in this key.
     pub fn stack_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Refuses `given` unless it holds exactly this key's prepared stacks: the same inputs, each to
+    /// the same stack and the same roots ([`super::program_key::check`]: this one from the ELF).
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn same_stacks(&self, given: &Self) -> Result<(), String> {
+        if self.inputs == given.inputs && self.entries == given.entries {
+            return Ok(());
+        }
+        let of_elf = |id: &[u8; 32]| self.entries.contains_key(id);
+        Err(format!(
+            "the key's prepared stacks are not the ELF's ({} stacks, {} of the ELF's {}; their roots \
+             or inputs differ): refused",
+            given.entries.len(),
+            given.entries.keys().filter(|id| of_elf(id)).count(),
+            self.entries.len()
+        ))
     }
 
     /// Read a trusted key. The header is followed by the format and ELF

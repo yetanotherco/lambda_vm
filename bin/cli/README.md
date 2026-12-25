@@ -104,8 +104,9 @@ For GPU proving, build with `cargo build --release -p cli --features cuda`.
 **Design B is the cli's default build** (`designb-v3`). Its prove and verify read the release
 files of the Ethereum guest (`LAMBDA_DESIGNB_*`, listed in the release folder's README and in the
 top-level [README](../../README.md#release-files)); a prove without them is refused by name, and a
-verify needs a verifier key that pins them. For another program, or to run the commands below with
-no release file, build the general format: `cargo build --release -p cli --no-default-features`.
+verify needs a verifier key that pins them. Another program needs no release file: `cli program-key`
+makes its package from its ELF (see [Program packages](#program-packages)). To run the commands below
+with no release file, build the general format: `cargo build --release -p cli --no-default-features`.
 
 The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
 checks RAM by aligned 8-byte words. Both commands refuse environment overrides for the
@@ -209,10 +210,8 @@ A pinning key is made by `lean_plan kcpin` from a key without a bundle; `cli ver
 key of the general format, which pins no release file. A `--no-default-features` build verifies the
 general format and takes `--verifier-key` as an option.
 
-How verifier keys are made is temporary: today a design B key is made by `lean_plan kcpin` from a
-key without a bundle, and `cli verifier-key` makes general-format keys. Both will be replaced within
-days by one generic verifying key plus a small program-specific part; expect the key files and these
-commands to change.
+`cli import-release` turns the release files and their key into a program package, which
+`cli verify-program` takes with no release word.
 
 The ELF is the trusted ethrex guest built from this tree:
 `executor/program_artifacts/rust/ethrex_gp2.elf` (ethrex's guest-program-v2, the
@@ -252,6 +251,41 @@ and 1 on failure.
 The derivation runs before the proof is checked and its work grows with the block the statement states, so a
 large block takes tens of seconds to verify on a many-core host. `--time` prints the verification alone, after the
 file and the ELF are read.
+
+### Program packages
+
+A package is all that the prover and the verifier of one program read: a directory with the program's
+key, its ELF and a few files. The top-level [README](../../README.md#release-files) says what to trust
+in one and which digest to compare.
+
+```bash
+cli vm-key -o <VM.key> [--prover-stamp <HEX>]          # the VM's key: names no program
+cli build-stamp                                        # a build's stamp, for --prover-stamp
+cli program-key <VM.key> <guest.elf> --digest|--output-len 0|32|192|--ethrex -o <PACKAGE>
+                [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>]
+cli check-package <PACKAGE> [--input <FILE>]           # derive its roots and tier entries again
+cli import-release <VM.key> <guest.elf> --verifier-key <KEY> --compression 1|2|3|4 -o <PACKAGE>
+                [--prover-key <KEY> --prover-bundle <FILE>]
+cli prove-program <PACKAGE> [--input <FILE>] -o <PROOF> [--output-file <FILE>] [--time]
+cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only]
+                [--chain-config-hash <HEX>] [--time]
+```
+
+A package is written whole or not at all, and never over another one or over a file (an empty
+directory that another process makes at its place in the last moment is replaced).
+
+`prove-program` takes new files only. Before proving it refuses a proof or an output that exists, a path
+that does not end in a file name, a name in `.tmp` or `.link` (its temporary files have such names) and
+a file system without hard links. It writes the two once the proof states that output. With one writer
+both are there afterwards or neither is, with two exceptions, which the error names: a file that could
+not be removed again after a failure, and both files in place in a directory that could not be synced.
+They are two files, not one atomic step: a reader that looks between them can meet one alone, and a
+crash can leave one alone or temporary files. Two names that differ by letter case alone, on a volume
+that ignores it, are refused only after the prove.
+
+`import-release` copies the release's files and refuses a release that can't do what the package claims:
+no one-card tier file, another compression, a file cut short, or two bundles not made from the same
+recordings.
 
 ### Prove across machines
 

@@ -414,7 +414,7 @@ impl KcBundle {
     }
 
     /// [`Self::parse`] against the source digest `want` (this build's, outside the tests).
-    fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
+    pub(crate) fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
         let mut r = Rd { b: bytes, at: 0 };
         if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
             return Err("not a K / C bundle (magic)".into());
@@ -445,7 +445,11 @@ impl KcBundle {
         // and so is a closed items entry's.
         fn section<'b>(r: &mut Rd<'b>, name: &str, hashed: bool) -> Result<Entries<'b>, String> {
             let n = r.u32(name)? as usize;
-            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n.min(1 << 20));
+            // An entry takes at least its digest and its length.
+            if n > (r.b.len() - r.at) / 36 {
+                return Err(format!("the K / C bundle is truncated at its {name}"));
+            }
+            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n);
             for _ in 0..n {
                 let digest = r.d32(name)?;
                 let len = r.u32(name)? as usize;
@@ -620,11 +624,12 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
     static BUNDLE: std::sync::OnceLock<Result<Option<(String, KcBundle)>, String>> =
         std::sync::OnceLock::new();
     BUNDLE
-        .get_or_init(|| match std::env::var(KC_BUNDLE_ENV) {
-            Ok(path) => {
+        .get_or_init(|| match super::bound_files::named(KC_BUNDLE_ENV) {
+            Some(path) => {
                 let t0 = std::time::Instant::now();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
+                let read = std::fs::read(&path);
+                let path = path.display().to_string();
+                let bytes = read.map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 let b = KcBundle::parse(&bytes)
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 eprintln!(
@@ -643,7 +648,7 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
                 );
                 Ok(Some((path, b)))
             }
-            Err(_) => Ok(None),
+            None => Ok(None),
         })
         .as_ref()
         .map(Option::as_ref)
@@ -1062,6 +1067,9 @@ pub(crate) struct GateWalks {
     /// Groups that have a release macro and didn't fit it: all of them, and those whose structure
     /// differs. Such a group is emitted in full and its proof accepted, so nothing else shows it.
     pub(crate) misfits: [usize; 2],
+    /// Templates a walk took from its own derivation because the ROM holds none: a release's ROM is
+    /// to hold every one, and such a proof is accepted, so nothing else shows it.
+    pub(crate) local: std::collections::BTreeSet<u128>,
     /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     pub(crate) stamped: BTreeMap<[u8; 32], u64>,
 }
@@ -1121,6 +1129,20 @@ impl GateWalks {
             ));
         }
         Ok(lines)
+    }
+
+    /// Refuses proof `name` when a walk of it needed a template the ROM does not hold.
+    pub(crate) fn every_template_held(&self, name: &str) -> Result<(), String> {
+        if self.local.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = self.local.iter().map(|h| format!("{h:032x}")).collect();
+        Err(format!(
+            "KC RELEASE GATE: FAIL: {name}: the ROM lacks {} templates, which the walk derived \
+             itself: {}",
+            ids.len(),
+            ids.join(", ")
+        ))
     }
 
     /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
@@ -1826,6 +1848,17 @@ mod tests {
             let e = walks(misfits).every_macro_fits("p").unwrap_err();
             assert!(e.contains("p: ") && e.contains("don't fit it"), "{e}");
         }
+    }
+
+    /// A proof that needed a template the ROM lacks fails the release gate, which names it.
+    #[test]
+    fn a_template_the_rom_lacks_fails_the_gate() {
+        let mut w = super::GateWalks::default();
+        assert_eq!(w.every_template_held("p"), Ok(()));
+        w.local.extend([0xb, 0xa]);
+        let e = w.every_template_held("p").unwrap_err();
+        assert!(e.contains("FAIL: p: the ROM lacks 2 templates"), "{e}");
+        assert!(e.contains(&format!("{:032x}, {:032x}", 0xa, 0xb)), "{e}");
     }
 
     /// The release gate counts the templates a full emission cross-checked and names the others.

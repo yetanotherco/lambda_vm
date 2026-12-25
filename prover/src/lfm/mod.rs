@@ -24,6 +24,7 @@ pub mod blake3_lean;
 pub mod block_node;
 #[cfg(feature = "parallel")]
 pub mod block_settings;
+pub(crate) mod bound_files;
 pub mod builder;
 /// The LFM chips' tables held as their records (the W-LFM prover's holding).
 pub(crate) mod chip_records;
@@ -76,6 +77,7 @@ pub mod levels_file;
 #[cfg(test)]
 pub mod mask;
 pub mod merkle_cap;
+pub mod output_slot;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.
 #[cfg(feature = "parallel")]
@@ -110,6 +112,13 @@ pub mod kc_release;
 pub(crate) mod kc_shape;
 #[cfg(test)]
 pub(crate) mod l1_b2_tails;
+/// The VM's generic key, a program's own key, and the verifier bound to both.
+#[cfg(all(
+    feature = "parallel",
+    feature = "designb-v3",
+    not(feature = "blake2b-320")
+))]
+pub mod program_key;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;

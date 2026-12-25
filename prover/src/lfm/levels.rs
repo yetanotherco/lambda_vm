@@ -439,7 +439,10 @@ fn canon_choose(
         return Ok(());
     };
     // The choice reads every one of these: the cache is keyed by all of them.
-    let config = canon_config(stop, index, last, kind, rate, levers, rounds, &rows);
+    let mut config = canon_config(stop, index, last, kind, rate, levers, rounds, &rows);
+    if OWN_TIERS.get() {
+        config.push_str(" | own tiers");
+    }
     // This thread's shape reads of the level take this configuration's choice (not another
     // level's of equal rows, chosen at once under another configuration).
     ct::bind_config(&rows, &config);
@@ -567,6 +570,26 @@ pub(crate) fn is_range_leaf_format(last: LastLevel) -> bool {
     last == LastLevel::pinned()
 }
 
+thread_local! {
+    /// Whether this thread makes tier entries for a program ([`on_own_tiers`]).
+    static OWN_TIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, which makes or checks tier entries, with level 1 on its own tier: no tier file is asked for,
+/// so the process may still be bound to a program after it. Its choices are published apart from a
+/// prove's or a verify's.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn on_own_tiers<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            OWN_TIERS.set(self.0);
+        }
+    }
+    let _back = Back(OWN_TIERS.replace(true));
+    f()
+}
+
 /// ★ Design B change U: level 1's mode on the release's tier file. Its tier under the canonical
 /// rule's choice `i` when the file has it (or when no file is set: the release's builder reads
 /// natural tiers); else the least entry whose chunks hold every LFM group's and every lean
@@ -579,6 +602,9 @@ fn tier_cover(
     rounds: Option<u8>,
     i: usize,
 ) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    if OWN_TIERS.get() {
+        return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
+    }
     let Some(file) = super::designb_tier::release_tiers()? else {
         return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
     };
@@ -616,6 +642,15 @@ fn w_leaf_cover(
     match super::cluster_levels::w_list_file()? {
         None => Ok(super::wlfm::canon_tiers::Mode::Tier(i)),
         Some(file) => cover_in(file, "range leaf", rows, levers, rounds, i),
+    }
+}
+
+/// Why level 1's thread stopped: a level whose tier was refused ([`cover_in`]) leaves the threads
+/// that wait for that tier to unwind, and the reason is in this prove's own `builder`.
+fn level1_panicked<T>(builder: &Option<Result<T, String>>) -> String {
+    match builder {
+        Some(Err(why)) => format!("level 1's thread panicked beside its builder's refusal: {why}"),
+        _ => "level 1's thread panicked".into(),
     }
 }
 
@@ -691,7 +726,8 @@ fn cover_in(
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \
-             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
+             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it (a \
+             package of `program-key`: one more --input, or --tier-rungs)",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)
         )
@@ -7596,7 +7632,7 @@ pub(crate) fn prove_levels_with_base<T>(
         emit_split,
         landing,
         (plan_split, compile_split),
-    ) = level1.map_err(|_| "level 1's thread panicked")??;
+    ) = level1.map_err(|_| level1_panicked(&built_beside))??;
     times.landing = landing;
     times.plan_split = plan_split.unwrap_or_default();
     times.compile_split = compile_split.unwrap_or_default();

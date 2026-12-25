@@ -401,7 +401,9 @@ pub(crate) enum MemoState {
 pub(crate) type Memo = Mutex<HashMap<String, MemoState>>;
 /// Structural leaf digest -> the leaves met under it: each one's whole structural stream and its
 /// v1 body (id, first value word). A hit needs the stream equal: the digest only finds the bucket.
-pub(crate) type DMap = Mutex<IdMap<u128, Vec<ShapeEntry>>>;
+pub(crate) type DMap = Mutex<Shapes>;
+/// A [`DMap`]'s buckets.
+pub(crate) type Shapes = IdMap<u128, Vec<ShapeEntry>>;
 /// One leaf structure of a [`DMap`] bucket: its stream ([`Sh`]) and its body (id, first value word).
 pub(crate) type ShapeEntry = (Arc<[u64]>, (u128, u32));
 
@@ -3984,13 +3986,58 @@ fn entries_equal(a: &[Entry], b: &[Entry]) -> Result<(), String> {
 pub(crate) struct EntryWalk {
     pub(crate) entries: Vec<Entry>,
     pub(crate) leaves: usize,
-    /// Template ids the release ROM lacks (closure misses), distinct, in id order.
+    /// Template ids neither the release ROM holds nor this walk may take from its own derivation
+    /// ([`local_bodies`]), distinct, in id order.
     pub(crate) missing: Vec<u128>,
+    /// The templates this walk emitted and derived itself, for a program whose ROM is empty; `None`
+    /// under any other ROM, which is to hold every template.
+    pub(crate) local: Option<(RomMap, FactsMap)>,
     /// The units of page order version 2: each group's leaves (the non-empty ones).
     pub(crate) units: Vec<(usize, usize)>,
     /// The units as records at their interfaces ([`units::v2_of`]), when asked and no template
     /// is missing.
     pub(crate) v2: Option<units::V2>,
+}
+
+/// ★ The bodies of the templates `lacking` the release ROM (`rom`, `facts`) that this walk emitted:
+/// each one the body the walk's own emitter gave and [`derive_leaf`] checked and kept under its id,
+/// which is what a ROM's copy stands for. The ROM and the facts with them, and the ids still
+/// missing. An id that a macro record or a piece template NAMES was not emitted here, so it is
+/// never taken from the walk's bodies, whatever else derived it: it stays missing, and refused.
+///
+/// Only the empty ROM, of a program with no libraries, lacks them by design. A tuned release's is to
+/// hold every template its blocks need: under a ROM that holds any, each one it lacks stays missing.
+fn local_bodies(
+    held: &Rom,
+    parts: &WalkParts,
+    lacking: Vec<u128>,
+    (rom, facts): (&RomMap, &FactsMap),
+) -> (Option<(RomMap, FactsMap)>, Vec<u128>) {
+    if lacking.is_empty() || !rom.is_empty() {
+        return (None, lacking);
+    }
+    let mut named: IdMap<u128, ()> = IdMap::default();
+    for g in &parts.groups {
+        if g.cap.is_some() {
+            named.extend(g.rec.runs.iter().map(|r| (r.body, ())));
+        }
+        for c in &g.calls {
+            named.extend(c.info.rec.runs.iter().map(|r| (r.body, ())));
+        }
+    }
+    let held = held.lock().unwrap();
+    let (mut rom, mut facts) = (rom.clone(), facts.clone());
+    let mut missing = Vec::new();
+    for h in lacking {
+        match held.get(&h) {
+            Some(Some(body)) if !named.contains_key(&h) => {
+                facts.insert(h, super::verify::Facts::of(body));
+                rom.insert(h, Arc::clone(body));
+            }
+            _ => missing.push(h),
+        }
+    }
+    (Some((rom, facts)), missing)
 }
 
 /// The units of page order version 2 of a walk: each group's leaves, the non-empty ones.
@@ -4154,8 +4201,19 @@ pub(crate) fn schedule_entries(
     }
     let units = units_of_parts(&parts);
     let t = Instant::now();
+    let (local, missing) = match units_with {
+        Some((rom, facts, _)) => local_bodies(ctx.rom, &parts, missing, (rom, facts)),
+        None => (None, missing),
+    };
+    if let Some((rom, _)) = &local {
+        super::super::kc_bundle::gate_walk(|w| {
+            w.local
+                .extend(rom.keys().filter(|h| !release.contains(h)).copied());
+        });
+    }
     let v2 = match units_with {
         Some((rom, facts, cache)) if missing.is_empty() => {
+            let (rom, facts) = local.as_ref().map_or((rom, facts), |(r, f)| (r, f));
             let paged = super::L1_ORDER_VERSION != 3;
             let mut v = units::v2_of(&parts, rom, facts, cache, paged)?;
             v.parts = Some(parts);
@@ -4172,6 +4230,7 @@ pub(crate) fn schedule_entries(
         entries,
         leaves,
         missing,
+        local,
         units,
         v2,
     })
@@ -4951,7 +5010,7 @@ impl MacroTop {
     }
 
     /// The top of the macro file at `path` ([`Self::read`]); its records stay on disk.
-    pub(crate) fn of_path(path: &str) -> Result<Self, String> {
+    pub(crate) fn of_path(path: &std::path::Path) -> Result<Self, String> {
         let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let len = usize::try_from(f.metadata().map_err(|e| e.to_string())?.len())
             .map_err(|_| "a macro file too large for this platform")?;
@@ -5039,7 +5098,7 @@ impl MacroFile {
     /// then [`Self::of_top`]. A verifier with a key compares the top's digest with the key's pin
     /// first (`designb_host::verify::check_macros_pin`); a release tool opens here.
     pub(crate) fn open_path(path: &str) -> Result<Self, String> {
-        Self::of_top(MacroTop::of_path(path)?)
+        Self::of_top(MacroTop::of_path(path.as_ref())?)
     }
 
     /// ★ Parses a top's header: the record count, then per record its key (length, bytes), its
@@ -5117,6 +5176,21 @@ impl MacroFile {
     /// How many records the file holds.
     pub(crate) fn len(&self) -> usize {
         self.recs.len()
+    }
+
+    /// Refuses a file with a record that is not its digest's in the header.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn check_records(&self) -> Result<(), String> {
+        for m in self.recs.values() {
+            let bytes = self.record_bytes_at(&m.at)?;
+            if macro_hash(MacroPart::Record, &[&bytes]) != m.digest {
+                return Err(format!(
+                    "macro {} differs from its digest in the header",
+                    m.no
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A record's bytes, as the file holds them.
@@ -5583,6 +5657,85 @@ mod tests {
         out
     }
     use super::*;
+
+    /// ★ A template the ROM lacks is taken from the walk's own bodies only when the ROM is the empty
+    /// one, a group the walk emitted has it and no macro record names it; else it stays missing, and
+    /// the proof is refused.
+    #[test]
+    fn only_an_emitted_template_is_taken_from_the_walk() {
+        let body = |n: u64| {
+            let mut b = super::super::Body {
+                rows: [0; NUM_CHIPS],
+                width: [0; NUM_CHIPS],
+                cst: Default::default(),
+                word: Default::default(),
+                n_words: 3,
+                val0: 3,
+                n_instrs: 1,
+                label: "leaf",
+                nz: Default::default(),
+            };
+            (b.rows[0], b.width[0]) = (1, 1);
+            b.cst[0].push(crate::tables::types::FE::from(n));
+            b.word[0].push(super::super::NONE);
+            Some(Arc::new(b))
+        };
+        let held: Rom = Mutex::new([(0xa, body(1)), (0xb, body(2)), (0xc, body(3))].into());
+        let group = |captured: bool| GroupPart {
+            rec: Arc::new(kcclose::test_rec(1)),
+            args: Args {
+                label: 0,
+                carried: Vec::new(),
+                answers: Vec::new(),
+                hinted_end: 0,
+            },
+            cap: captured.then(Vec::new),
+            f: 1,
+            b3: 0,
+            b2: 0,
+            cut: None,
+            calls: Vec::new(),
+            ports: Vec::new(),
+        };
+        let parts = |groups: Vec<GroupPart>| WalkParts {
+            front: Flat::default(),
+            groups,
+            tail: Flat::default(),
+            front_end: 1,
+            absolute: Arc::from(Vec::new()),
+            keys: Vec::new(),
+        };
+        let (rom, facts) = (RomMap::default(), FactsMap::default());
+        let ids = || vec![0xa, 0xb, 0xc];
+        let take = |held: &Rom, p: &WalkParts| {
+            let (local, missing) = local_bodies(held, p, ids(), (&rom, &facts));
+            let (r, f) = local.expect("templates were lacking");
+            assert_eq!(r.len(), f.len());
+            (r.len(), missing)
+        };
+        assert_eq!(take(&held, &parts(vec![group(false)])), (3, vec![]));
+        assert_eq!(take(&held, &parts(vec![group(true)])), (0, ids()));
+        // The same templates emitted beside: the record's stay refused.
+        let both = parts(vec![group(false), group(true)]);
+        assert_eq!(take(&held, &both), (0, ids()));
+        // One this walk never derived.
+        held.lock().unwrap().remove(&0xb);
+        assert_eq!(take(&held, &parts(vec![group(false)])), (2, vec![0xb]));
+        let (none, missing) = local_bodies(&held, &both, Vec::new(), (&rom, &facts));
+        assert!(
+            none.is_none() && missing.is_empty(),
+            "a full ROM is read as before"
+        );
+        // A tuned ROM, holding one of them: what it lacks is refused, emitted here or not.
+        let tuned: RomMap = [(0xa, body(1).unwrap())].into_iter().collect();
+        let (none, missing) = local_bodies(
+            &held,
+            &parts(vec![group(false)]),
+            vec![0xc],
+            (&tuned, &facts),
+        );
+        assert!(none.is_none() && missing == [0xc]);
+    }
 
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding
     /// only empty scopes, runs before, between and after children, the root's own run.

@@ -770,7 +770,7 @@ const TEMPORARY_NAMES: u32 = 1000;
 /// over `output`; the directory is synced after the rename. Readers opening
 /// `output` see the old file or the complete new one. A temporary left by an
 /// earlier process with the same pid is skipped, never reused or removed.
-fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
     publish_with(output, bytes, |temporary, output| {
         fs::rename(temporary, output)
     })
@@ -797,6 +797,108 @@ pub fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::hard_link(temporary, output)?;
         fs::remove_file(temporary)
     })
+}
+
+/// Whether [`publish_new_together`] can put a file at `output`, asked before a proof is made for it:
+/// the path ends in a file's name, one that no temporary beside another file has, nothing is there,
+/// and the directory takes a new file and a hard link to one.
+pub fn ensure_publishable(output: &Path) -> io::Result<()> {
+    ensure_publishable_with(output, |from, to| fs::hard_link(from, to))
+}
+
+fn ensure_publishable_with(
+    output: &Path,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let refused = |why: &str| Err(io::Error::new(ErrorKind::InvalidInput, why));
+    // `file_name` also takes `out/` and `out/.` for `out`; a link to those fails.
+    let path = output.as_os_str().as_encoded_bytes();
+    let Some(name) = output.file_name() else {
+        return refused("the path has no file name");
+    };
+    if !path.ends_with(name.as_encoded_bytes()) {
+        return refused("the path does not end in a file name");
+    }
+    let name = name.to_string_lossy().to_lowercase();
+    if name.ends_with(".tmp") || name.ends_with(".link") {
+        return refused("a name in .tmp or .link is for temporary files: take another");
+    }
+    ensure_absent(output)?;
+    let (temporary, _) = create_temporary(output)?;
+    let mut names = vec![temporary];
+    let mut result = Err(ErrorKind::AlreadyExists.into());
+    for index in 0..TEMPORARY_NAMES {
+        let other = names[0].with_extension(format!("{index}.link"));
+        result = link(&names[0], &other);
+        match &result {
+            Ok(()) => names.push(other),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {}
+        }
+        break;
+    }
+    let result = result.map_err(|e| {
+        let why = "the file system there refuses hard links, which this command needs";
+        io::Error::new(e.kind(), format!("{why}: {e}"))
+    });
+    reported(result, removed(names.iter().map(PathBuf::as_path)))
+}
+
+/// [`publish_new`] for files that go together: each is written whole beside its place, then linked
+/// there, which never replaces a file. When one can't be, the ones this call put in their places are
+/// removed again. Any that can't be removed is named in the error, as is a sync that failed with both
+/// in place. A reader between the links can meet some alone, and a crash can leave some, or temporaries.
+pub fn publish_new_together(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    let (mut staged, mut placed) = (Vec::new(), 0);
+    let mut run = || {
+        for (output, bytes) in files {
+            let (temporary, file) = create_temporary(output)?;
+            staged.push(temporary);
+            write_synced(file, bytes)?;
+        }
+        for ((output, _), temporary) in files.iter().zip(&staged) {
+            fs::hard_link(temporary, output)?;
+            placed += 1;
+        }
+        Ok(())
+    };
+    let result: io::Result<()> = run();
+    let undone = if result.is_ok() { 0 } else { placed };
+    let undone = files[..undone].iter().map(|(output, _)| *output);
+    reported(
+        result,
+        removed(undone.chain(staged.iter().map(PathBuf::as_path))),
+    )?;
+    let synced = files.iter().try_for_each(|(at, _)| sync_directory(at));
+    synced.map_err(in_place)
+}
+
+/// Removes files this process made; those it couldn't, by name.
+fn removed<'a>(names: impl Iterator<Item = &'a Path>) -> Option<String> {
+    let failed = |name: &Path| {
+        let error = fs::remove_file(name).err()?;
+        Some(format!("{} ({error})", name.display()))
+    };
+    let left: Vec<_> = names.filter_map(failed).collect();
+    (!left.is_empty()).then(|| format!("not removed: {}", left.join(", ")))
+}
+
+/// `result`, with the files `left` behind: in its error, or else in a warning.
+fn reported(result: io::Result<()>, left: Option<String>) -> io::Result<()> {
+    match (result, left) {
+        (Err(error), Some(left)) => Err(io::Error::new(error.kind(), format!("{error}; {left}"))),
+        (Ok(()), Some(left)) => {
+            eprintln!("WARNING: temporary files {left}");
+            Ok(())
+        }
+        (result, None) => result,
+    }
+}
+
+/// The words of a sync that failed once the files were in their places.
+fn in_place(error: io::Error) -> io::Error {
+    let said = format!("the files are in place, but their directory is not synced: {error}");
+    io::Error::new(error.kind(), said)
 }
 
 fn publish_with(
@@ -871,6 +973,102 @@ mod tests {
         let error = read_limited(&mut input, 16).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(input.position(), 17);
+    }
+
+    #[test]
+    fn files_that_go_together_are_all_new_or_none_is_left() {
+        let dir = scratch("together");
+        let at = |name: &str| dir.join(name);
+        let count = || fs::read_dir(&dir).unwrap().count();
+        let (a, b, d) = (at("a"), at("b"), at("d"));
+        for place in [&a, &b] {
+            ensure_publishable(place).unwrap();
+        }
+        assert_eq!(count(), 0, "the question leaves nothing");
+        publish_new_together(&[(&a, b"a"), (&b, b"b")]).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        assert_eq!(count(), 2, "no temporary left");
+        // A place taken, by a file or by a directory, is refused before and at the write, whichever
+        // of the two it is: what was there stays, and nothing new does.
+        fs::create_dir(&d).unwrap();
+        let c = at("c");
+        for taken in [&a, &d] {
+            let kind = ensure_publishable(taken).unwrap_err().kind();
+            assert_eq!(kind, ErrorKind::AlreadyExists);
+            for pair in [[&c, taken], [taken, &c]] {
+                let files = pair.map(|place| (place.as_path(), &b"new"[..]));
+                let error = publish_new_together(&files).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                assert_eq!((fs::read(&a).unwrap(), count()), (b"a".to_vec(), 3));
+            }
+        }
+        // One place given twice.
+        publish_new_together(&[(&c, b"1"), (&c, b"2")]).unwrap_err();
+        assert_eq!(count(), 3);
+        ensure_publishable(&at("absent/c")).unwrap_err();
+        // The second can't be staged: the first is not put in its place.
+        let nowhere = at("absent/c");
+        for pair in [[&c, &nowhere], [&nowhere, &c]] {
+            let files = pair.map(|place| (place.as_path(), &b"new"[..]));
+            let error = publish_new_together(&files).unwrap_err();
+            assert_eq!((error.kind(), count()), (ErrorKind::NotFound, 3));
+        }
+        let error = in_place(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(error.to_string().starts_with("the files are in place"));
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_place_no_file_could_be_put_at_is_refused_before() {
+        let dir = scratch("publishable");
+        let at = |name: &str| dir.join(name);
+        let refused = |place: PathBuf, word: &str| {
+            let error = ensure_publishable(&place).unwrap_err().to_string();
+            assert!(error.contains(word), "{}: {error}", place.display());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        };
+        // A name a temporary could have, beside another file or in the question itself.
+        let pid = std::process::id();
+        for name in [
+            format!("out.{pid}.0.tmp"),
+            format!("out.{pid}.0.0.link"),
+            "OUT.TMP".into(),
+            "out.Link".into(),
+        ] {
+            refused(at(&name), "is for temporary files");
+        }
+        refused(at("out/"), "does not end in a file name");
+        refused(at("out/."), "does not end in a file name");
+        refused(at("absent/.."), "has no file name");
+        ensure_publishable(&at("out.tmp.proof")).unwrap();
+        // A file system that refuses the link, and a probe's name that is taken.
+        let none = |_: &Path, _: &Path| Err(io::Error::from(ErrorKind::Unsupported));
+        let error = ensure_publishable_with(&at("out"), none).unwrap_err();
+        assert!(error.to_string().contains("refuses hard links"), "{error}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let taken = at(&format!("out.{pid}.0.0.link"));
+        fs::write(&taken, b"theirs").unwrap();
+        ensure_publishable(&at("out")).unwrap();
+        assert_eq!(fs::read(&taken).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_removed_is_named() {
+        let dir = scratch("left");
+        let (there, gone) = (dir.join("there"), dir.join("gone"));
+        fs::write(&there, b"").unwrap();
+        let left = removed([there.as_path(), &gone].into_iter()).unwrap();
+        assert!(!there.exists());
+        assert!(left.contains("gone") && !left.contains("there"), "{left}");
+        let error = reported(Err(ErrorKind::NotFound.into()), Some(left)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().contains("not removed: "), "{error}");
+        reported(Ok(()), Some("not removed: x".into())).expect("a warning alone");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

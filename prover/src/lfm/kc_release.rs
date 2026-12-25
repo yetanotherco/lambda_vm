@@ -150,8 +150,8 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// kc-release-gate`): each of `proofs` (name, published bytes) verified under `key` (a version-7
 /// key pinning the bundle `LAMBDA_DESIGNB_KC_BUNDLE` names) with the K / C walk in its shadow arm
 /// (capture, and the bundle's replay must equal it, else the proof is refused). Passes when every
-/// proof verifies (0 differences), no group that has a release macro misses it
-/// ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's, every piece
+/// proof verifies (0 differences), the ROM holds every template a walk needed and no group that has
+/// a release macro misses it ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's, every piece
 /// template that holds leaves stamped a call of some such walk (a template without leaves is
 /// never stamped, its calls run the body: named, and it fails nothing), every record of the
 /// bundle is visited by some proof, every release macro passes the checks a verify runs on the
@@ -253,7 +253,10 @@ pub fn kc_release_gate(
                 .map_err(|e| format!("KC RELEASE GATE: FAIL: {name}: {e}"))?;
             let fits = std::cell::RefCell::new(Ok(()));
             walks(&|w| {
-                *fits.borrow_mut() = w.as_ref().map_or(Ok(()), |w| w.every_macro_fits(name))
+                *fits.borrow_mut() = w.as_ref().map_or(Ok(()), |w| {
+                    w.every_template_held(name)?;
+                    w.every_macro_fits(name)
+                })
             });
             fits.into_inner()?;
             let (m, u) = take().unwrap_or_default();

@@ -472,6 +472,34 @@ impl TierFile {
         })
     }
 
+    /// Refuses a one-card file with an entry made for another length of public output than
+    /// `output_len` bytes. The last level publishes the block's words and level 1's columns digest
+    /// and identity, one row of its PUBLIC table each, and an entry states that table's size: the
+    /// power of two that holds them. The lengths a package is made for (0, 32, 192, and a digest
+    /// slot's 48) have four sizes; two others may share one, which a proof under the entry then shows.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn holds_output(&self, output_len: u32) -> Result<(), String> {
+        /// The PUBLIC table's place among an LFM level's groups.
+        const PUBLIC: usize = 7;
+        let halves = super::keccak_host::num_stream_halves(output_len as usize);
+        let words = super::block_node::BlockLayout::top(super::whir_block::STATE_WORDS, halves)
+            .total()
+            + super::wlfm_leg::DIGEST_PUBLIC_WORDS
+            + ID_WORDS;
+        let want = words.next_power_of_two() as u64;
+        for (i, e) in self.entries.iter().enumerate() {
+            let rows = e.last.lfm_chunks.get(PUBLIC).into_iter().flatten();
+            let rows: u64 = rows.map(|&n| u64::from(n)).sum();
+            if rows != want {
+                return Err(format!(
+                    "tier entry {i} has {rows} rows for the public words, and a proof with \
+                     {output_len} public bytes {want}: made for another length of output: refused"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The entry of tier `t`, or a refusal by name.
     pub fn lookup(&self, t: &LastShape) -> Result<&TierEntry, String> {
         let key = tier_bytes(t);
@@ -555,15 +583,16 @@ pub(crate) struct LoadedTiers {
 
 /// The tier file at `path` (from `env`), keyed by level `first`; `None` when unset.
 fn load_tiers(
-    path: Option<std::ffi::OsString>,
+    path: Option<std::path::PathBuf>,
     env: &str,
     first: u8,
 ) -> Result<Option<LoadedTiers>, String> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let path = path.to_string_lossy().into_owned();
-    let bytes = std::fs::read(&path).map_err(|e| format!("the tier file {path}: {e}"))?;
+    let read = std::fs::read(&path);
+    let path = path.display().to_string();
+    let bytes = read.map_err(|e| format!("the tier file {path}: {e}"))?;
     let file = TierFile::from_bytes(&bytes)?;
     if file.first != first {
         return Err(format!(
@@ -590,7 +619,7 @@ fn tiers_at(
     env: &str,
     first: u8,
 ) -> Result<Option<&'static LoadedTiers>, String> {
-    cell.get_or_init(|| load_tiers(std::env::var_os(env), env, first))
+    cell.get_or_init(|| load_tiers(super::bound_files::named(env), env, first))
         .as_ref()
         .map(Option::as_ref)
         .map_err(Clone::clone)
@@ -800,7 +829,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("u.tiers");
         std::fs::write(&path, &a).unwrap();
-        let loaded = load_tiers(Some(path.clone().into()), "T", 1)
+        let loaded = load_tiers(Some(path.clone()), "T", 1)
             .unwrap()
             .expect("the file");
         std::fs::write(&path, &b).unwrap();

@@ -1917,18 +1917,8 @@ impl TierBuilder {
             .anchor
             .take()
             .ok_or("no statement added: no plan for the ceilings")?;
-        let mut order = self.totals.clone();
-        order.sort_by_key(|t| t.iter().sum::<usize>());
-        let mut candidates: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
-        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
-        for t in &order {
-            for (a, &b) in m.iter_mut().zip(t) {
-                *a = (*a).max(b);
-            }
-            if candidates.last() != Some(&m) {
-                candidates.push(m);
-            }
-        }
+        let mut candidates = self.prefix_maxima();
+        let m = candidates.last().copied().unwrap_or_default();
         for k in 1..=rungs {
             let f = 2f64.powf(f64::from(k) / 4.0);
             candidates.push(m.map(|x| (x as f64 * f).ceil() as usize));
@@ -1947,6 +1937,63 @@ impl TierBuilder {
         }
         self.anchor = Some(plan);
         Ok((candidates.len(), new))
+    }
+
+    /// The statements' rows by chip ordered by total rows: each prefix's componentwise maximum.
+    fn prefix_maxima(&self) -> Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> {
+        let mut order = self.totals.clone();
+        order.sort_by_key(|t| t.iter().sum::<usize>());
+        let mut out: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
+        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
+        for t in &order {
+            for (a, &b) in m.iter_mut().zip(t) {
+                *a = (*a).max(b);
+            }
+            if out.last() != Some(&m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// The most steps [`Self::climb`] takes, so the most entries it can add: 2^16 times the largest
+    /// statement's rows.
+    pub(crate) const MOST_RUNGS: u32 = 64;
+
+    /// `rungs` new tiers above the largest of the statements added, or an error: the shape that holds
+    /// each of the statements first, then steps of 2^(1/4) more rows on every chip, a step whose tier
+    /// is built already passed over.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn climb(&mut self, rungs: u32) -> Result<(), String> {
+        let plan = self
+            .anchor
+            .take()
+            .ok_or("no statement added: no plan for the ceilings")?;
+        let maxima = self.prefix_maxima();
+        for &m in &maxima {
+            self.add_totals(&plan, m)?;
+        }
+        let m = maxima.last().copied().unwrap_or_default();
+        let mut made = 0;
+        for k in 1..=Self::MOST_RUNGS {
+            if made == rungs {
+                break;
+            }
+            let f = 2f64.powf(f64::from(k) / 4.0);
+            let rows = m.map(|x| (x as f64 * f).ceil() as usize);
+            let (new, _) = self
+                .add_totals(&plan, rows)
+                .map_err(|e| format!("tier entry {} above the runs: {e}", made + 1))?;
+            made += u32::from(new);
+        }
+        self.anchor = Some(plan);
+        if made < rungs {
+            return Err(format!(
+                "{rungs} tier entries above the runs were asked for, and 2^(1/4) steps to 2^16 times \
+                 the largest give {made}: refused"
+            ));
+        }
+        Ok(())
     }
 
     /// The builder anchored on `statement`'s plan for tiers built from rows alone (the plan gives
@@ -2082,6 +2129,37 @@ impl TierBuilder {
             .map_err(|e| format!("entry {index}: {e}"))?;
         let file = TierFile::new_at(file.first, rule, vec![new])?;
         Ok((line, file.to_bytes()))
+    }
+
+    /// Refuses one-card tier file `file` unless every entry is, whole, the one this build makes for
+    /// its key on the anchor's program and output length.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn holds_entries(
+        &self,
+        file: &crate::lfm::designb_tier::TierFile,
+    ) -> Result<(), String> {
+        let plan = self
+            .anchor
+            .as_ref()
+            .ok_or("no anchor: no plan for the tier")?;
+        for (i, entry) in file.entries.iter().enumerate() {
+            let held = crate::lfm::designb_tier::OldEntry {
+                entry,
+                last: self.compression.last(),
+            };
+            let rows = crate::lfm::designb_tier::tier_rows(&entry.l1);
+            let named = |e: String| format!("tier entry {i} ({rows} rows): {e}");
+            let made = super::super::levels::tier_entry_of_shape(plan, held, self.compression)
+                .map_err(named)?;
+            if made != *entry {
+                return Err(named(
+                    "not the entry this build makes for its shape and this output length: refused"
+                        .into(),
+                ));
+            }
+            eprintln!("TIER ENTRY {i} of {rows} rows: built again, equal");
+        }
+        Ok(())
     }
 
     /// The rule a rebuild of `file` writes, its leaf count (1: one card) and the last level of the
@@ -2648,7 +2726,7 @@ pub struct WRows<'a> {
 /// A W release build makes its list: a W list set in the environment would pad its leaves to that
 /// list's tiers (the levels' least-cover rule), so it is refused by name.
 fn w_release_reads_no_list() -> Result<(), String> {
-    if std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_some() {
+    if crate::lfm::bound_files::given("LAMBDA_DESIGNB_W_LIST") {
         return Err(
             "a W release builds its own list, its leaves on their own tiers: unset \
              LAMBDA_DESIGNB_W_LIST (refused)"

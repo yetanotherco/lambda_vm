@@ -294,6 +294,11 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   extents, in program order, go upwards without overlap, so two leaves never
   write one address; every outside read starts above 0 and lies inside what the
   leaves before it wrote. A leaf whose body the file does not hold is refused.
+  Only under the empty ROM, of a program with no libraries, does the walk take
+  the body it derived itself from its own emission of that leaf
+  (`sched2::local_bodies`), and never one that a stored group names. The rule
+  looks at the ROM alone, not at the command: under a non-empty ROM a body it
+  lacks is refused, by `verify` and by a program package alike.
 - *Stored groups of leaves* (the keccak and CPU group records, and the stored
   templates of repeated calls) are checked by the same two rules, the first
   once per record and the second at each use
