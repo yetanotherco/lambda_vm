@@ -3353,10 +3353,9 @@ mod tests {
         assert_eq!(sizes(), (0, 0));
         let shapes = |from: u64, n: usize| {
             let walk = Kept::of(&release).caches();
-            let list = (0..n as u64)
-                .map(|i| (Arc::from(vec![from + i]), (W, 0)))
-                .collect();
-            walk.dmap.lock().unwrap().insert(u128::from(from), list);
+            let leaf = |i| (Arc::from(vec![i]), (W, 0));
+            let all = (from..from + n as u64).map(|i| (u128::from(i), vec![leaf(i)]));
+            walk.dmap.lock().unwrap().extend(all);
             walk
         };
         lock_kept(&kept).merge(&release, shapes(0, SHAPE_CAP));
