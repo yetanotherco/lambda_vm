@@ -800,85 +800,92 @@ pub fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// [`publish`] for files that go together, for one writer. Each is written whole beside its place, and
-/// the file it is to replace is kept under one more name, before the first is put there: up to then a
-/// failure changes nothing. If one can't be put in its place, the old files are put back. The renames
-/// are not one step: a reader, another writer of the same places or a crash can meet some of the new
-/// files beside old ones. An error once all are in place says so.
+/// the file it is to replace is kept beside it too, before the first is put there: up to then a failure
+/// changes nothing. If one can't be put in its place, the old files are put back. The renames are not
+/// one step: a reader, another writer of the same places or a crash can meet some of the new files
+/// beside old ones. An error once all are in place says so.
 pub fn publish_together(files: &[(&Path, &[u8])]) -> io::Result<()> {
-    publish_together_with(files, |from, to| fs::rename(from, to))
+    publish_together_with(files, |a, b| fs::hard_link(a, b), |a, b| fs::rename(a, b))
 }
 
 fn publish_together_with(
     files: &[(&Path, &[u8])],
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    // No name beside a place may be another file's place.
-    let places: Vec<&OsStr> = files.iter().filter_map(|(at, _)| at.file_name()).collect();
-    // The names made beside the places that are still to be removed: a new file not yet in its
-    // place, and an old one kept.
-    let mut beside: Vec<(Option<PathBuf>, Option<PathBuf>)> = Vec::new();
+    // The names made beside the places start with a word that no place starts with.
+    let taken = |stem: &String| {
+        let mut names = files.iter().filter_map(|(at, _)| at.file_name());
+        names.any(|n| n.to_string_lossy().to_lowercase().starts_with(stem))
+    };
+    let stem = (0..).map(|n| format!(".together-{n}")).find(|s| !taken(s));
+    let stem = stem.expect("one of them is free");
+    let beside = |output: &Path| create_temporary(&output.with_file_name(&stem));
+    let (mut new, mut old, mut placed) = (Vec::new(), Vec::new(), 0);
     let mut run = || {
         for (output, bytes) in files {
-            let (temporary, file) = create_temporary(output, &places)?;
-            beside.push((Some(temporary), None));
+            let (temporary, file) = beside(output)?;
+            new.push(temporary);
             write_synced(file, bytes)?;
         }
-        for ((output, _), (_, old)) in files.iter().zip(&mut beside) {
-            *old = keep(output, &places)?;
+        for (output, _) in files {
+            old.push(keep(output, beside(output)?.0, &link)?);
         }
+        for ((output, _), new) in files.iter().zip(&new) {
+            rename(new, output)?;
+            placed += 1;
+        }
+        Ok(())
+    };
+    let mut result: io::Result<()> = run();
+    if let Err(error) = &mut result {
         for (i, (output, _)) in files.iter().enumerate() {
-            let new = beside[i].0.take().expect("staged above");
-            if let Err(error) = rename(&new, output) {
-                beside[i].0 = Some(new);
-                for ((output, _), (_, old)) in files[..i].iter().zip(&mut beside) {
-                    match old.take() {
-                        Some(old) => fs::rename(old, output)?,
-                        None => fs::remove_file(output)?,
+            match old.get_mut(i) {
+                Some(slot @ Some(_)) => {
+                    let kept = slot.as_ref().expect("matched");
+                    if let Err(e) = fs::rename(kept, output) {
+                        let (at, kept) = (output.display(), kept.display());
+                        let said = format!("{error}; the old {at} is now {kept}: {e}");
+                        *error = io::Error::new(error.kind(), said);
+                        // The only copy: not removed below.
+                        *slot = None;
                     }
                 }
-                return Err(error);
+                _ if i < placed => drop(fs::remove_file(output)),
+                _ => {}
             }
         }
-        let synced = files.iter().try_for_each(|(at, _)| sync_directory(at));
-        synced.map_err(|e| {
-            let said = format!("the files are in place, but their directory is not synced: {e}");
-            io::Error::new(e.kind(), said)
-        })
-    };
-    let result = run();
-    for name in beside
-        .into_iter()
-        .flat_map(|(new, old)| [new, old])
-        .flatten()
-    {
+    }
+    for name in new.iter().skip(placed).chain(old.iter().flatten()) {
         let _ = fs::remove_file(name);
     }
-    result
-}
-
-/// One more name beside `output` for the file there, which stays where it is; `None` if there is none.
-fn keep(output: &Path, places: &[&OsStr]) -> io::Result<Option<PathBuf>> {
-    for name in temporary_names(output, places) {
-        match fs::hard_link(output, &name) {
-            Ok(()) => return Ok(Some(name)),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(ErrorKind::AlreadyExists.into())
-}
-
-/// The names tried for a file beside `output`, none of them a name of `places` in any case.
-fn temporary_names(output: &Path, places: &[&OsStr]) -> impl Iterator<Item = PathBuf> {
-    let name = output.file_name().unwrap_or_default();
-    let pid = std::process::id();
-    (0..TEMPORARY_NAMES).filter_map(move |index| {
-        let mut temporary = name.to_os_string();
-        temporary.push(format!(".{pid}.{index}.tmp"));
-        let taken = places.iter().any(|p| p.eq_ignore_ascii_case(&temporary));
-        (!taken).then(|| output.with_file_name(temporary))
+    result?;
+    let synced = files.iter().try_for_each(|(at, _)| sync_directory(at));
+    synced.map_err(|e| {
+        let said = format!("the files are in place, but their directory is not synced: {e}");
+        io::Error::new(e.kind(), said)
     })
+}
+
+/// Keeps the file at `output`, if there is one, under `name` too, a file of this process's own. Where
+/// the file system has no hard links it is moved there: `output` is then empty until the new file is
+/// put there or this one is put back.
+fn keep(
+    output: &Path,
+    name: PathBuf,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    fs::remove_file(&name)?;
+    match fs::symlink_metadata(output) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(there) if there.is_dir() => return Err(ErrorKind::IsADirectory.into()),
+        Ok(_) => {}
+    }
+    if link(output, &name).is_err() {
+        fs::rename(output, &name)?;
+    }
+    Ok(Some(name))
 }
 
 fn publish_with(
@@ -886,7 +893,7 @@ fn publish_with(
     bytes: &[u8],
     install: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (temporary, file) = create_temporary(output, &[])?;
+    let (temporary, file) = create_temporary(output)?;
     let result = write_synced(file, bytes).and_then(|()| install(&temporary, output));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -895,19 +902,28 @@ fn publish_with(
     sync_directory(output)
 }
 
-fn create_temporary(output: &Path, places: &[&OsStr]) -> std::io::Result<(PathBuf, fs::File)> {
-    for temporary in temporary_names(output, places) {
+fn create_temporary(output: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    let name = output.file_name().unwrap_or_default();
+    let pid = std::process::id();
+    let mut index = 0;
+    loop {
+        let mut temporary = name.to_os_string();
+        temporary.push(format!(".{pid}.{index}.tmp"));
+        let temporary = output.with_file_name(temporary);
         match OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)
         {
             Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error)
+                if error.kind() == ErrorKind::AlreadyExists && index + 1 < TEMPORARY_NAMES =>
+            {
+                index += 1;
+            }
             Err(error) => return Err(error),
         }
     }
-    Err(ErrorKind::AlreadyExists.into())
 }
 
 fn write_synced(mut file: fs::File, bytes: &[u8]) -> std::io::Result<()> {
@@ -968,16 +984,30 @@ mod tests {
             publish_together(&[(&a, b"newer"), (&bad, b"c")]).unwrap_err();
             assert_eq!(fs::read(&a).unwrap(), b"new a");
         }
-        // The last rename fails: the old files are back, and a place that had none has none.
+        // The last rename fails, with and without hard links: the old files are back, and a place that
+        // had none has none.
         let fails = |from: &Path, to: &Path| match to == b {
             true => Err(io::Error::other("no")),
             false => fs::rename(from, to),
         };
-        let all: [(&Path, &[u8]); 3] = [(&a, b"newer"), (&c, b"c"), (&b, b"newer")];
-        let error = publish_together_with(&all, fails).unwrap_err();
-        assert_eq!(error.to_string(), "no");
-        assert_eq!(fs::read(&a).unwrap(), b"new a");
-        assert_eq!(fs::read(&b).unwrap(), b"new b");
+        let refused = |_: &Path, _: &Path| Err(io::Error::from(ErrorKind::Unsupported));
+        let hard = |from: &Path, to: &Path| fs::hard_link(from, to);
+        let links: [&dyn Fn(&Path, &Path) -> io::Result<()>; 2] = [&hard, &refused];
+        for link in links {
+            let all: [(&Path, &[u8]); 3] = [(&a, b"newer"), (&c, b"c"), (&b, b"newer")];
+            let error = publish_together_with(&all, link, fails).unwrap_err();
+            assert_eq!(error.to_string(), "no");
+            assert_eq!(fs::read(&a).unwrap(), b"new a");
+            assert_eq!(fs::read(&b).unwrap(), b"new b");
+            assert_eq!(names(), ["a", "b", "d"]);
+        }
+        // Without hard links they are replaced all the same, and a directory is not moved.
+        let rename = |from: &Path, to: &Path| fs::rename(from, to);
+        publish_together_with(&[(&a, b"3"), (&b, b"3")], refused, rename).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        let d = dir.join("d");
+        publish_together_with(&[(&a, b"4"), (&d, b"4")], refused, rename).unwrap_err();
+        assert_eq!(fs::read(&a).unwrap(), b"3");
         assert_eq!(names(), ["a", "b", "d"]);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -987,7 +1017,10 @@ mod tests {
         let dir = scratch("temporary-name");
         let out = dir.join("out");
         let pid = std::process::id();
-        for proof in [format!("out.{pid}.0.tmp"), format!("OUT.{pid}.1.TMP")] {
+        for proof in [
+            format!(".together-0.{pid}.0.tmp"),
+            format!(".TOGETHER-0.{pid}.1.TMP"),
+        ] {
             let proof = dir.join(proof);
             // Twice: the second time over files that are there.
             for text in [&b"one"[..], b"two"] {

@@ -274,7 +274,8 @@ cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only
 A package is written whole or not at all, and never over another one or over a file (an empty
 directory that another process makes at its place in the last moment is replaced). `prove-program`
 writes the proof and the output's file together, once the proof states that output: if one of them
-can't be written, the files that were there before are left or put back. That holds for one writer. It
+can't be written, the files that were there before are left or put back (on a file system without hard
+links there is a short moment with no file at either place). That holds for one writer. It
 is not one atomic step: a reader, a second command writing to the same two places, or a crash between
 the two renames can meet a new file beside an old one, and `verify-program` then refuses the pair. `import-release` copies the
 release's files and refuses a release that can't do what the package claims: no one-card tier file,
