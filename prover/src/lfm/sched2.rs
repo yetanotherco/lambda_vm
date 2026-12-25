@@ -5010,7 +5010,7 @@ impl MacroTop {
     }
 
     /// The top of the macro file at `path` ([`Self::read`]); its records stay on disk.
-    pub(crate) fn of_path(path: &str) -> Result<Self, String> {
+    pub(crate) fn of_path(path: &std::path::Path) -> Result<Self, String> {
         let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let len = usize::try_from(f.metadata().map_err(|e| e.to_string())?.len())
             .map_err(|_| "a macro file too large for this platform")?;
@@ -5098,7 +5098,7 @@ impl MacroFile {
     /// then [`Self::of_top`]. A verifier with a key compares the top's digest with the key's pin
     /// first (`designb_host::verify::check_macros_pin`); a release tool opens here.
     pub(crate) fn open_path(path: &str) -> Result<Self, String> {
-        Self::of_top(MacroTop::of_path(path)?)
+        Self::of_top(MacroTop::of_path(path.as_ref())?)
     }
 
     /// ★ Parses a top's header: the record count, then per record its key (length, bytes), its

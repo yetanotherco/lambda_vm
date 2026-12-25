@@ -623,8 +623,9 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
         .get_or_init(|| match super::bound_files::named(KC_BUNDLE_ENV) {
             Some(path) => {
                 let t0 = std::time::Instant::now();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
+                let read = std::fs::read(&path);
+                let path = path.display().to_string();
+                let bytes = read.map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 let b = KcBundle::parse(&bytes)
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 eprintln!(

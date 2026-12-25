@@ -424,13 +424,15 @@ fn tiers_of_runs(
             ));
         }
         let t = std::time::Instant::now();
-        let (fresh, rows, _) = builder.add(new.elf, statement.view(), key)?;
+        let (fresh, rows, _) =
+            super::levels::on_own_tiers(|| builder.add(new.elf, statement.view(), key))?;
         tier_s += t.elapsed().as_secs_f64();
         eprintln!("PROGRAM KEY run {i}: tier of {rows} rows, new {fresh}");
     }
     if new.rungs > 0 {
         let t = std::time::Instant::now();
-        let (candidates, made) = builder.ceilings(new.rungs, (0, 1))?;
+        let (candidates, made) =
+            super::levels::on_own_tiers(|| builder.ceilings(new.rungs, (0, 1)))?;
         tier_s += t.elapsed().as_secs_f64();
         eprintln!("PROGRAM KEY ceilings: {candidates} candidates, {made} new tiers");
     }
@@ -457,11 +459,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
         (Some(_), Some(_)) => return Err("the application fixes its output's length".into()),
         (None, None) => return Err("a raw output needs its length".into()),
     };
-    if let Some((name, env)) = FILES.iter().find(|f| bound_files::named(f.1).is_some()) {
-        return Err(format!(
-            "{env} names a {name}: a program package is made without release files: refused"
-        ));
-    }
+    bound_files::none_yet()?;
     let t = std::time::Instant::now();
     let key = VerifierKey::from_elf(new.elf)?;
     let roots_s = t.elapsed().as_secs_f64();
@@ -528,7 +526,7 @@ pub fn import(
     ];
     let digest = |file: usize, path: &Path| -> Result<[u8; 32], String> {
         Ok(match file {
-            MACROS => sched2::MacroTop::of_path(&path.to_string_lossy())?.digest,
+            MACROS => sched2::MacroTop::of_path(path)?.digest,
             ROM => host::index_pin(&read(path)?)?,
             _ => *blake3::hash(&read(path)?).as_bytes(),
         })
@@ -623,8 +621,8 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
     let key = program.joined(prover)?;
     key.check(&elf).map_err(named)?;
     let files = package.join("files");
-    let path = |name: &str| Some(files.join(name).to_string_lossy().into_owned());
-    let mut paths: [Option<String>; FILES.len()] = Default::default();
+    let path = |name: &str| Some(files.join(name));
+    let mut paths: [Option<PathBuf>; FILES.len()] = Default::default();
     paths[MACROS] = path(NAMES[MACROS]);
     paths[TIERS] = path(NAMES[TIERS]);
     // Only a verifier reads the ROM.

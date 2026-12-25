@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::bound_files::{BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST, named};
+use super::bound_files::{BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST, given};
 use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
 use super::verifier_key::VerifierKey;
@@ -23,7 +23,7 @@ static WITHOUT_BUNDLE: AtomicBool = AtomicBool::new(cfg!(test));
 /// bundle named: its cuts would be taken after all.
 pub fn allow_no_bundle() -> Result<(), String> {
     let (name, env) = FILES[BUNDLE];
-    if named(env).is_some() {
+    if given(env) {
         return Err(format!(
             "--no-kc-bundle with a {name} named ({env}): refused"
         ));
@@ -70,7 +70,7 @@ fn with_both_causes(why: String, pinned: Option<&str>) -> String {
 /// another one than the release's, so its file would be refused only once it is proved.
 pub(crate) fn refuse_without_bundle() -> Result<(), String> {
     bundle_rule(
-        named(FILES[BUNDLE].1).is_some(),
+        given(FILES[BUNDLE].1),
         WITHOUT_BUNDLE.load(Ordering::SeqCst),
     )
 }

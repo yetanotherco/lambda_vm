@@ -55,7 +55,8 @@ fn macros_as_read() -> Result<Option<&'static ReadMacros>, String> {
     TOP.get_or_init(|| match super::super::bound_files::named(MACROS_ENV) {
         Some(path) => {
             let top = super::sched2::MacroTop::of_path(&path)
-                .map_err(|e| format!("the design B release macros {path}: {e}"))?;
+                .map_err(|e| format!("the design B release macros {}: {e}", path.display()))?;
+            let path = path.display().to_string();
             Ok(Some((path, top.digest, std::sync::Mutex::new(Some(top)))))
         }
         None => Ok(None),
@@ -391,9 +392,9 @@ fn rom_as_read() -> Result<Option<&'static RomRead>, String> {
         Some(path) => {
             let t = std::time::Instant::now();
             let bytes = std::fs::read(&path)
-                .map_err(|e| format!("the design B release key {path}: {e}"))?;
+                .map_err(|e| format!("the design B release key {}: {e}", path.display()))?;
             let read = t.elapsed();
-            Ok(Some(RomRead::of(path, bytes, read)))
+            Ok(Some(RomRead::of(path.display().to_string(), bytes, read)))
         }
         None => Ok(None),
     })

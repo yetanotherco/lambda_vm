@@ -2648,7 +2648,7 @@ pub struct WRows<'a> {
 /// A W release build makes its list: a W list set in the environment would pad its leaves to that
 /// list's tiers (the levels' least-cover rule), so it is refused by name.
 fn w_release_reads_no_list() -> Result<(), String> {
-    if crate::lfm::bound_files::named("LAMBDA_DESIGNB_W_LIST").is_some() {
+    if crate::lfm::bound_files::given("LAMBDA_DESIGNB_W_LIST") {
         return Err(
             "a W release builds its own list, its leaves on their own tiers: unset \
              LAMBDA_DESIGNB_W_LIST (refused)"
