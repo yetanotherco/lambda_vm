@@ -2086,6 +2086,7 @@ impl TierBuilder {
 
     /// Refuses one-card tier file `file` unless every entry is, whole, the one this build makes for
     /// its key on the anchor's program and output length.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
     pub(crate) fn holds_entries(
         &self,
         file: &crate::lfm::designb_tier::TierFile,
