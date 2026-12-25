@@ -1,6 +1,6 @@
 //! The transcript pieces the W-LFM emitters share with the retired epoch replay: a
 //! commitment root's cells ([`RootCells`]) and the grinding-nonce check
-//! ([`emit_grinding_check`]).
+//! ([`emit_grinding_check_live`]).
 
 use crate::tables::types::FE;
 
@@ -132,20 +132,9 @@ impl RootCells {
 /// Skipping the check would not merely be untidy: the nonce is absorbed, so
 /// the query indices depend on it, and an unchecked nonce is a free re-roll of
 /// every query index at zero cost.
-#[cfg(test)]
-pub(super) fn emit_grinding_check(
-    b: &mut LfmBuilder,
-    // The transcript state: two words.
-    seed: super::edsl::WrapDigest,
-    nonce: Felt,
-    factor: u8,
-) {
-    emit_grinding_check_live(b, seed, nonce, factor, None)
-}
-
-/// [`emit_grinding_check`] under a liveness cell (route 2's inert-capable body): each wanted
-/// zero bit is multiplied by `live` before its assertion, so an inert body's nonce is not a
-/// refusal; with `None` the emission is the native one.
+///
+/// Under a liveness cell `live` each wanted zero bit is multiplied by it before its assertion, so
+/// an inert body's nonce is not a refusal; with `None`, as every caller has it, nothing is gated.
 pub(super) fn emit_grinding_check_live(
     b: &mut LfmBuilder,
     seed: super::edsl::WrapDigest,

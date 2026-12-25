@@ -43,12 +43,6 @@ pub(crate) fn emit_combine_chunks(
     kc_body::ladder::emit_combine_chunks(b, chunks, combine)
 }
 
-/// A cut table's chunk outputs as one fraction: `p/q = Σ_j p_j/q_j`, three rows
-/// a chunk after the first.
-pub(crate) fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) {
-    kc_body::ladder::emit_add_fractions(b, outputs)
-}
-
 thread_local! {
     /// Test only (route 2, R3): on this thread, each bin's two-layer ladder runs its steps after
     /// the first as the bounded counted form ([`kc_body::ladder`]) with this many dead slots.
@@ -61,29 +55,6 @@ thread_local! {
 pub(super) struct LadderWires<'a> {
     pub(super) bus_outputs: &'a [(Ext, Ext)],
     pub(super) gkr: &'a [Vec<LadderStepWires>],
-}
-
-/// Test only (route-2 T2 slice 1 pricing): one ladder step under the production cost model
-/// ([`step_cost`]) from a post-squeeze entry (32 bytes pending, nothing in hand): its operation
-/// rows, its absorbed and drawn extension elements (the `Unpack`/`Pack` rows among the operations),
-/// its BLAKE3 compressions, and the counted slot's MUX rows ([`slot_mux_rows`]).
-pub(crate) fn priced_step(step: &LadderStep, ladder: GkrLadder) -> (usize, usize, usize, usize) {
-    use super::super::whir_transcript::{ByteSpongeEntry, CANDIDATES_PER_SQUEEZE};
-    let mut leg = Cost::default();
-    let mut schedule = SpongeSchedule::new(SpongeEntry::Bytes(ByteSpongeEntry {
-        segment: 32,
-        out_pos: CANDIDATES_PER_SQUEEZE,
-    }));
-    step_cost(&mut leg, &mut schedule, &mut Vec::new(), step, ladder);
-    let draws =
-        2 + step.parent + usize::from(step.draws_second_challenge() || ladder.c2_every_step());
-    let lanes = step.parent * step.degree + 4 * step.halves() + draws;
-    (
-        leg.operations(),
-        lanes,
-        schedule.spent(),
-        slot_mux_rows(step),
-    )
 }
 
 /// Test only (route-2 T2 slice 1a pricing): one table's share of phases C and Rd under the

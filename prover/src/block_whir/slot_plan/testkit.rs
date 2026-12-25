@@ -43,29 +43,6 @@ pub(crate) const TAIL_SLOTS: [(&str, usize, usize); 35] = [
     ("SHIFT", 2, 21),
 ];
 
-/// Route 2: the tuple's LAST K group, by POSITION (the one K group whose KECCAK_RND count is
-/// data; every K group before it is full). ONE rule for every consumer: the routed groups, the
-/// carried cap, the opening envelope and the leaf's flags (review R-ROUTE2-LASTK L2).
-pub(crate) fn last_k_by(classes: impl IntoIterator<Item = Option<char>>) -> Option<usize> {
-    let mut last = None;
-    for (g, c) in classes.into_iter().enumerate() {
-        if c == Some('K') {
-            last = Some(g);
-        }
-    }
-    last
-}
-
-/// [`last_k_by`] over a class string.
-pub(crate) fn last_k(classes: &str) -> Option<usize> {
-    last_k_by(classes.chars().map(Some))
-}
-
-/// [`last_k_by`] over a frame's per-group classes.
-pub(crate) fn last_k_of(classes: &[Option<char>]) -> Option<usize> {
-    last_k_by(classes.iter().copied())
-}
-
 pub(crate) fn tail_slots_per_group() -> usize {
     TAIL_SLOTS.iter().map(|s| s.1).sum::<usize>() + 1
 }
@@ -554,7 +531,7 @@ pub(crate) fn slot_schedule(frame: &crate::block_whir::BlockFrame) -> Result<Slo
 /// every group a class (an F over the cell budget has none), its members within the class's slot
 /// multiplicities and in canonical order, the classes sorted `K* C* W* E* F* P` with exactly one
 /// P, last; the F certificate's degree premise ([`check_f_degrees`]); no table reads a shifted row
-/// (`l1_phase_c::check_no_shift`: the fixed entry has no claim reduction); the CPU tables in
+/// (`l1_kind_rules::check_no_shift`: the fixed entry has no claim reduction); the CPU tables in
 /// record order are the CPU AIR order ([`check_cpu_record_order`], D10); the page bases
 /// ([`check_page_bases`]); and D10's instance check (`whir_block::r2_admit_d10_instances`).
 /// Returns the slot schedule. Every caller is governance or one of its parts (the ladder counts).
@@ -567,7 +544,7 @@ pub(crate) fn r2_statement_checks(
     }
     let schedule = slot_schedule(frame)?;
     check_f_degrees(frame, &schedule.classes)?;
-    crate::lfm::l1_phase_c::check_no_shift(frame)?;
+    crate::lfm::l1_kind_rules::check_no_shift(frame)?;
     check_cpu_record_order(frame, &schedule)?;
     check_page_bases(frame)?;
     // Review R-ROUTE2-D10B M1 (a): D10's instance check as a statement check (every CPU,

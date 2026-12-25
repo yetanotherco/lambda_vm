@@ -8,8 +8,8 @@ pub(crate) const R2_FIXED_HEIGHT_KINDS: [&str; 4] =
     ["KECCAK_RC", "SHA256_K", "REGISTER", "JUMPDEST_STEP"];
 
 /// Governance's kind heights: every table's kind has a capacity
-/// (`l1_phase_c::kind_capacity`, what the typed walk refuses past) and the table's log height
-/// is at most it and at least its kind's floor (`l1_phase_c::kind_lo`: one row for HALT, two
+/// (`l1_kind_rules::kind_capacity`, what the typed walk refuses past) and the table's log height
+/// is at most it and at least its kind's floor (`l1_kind_rules::kind_lo`: one row for HALT, two
 /// for every other kind); a kind of [`R2_FIXED_HEIGHT_KINDS`] sits exactly at its capacity.
 pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
     let refs = frame.airs.air_refs();
@@ -25,7 +25,7 @@ pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
     for &air in &frame.order {
         let kind = crate::block_whir::slot_plan::kind_of(refs[air].name());
         let h = frame.shapes[air].1;
-        let cap = super::super::l1_phase_c::kind_capacity(&kind)
+        let cap = super::super::l1_kind_rules::kind_capacity(&kind)
             .ok_or_else(|| format!("{}: kind {kind} has no capacity", refs[air].name()))?;
         if h > cap {
             return Err(format!(
@@ -33,7 +33,7 @@ pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
                 refs[air].name()
             ));
         }
-        let lo = super::super::l1_phase_c::kind_lo(&kind);
+        let lo = super::super::l1_kind_rules::kind_lo(&kind);
         if h < lo {
             return Err(format!(
                 "{} at 2^{h} rows is below its kind's floor 2^{lo}",
@@ -225,129 +225,6 @@ pub(crate) fn front_program(plan: &WhirBlockPlan, g: usize) -> LfmProgram {
     compile(b.finish())
 }
 
-/// [`emit_commit_ood_transcript_labelled`] for a label cell (tests only: route 2's leaf).
-pub(super) fn emit_commit_ood_transcript_cell(
-    b: &mut LfmBuilder,
-    label: CommitLabel,
-    layout: &multilinear::stacking::StackedLayout,
-    config: &multilinear::whir_chain::ChainConfig,
-    roots: &[Cell],
-) -> (Vec<Ext>, WhirTranscript) {
-    let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
-    assert!(n_stack <= log_size, "the stack lies inside its domain");
-    let mut transcript = WhirTranscript::for_builder(b);
-    label.absorb(b, &mut transcript);
-    // The prefix's words after the label, as `commit_ood_prefix` writes them.
-    let mut rest = Vec::with_capacity(32);
-    for word in [
-        layout.n_stack() as u64,
-        layout.num_polys() as u64,
-        config.log_blowup as u64,
-        config.fold_word(),
-    ] {
-        rest.extend_from_slice(&word.to_le_bytes());
-    }
-    transcript.absorb_const_bytes(&rest);
-    let dw = super::super::edsl::digest_words(b) as usize;
-    for root in roots.chunks(dw) {
-        transcript.absorb_root(b, super::super::edsl::WrapDigest::from_cells(root));
-    }
-    let z0 = transcript.sample_ext(b);
-    let mut powers = Vec::with_capacity(log_size + 1);
-    powers.push(z0);
-    for j in 0..log_size {
-        let squared = b.emul(powers[j], powers[j]);
-        powers.push(squared);
-    }
-    let one = b.ext_const(&FEE::one());
-    super::super::whir_chain::emit_require_out_of_domain(b, powers[log_size], one);
-    powers.truncate(n_stack);
-    (powers, transcript)
-}
-
-/// Route 2, the front at data shape (H1-CLOSING M1): a bounded local group's continuation
-/// `answers[..t] ‖ suffix` (the label and the table digests, constants) as ONE bounded tail of
-/// the local sponge's segment: each reachable `t`'s byte string built from the answer slots'
-/// halves and the suffix's, the strings muxed by `t`'s one-hot (`(t, bit)` pairs, the
-/// descriptor's opening cells), the length `24·t + |suffix|` the same one-hot's sum. A dead slot
-/// enters no candidate (the answer share holds it zero).
-pub(crate) fn emit_r2_local_tail(
-    b: &mut LfmBuilder,
-    own: &mut WhirTranscript,
-    answers: &[Ext],
-    suffix: &[u8],
-    t_onehot: &[(usize, super::super::builder::Felt)],
-) -> Result<(), String> {
-    use super::super::transcript_replay::felt_be_halves;
-    const PER_EXT: usize = 24;
-    // The strings below take three coordinates (24 bytes) an answer: the cubic's. Under the
-    // quartic the native local sponge absorbs four, so this tail would draw `z_g` and `α_g` from
-    // another transcript than the prover's. The data-shape tail
-    // ([`super::super::route2_digests::emit_local_digest_tail`]) is the one written for both; this one
-    // is refused there by name, not emitted.
-    if crate::tables::types::EXT_DEGREE != 3 {
-        return Err(
-            "route 2: the local continuation's tail absorbs three coordinates an answer, the \
-             cubic's: not emitted under the quartic extension"
-                .into(),
-        );
-    }
-    if !suffix.len().is_multiple_of(4) {
-        return Err(format!(
-            "route 2: the local continuation's suffix of {} bytes is not whole halves",
-            suffix.len()
-        ));
-    }
-    let t_max = t_onehot.iter().map(|x| x.0).max().unwrap_or(0);
-    if t_max > answers.len() || t_onehot.iter().any(|x| x.0 == 0) {
-        return Err(format!(
-            "route 2: the local continuation's t one-hot over {:?}, {} answer slots",
-            t_onehot.iter().map(|x| x.0).collect::<Vec<_>>(),
-            answers.len()
-        ));
-    }
-    let ans: Vec<Vec<super::super::builder::Felt>> = answers[..t_max]
-        .iter()
-        .map(|a| {
-            let lanes = b.unpack(a.as_cell());
-            lanes[..3]
-                .iter()
-                .flat_map(|&c| felt_be_halves(b, c))
-                .collect()
-        })
-        .collect();
-    let sfx: Vec<super::super::builder::Felt> = suffix
-        .chunks_exact(4)
-        .map(|c| {
-            let v = u32::from_le_bytes(c.try_into().expect("four bytes"));
-            b.felt_const(FE::from(u64::from(v)))
-        })
-        .collect();
-    let total = ans.len() * PER_EXT / 4 + sfx.len();
-    let zero = b.felt_const(FE::zero());
-    let mut out: Vec<Option<super::super::builder::Felt>> = vec![None; total];
-    let mut len = zero;
-    let mut reachable = Vec::with_capacity(t_onehot.len());
-    for &(t, bit) in t_onehot {
-        let cand = ans[..t].iter().flatten().chain(&sfx);
-        for (i, &h) in cand.enumerate() {
-            let w = b.mul(bit, h);
-            out[i] = Some(match out[i] {
-                None => w,
-                Some(acc) => b.add(acc, w),
-            });
-        }
-        let bytes = PER_EXT * t + suffix.len();
-        let c = b.felt_const(FE::from(bytes as u64));
-        len = b.mul_add(bit, c, len);
-        reachable.push(bytes);
-    }
-    let halves: Vec<super::super::builder::Felt> =
-        out.into_iter().map(|h| h.unwrap_or(zero)).collect();
-    own.absorb_halves_bounded(&halves, len, &reachable);
-    Ok(())
-}
-
 /// Test only: the front, then group `g`'s local challenges, publishing
 /// `(z_g, α_g)` — what a test compares against the host's
 /// `local_challenges`. Its arena is the front's alone (every root, then
@@ -371,7 +248,7 @@ pub(crate) fn local_challenges_program(
     let answer_at = plan.answer_start(g);
     let roots = &front.carried[dw * root_at..dw * (root_at + plan.trees(layout).len())];
     let answers = &front.answers[answer_at..answer_at + layout.num_polys()];
-    let label = CommitLabel::Const(plan.commit_label(g) as u64);
+    let label = plan.commit_label(g) as u64;
     let drawn = emit_local_challenges(&mut b, plan, g, local, roots, answers, label)?;
     for e in [drawn.z, drawn.alpha] {
         b.public(e.as_cell());
@@ -425,38 +302,7 @@ pub(crate) enum ClosedPart<'a> {
     Tail,
 }
 
-/// Route 2, the front at data shape: the main transcript's absorb of the commit-time answers.
-/// The live slots (`None` always, `Some(a)` the boolean `[t > p]`) are compacted in slot order
-/// ([`super::super::l1_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ live`
-/// values, the segment's last piece before the draws: the native bytes (the live answers, group
-/// by group, nothing between) in the native order. The tail's length is hashed into the sponge
-/// (the bounded segment's length binding), so another count is another state.
-pub(crate) fn emit_front_answer_tail(
-    b: &mut LfmBuilder,
-    transcript: &mut WhirTranscript,
-    answers: &[Ext],
-    live: &[Option<super::super::builder::Felt>],
-) {
-    assert_eq!(live.len(), answers.len(), "a live bit an answer slot");
-    let items: Vec<(Ext, Option<super::super::builder::Felt>)> =
-        answers.iter().copied().zip(live.iter().copied()).collect();
-    let (packed, count) = super::super::l1_routing::emit_compact_exts(b, &items);
-    let fixed = live.iter().filter(|l| l.is_none()).count();
-    let reachable: Vec<usize> = (fixed..=live.len()).collect();
-    transcript.absorb_exts_bounded(b, &packed, count, &reachable);
-}
-
-/// M4 (reviews R-ROUTE2-BYPOS M4, R-ROUTE2-D10B M2): every list position's preprocessed leg in
-/// data form, by KIND ([`super::super::l1_phase_c::SlotLeg`]), with today's per-table routes
-/// (`routes`, member order) kept as an EMISSION-TIME differential: a present slot's leg must
-/// check exactly the columns its table's route checks (no instruction). The constants:
-/// KECCAK_RC / SHA256_K the canonical kind AIR's (block-independent); REGISTER the skeleton of
-/// the ELF's entry point (from the present REGISTER instance: ELF data, C1's catalog entry) with
-/// ONE committed-bytes cell (`plan.public_output`'s length: a program constant today, the
-/// statement's cell with the statement calls as cells, a C row); PAGE_W slot `i` the ELF's `i`-th
-/// data page (`page_kind` = Page: a nonzero byte; fixed per ELF), its presence and aux pinned in
-/// the program. Fail closed: a kind with preprocessed columns and no leg is an error.
-/// M4: a kind's leg class, data-independent (what [`r2_slot_legs`] builds for a slot of it) and
+/// M4: a kind's leg class, data-independent, and
 /// the preprocessed columns that leg covers (all of them: a prepared kind's by its opening). ONE
 /// function: the builder and the laptop test that every kind of every class list has its leg
 /// (`kind_airs_tests::every_typed_kind_has_its_preprocessed_leg`).
@@ -507,80 +353,6 @@ pub(crate) fn kind_leg(kind: &str, npre: usize) -> Result<KindLeg, String> {
         ));
     }
     Ok(leg)
-}
-
-/// M4's emission-time differential, one slot: its data-form leg checks exactly what its present
-/// table's per-table route checks (no instruction; a pure function, tested on the laptop:
-/// `kind_airs_tests::a_slot_leg_checks_its_tables_route`).
-pub(crate) fn r2_leg_checks_route(
-    leg: &super::super::l1_phase_c::SlotLeg,
-    route: &Route,
-    npre: usize,
-    committed: u32,
-) -> bool {
-    use super::super::l1_phase_c::{FixedLeg, SlotLeg};
-    match (leg, route) {
-        (SlotLeg::None, Route::None) => true,
-        (SlotLeg::Prepared, Route::Prepared { settled, .. }) => *settled == npre,
-        (SlotLeg::Ramp, Route::Page(cols)) => cols.len() == 1,
-        // A dense ELF page: the prepared stack settles all five columns.
-        (
-            SlotLeg::Fixed {
-                form: FixedLeg::PageWPrepared { .. },
-                ..
-            },
-            Route::Prepared { settled, .. },
-        ) => *settled == npre,
-        (SlotLeg::Timestamp, Route::Timestamp) => true,
-        (
-            SlotLeg::Fixed {
-                form: FixedLeg::PageW { init, .. },
-                ..
-            },
-            Route::Page(cols),
-        ) => cols.len() == 1 + init.len() && cols[1..] == init[..],
-        (
-            SlotLeg::Fixed {
-                form: FixedLeg::Const(c),
-                ..
-            },
-            Route::ConstMle(cols),
-        ) => c == cols,
-        (
-            SlotLeg::Fixed {
-                form: FixedLeg::Register { columns, .. },
-                ..
-            },
-            Route::ConstMle(cols),
-        ) => {
-            let mut want = columns.clone();
-            want[crate::tables::register::inrow::cols::FINI_0]
-                [crate::tables::register::X254_INDEX / 2] = FE::from(u64::from(committed));
-            &want == cols
-        }
-        (
-            SlotLeg::Fixed {
-                form: FixedLeg::Bitwise,
-                ..
-            },
-            Route::Bitwise,
-        )
-        | (
-            SlotLeg::Fixed {
-                form: FixedLeg::LocalBytes,
-                ..
-            },
-            Route::LocalBytes,
-        )
-        | (
-            SlotLeg::Fixed {
-                form: FixedLeg::JumpdestStep,
-                ..
-            },
-            Route::JumpdestStep,
-        ) => true,
-        _ => false,
-    }
 }
 
 pub(super) fn r2_cpu_ts_host(cpu_rows: &std::collections::BTreeMap<usize, u64>, rec: usize) -> u64 {
@@ -900,7 +672,8 @@ pub(crate) fn r2_kind_air_check<'a>(
     }
     // Review R-ROUTE2-KINDAIRS L2: the fixed program compiles the body at the kind's capacity:
     // equal there too.
-    if let Some(cap) = super::super::l1_phase_c::kind_capacity(&kind).filter(|&cap| cap != vars) {
+    if let Some(cap) = super::super::l1_kind_rules::kind_capacity(&kind).filter(|&cap| cap != vars)
+    {
         let at_cap = |air: &'a DynAir<'a>| Shapes::build(&[air], &[(width, cap)], &[0]);
         if !r2_same_body(&at_cap(canon)?, &at_cap(inst)?) {
             return refuse("constraint program at the kind's capacity");
@@ -974,38 +747,6 @@ pub(crate) fn r2_check_kind_airs(frame: &BlockFrame, kinds: &KindAirs) -> Result
     on_plan_threads(refs.len(), |t| Ok(check(t)))?
         .into_iter()
         .collect()
-}
-
-/// D12.3b (the lead's condition 1; review R-ROUTE2-LOCALARGUE M2): a group's `any_local` from its
-/// local units' presences (`KECCAK_RND x (n - 1)` then LOCAL_BYTES, boolean B1 cells): LOCAL_BYTES'
-/// presence, with `prefix` the KECCAK_RND presences asserted non-increasing (the one structural
-/// check with its own effect: without it `[0, 1, 0, 0]` gives `any = 0` with a local table
-/// present) and `tie` LOCAL_BYTES' presence asserted equal to the first KECCAK_RND's (REDUNDANT,
-/// KEPT: the local stream asserts bin 0's liveness = `any`, `l1_routing.rs`
-/// `emit_routed_stream_entry`). With both, `any` is the OR of every local presence.
-pub(super) fn emit_local_any(
-    b: &mut LfmBuilder,
-    presence: &[crate::lfm::builder::Felt],
-    prefix: bool,
-    tie: bool,
-) -> crate::lfm::builder::Felt {
-    let _cs = super::super::builder::census_hook::Scope::new("emit_local_any");
-    let n = presence.len();
-    assert!(n >= 2, "KECCAK_RND units then LOCAL_BYTES");
-    let zero = b.felt_const(FE::zero());
-    let one = b.felt_const(FE::one());
-    if prefix {
-        for u in 0..n - 2 {
-            let gap = b.sub(one, presence[u]);
-            let bad = b.mul(presence[u + 1], gap);
-            b.assert_eq(bad, zero);
-        }
-    }
-    let any = presence[n - 1];
-    if tie {
-        b.assert_eq(any, presence[0]);
-    }
-    any
 }
 
 /// Test only (`lfm::kc_gates_tests`): `c` with one field changed, for each field (planning, blowup,
