@@ -799,35 +799,86 @@ pub fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-/// [`publish`] for files that go together: each is written whole beside its place before the first is
-/// put there, so a write that fails leaves every old file as it was. If a later one still can't be
-/// put in its place, the ones before it are removed again.
+/// [`publish`] for files that go together, for one writer. Each is written whole beside its place, and
+/// the file it is to replace is kept under one more name, before the first is put there: up to then a
+/// failure changes nothing. If one can't be put in its place, the old files are put back. The renames
+/// are not one step: a reader, another writer of the same places or a crash can meet some of the new
+/// files beside old ones. An error once all are in place says so.
 pub fn publish_together(files: &[(&Path, &[u8])]) -> io::Result<()> {
-    let mut staged = Vec::new();
+    publish_together_with(files, |from, to| fs::rename(from, to))
+}
+
+fn publish_together_with(
+    files: &[(&Path, &[u8])],
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // No name beside a place may be another file's place.
+    let places: Vec<&OsStr> = files.iter().filter_map(|(at, _)| at.file_name()).collect();
+    // The names made beside the places that are still to be removed: a new file not yet in its
+    // place, and an old one kept.
+    let mut beside: Vec<(Option<PathBuf>, Option<PathBuf>)> = Vec::new();
     let mut run = || {
         for (output, bytes) in files {
-            let (temporary, file) = create_temporary(output)?;
-            staged.push(temporary);
+            let (temporary, file) = create_temporary(output, &places)?;
+            beside.push((Some(temporary), None));
             write_synced(file, bytes)?;
         }
+        for ((output, _), (_, old)) in files.iter().zip(&mut beside) {
+            *old = keep(output, &places)?;
+        }
         for (i, (output, _)) in files.iter().enumerate() {
-            if let Err(error) = fs::rename(&staged[i], output) {
-                for (output, _) in &files[..i] {
-                    let _ = fs::remove_file(output);
+            let new = beside[i].0.take().expect("staged above");
+            if let Err(error) = rename(&new, output) {
+                beside[i].0 = Some(new);
+                for ((output, _), (_, old)) in files[..i].iter().zip(&mut beside) {
+                    match old.take() {
+                        Some(old) => fs::rename(old, output)?,
+                        None => fs::remove_file(output)?,
+                    }
                 }
                 return Err(error);
             }
         }
-        files
-            .iter()
-            .try_for_each(|(output, _)| sync_directory(output))
+        let synced = files.iter().try_for_each(|(at, _)| sync_directory(at));
+        synced.map_err(|e| {
+            let said = format!("the files are in place, but their directory is not synced: {e}");
+            io::Error::new(e.kind(), said)
+        })
     };
     let result = run();
-    // The ones put in their places are no longer there.
-    for temporary in staged {
-        let _ = fs::remove_file(temporary);
+    for name in beside
+        .into_iter()
+        .flat_map(|(new, old)| [new, old])
+        .flatten()
+    {
+        let _ = fs::remove_file(name);
     }
     result
+}
+
+/// One more name beside `output` for the file there, which stays where it is; `None` if there is none.
+fn keep(output: &Path, places: &[&OsStr]) -> io::Result<Option<PathBuf>> {
+    for name in temporary_names(output, places) {
+        match fs::hard_link(output, &name) {
+            Ok(()) => return Ok(Some(name)),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+/// The names tried for a file beside `output`, none of them a name of `places` in any case.
+fn temporary_names(output: &Path, places: &[&OsStr]) -> impl Iterator<Item = PathBuf> {
+    let name = output.file_name().unwrap_or_default();
+    let pid = std::process::id();
+    (0..TEMPORARY_NAMES).filter_map(move |index| {
+        let mut temporary = name.to_os_string();
+        temporary.push(format!(".{pid}.{index}.tmp"));
+        let taken = places.iter().any(|p| p.eq_ignore_ascii_case(&temporary));
+        (!taken).then(|| output.with_file_name(temporary))
+    })
 }
 
 fn publish_with(
@@ -835,7 +886,7 @@ fn publish_with(
     bytes: &[u8],
     install: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (temporary, file) = create_temporary(output)?;
+    let (temporary, file) = create_temporary(output, &[])?;
     let result = write_synced(file, bytes).and_then(|()| install(&temporary, output));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -844,28 +895,19 @@ fn publish_with(
     sync_directory(output)
 }
 
-fn create_temporary(output: &Path) -> std::io::Result<(PathBuf, fs::File)> {
-    let name = output.file_name().unwrap_or_default();
-    let pid = std::process::id();
-    let mut index = 0;
-    loop {
-        let mut temporary = name.to_os_string();
-        temporary.push(format!(".{pid}.{index}.tmp"));
-        let temporary = output.with_file_name(temporary);
+fn create_temporary(output: &Path, places: &[&OsStr]) -> std::io::Result<(PathBuf, fs::File)> {
+    for temporary in temporary_names(output, places) {
         match OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)
         {
             Ok(file) => return Ok((temporary, file)),
-            Err(error)
-                if error.kind() == ErrorKind::AlreadyExists && index + 1 < TEMPORARY_NAMES =>
-            {
-                index += 1;
-            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 fn write_synced(mut file: fs::File, bytes: &[u8]) -> std::io::Result<()> {
@@ -905,27 +947,56 @@ mod tests {
     }
 
     #[test]
-    fn files_that_go_together_are_all_replaced_or_none_is_left_new() {
+    fn files_that_go_together_are_all_replaced_or_all_old() {
         let dir = scratch("together");
-        let (a, b) = (dir.join("a"), dir.join("b"));
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
         fs::write(&a, b"old").unwrap();
         publish_together(&[(&a, b"new a"), (&b, b"new b")]).unwrap();
         assert_eq!(fs::read(&a).unwrap(), b"new a");
         assert_eq!(fs::read(&b).unwrap(), b"new b");
-        // The second can't be staged: the first is still the old one.
-        let nowhere = dir.join("absent/c");
-        publish_together(&[(&a, b"newer"), (&nowhere, b"c")]).unwrap_err();
+        // The last one can't be staged, or its place is a directory's: nothing is put anywhere.
+        fs::create_dir(dir.join("d")).unwrap();
+        for bad in [dir.join("absent/c"), dir.join("d")] {
+            publish_together(&[(&a, b"newer"), (&bad, b"c")]).unwrap_err();
+            assert_eq!(fs::read(&a).unwrap(), b"new a");
+        }
+        // The last rename fails: the old files are back, and a place that had none has none.
+        let fails = |from: &Path, to: &Path| match to == b {
+            true => Err(io::Error::other("no")),
+            false => fs::rename(from, to),
+        };
+        let all: [(&Path, &[u8]); 3] = [(&a, b"newer"), (&c, b"c"), (&b, b"newer")];
+        let error = publish_together_with(&all, fails).unwrap_err();
+        assert_eq!(error.to_string(), "no");
         assert_eq!(fs::read(&a).unwrap(), b"new a");
-        // The second can't be put in its place, a directory's: no new file beside it.
-        let taken = dir.join("d");
-        fs::create_dir(&taken).unwrap();
-        publish_together(&[(&a, b"newer"), (&taken, b"d")]).unwrap_err();
-        assert!(!a.exists());
-        let left: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left.len(), 2, "b and d alone: {left:?}");
+        assert_eq!(fs::read(&b).unwrap(), b"new b");
+        assert_eq!(names(), ["a", "b", "d"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_place_named_like_a_temporary_file_is_kept() {
+        let dir = scratch("temporary-name");
+        let out = dir.join("out");
+        let pid = std::process::id();
+        for proof in [format!("out.{pid}.0.tmp"), format!("OUT.{pid}.1.TMP")] {
+            let proof = dir.join(proof);
+            // Twice: the second time over files that are there.
+            for text in [&b"one"[..], b"two"] {
+                publish_together(&[(&out, text), (&proof, text)]).unwrap();
+                assert_eq!(fs::read(&out).unwrap(), text);
+                assert_eq!(fs::read(&proof).unwrap(), text);
+            }
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "no other name left");
         fs::remove_dir_all(dir).unwrap();
     }
 

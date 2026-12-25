@@ -1316,8 +1316,7 @@ fn prove_block_to(
     );
     let output = match output {
         ProofOutput::Held(output, write) => {
-            write(&file.statement.public_output, &bytes)
-                .map_err(|e| format!("the proof is not written: {e}"))?;
+            write(&file.statement.public_output, &bytes)?;
             output
         }
         ProofOutput::Replace(output) => {

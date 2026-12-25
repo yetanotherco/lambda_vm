@@ -288,14 +288,15 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             // The proof and the output are written together, once the proof's own statement is one
             // the package's verifier takes and states that output.
             let write = |public_output: &[u8], proof: &[u8]| {
-                prover.takes(public_output)?;
+                let refused = |e| format!("the proof is not written: {e}");
+                prover.takes(public_output).map_err(refused)?;
                 let mut files = Vec::new();
                 if let Some((path, bytes)) = &given {
-                    output_slot::holds(public_output, bytes)?;
+                    output_slot::holds(public_output, bytes).map_err(refused)?;
                     files.push((path.as_path(), &bytes[..]));
                 }
                 files.push((output.as_path(), proof));
-                publish_together(&files).map_err(|e| format!("writing it: {e}"))?;
+                publish_together(&files).map_err(|e| format!("writing the proof: {e}"))?;
                 if let Some((path, bytes)) = &given {
                     println!("Output of {} bytes in {}", bytes.len(), path.display());
                 }

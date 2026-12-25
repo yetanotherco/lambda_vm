@@ -66,7 +66,10 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    use std::io::Write as _;
+    std::fs::File::create(path)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Refuses a package's destination that exists: asked before the work, and again by [`publish`].
@@ -76,7 +79,8 @@ fn absent(dst: &Path) -> Result<(), String> {
 
 /// Writes a package's `files` (by their names in it) and puts it at `dst` whole: it is made in a
 /// directory beside `dst` and renamed, so nobody ever opens part of one, and a write that fails
-/// leaves nothing in the way of the next.
+/// leaves nothing in the way of the next. A package, or any file, that another process puts at `dst`
+/// meanwhile is never replaced; an EMPTY directory made there after the last look at it is.
 fn publish(dst: &Path, files: &[(PathBuf, &[u8])]) -> Result<(), String> {
     struct Staged(PathBuf);
     impl Drop for Staged {
