@@ -263,6 +263,18 @@ pub enum App {
 }
 
 impl App {
+    /// Whether some call of a verifier takes `public_output` in this application's form. An unknown
+    /// chain's configuration is the verifying caller's to trust.
+    fn takes(self, public_output: &[u8]) -> Result<(), String> {
+        match self {
+            App::Raw => Ok(()),
+            App::Ethrex => EthrexOutput::decode(public_output)?
+                .check_known_chain()
+                .map(drop),
+            App::Digest => output_slot::digest_of(public_output).map(drop),
+        }
+    }
+
     /// The public bytes every proof of such a program states, where the application fixes them.
     fn output_len(self) -> Option<u32> {
         match self {
@@ -383,11 +395,7 @@ impl ProgramKey {
     /// the form the application gives it.
     fn takes(&self, public_output: &[u8]) -> Result<(), String> {
         self.holds_length(public_output)?;
-        match self.app {
-            App::Raw => Ok(()),
-            App::Ethrex => EthrexOutput::decode(public_output).map(drop),
-            App::Digest => output_slot::digest_of(public_output).map(drop),
-        }
+        self.app.takes(public_output)
     }
 
     /// [`check`] of this key, `elf`'s, and the tier file `tiers`.
@@ -421,8 +429,7 @@ impl ProgramKey {
         if self.key.designb_tiers() != Some(TierFile::digest(tiers)) {
             return Err("the tier file is not the one the program key pins: refused".into());
         }
-        let file = TierFile::from_bytes(tiers)?;
-        file.check_rule(self.compression.stop(), self.compression.last())?;
+        let file = one_card_tiers(tiers, self.compression, self.output_len)?;
         let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
         let statement = counted(&program, input).map_err(|e| format!("the program's run: {e}"))?;
         self.takes(&statement.public_output)?;
@@ -491,6 +498,12 @@ fn tiers_given(new: &NewProgram<'_>, output_len: u32, file: &[u8]) -> Result<Tie
     })
 }
 
+/// Refuses a compression whose proofs no verifier of this build takes, or that a key can't name.
+fn verifiable(compression: ProofCompression) -> Result<(), String> {
+    ProofCompression::from_compression_code(compression.code())?;
+    super::last_level::refuse_w_before_grind(compression.last())
+}
+
 /// The one-card tier file `file`, held to what a package claims with it: entries of one card's chain
 /// at `compression`, at least one, each for an output of `output_len` bytes.
 fn one_card_tiers(
@@ -498,6 +511,7 @@ fn one_card_tiers(
     compression: ProofCompression,
     output_len: u32,
 ) -> Result<TierFile, String> {
+    verifiable(compression)?;
     let read = TierFile::from_bytes(file)?;
     if read.first != 1 {
         return Err("a tier file of a range join, and a package is for one card: refused".into());
@@ -560,10 +574,8 @@ fn tiers_of_runs(
                 output_len
             ));
         }
-        if new.app == App::Digest {
-            output_slot::digest_of(&statement.public_output)
-                .map_err(|e| format!("run {i} of the program: {e}"))?;
-        }
+        let form = new.app.takes(&statement.public_output);
+        form.map_err(|e| format!("run {i} of the program: {e}"))?;
         let t = std::time::Instant::now();
         let (fresh, rows, _) =
             super::levels::on_own_tiers(|| builder.add(new.elf, statement.view(), key))?;
@@ -601,6 +613,17 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     bound_files::none_yet()?;
     absent(dst)?;
     vm.of_this_vm()?;
+    verifiable(new.compression)?;
+    if new.rungs > TierBuilder::MOST_RUNGS {
+        return Err(format!(
+            "{} tier entries above the runs: at most {} can be made: refused",
+            new.rungs,
+            TierBuilder::MOST_RUNGS
+        ));
+    }
+    if new.tiers.is_some() && (new.rungs > 0 || !new.inputs.is_empty()) {
+        return Err("a tier file made before, and runs or entries to make one: refused".into());
+    }
     let t = std::time::Instant::now();
     let key = VerifierKey::from_elf(new.elf)?;
     let roots_s = t.elapsed().as_secs_f64();
@@ -674,6 +697,14 @@ pub fn import(
             FILES[TIERS].0
         ));
     }
+    // The verifier finds a prepared stack by its inputs alone.
+    if !verifier.has_inputs() {
+        return Err(
+            "the release's verifier key lists no prepared stack by its inputs, so its \
+                    verifier finds none: make the key again: refused"
+                .into(),
+        );
+    }
     let prover_pin = match &prover {
         None => None,
         Some((key, _)) => {
@@ -742,28 +773,40 @@ pub fn import(
                     .map_err(named)?;
             }
             ROM => drop(host::parse_rom(&bytes).map_err(named)?),
-            BUNDLE => bundle_of(&bytes, &vm.verifier, &joined).map_err(named)?,
+            BUNDLE => bundle_of(&bytes, &vm.verifier, &joined, elf).map_err(named)?,
             TIERS => drop(one_card_tiers(&bytes, compression, output_len).map_err(named)?),
             RANGE_TIERS => {
                 let read = TierFile::from_bytes(&bytes).map_err(named)?;
                 let (stop, last) = (compression.stop(), compression.last());
-                let chain = |n| read.is_range_chain(stop, last, n);
+                let w = cluster_levels::is_w_rule(&read.rule);
+                super::last_level::refuse_w_last_without_w(last, w).map_err(named)?;
+                // Design W's whole rule names its list too, and is held below.
+                let chain = |n| match w {
+                    true => read.is_range_chain(stop, last, n),
+                    false => read.rule == TierFile::range_rule(stop, last, n),
+                };
                 if read.first != 2 || read.entries.is_empty() || !(2..=MOST_MACHINES).any(chain) {
                     return Err(named(format!(
                         "not a range join's at --compression {}, or empty: refused",
                         compression.word()
                     )));
                 }
-                names_list = cluster_levels::is_w_rule(&read.rule).then_some(read.rule);
+                names_list = w.then_some(read.rule);
             }
             _ => {
                 let list = cluster_levels::WList::from_bytes(&bytes).map_err(named)?;
                 let rule = names_list.take().ok_or_else(|| {
                     named("the release's range tier file names none: unset it: refused".into())
                 })?;
-                if !rule.ends_with(hex(&list.digest()).as_bytes()) {
+                let (stop, last) = (compression.stop(), compression.last());
+                let bits = cluster_levels::WPlanBits::of_output(output_len);
+                let whole =
+                    |n| rule == cluster_levels::w_rule(stop, last, n, &list.digest(), &bits);
+                if !(2..=MOST_MACHINES).any(whole) {
                     return Err(named(
-                        "not the one the release's range tier file names: refused".into(),
+                        "not the one the release's range tier file names, or that file states \
+                         another design W rule than this build's: refused"
+                            .into(),
                     ));
                 }
             }
@@ -782,7 +825,7 @@ pub fn import(
         if *blake3::hash(&bytes).as_bytes() != pin {
             return Err(named("not the one the prover's key pins: refused".into()));
         }
-        bundle_of(&bytes, &vm.prover, &joined).map_err(named)?;
+        bundle_of(&bytes, &vm.prover, &joined, elf).map_err(named)?;
         let mine = files.iter().find(|f| f.0 == NAMES[BUNDLE]);
         let mine = &mine.ok_or("the verifier's bundle is not given: refused")?.1;
         // One build in both roles has one bundle; two builds' differ in the stamp alone.
@@ -803,9 +846,14 @@ pub fn import(
 }
 
 /// Holds a bundle to the build of stamp `stamp`, which is to read it, and to the release of `key`.
-fn bundle_of(bytes: &[u8], stamp: &[u8; 32], key: &VerifierKey) -> Result<(), String> {
+fn bundle_of(bytes: &[u8], stamp: &[u8; 32], key: &VerifierKey, elf: &[u8]) -> Result<(), String> {
     let bundle = kc_bundle::KcBundle::parse_for(bytes, stamp)?;
-    host::bundle_is_for("given", &bundle, key)
+    host::bundle_is_for("given", &bundle, key)?;
+    // The walk's own rule (`host::walk_on`), which would refuse every proof.
+    if bundle.ids.shape_table != release_table(elf)?.digest() {
+        return Err("made for another release shape table than this ELF's: refused".into());
+    }
+    Ok(())
 }
 
 /// A package opened for one use and its files bound to the process ([`bound_files::bind`]).
@@ -1202,6 +1250,37 @@ mod tests {
         kc_bundle::same_after_the_stamp(&other, &mine).expect("the stamp alone");
     }
 
+    /// A bundle whose shape table is not its ELF's makes every walk refuse, so none is imported.
+    #[test]
+    fn a_bundle_of_another_shape_table_is_refused() {
+        let elf = include_bytes!("testdata/poc_rodata_commit.elf");
+        let vm = VmKey::of_this_build(None).unwrap();
+        let key = VerifierKey::new(elf)
+            .with_designb_rom(vm.rom)
+            .with_designb_macros(vm.macros);
+        let mut bundle = vm.empty_bundle(elf, &vm.verifier).unwrap();
+        bundle_of(&bundle, &vm.verifier, &key, elf).expect("its own");
+        // After the magic, the version, the domain, the stamp and the ELF's id.
+        bundle[88] ^= 1;
+        let e = bundle_of(&bundle, &vm.verifier, &key, elf).unwrap_err();
+        assert!(e.contains("another release shape table"), "{e}");
+    }
+
+    /// No package is made for a compression whose proofs this build's verifier refuses, also with a
+    /// tier file that states its chain.
+    #[test]
+    fn a_compression_no_verifier_takes_is_refused() {
+        let five = ProofCompression::Five;
+        let rule = TierFile::rule(five.stop(), five.last());
+        let file = TierFile::new(rule, Vec::new()).unwrap().to_bytes();
+        let e = one_card_tiers(&file, five, 48).unwrap_err();
+        assert!(e.contains("before its own query grind"), "{e}");
+        let e = verifiable(ProofCompression::FiveWide).unwrap_err();
+        assert!(e.contains("compression level 6"), "{e}");
+        verifiable(ProofCompression::Three).unwrap();
+        verifiable(ProofCompression::Four).unwrap();
+    }
+
     /// The application fixes its output's length: a key that states another one is refused.
     #[test]
     fn a_digest_key_states_a_slots_bytes() {
@@ -1237,6 +1316,15 @@ mod tests {
             let e = p.takes(&vec![0; n]).unwrap_err();
             assert!(e.contains("public bytes"), "{e}");
         }
+        // Mainnet's chain ID with another configuration, which no trusted hash makes acceptable; an
+        // unknown chain is the verifying caller's to judge.
+        (p.app, p.output_len) = (App::Ethrex, 192);
+        let mut output = [0; 192];
+        output[127] = 1;
+        let e = p.takes(&output).unwrap_err();
+        assert!(e.contains("mainnet (chain ID 1)"), "{e}");
+        output[126] = 1;
+        p.takes(&output).expect("chain 257");
         (p.app, p.output_len) = (App::Digest, 48);
         let e = p.takes(&[0; 48]).unwrap_err();
         assert!(e.contains("version 0"), "{e}");
@@ -1282,6 +1370,13 @@ mod tests {
         assert_ne!(root.digest(), made.key);
         let e = root.check(&elf, &tiers, input.clone()).unwrap_err();
         assert!(e.contains("prepared stacks are not the ELF's"), "{e}");
+        // A file with no entry, pinned again.
+        let rule = TierFile::from_bytes(&tiers).unwrap().rule;
+        let none = TierFile::new(rule, Vec::new()).unwrap().to_bytes();
+        let mut empty = key();
+        empty.key = empty.key.with_designb_tiers(TierFile::digest(&none));
+        let e = empty.check(&elf, &none, input.clone()).unwrap_err();
+        assert!(e.contains("no entry"), "{e}");
         // An entry with another closing root and the identity it gives, as a verifier would take it.
         let mut file = TierFile::from_bytes(&tiers).unwrap();
         let entry = &mut file.entries[0];

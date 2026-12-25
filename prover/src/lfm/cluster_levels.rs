@@ -4215,6 +4215,28 @@ impl WPlanBits {
         }
     }
 
+    /// [`Self::of`] of every plan a verifier of this build derives for `output_len` public bytes: the
+    /// layouts follow the output's length, the rest is the format's.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn of_output(output_len: u32) -> Self {
+        let halves = super::keccak_host::num_stream_halves(output_len as usize);
+        let state_words = super::whir_block::STATE_WORDS;
+        // As `levels::level_rounds` reads it from a plan's chains: the round form is the format's, at
+        // every stack height.
+        let format = crate::block_whir::BlockFormat::DEFAULT.chain_config(&[]);
+        let form = super::whir_chain::ChainShape::for_hash(&format, 27, Default::default());
+        Self {
+            top: BlockLayout::top(state_words, halves).total(),
+            child_layout: BlockLayout::child(state_words, halves),
+            cap_mux: Some(CapMux::Packed),
+            greedy_lean_tail: false,
+            rounds: match form.form {
+                multilinear::whir_chain::RoundForm::Unset => None,
+                multilinear::whir_chain::RoundForm::Whir(w) => u8::try_from(w.shrink()).ok(),
+            },
+        }
+    }
+
     /// The plan bits as the W rule states them: a release built under other bits is refused by
     /// the rule's comparison, by name, before any lookup.
     fn rule_words(&self) -> String {
@@ -5720,6 +5742,12 @@ mod w_tests {
             bits.rule_words(),
             "plan bits: top 12 child layout BlockLayout { state_words: 2, out_halves: 4, \
              desc_words: 0, has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
+        );
+        // The release's own, for the ethrex guest's output, without a plan.
+        assert_eq!(
+            WPlanBits::of_output(192).rule_words(),
+            "plan bits: top 52 child layout BlockLayout { state_words: 2, out_halves: 48, \
+             desc_words: 0, has_sum: true } cap mux Some(Packed) greedy lean tail false rounds Some(3)"
         );
         for other in [
             WPlanBits {

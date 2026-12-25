@@ -86,10 +86,25 @@ fn make(dir: &Path) {
             app,
             output_len,
             tiers: Some(tiers),
+            inputs: &[],
             ..new
         };
         create(&vm, &new, &elsewhere).err().unwrap()
     };
+    // Asks that can't be met.
+    for (rungs, tiers, word) in [
+        (65, None, "at most 64"),
+        (1, Some(&file[..]), "runs or entries"),
+        (0, Some(&file[..]), "runs or entries"),
+    ] {
+        let new = NewProgram {
+            rungs,
+            tiers,
+            ..new
+        };
+        let e = create(&vm, &new, &elsewhere).err().unwrap();
+        assert!(e.contains(word), "{word}: {e}");
+    }
     let e = with(&none, App::Digest, None);
     assert!(e.contains("no entry"), "{e}");
     let e = with(&file, App::Raw, Some(32));
@@ -193,6 +208,17 @@ fn import_it(dir: &Path) {
     );
     let bare = VerifierKey::from_elf(&guest()).unwrap();
     refused(slot, level, bare, None, "pins no one-card tier file");
+    // Every pin of the release and no prepared stack.
+    let unlisted = VerifierKey::new(&guest())
+        .with_designb_tiers([7; 32])
+        .with_designb_kc_bundle([7; 32]);
+    refused(
+        slot,
+        level,
+        unlisted,
+        None,
+        "no prepared stack by its inputs",
+    );
     let three = ProofCompression::Three;
     refused(slot, three, release(false), None, "another chain rule");
     let raw = (App::Raw, 32);

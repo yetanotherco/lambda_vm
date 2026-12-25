@@ -1956,13 +1956,15 @@ impl TierBuilder {
         out
     }
 
+    /// The most steps [`Self::climb`] takes, so the most entries it can add: 2^16 times the largest
+    /// statement's rows.
+    pub(crate) const MOST_RUNGS: u32 = 64;
+
     /// `rungs` new tiers above the largest of the statements added, or an error: the shape that holds
     /// each of the statements first, then steps of 2^(1/4) more rows on every chip, a step whose tier
     /// is built already passed over.
     #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
     pub(crate) fn climb(&mut self, rungs: u32) -> Result<(), String> {
-        /// 2^16 times the largest statement's rows.
-        const MOST_STEPS: u32 = 64;
         let plan = self
             .anchor
             .take()
@@ -1973,7 +1975,7 @@ impl TierBuilder {
         }
         let m = maxima.last().copied().unwrap_or_default();
         let mut made = 0;
-        for k in 1..=MOST_STEPS {
+        for k in 1..=Self::MOST_RUNGS {
             if made == rungs {
                 break;
             }

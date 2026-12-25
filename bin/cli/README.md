@@ -264,7 +264,7 @@ cli build-stamp                                        # a build's stamp, for --
 cli program-key <VM.key> <guest.elf> --digest|--output-len 0|32|192|--ethrex -o <PACKAGE>
                 [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>]
 cli check-package <PACKAGE> [--input <FILE>]           # derive its roots and tier entries again
-cli import-release <VM.key> <guest.elf> --verifier-key <KEY> --compression 1|2|3|4|5 -o <PACKAGE>
+cli import-release <VM.key> <guest.elf> --verifier-key <KEY> --compression 1|2|3|4 -o <PACKAGE>
                 [--prover-key <KEY> --prover-bundle <FILE>]
 cli prove-program <PACKAGE> [--input <FILE>] -o <PROOF> [--output-file <FILE>] [--time]
 cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only]

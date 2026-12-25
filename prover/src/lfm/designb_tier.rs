@@ -481,7 +481,7 @@ impl TierFile {
     pub(crate) fn holds_output(&self, output_len: u32) -> Result<(), String> {
         /// The PUBLIC table's place among an LFM level's groups.
         const PUBLIC: usize = 7;
-        let halves = super::whir_block::out_halves(&vec![0; output_len as usize]).len();
+        let halves = super::keccak_host::num_stream_halves(output_len as usize);
         let words = super::block_node::BlockLayout::top(super::whir_block::STATE_WORDS, halves)
             .total()
             + super::wlfm_leg::DIGEST_PUBLIC_WORDS
