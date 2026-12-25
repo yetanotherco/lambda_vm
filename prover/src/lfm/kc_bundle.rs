@@ -414,7 +414,7 @@ impl KcBundle {
     }
 
     /// [`Self::parse`] against the source digest `want` (this build's, outside the tests).
-    fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
+    pub(crate) fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
         let mut r = Rd { b: bytes, at: 0 };
         if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
             return Err("not a K / C bundle (magic)".into());
@@ -445,7 +445,11 @@ impl KcBundle {
         // and so is a closed items entry's.
         fn section<'b>(r: &mut Rd<'b>, name: &str, hashed: bool) -> Result<Entries<'b>, String> {
             let n = r.u32(name)? as usize;
-            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n.min(1 << 20));
+            // An entry takes at least its digest and its length.
+            if n > (r.b.len() - r.at) / 36 {
+                return Err(format!("the K / C bundle is truncated at its {name}"));
+            }
+            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n);
             for _ in 0..n {
                 let digest = r.d32(name)?;
                 let len = r.u32(name)? as usize;
