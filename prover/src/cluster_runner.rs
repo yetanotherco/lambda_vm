@@ -991,9 +991,11 @@ mod tests {
             false => fs::rename(from, to),
         };
         let refused = |_: &Path, _: &Path| Err(io::Error::from(ErrorKind::Unsupported));
-        let hard = |from: &Path, to: &Path| fs::hard_link(from, to);
-        let links: [&dyn Fn(&Path, &Path) -> io::Result<()>; 2] = [&hard, &refused];
-        for link in links {
+        for linked in [true, false] {
+            let link = |from: &Path, to: &Path| match linked {
+                true => fs::hard_link(from, to),
+                false => refused(from, to),
+            };
             let all: [(&Path, &[u8]); 3] = [(&a, b"newer"), (&c, b"c"), (&b, b"newer")];
             let error = publish_together_with(&all, link, fails).unwrap_err();
             assert_eq!(error.to_string(), "no");
