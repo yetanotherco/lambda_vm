@@ -1,0 +1,227 @@
+//! A public output of any length as one digest slot of 48 bytes.
+//!
+//! A program in digest mode commits one slot and nothing else: the slot's version, the id of the hash,
+//! six zero bytes and a 40-byte digest field, a shorter digest followed by zeros. The digest is of
+//! `tag || length as a u64, little endian || output`. The guest's side is
+//! `lambda_vm_syscalls::output::commit_output`.
+//!
+//! The proof binds the 48 bytes as it binds any public output, the hash's id among them, so a digest
+//! made under one hash is never read as another's. The output's own bytes travel beside the proof:
+//! [`holds`] hashes them here and compares. The hash's collision resistance over the framed preimage
+//! is what binds them to the slot, and the length in the preimage tells an output from the same
+//! bytes with zeros after them. No recursion level computes the hash.
+//!
+//! Another hash is a row of [`HASHES`]; the slot's width never follows the hash.
+
+use crypto::hash::platform_keccak::PlatformKeccak256;
+use digest::Digest;
+use executor::elf::Elf;
+use executor::vm::fast::FastExecutor;
+
+/// The bytes a slot takes, whatever the hash.
+pub const SLOT_BYTES: usize = 48;
+const VERSION: u8 = 1;
+/// Where the digest field starts: after the version, the hash's id and the zero bytes.
+const DIGEST_AT: usize = 8;
+/// What every output's preimage starts with.
+const TAG: &[u8; 16] = b"LAMBDAVM-OUTPUT1";
+
+/// A hash a slot can name. Ids are never used again for another hash; 0 is never one.
+struct Hash {
+    id: u8,
+    name: &'static str,
+    digest: usize,
+    /// The bytes of the shortest ideal digest whose collisions are no harder to find: never more than
+    /// the digest, nor than the hash's chaining value (a sponge: its capacity, halved), however long
+    /// an output it can be asked for.
+    counts_as: usize,
+    of: fn(&[&[u8]]) -> Vec<u8>,
+}
+
+const HASHES: [Hash; 1] = [Hash {
+    id: 1,
+    name: "Keccak-256",
+    digest: 32,
+    counts_as: 32,
+    of: |parts| {
+        let mut hash = PlatformKeccak256::new();
+        parts.iter().for_each(|part| hash.update(part));
+        hash.finalize().to_vec()
+    },
+}];
+
+/// The least [`Hash::counts_as`] this build takes: the width of its own commitments.
+const LEAST: usize = if cfg!(feature = "blake2b-320") {
+    40
+} else {
+    32
+};
+
+/// What a slot says: the hash by name and id, and the output's digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDigest {
+    pub hash: &'static str,
+    pub id: u8,
+    pub digest: Vec<u8>,
+}
+
+fn read(slot: &[u8]) -> Result<(&'static Hash, &[u8]), String> {
+    if slot.len() != SLOT_BYTES {
+        return Err(format!(
+            "an output digest slot of {} bytes, not {SLOT_BYTES}: refused",
+            slot.len()
+        ));
+    }
+    if slot[0] != VERSION {
+        return Err(format!(
+            "an output digest slot of version {}, this verifier reads {VERSION}: refused",
+            slot[0]
+        ));
+    }
+    let hash = HASHES
+        .iter()
+        .find(|hash| hash.id == slot[1])
+        .ok_or_else(|| format!("an output digest slot of unknown hash {}: refused", slot[1]))?;
+    if hash.counts_as < LEAST {
+        return Err(format!(
+            "an output digest slot under {}, too narrow for this build: refused",
+            hash.name
+        ));
+    }
+    let (digest, pad) = slot[DIGEST_AT..].split_at(hash.digest);
+    if slot[2..DIGEST_AT].iter().chain(pad).any(|&b| b != 0) {
+        return Err("an output digest slot with a byte set outside its fields: refused".into());
+    }
+    Ok((hash, digest))
+}
+
+/// The digest a proven slot states, for a caller that does not have the output.
+pub fn digest_of(slot: &[u8]) -> Result<OutputDigest, String> {
+    let (hash, digest) = read(slot)?;
+    Ok(OutputDigest {
+        hash: hash.name,
+        id: hash.id,
+        digest: digest.to_vec(),
+    })
+}
+
+/// Holds `output` to a proven slot: hashed here, under the hash the slot names.
+pub fn holds(slot: &[u8], output: &[u8]) -> Result<(), String> {
+    let (hash, digest) = read(slot)?;
+    let length = (output.len() as u64).to_le_bytes();
+    if (hash.of)(&[TAG, &length, output]) != digest {
+        return Err(format!(
+            "the output given ({} bytes) is not the one the proof states by its {} digest: refused",
+            output.len(),
+            hash.name
+        ));
+    }
+    Ok(())
+}
+
+/// The output `program` hashes into its slot on `input`: the program is run and its framed output
+/// found in its memory by the slot it committed. For whoever proves, to hand on with the proof.
+pub fn output_of_run(program: &Elf, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    let failed = |e: executor::vm::execution::ExecutorError| format!("the program's run: {e}");
+    let mut vm = FastExecutor::new(program, input).map_err(failed)?;
+    while vm.resume_with_limit(1 << 20).map_err(failed)?.is_some() {}
+    let slot = vm.memory().public_output_bytes().to_vec();
+    read(&slot)?;
+    let memory = vm.snapshot();
+    let mut page = vec![0u8; 1 << 16];
+    for base in (0..1u64 << 32).step_by(page.len()) {
+        memory.read(base, &mut page);
+        // The guest frames its output at a word's address.
+        for at in (0..page.len()).step_by(8) {
+            if page[at..].starts_with(&TAG[..8]) {
+                let at = base + at as u64;
+                let mut head = [0u8; 24];
+                memory.read(at, &mut head);
+                let length = u64::from_le_bytes(head[16..].try_into().expect("8 bytes"));
+                if head[..16] != TAG[..] || at + 24 + length > 1 << 32 {
+                    continue;
+                }
+                let mut output = vec![0u8; length as usize];
+                memory.read(at + 24, &mut output);
+                if holds(&slot, &output).is_ok() {
+                    return Ok(output);
+                }
+            }
+        }
+    }
+    Err("the output the program hashed is not in its memory at its end".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot(output: &[u8]) -> Vec<u8> {
+        let length = (output.len() as u64).to_le_bytes();
+        let mut slot = vec![VERSION, 1, 0, 0, 0, 0, 0, 0];
+        slot.extend((HASHES[0].of)(&[TAG, &length, output]));
+        slot.resize(SLOT_BYTES, 0);
+        slot
+    }
+
+    /// Keccak-256 with Ethereum's padding, not SHA3-256 (the empty string's digests differ).
+    #[test]
+    fn the_first_hash_is_ethereums_keccak() {
+        let hex: String = (HASHES[0].of)(&[])
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+    }
+
+    /// An output is held to its own slot only: not one with zeros after it, nor a shorter one.
+    #[test]
+    fn a_slot_takes_its_own_output_alone() {
+        for output in [&b""[..], b"ab", &[7; 32], &[0; 64], &[5; 5000]] {
+            let slot = slot(output);
+            holds(&slot, output).expect("its output");
+            assert_eq!(digest_of(&slot).unwrap().hash, "Keccak-256");
+            let longer = [output, &[0]].concat();
+            holds(&slot, &longer).expect_err("a zero after it");
+            if let Some((_, shorter)) = output.split_last() {
+                holds(&slot, shorter).expect_err("cut by a byte");
+            }
+        }
+    }
+
+    /// Every byte of a slot is checked: the version, the hash, the zero bytes, the digest and the
+    /// zeros after it.
+    #[test]
+    fn a_slot_with_any_byte_changed_is_refused() {
+        let good = slot(b"output");
+        for at in 0..SLOT_BYTES {
+            let mut bad = good.clone();
+            bad[at] ^= 0x80;
+            let e = holds(&bad, b"output").unwrap_err();
+            let word = match at {
+                0 => "version",
+                1 => "unknown hash",
+                2..8 | 40.. => "outside its fields",
+                _ => "is not the one the proof states",
+            };
+            assert!(e.contains(word), "byte {at}: {e}");
+        }
+        let mut none = good.clone();
+        none[1] = 0;
+        assert!(digest_of(&none).unwrap_err().contains("unknown hash 0"));
+        digest_of(&good[1..]).expect_err("47 bytes");
+        digest_of(&[&good[..], &[0]].concat()).expect_err("49 bytes");
+    }
+
+    #[test]
+    fn every_hash_has_its_own_id_and_fits_the_field() {
+        for (i, hash) in HASHES.iter().enumerate() {
+            assert!(hash.id != 0 && HASHES[..i].iter().all(|h| h.id != hash.id));
+            assert!(hash.counts_as <= hash.digest && hash.digest <= SLOT_BYTES - DIGEST_AT);
+            assert_eq!((hash.of)(&[b"x"]).len(), hash.digest);
+        }
+    }
+}

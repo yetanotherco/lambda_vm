@@ -77,6 +77,7 @@ pub mod levels_file;
 #[cfg(test)]
 pub mod mask;
 pub mod merkle_cap;
+pub mod output_slot;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.
 #[cfg(feature = "parallel")]
