@@ -1056,6 +1056,25 @@ fn bundle_field() -> String {
         .unwrap_or_default()
 }
 
+/// What a cluster series asks of its resident coordinator.
+trait SeriesCoordinator {
+    /// Proves `input` into the new file `output`: the proving seconds and the
+    /// cycles.
+    fn prove(&mut self, input: &Path, output: &Path) -> Result<(f64, u64), String>;
+    /// A block's end: the freed host pages of its job.
+    fn purge(&mut self);
+}
+
+impl SeriesCoordinator for cluster_runner::ResidentCoordinator {
+    fn prove(&mut self, input: &Path, output: &Path) -> Result<(f64, u64), String> {
+        self.prove_file_unchecked_to(input, output)
+            .map_err(|e| e.to_string())
+    }
+    fn purge(&mut self) {
+        cluster_runner::ResidentCoordinator::purge(self);
+    }
+}
+
 /// Prove the input series with one resident coordinator and workers.
 fn cmd_prove_cluster_series(
     elf: &Path,
@@ -1066,8 +1085,8 @@ fn cmd_prove_cluster_series(
     verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
-    // Read here only to refuse a bad value before the first block: the join
-    // reads it for each block.
+    // Read here only to refuse a bad value before the first block: the proving
+    // path reads the setting when it needs it.
     prover::lfm::last_level::wrap_stream_setting()?;
     let key = read_verifier_key(verifier_key)?;
     // Read once, within the cluster's limit.
@@ -1080,6 +1099,20 @@ fn cmd_prove_cluster_series(
     let mut coordinator =
         cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
             .map_err(|e| format!("cluster: {e}"))?;
+    prove_cluster_blocks(&mut coordinator, blocks, &total, || {
+        flush_series_line(stdin)
+    })
+}
+
+/// Every block of the series to the coordinator, in order; a block it refuses
+/// is FAILED and the series goes on. `flush` sends a block's line out, before
+/// the coordinator's purge.
+fn prove_cluster_blocks(
+    coordinator: &mut impl SeriesCoordinator,
+    blocks: SeriesBlocks<'_>,
+    total: &str,
+    flush: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let series = Instant::now();
     let mut count = 0;
     let mut failed = 0;
@@ -1089,9 +1122,9 @@ fn cmd_prove_cluster_series(
         let (input, output) = match block? {
             Ok(paths) => paths,
             Err(unnamed) => {
-                print_unnamed_block(index, &total, unnamed);
+                print_unnamed_block(index, total, unnamed);
                 failed += 1;
-                flush_series_line(stdin)?;
+                flush()?;
                 continue;
             }
         };
@@ -1099,9 +1132,7 @@ fn cmd_prove_cluster_series(
         let wall = Instant::now();
         let lock_before = prover::block_whir::pinned_pool_lock_seconds();
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
-        let proved = coordinator
-            .prove_file_unchecked_to(&input, &output)
-            .map_err(|e| e.to_string());
+        let proved = coordinator.prove(&input, &output);
         let wall = wall.elapsed().as_secs_f64();
         let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
         let memory = ProcMemory::read().line(&before);
@@ -1129,7 +1160,7 @@ fn cmd_prove_cluster_series(
                 failed += 1;
             }
         }
-        flush_series_line(stdin)?;
+        flush()?;
         coordinator.purge();
     }
     println!(
@@ -2156,16 +2187,54 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"an earlier proof");
     }
 
-    /// The cluster series hands every block to the coordinator, whatever its
-    /// input's size: the size says little about the block's cycles.
+    /// The cluster series hands every block to the coordinator once, whatever
+    /// its input's size (the size says little about the block's cycles), and
+    /// sends each block's line out before the purge; a block it refuses is
+    /// counted, and the series goes on and ends in error.
     #[test]
     fn the_cluster_series_sends_every_block_to_the_coordinator() {
-        let source = include_str!("main.rs");
-        let start = source.find("fn cmd_prove_cluster_series(").unwrap();
-        let body = &source[start..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        assert_eq!(body.matches(".prove_file_unchecked_to(").count(), 1);
-        assert!(!body.contains("prove_block_to("), "a one-card prove");
+        use std::cell::RefCell;
+        #[derive(Debug, PartialEq)]
+        enum Did {
+            Prove(PathBuf, PathBuf),
+            Flush,
+            Purge,
+        }
+        struct Fake<'a>(&'a RefCell<Vec<Did>>);
+        impl SeriesCoordinator for Fake<'_> {
+            fn prove(&mut self, input: &Path, output: &Path) -> Result<(f64, u64), String> {
+                let mut did = self.0.borrow_mut();
+                did.push(Did::Prove(input.to_owned(), output.to_owned()));
+                if input.ends_with("large.bin") {
+                    return Err("refused".into());
+                }
+                Ok((1.0, 1))
+            }
+            fn purge(&mut self) {
+                self.0.borrow_mut().push(Did::Purge);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sizes = [("small.bin", 1), ("large.bin", 8 << 20), ("last.bin", 512)];
+        let mut list = String::new();
+        for (name, bytes) in sizes {
+            let input = dir.path().join(name);
+            File::create(&input).unwrap().set_len(bytes).unwrap();
+            list += &format!("{}\n", input.display());
+        }
+        let expected: Vec<Did> = series_outputs(&list, dir.path())
+            .unwrap()
+            .into_iter()
+            .flat_map(|(input, output)| [Did::Prove(input, output), Did::Flush, Did::Purge])
+            .collect();
+        let did = RefCell::new(Vec::new());
+        let blocks = series_lines(list.as_bytes(), dir.path());
+        let ended = prove_cluster_blocks(&mut Fake(&did), blocks, "?", || {
+            did.borrow_mut().push(Did::Flush);
+            Ok(())
+        });
+        assert_eq!(did.into_inner(), expected);
+        assert_eq!(ended.unwrap_err(), "1 block(s) failed");
     }
 
     /// `verify` checks the chain configuration on both compression paths: the

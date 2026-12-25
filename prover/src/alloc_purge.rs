@@ -68,9 +68,9 @@ const BUILT_IN: Option<AllocatorHooks> = None;
 /// build) can read them.
 pub fn stats() -> Option<AllocStats> {
     // The page-locked pool's arenas count in jemalloc's resident bytes what
-    // they hold free, which is room for the block's later allocations (and
-    // which a purge returns only outside the pool): off, as the host's
-    // readings take the pool's free part off.
+    // they hold free, which is room for the block's later allocations: off,
+    // as the host's readings take the pool's free part off. A decision on a
+    // purge reads [`kept_bytes`] instead.
     hooks().and_then(|h| (h.stats)()).map(|mut s| {
         s.resident = s
             .resident
@@ -368,6 +368,39 @@ pub(crate) fn purgeable(stats: &AllocStats) -> u64 {
     stats.resident.saturating_sub(stats.active) as u64
 }
 
+/// The freed pages the process keeps and a purge could return: every
+/// [`purgeable`] page of the allocator's own figures but the page-locked
+/// pool's. Free pages the pool's arenas took past the pool count. While buffers
+/// past it are live this reads high, by at most what they hold resident and at
+/// most the arenas' free pages a purge cannot return (the pool's, and untouched
+/// ones past it); by all of those where the system does not say which pages are
+/// resident. That costs at most a purge. Once a one-machine prove retires the
+/// pool's netting, the pool's free pages count as well.
+pub(crate) fn kept_bytes() -> Option<u64> {
+    use multilinear::pinned::{stats_epoch, unreturnable_free_bytes};
+    let all = || Some(purgeable(&(hooks()?.stats)()?));
+    kept_from(stats_epoch, all, unreturnable_free_bytes)
+}
+
+/// `all`, which refreshes the allocator's statistics once, less `pool`, which
+/// reads them as they are. Another thread's refresh in between would set the
+/// two against different moments, and the figure could read low: then once
+/// more, and after that `all` whole.
+fn kept_from(
+    mut epoch: impl FnMut() -> Option<u64>,
+    all: impl Fn() -> Option<u64>,
+    pool: impl Fn() -> u64,
+) -> Option<u64> {
+    for _ in 0..2 {
+        let Some(before) = epoch() else { break };
+        let kept = all()?.saturating_sub(pool());
+        if epoch() == Some(before + 1) {
+            return Some(kept);
+        }
+    }
+    all()
+}
+
 /// What a purge returned: jemalloc's resident bytes before less after
 /// (nothing when they grew while it ran).
 fn returned(purge: &Purge) -> u64 {
@@ -560,12 +593,46 @@ pub(crate) const KEEP_CYCLES_MAX: u64 = 1 << 27;
 /// it keeps (`kept`: freed but resident) are at most [`kept_cap`]. Kept pages
 /// spare the next job its page faults (0.17 s a block on one card, 0.36 s on a
 /// one-host pair; a boundary keeps about 3-6 GiB on today's blocks). No
-/// target, or no headroom reading: purge.
-pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: u64) -> bool {
-    target != u64::MAX
-        && cycles < KEEP_CYCLES_MAX
-        && headroom.is_some_and(|headroom| headroom >= target / 4)
-        && kept <= kept_cap(target)
+/// target, or no reading of the headroom or the pages: purge. The error is the
+/// reason to purge.
+pub(crate) fn keep_pages(
+    cycles: u64,
+    headroom: Option<u64>,
+    kept: Option<u64>,
+    target: u64,
+) -> Result<(), &'static str> {
+    if target == u64::MAX {
+        return Err("no memory target");
+    }
+    if cycles >= KEEP_CYCLES_MAX {
+        return Err("a job of 2^27 cycles or more");
+    }
+    if headroom.is_none_or(|headroom| headroom < target / 4) {
+        return Err("headroom under a quarter of the target");
+    }
+    match kept {
+        None => Err("no reading"),
+        Some(kept) if kept > kept_cap(target) => Err("over the cap"),
+        Some(_) => Ok(()),
+    }
+}
+
+/// [`keep_pages`] on the pages the process keeps now ([`kept_bytes`]), with a
+/// line that says the decision and how close they came to the cap. Whether a
+/// purge then ran is its caller's to say.
+pub(crate) fn keeps_now(cycles: u64, headroom: Option<u64>, target: u64) -> bool {
+    let kept = kept_bytes();
+    let keeps = keep_pages(cycles, headroom, kept, target);
+    eprintln!(
+        "ALLOC KEEP: freed bytes {}, at most {}: {}",
+        kept.map_or("unavailable".to_string(), |kept| kept.to_string()),
+        kept_cap(target),
+        keeps.map_or_else(
+            |why| format!("request purge ({why})"),
+            |()| "keep".to_string()
+        )
+    );
+    keeps.is_ok()
 }
 
 /// The most freed pages a boundary keeps: 18 GiB, or a sixth of the memory
@@ -840,7 +907,7 @@ impl Drop for JobEnd<'_> {
 /// ([`crate::block_whir::held_bytes_after`]).
 pub(crate) fn purge_kept_before_admission() -> bool {
     let crossed = first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX);
-    let step = admission_step(crossed, stats().map(|s| purgeable(&s)));
+    let step = admission_step(crossed, kept_bytes());
     kept_returned_for_admission(step, &KEPT_PURGE, &KEPT_GATE, CROSSING_WAIT, gated_purge)
 }
 
@@ -923,9 +990,9 @@ enum AdmissionStep {
 }
 
 /// The admission's step: `crossed` when this call made the job large,
-/// `purgeable` the allocator's freed pages now.
-fn admission_step(crossed: bool, purgeable: Option<u64>) -> AdmissionStep {
-    match purgeable {
+/// `kept` the allocator's freed pages now ([`kept_bytes`]).
+fn admission_step(crossed: bool, kept: Option<u64>) -> AdmissionStep {
+    match kept {
         Some(bytes) if bytes >= KEPT_NOTHING => {
             if crossed {
                 AdmissionStep::Purge
@@ -956,7 +1023,11 @@ pub(crate) fn purge_unless_retained() -> Option<Purge> {
 /// [`keep_pages`] keeps them.
 fn retained() -> bool {
     let cycles = JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire);
-    !PRESSURE.load(std::sync::atomic::Ordering::Relaxed) && crate::block_whir::retain_room(cycles)
+    if PRESSURE.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("ALLOC KEEP: request purge (memory pressure)");
+        return false;
+    }
+    crate::block_whir::retain_room(cycles)
 }
 
 /// Whether a resident job's end keeps its freed pages: only a job asked to
@@ -970,8 +1041,8 @@ fn job_end_keeps(retain: bool, room: impl FnOnce() -> bool) -> bool {
 /// coordinator (`retain`) keeps them for the next one
 /// ([`purge_unless_retained`]). A pair's worker always purges: it idles
 /// between its jobs, and only the coordinator sees the next block's size. The
-/// pinned pool keeps its pages (what its arenas took past it goes back), and
-/// purging leaves the CUDA context untouched.
+/// pinned pool keeps its pages (the purge asks the system to take back what its
+/// arenas hold free past it), and purging leaves the CUDA context untouched.
 pub(crate) fn purge_resident_job(retain: bool) {
     let purge = if job_end_keeps(retain, retained) {
         None
@@ -1089,17 +1160,39 @@ mod tests {
         ];
         for (cycles, headroom, kept, keeps) in cases {
             assert_eq!(
-                keep_pages(cycles, headroom, kept, target),
+                keep_pages(cycles, headroom, Some(kept), target).is_ok(),
                 keeps,
                 "{cycles} cycles, headroom {headroom:?}, kept {kept}"
             );
         }
-        assert!(!keep_pages(0, Some(u64::MAX), 0, u64::MAX), "no target");
+        let no_target = keep_pages(0, Some(u64::MAX), Some(0), u64::MAX);
+        assert_eq!(no_target, Err("no memory target"));
+        let unread = keep_pages(0, Some(40 * G), None, target);
+        assert_eq!(unread, Err("no reading"));
         // A small host keeps a sixth of its target.
         assert_eq!(kept_cap(48 * G), 8 * G);
         assert_eq!(kept_cap(110 * G), 18 * G);
-        assert!(keep_pages(0, Some(24 * G), 8 * G, 48 * G));
-        assert!(!keep_pages(0, Some(24 * G), 8 * G + 1, 48 * G));
+        assert!(keep_pages(0, Some(24 * G), Some(8 * G), 48 * G).is_ok());
+        let over = keep_pages(0, Some(24 * G), Some(8 * G + 1), 48 * G);
+        assert_eq!(over, Err("over the cap"));
+    }
+
+    /// The pool's pages come off only a figure of the same refresh: with
+    /// another thread's refresh in between the reading is taken again, and
+    /// after a second one nothing comes off.
+    #[test]
+    fn the_pools_pages_come_off_a_figure_of_the_same_refresh_only() {
+        let read = |epochs: &[Option<u64>]| {
+            let mut epochs = epochs.iter().copied();
+            let kept = kept_from(|| epochs.next().expect("a reading"), || Some(10), || 4);
+            assert_eq!(epochs.next(), None, "every epoch read");
+            kept
+        };
+        assert_eq!(read(&[Some(1), Some(2)]), Some(6));
+        assert_eq!(read(&[Some(1), Some(3), Some(3), Some(4)]), Some(6));
+        assert_eq!(read(&[Some(1), Some(3), Some(3), Some(5)]), Some(10));
+        assert_eq!(read(&[None]), Some(10));
+        assert_eq!(kept_from(|| Some(1), || None, || 4), None);
     }
 
     /// An admission purges only when freed pages are there to return: the
@@ -1492,23 +1585,11 @@ mod tests {
         assert!(first_crossing(&seen, line));
     }
 
-    /// ★ The lib's test harness runs the CLI's compiled allocator options
-    /// ([`NEVER_PURGE_CONF`], exported beside `TEST_ALLOC` in `lib.rs`): in a
-    /// child process whose environment has no `_RJEM_MALLOC_CONF` (which
-    /// would set the same options from outside, so a read-back could not tell
-    /// them apart), jemalloc reads back both decay timers off and, on Linux,
-    /// transparent huge pages for its extents and its metadata.
-    #[test]
-    fn the_lib_tests_run_the_clis_allocator_options() {
-        let name = "alloc_purge::tests::the_lib_tests_allocator_options_in_a_process_of_its_own";
+    /// Runs the ignored test `name` alone in a process of its own, with no
+    /// allocator options from outside.
+    fn runs_alone(name: &str) {
         let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "--exact",
-                name,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            .args(["--exact", name, "--ignored", "--nocapture"])
             .env_remove("_RJEM_MALLOC_CONF")
             .env_remove("MALLOC_CONF")
             .env("ALLOC_OPTIONS_CHILD", "1")
@@ -1518,8 +1599,85 @@ mod tests {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success() && stdout.contains("1 passed"),
-            "the allocator options child:\n{stdout}\n{stderr}"
+            "{name}:\n{stdout}\n{stderr}"
         );
+    }
+
+    /// Free pages the pool's arenas took past the pool count as kept, whatever
+    /// live buffers of the pool hold: they alone take a boundary over its cap
+    /// and an admission to its purge.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    fn free_overflow_past_the_pool_counts_as_kept() {
+        runs_alone(
+            "alloc_purge::tests::free_overflow_past_the_pool_counts_as_kept_in_a_process_of_its_own",
+        );
+    }
+
+    /// Run by [`free_overflow_past_the_pool_counts_as_kept`]: the pool, locked
+    /// by a stand-in, stays for the process's life.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[test]
+    #[ignore = "run in a process of its own by free_overflow_past_the_pool_counts_as_kept"]
+    fn free_overflow_past_the_pool_counts_as_kept_in_a_process_of_its_own() {
+        use multilinear::pinned::{is_pinned, with_pinned};
+        assert!(
+            std::env::var_os("ALLOC_OPTIONS_CHILD").is_some(),
+            "run by its parent"
+        );
+        const MIB: usize = 1 << 20;
+        math_cuda::pinned::set_lock(|_, _| true);
+        assert_eq!(math_cuda::pinned::set_pool_gib_for_tests(3), 3);
+        math_cuda::pinned::lock_pool().expect("the pool");
+        let buffer = |bytes: usize, written: usize| {
+            let mut list = Vec::with_capacity(bytes);
+            list.resize(written, 1u8);
+            list
+        };
+        // In the pool: 40 buffers just over 32 MiB, each given 40, so a fifth
+        // of what they hold is rounding. Past it (more than a piece, so the
+        // pool never serves it): 1.25 GiB, 576 MiB of it written.
+        let mut pooled: Vec<Vec<u8>> = (0..40)
+            .map(|_| with_pinned(32 * MIB + 1, || buffer(32 * MIB + 1, 0)))
+            .collect();
+        assert!(pooled.iter().all(|b| is_pinned(b.as_ptr(), 32 * MIB + 1)));
+        let past = with_pinned(1280 * MIB, || buffer(1280 * MIB, 576 * MIB));
+        assert!(!is_pinned(past.as_ptr(), 576 * MIB));
+        // Freed: the overflow, 4 of the pool's buffers, and 512 MiB of the
+        // ordinary arenas.
+        drop(past);
+        pooled.truncate(36);
+        drop(buffer(512 * MIB, 512 * MIB));
+
+        let returnable = ((512 + 576) * MIB) as u64;
+        // The allocator's metadata grows with the host's CPU threads.
+        let slack = 128 * MIB as u64;
+        let kept = kept_bytes().expect("the allocator's figures");
+        assert!(
+            (returnable..returnable + slack).contains(&kept),
+            "the ordinary pages and the overflow, not the pool's: {kept}"
+        );
+        // Neither part alone is over the cap, or over an admission's 1 GiB.
+        let target = 6 * (kept - slack);
+        let ordinary = Some(576 * MIB as u64 + slack);
+        assert!(keep_pages(0, Some(target), ordinary, target).is_ok());
+        assert!(!keeps_now(0, Some(target), target), "the boundary purges");
+        assert!(purge_kept_before_admission());
+        let left = kept_bytes().expect("the allocator's figures");
+        assert!(left < slack, "the admission purged: {left}");
+        assert!(keeps_now(0, Some(target), target), "nothing left to return");
+        drop(pooled);
+    }
+
+    /// ★ The lib's test harness runs the CLI's compiled allocator options
+    /// ([`NEVER_PURGE_CONF`], exported beside `TEST_ALLOC` in `lib.rs`): in a
+    /// child process whose environment has no `_RJEM_MALLOC_CONF` (which
+    /// would set the same options from outside, so a read-back could not tell
+    /// them apart), jemalloc reads back both decay timers off and, on Linux,
+    /// transparent huge pages for its extents and its metadata.
+    #[test]
+    fn the_lib_tests_run_the_clis_allocator_options() {
+        runs_alone("alloc_purge::tests::the_lib_tests_allocator_options_in_a_process_of_its_own");
     }
 
     /// Run by [`the_lib_tests_run_the_clis_allocator_options`].
