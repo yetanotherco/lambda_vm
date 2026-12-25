@@ -113,7 +113,7 @@ pub struct CapCells {
     /// The lookup table of those packed nodes under [`CapMux::Indexed`].
     table: Option<super::builder::CapHandle>,
     /// D-160-FV-LEVERS piece 2: one lookup table per word position of a three-word (40-byte) node,
-    /// each over that word of every node this cap holds ([`Self::with_word_tables`]).
+    /// each over that word of every node this cap holds. No caller sets it.
     word_tables: Option<Vec<super::builder::CapHandle>>,
 }
 

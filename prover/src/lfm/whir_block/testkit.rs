@@ -302,17 +302,7 @@ pub(crate) enum ClosedPart<'a> {
     Tail,
 }
 
-/// M4 (reviews R-ROUTE2-BYPOS M4, R-ROUTE2-D10B M2): every list position's preprocessed leg in
-/// data form, by KIND ([`super::super::l1_kind_rules::SlotLeg`]), with today's per-table routes
-/// (`routes`, member order) kept as an EMISSION-TIME differential: a present slot's leg must
-/// check exactly the columns its table's route checks (no instruction). The constants:
-/// KECCAK_RC / SHA256_K the canonical kind AIR's (block-independent); REGISTER the skeleton of
-/// the ELF's entry point (from the present REGISTER instance: ELF data, C1's catalog entry) with
-/// ONE committed-bytes cell (`plan.public_output`'s length: a program constant today, the
-/// statement's cell with the statement calls as cells, a C row); PAGE_W slot `i` the ELF's `i`-th
-/// data page (`page_kind` = Page: a nonzero byte; fixed per ELF), its presence and aux pinned in
-/// the program. Fail closed: a kind with preprocessed columns and no leg is an error.
-/// M4: a kind's leg class, data-independent (what [`r2_slot_legs`] builds for a slot of it) and
+/// M4: a kind's leg class, data-independent, and
 /// the preprocessed columns that leg covers (all of them: a prepared kind's by its opening). ONE
 /// function: the builder and the laptop test that every kind of every class list has its leg
 /// (`kind_airs_tests::every_typed_kind_has_its_preprocessed_leg`).

@@ -458,7 +458,7 @@ pub(crate) struct KcFacts {
     /// A prepared opening settles one of the group's tables.
     pub(crate) prepared: bool,
     /// Review R-KCREPLAY-RO N1: the fork's entry transcript holds a plan value the key reduces to
-    /// a length or a flag (constant or conditional bytes pending, a bounded tail, a live cell or a
+    /// a length or a flag (constant bytes pending, a live cell or a
     /// seed; [`super::transcript_replay::TranscriptReplay::kc_holds_values`]).
     pub(crate) entry_values: bool,
 }

@@ -4308,31 +4308,26 @@ fn emit_leaf_group(
     emit_leaf_group_inner(b, plan, front, g, checks, at)
 }
 
-/// The K / C body's stage marks ([`kc_body::block::BodyProbe`]): the test-only stage marks the
-/// pre-port sequence takes after the ladder powers, the local argue, the walk and the commit-time
-/// point.
+/// The K / C body's probe ([`kc_body::block::BodyProbe`]), called after the ladder powers, the local
+/// argue, the walk and the commit-time point: it records nothing.
 struct KcStages;
 
 impl kc_body::block::BodyProbe<LfmBuilder> for KcStages {
     #[inline(always)]
     fn routed(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("routed-cells", _b.emitted());
+        // Nothing to record.
     }
     #[inline(always)]
     fn local_argued(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("local-argue", _b.emitted());
+        // Nothing to record.
     }
     #[inline(always)]
     fn walked(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("walk", _b.emitted());
+        // Nothing to record.
     }
     #[inline(always)]
     fn ood_point(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("ood-point", _b.emitted());
+        // Nothing to record.
     }
 }
 
@@ -4852,10 +4847,6 @@ fn emit_kc_group(
     b.set_kc_codes(None);
     // The point keys' derivation, checked against the walk's claimed points (fail closed).
     super::whir_stacked::assert_point_keys(layout, &keys, &vars, &walk.column_points());
-    #[cfg(test)]
-    for stage in ["opening", "prepared", "carried-entry"] {
-        stage_marks::mark(stage, b.emitted());
-    }
     Ok(Some(walk.outputs))
 }
 
@@ -4981,8 +4972,6 @@ fn emit_leaf_group_inner(
     let answer_at = plan.answer_start(g);
     let trees = plan.trees(layout);
     let group_roots = &carried[dw * root_at..dw * (root_at + trees.len())];
-    #[cfg(test)]
-    stage_marks::mark("routed-cells", b.emitted());
     // A group under local lookups argues its local class first, on its
     // own transcript: its commit-time one, continued.
     let planning = batched_cap(config)?;
@@ -5003,8 +4992,6 @@ fn emit_leaf_group_inner(
         _ => None,
     };
 
-    #[cfg(test)]
-    stage_marks::mark("local-argue", b.emitted());
     let mut fork = front.front.transcript.clone();
     // The value-blind body's fork entry ([`kc_body::block::emit_fork_entry`]: the index, then the
     // local state) when no local mutant is on, not KC_LEGACY; anything else keeps the pre-port
@@ -5157,8 +5144,6 @@ fn emit_leaf_group_inner(
         },
     };
 
-    #[cfg(test)]
-    stage_marks::mark("walk", b.emitted());
     if let Some(local) = &local
         && local_fault!(LocalStateLast)
     {
@@ -5195,8 +5180,6 @@ fn emit_leaf_group_inner(
     };
     #[cfg(not(test))]
     let group_answers: &[Ext] = &answers[answer_at..answer_at + layout.num_polys()];
-    #[cfg(test)]
-    stage_marks::mark("ood-point", b.emitted());
     let chain = plan.chain_shape(layout.n_stack());
     #[cfg(test)]
     let verify_opening = checks.opening;
@@ -5299,8 +5282,6 @@ fn emit_leaf_group_inner(
         );
     }
 
-    #[cfg(test)]
-    stage_marks::mark("opening", b.emitted());
     for p in plan.prepared.iter().filter(|p| p.group == g) {
         let shape = plan.chain_shape(p.layout.n_stack());
         let held = hint_group_chains_shaped(b, arena, at, p.layout.num_polys(), &shape);
@@ -5351,10 +5332,6 @@ fn emit_leaf_group_inner(
             b, &mut fork, &p.layout, &chains, &points, &values, None, &shape, &p.domain,
         );
     }
-    #[cfg(test)]
-    stage_marks::mark("prepared", b.emitted());
-    #[cfg(test)]
-    stage_marks::mark("carried-entry", b.emitted());
     Ok(walk.outputs.to_vec())
 }
 
@@ -6967,6 +6944,71 @@ mod d10_tests {
         }
     }
 
+    /// A statement whose HALT reads a shifted row ([`crate::table_airs::create_shifted_halt_air`]) is
+    /// admitted by the host and by the plan's derivation, and not governed, by the no-shift rule's
+    /// name: the plan takes straight ladders. The schedule and the F degrees take the shifted frame,
+    /// so the no-shift rule alone stops it. The control, the release HALT on the same statement, is
+    /// governed and its plan takes the bounded ladders.
+    ///
+    /// Mutation: `l1_admit::admit` without its shifted-row check (the shifted statement is governed).
+    #[test]
+    fn a_shifted_halt_is_admitted_and_not_governed_by_name() {
+        use crate::block_whir::slot_plan::{check_f_degrees, slot_schedule};
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::SHIFTED_HALT_FOR_TEST.with(|c| c.set(false));
+                R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            }
+        }
+        let _reset = Reset;
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        for shifted in [false, true] {
+            crate::SHIFTED_HALT_FOR_TEST.with(|c| c.set(shifted));
+            let (frame, _) =
+                crate::block_whir::admit_block_statement(st.view(), elf, &opts, &format)
+                    .unwrap_or_else(|e| panic!("shifted {shifted}: the host entry admits: {e:?}"));
+            let refs = frame.airs.air_refs();
+            let halt = refs
+                .iter()
+                .position(|a| a.name() == "HALT")
+                .expect("a HALT table");
+            let (width, vars) = frame.shapes[halt];
+            let layout =
+                crate::multilinear_prove::layout_of(refs[halt], width, vars).expect("a layout");
+            assert_eq!(
+                stark::multilinear_table::ArgueShape::of(&layout.statement()).shifted,
+                shifted,
+                "the frame holds the HALT asked for"
+            );
+            let schedule = slot_schedule(&frame).expect("the schedule takes it");
+            check_f_degrees(&frame, &schedule.classes).expect("the F degrees take it");
+            let reason = governance_reason(elf, &st, &frame, &format, &opts);
+            // The derivation's own governance, with the output pin off as in `governance_reason`.
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+            let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None)
+                .unwrap_or_else(|e| panic!("shifted {shifted}: the plan derives: {e}"));
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            if shifted {
+                let want = format!(
+                    "{}: route 2: table {halt} (kind HALT) reads a shifted row: a tuple program has \
+                     no claim reduction",
+                    R2_GOV_RULES[3]
+                );
+                assert_eq!(reason, Some(want), "not governed, by name");
+                assert!(plan.ladder_caps.is_empty(), "straight ladders");
+            } else {
+                assert_eq!(reason, None, "the release HALT is governed");
+                assert!(
+                    plan.ladder_caps.iter().any(Option::is_some),
+                    "bounded ladders"
+                );
+            }
+        }
+    }
+
     /// Governance (D14) over `frame` with the output pin off (the small statements' outputs are
     /// not the entry's 192 bytes): its refusal reason, or `None` when it governs.
     fn governance_reason(
@@ -7438,7 +7480,7 @@ mod r2_gov_tests {
                     for &a in &own {
                         let (w, n) = frame.shapes[a];
                         // Doublings up to 2^14 columns: the tight F caps are thousands of
-                        // columns over a group's census maximum (`tight_f_column_cap`).
+                        // columns over a group's census maximum.
                         let mut d = 1usize;
                         while d <= 1 << 14 {
                             wide.push((a, (w + d, n)));
@@ -7618,18 +7660,6 @@ mod pack_tests {
 pub(crate) enum LabelRegime {
     Block,
     RangeMap,
-}
-
-/// Test only: where [`emit_leaf_group`]'s stages end, by instructions emitted.
-#[cfg(test)]
-pub(crate) mod stage_marks {
-    use std::cell::RefCell;
-    thread_local! {
-        static MARKS: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
-    }
-    pub(crate) fn mark(stage: &'static str, at: usize) {
-        MARKS.with(|m| m.borrow_mut().push((stage, at)));
-    }
 }
 
 /// Route 2 piece A (8t A.1): the canonical kind AIRs and their emission check.

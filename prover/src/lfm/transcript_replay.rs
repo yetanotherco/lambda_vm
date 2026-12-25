@@ -1056,6 +1056,49 @@ mod kc_port_tests {
         );
     }
 
+    /// A gated draw ([`felt_of_candidates_live`]), executed: one miss takes the other candidate;
+    /// two misses have no execution when the draw is live, nor without a liveness cell; an inactive
+    /// draw is zero whatever its candidates. A miss is `hi = 2^32 − 1` with `lo ≥ 1`.
+    ///
+    /// Mutation: the gate left out (an inactive draw is refused, or gives its candidate).
+    #[test]
+    fn a_double_miss_is_refused_when_live_and_zero_when_inactive() {
+        use super::super::compiler::compile;
+        use super::super::executor::execute;
+        use super::super::word::base_word;
+        let program = |gated: bool| {
+            let mut b = LfmBuilder::new().with_b3_lean(true);
+            let arena = b.declare_arena(5);
+            let candidates: Vec<Candidate> = (0..2)
+                .map(|j| Candidate {
+                    lo: b.hint_felt(arena, 2 * j),
+                    hi: b.hint_felt(arena, 2 * j + 1),
+                })
+                .collect();
+            let live = b.hint_felt(arena, 4);
+            let v = felt_of_candidates_live(&mut b, &candidates, gated.then_some(live));
+            b.public(v.as_cell());
+            compile(b.finish())
+        };
+        let (gated, plain) = (program(true), program(false));
+        let run = |p, a: [u64; 2], b: [u64; 2], live: u64| {
+            let words = [a[0], a[1], b[0], b[1], live].map(|x| base_word(FE::from(x)));
+            execute(p, &[words.to_vec()])
+                .ok()
+                .map(|e| e.public_words[0].1[0])
+        };
+        let (miss, good) = ([7u64, HI_MAX], [9u64, 3]);
+        let value = Some(FE::from(9 + (3u64 << 32)));
+        for (p, live) in [(&gated, 1), (&plain, 0)] {
+            assert_eq!(run(p, miss, good, live), value, "the second candidate");
+            assert_eq!(run(p, good, miss, live), value, "the first candidate");
+            assert_eq!(run(p, miss, miss, live), None, "two misses are refused");
+        }
+        for (a, b) in [(miss, miss), (good, miss), (miss, good)] {
+            assert_eq!(run(&gated, a, b, 0), Some(FE::zero()), "an inactive draw");
+        }
+    }
+
     /// A lean BLAKE3 builder over runtime halves, its transcript just after an absorb and `n`
     /// one-candidate draws (a query index each).
     fn after_draws(n: usize) -> (LfmBuilder, TranscriptReplay) {

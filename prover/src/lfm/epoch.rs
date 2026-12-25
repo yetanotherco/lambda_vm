@@ -1,6 +1,6 @@
 //! The transcript pieces the W-LFM emitters share with the retired epoch replay: a
 //! commitment root's cells ([`RootCells`]) and the grinding-nonce check
-//! ([`emit_grinding_check`]).
+//! ([`emit_grinding_check_live`]).
 
 use crate::tables::types::FE;
 
@@ -116,9 +116,25 @@ impl RootCells {
     }
 }
 
-/// [`emit_grinding_check`] under a liveness cell (route 2's inert-capable body): each wanted
-/// zero bit is multiplied by `live` before its assertion, so an inert body's nonce is not a
-/// refusal; with `None` the emission is the native one.
+/// Verify the grinding nonce — `grinding::is_valid_nonce`.
+///
+/// Two hashes: the inner hash over `PREFIX ‖ state ‖ factor` (41 bytes) and
+/// the outer over `inner ‖ nonce_be` (40 bytes).
+///
+/// The predicate is `u64::from_be_bytes(digest[..8]) < 2^(64 − g)` — "the top
+/// `g` bits of the digest's first eight bytes, read big-endian, are zero". Those
+/// eight bytes are lanes 0 and 1 of the digest's first WORD, and a lane is four
+/// bytes LITTLE-endian, so byte `i` of the big-endian run is bit-range
+/// `[8·(i mod 4), 8·(i mod 4) + 8)` of lane `i / 4`. The check is therefore a
+/// bit decomposition of at most two lanes plus a run of zero assertions — no
+/// comparison and no 64-bit arithmetic, because the bound is a power of two.
+///
+/// Skipping the check would not merely be untidy: the nonce is absorbed, so
+/// the query indices depend on it, and an unchecked nonce is a free re-roll of
+/// every query index at zero cost.
+///
+/// Under a liveness cell `live` each wanted zero bit is multiplied by it before its assertion, so
+/// an inert body's nonce is not a refusal; with `None`, as every caller has it, nothing is gated.
 pub(super) fn emit_grinding_check_live(
     b: &mut LfmBuilder,
     seed: super::edsl::WrapDigest,

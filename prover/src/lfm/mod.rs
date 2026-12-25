@@ -87,7 +87,7 @@ pub mod proof_arena;
 /// The release files a design B prover loaded, by digest: what a cluster's two sides must share.
 #[cfg(feature = "parallel")]
 pub mod release_files;
-// Route 2's variable-length tails under BLAKE2b, on the data-counter head.
+
 /// The concrete lowering of the value-blind K / C body ([`kc_body::KcBuild`] for [`builder::LfmBuilder`]).
 pub(crate) mod kc_adapter;
 /// Design B's K / C release bundle (the digest -> bytes maps a K / C key names; shadow mode).

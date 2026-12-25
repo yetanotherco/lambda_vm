@@ -642,7 +642,7 @@ pub(crate) fn class_list(class: char) -> Vec<(&'static str, usize)> {
 /// A group's class from its tables (kind, log height) and its stack's polynomial count, in priority K, C,
 /// E, P, W, F; `None` when no class admits it. W at most [`MAXP`] polynomials (KEY_VERSION 4): a walk group
 /// the packer closes short (a kind's list slots full) keeps the walk class, its caps and its opening
-/// envelope (`opening_envelope`'s W at 1..=4 polynomials), instead of paying an F group's. F only at most
+/// envelope (W at 1..=4 polynomials), instead of paying an F group's. F only at most
 /// [`MAXP`] polynomials (the F certificate's cell budget).
 pub(crate) fn class_of(tables: &[(String, usize)], polys: usize) -> Option<char> {
     let only = |f: &dyn Fn(&(String, usize)) -> bool| tables.iter().all(f);
@@ -943,8 +943,7 @@ pub(crate) fn l1_admit(
 
 /// D10 for PAGE_* (piece B; the lead's ruling 12-13 ~03:05Z, option (b); C4's admission list and
 /// D2's rebuild list): B1's aux word of a page table is `(base >> 12) as u32`, bits 12..43 of
-/// the base, and the fixed program derives the base's two bus halves from it
-/// ([`page_base_of_aux`], in-circuit `l1_kind_rules::emit_page_base_halves`). That is injective
+/// the base, and the base is read back from it ([`page_base_of_aux`]). That is injective
 /// and exact exactly over the bases this rule admits: (i) a multiple of 4096 (page bases are
 /// multiples of the page size 2^18 by construction, `page_w::check_page_base` and
 /// `check_page_table`; asserted anyway) and (ii) sign-extended from bit 43 (bits 44..63 all equal

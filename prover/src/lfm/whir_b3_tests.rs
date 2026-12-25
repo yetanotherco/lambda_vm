@@ -4232,10 +4232,3 @@ fn route2_parity_every_step_draws_c2() {
         assert_eq!(increments[0], model, "the odd tail's increment");
     });
 }
-
-// ---------------------------------------------------------------------------
-// Route 2 (review R-ROUTE2-CHAIN M1): the composed data-shape chain with the
-// data-shape member shares, through the leaf's own entry
-// (`emit_stacked_verify_chains_gamma` with a `BoundedChain`), on a real host
-// stacked proof at the default BLAKE3 format, against the native chain.
-// ---------------------------------------------------------------------------
