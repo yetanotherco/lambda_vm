@@ -3989,8 +3989,8 @@ pub(crate) struct EntryWalk {
     /// Template ids neither the release ROM holds nor this walk may take from its own derivation
     /// ([`local_bodies`]), distinct, in id order.
     pub(crate) missing: Vec<u128>,
-    /// The ROM and its facts with the templates the ROM lacks that this walk emitted and derived
-    /// itself; `None` when the ROM holds every template.
+    /// The templates this walk emitted and derived itself, for a program whose ROM is empty; `None`
+    /// under any other ROM, which is to hold every template.
     pub(crate) local: Option<(RomMap, FactsMap)>,
     /// The units of page order version 2: each group's leaves (the non-empty ones).
     pub(crate) units: Vec<(usize, usize)>,
@@ -4004,13 +4004,16 @@ pub(crate) struct EntryWalk {
 /// which is what a ROM's copy stands for. The ROM and the facts with them, and the ids still
 /// missing. An id that a macro record or a piece template NAMES was not emitted here, so it is
 /// never taken from the walk's bodies, whatever else derived it: it stays missing, and refused.
+///
+/// Only the empty ROM, of a program with no libraries, lacks them by design. A tuned release's is to
+/// hold every template its blocks need: under a ROM that holds any, each one it lacks stays missing.
 fn local_bodies(
     held: &Rom,
     parts: &WalkParts,
     lacking: Vec<u128>,
     (rom, facts): (&RomMap, &FactsMap),
 ) -> (Option<(RomMap, FactsMap)>, Vec<u128>) {
-    if lacking.is_empty() {
+    if lacking.is_empty() || !rom.is_empty() {
         return (None, lacking);
     }
     let mut named: IdMap<u128, ()> = IdMap::default();
@@ -4202,6 +4205,12 @@ pub(crate) fn schedule_entries(
         Some((rom, facts, _)) => local_bodies(ctx.rom, &parts, missing, (rom, facts)),
         None => (None, missing),
     };
+    if let Some((rom, _)) = &local {
+        super::super::kc_bundle::gate_walk(|w| {
+            w.local
+                .extend(rom.keys().filter(|h| !release.contains(h)).copied());
+        });
+    }
     let v2 = match units_with {
         Some((rom, facts, cache)) if missing.is_empty() => {
             let (rom, facts) = local.as_ref().map_or((rom, facts), |(r, f)| (r, f));
@@ -5634,8 +5643,9 @@ mod tests {
     }
     use super::*;
 
-    /// ★ A template the ROM lacks is taken from the walk's own bodies only when a group the walk
-    /// emitted has it and no macro record names it; else it stays missing, and the proof is refused.
+    /// ★ A template the ROM lacks is taken from the walk's own bodies only when the ROM is the empty
+    /// one, a group the walk emitted has it and no macro record names it; else it stays missing, and
+    /// the proof is refused.
     #[test]
     fn only_an_emitted_template_is_taken_from_the_walk() {
         let body = |n: u64| {
@@ -5701,6 +5711,15 @@ mod tests {
             none.is_none() && missing.is_empty(),
             "a full ROM is read as before"
         );
+        // A tuned ROM, holding one of them: what it lacks is refused, emitted here or not.
+        let tuned: RomMap = [(0xa, body(1).unwrap())].into_iter().collect();
+        let (none, missing) = local_bodies(
+            &held,
+            &parts(vec![group(false)]),
+            vec![0xc],
+            (&tuned, &facts),
+        );
+        assert!(none.is_none() && missing == [0xc]);
     }
 
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding

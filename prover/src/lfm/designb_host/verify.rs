@@ -4,7 +4,8 @@
 //!
 //! * The key ([`ReleaseKey`]): every level-1 body (a column template: per chip, each cell a
 //!   constant or a word plus an offset) by its template id. Read once per process from the file
-//!   [`KEY_ENV`] names. A leaf whose template the key does not hold is refused by name.
+//!   [`KEY_ENV`] names. A leaf whose template the key does not hold is refused by name; only under
+//!   the empty ROM, of a program with no libraries, does the walk use the body it derived itself.
 //! * The schedule ([`level1_schedule`]): per leaf of level 1, its template id and its words
 //!   (write base, B3L base, B2L base, outside words, value slots). ONE function: the walk
 //!   (`sched2`) in every `canon-tiers` build (which `designb-v3` implies); only without
@@ -1279,7 +1280,8 @@ impl EntrySchedule {
 /// ★ THE schedule source of the verifier: program `of` of `plan` (the closed block, or a
 /// two-card range leaf) by the walk ([`walk_schedule`]: under `canon-tiers`, where the walk is
 /// built), else by the stand-in (the program emitted and cut by the prover's own leaf cut, each
-/// leaf's template derived). A template the key lacks is refused by name either way. `kc` is the
+/// leaf's template derived). A template the key lacks is refused by name either way, but for the
+/// ones a walk under the empty ROM derived itself ([`super::sched2::EntryWalk::local`]). `kc` is the
 /// verify entry's [`KcPin`] (none: a walk with no K / C bundle).
 pub(crate) fn level1_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
@@ -1668,7 +1670,7 @@ fn walk_on(
     let with_units = Some((&key.rom, &key.facts, &state.preps));
     let mut ws =
         sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
-    // The templates the ROM lacks and the walk derived itself, beside the ROM's for this schedule.
+    // The templates the walk derived itself, for a program whose ROM is empty.
     let local = ws.local.take().map(|(rom, facts)| {
         eprintln!(
             "DBV LOCAL BODIES: {} templates the release key does not hold, derived by this walk",
@@ -1781,8 +1783,8 @@ fn walk_on(
     }
     if let Some(h) = ws.missing.first() {
         return Err(format!(
-            "design B verify: level 1 has {} templates named by a release macro or a piece \
-             template that the release key {} does not hold (first {h:032x}): refused",
+            "design B verify: level 1 has {} templates the release key {} does not hold (first \
+             {h:032x}): refused",
             ws.missing.len(),
             key.path
         ));
