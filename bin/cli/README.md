@@ -274,10 +274,14 @@ cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only
 A package is written whole or not at all, and never over another one or over a file (an empty
 directory that another process makes at its place in the last moment is replaced).
 
-`prove-program` takes new files only: a proof or an output that exists is refused before proving, as is
-a file system without hard links. It writes the two together, once the proof states that output, or
-neither. They are two files, not one atomic step: a reader that looks between them, or a crash there,
-can meet one alone.
+`prove-program` takes new files only. Before proving it refuses a proof or an output that exists, a path
+that does not end in a file name, a name in `.tmp` or `.link` (its temporary files have such names) and
+a file system without hard links. It writes the two once the proof states that output. With one writer
+both are there afterwards or neither is, with two exceptions, which the error names: a file that could
+not be removed again after a failure, and both files in place in a directory that could not be synced.
+They are two files, not one atomic step: a reader that looks between them can meet one alone, and a
+crash can leave one alone or temporary files. Two names that differ by letter case alone, on a volume
+that ignores it, are refused only after the prove.
 
 `import-release` copies the release's files and refuses a release that can't do what the package claims:
 no one-card tier file, another compression, a file cut short, or two bundles not made from the same

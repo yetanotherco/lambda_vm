@@ -335,8 +335,10 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
     }
 }
 
-/// Refuses, before a proof is made, a place that is taken or that it or its output can't be written to,
-/// and one place for both.
+/// Refuses, before a proof is made, a place that is taken or that no file could be put at
+/// ([`ensure_publishable`]), and one place for the proof and its output, also through another path to
+/// one directory. Two names that differ by letter case alone, on a volume that ignores it, are refused
+/// only when the files are written.
 fn writable(proof: &Path, output: Option<&Path>) -> Result<(), String> {
     let place = |path: &Path| -> Result<PathBuf, String> {
         let failed = |e| format!("{}: {e}", path.display());
@@ -509,5 +511,11 @@ mod tests {
             assert!(e.contains(word), "{e}");
         }
         writable(&at("absent/p"), None).expect_err("no such directory");
+        // Refused whichever of the two it is.
+        for name in ["p.1.0.tmp", "p.1.0.0.link", "o/"] {
+            let (odd, plain) = (at(name), at("p"));
+            writable(&odd, Some(&plain)).expect_err(name);
+            writable(&plain, Some(&odd)).expect_err(name);
+        }
     }
 }
