@@ -5700,6 +5700,37 @@ mod w_tests {
         );
     }
 
+    /// The rule an import holds a two-card release of the ethrex guest to, made from the length of its
+    /// output alone, is word for word the one the released design W range tier file states.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn the_w_rule_of_an_outputs_length_is_the_released_files() {
+        // The file's own text, between its header and its first entry.
+        const RELEASED: &str = "design B tier chain v1 | stop Wrap { polys: 2 } | last LastLevel { evaluated: \
+            true, first_fold: Some(4), final_poly: Vars(9), rate: Eight, shrink: Some(2), \
+            argue_bin: Some(30), grind: Some(27) } | levers WlfmLevers { prep: Evaluated, \
+            final_poly: Vars(9), fold: None, first_fold: Some(4), shrink: Some(2), argue_bin: \
+            Some(30), grind: Some(27), cuts: ChipCuts {}, witness_mult: false } | canon \
+            2616e2d4d421177451b0165c56f8862a975203a41b97a84f32e6e44e6548b151 | lean tail \
+            Some(16) / None | last level recut v1: heads and selects one table each, rounds in \
+            2^18 chunks and one rounded remainder, where its body is bounded at 300000 bytes \
+            or more | range join level 2 | leaves 2 | design W: a closing wrap a leaf at level \
+            2 (never last), the join of the wraps by catalog legs at level 3, keyed by the \
+            wraps' shapes (every wrap's round form) | plan bits: top 52 child layout \
+            BlockLayout { state_words: 2, out_halves: 48, desc_words: 0, has_sum: true } cap \
+            mux Some(Packed) greedy lean tail false rounds Some(3) | W list \
+            82251ccb74df6f1b0a2fc33f79ec0f06c83d199383f116542a7d454054c2b15d";
+        let three = ProofCompression::Three;
+        let hex = RELEASED.rsplit(' ').next().unwrap();
+        let list: [u8; 32] =
+            std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+        let bits = WPlanBits::of_output(192);
+        let rule = w_rule(three.stop(), three.last(), 2, &list, &bits);
+        assert_eq!(String::from_utf8(rule).unwrap(), RELEASED);
+        // Another length is another rule.
+        assert_ne!(WPlanBits::of_output(48), bits);
+    }
+
     /// Design W: the range tier file's key holds every wrap's whole shape, its round form included
     /// (two wrap pairs that differ only in wrap 1's round form have two keys), and the W rule states
     /// the plan bits every W level is built under (other bits, another rule).
@@ -5742,12 +5773,6 @@ mod w_tests {
             bits.rule_words(),
             "plan bits: top 12 child layout BlockLayout { state_words: 2, out_halves: 4, \
              desc_words: 0, has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
-        );
-        // The release's own, for the ethrex guest's output, without a plan.
-        assert_eq!(
-            WPlanBits::of_output(192).rule_words(),
-            "plan bits: top 52 child layout BlockLayout { state_words: 2, out_halves: 48, \
-             desc_words: 0, has_sum: true } cap mux Some(Packed) greedy lean tail false rounds Some(3)"
         );
         for other in [
             WPlanBits {
