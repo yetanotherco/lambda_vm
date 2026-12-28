@@ -3287,6 +3287,18 @@ mod tests {
         }
     }
 
+    /// ★ The release shape table is the VM's: every program's has one digest, though it is built from
+    /// an ELF. A bundle states it, so a bundle made with one program's table is held to the same
+    /// table under another's.
+    #[test]
+    fn every_programs_shape_table_is_one() {
+        let of = |elf: &[u8]| ShapeTable::from_release(elf).expect("a table").digest();
+        let other = include_bytes!("testdata/range-levels-v88.elf");
+        assert_ne!(ELF, other);
+        assert_eq!(of(ELF), of(other));
+        assert_eq!(of(ELF), of(include_bytes!("testdata/basic-program.elf")));
+    }
+
     /// ★ The release shape table, which builds a kind once and shares it across the heights, holds
     /// what building every (kind, height) on its own gives: the same heights held and left out,
     /// and for each the same layout, bus shapes (every field: `Debug` is derived), digest,

@@ -187,7 +187,10 @@ impl KcBuild for LfmBuilder {
                 );
                 e
             }
-            ConstUse::Pool(v) => self.ext_const(&v),
+            ConstUse::Pool(v) => {
+                self.no_undecided_request();
+                self.ext_const(&v)
+            }
         }
     }
     /// Inside an admitted K / C body the code's row is its key's ([`LfmBuilder::kc_code`], each
@@ -230,7 +233,10 @@ impl KcBuild for LfmBuilder {
                 );
                 f
             }
-            ConstUse::Pool(v) => self.felt_const(v),
+            ConstUse::Pool(v) => {
+                self.no_undecided_request();
+                self.felt_const(v)
+            }
         }
     }
     /// As [`KcBuild::ext_code`].

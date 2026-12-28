@@ -107,9 +107,8 @@ thread_local! {
     pub(super) static SEG_CLASS: std::cell::Cell<char> = const { std::cell::Cell::new('?') };
 }
 
-/// The release prologue's digest: BLAKE3 over a domain tag, the constant count, then each
-/// release constant's address and canonical lanes, in program order (the K / C key's pin of the
-/// prologue every pooled request resolves against).
+/// The release prologue's digest ([`prologue_digest_of`]) from its instructions, in program order
+/// (the K / C key's pin of the prologue every pooled request resolves against).
 pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
     let consts: Vec<(u64, [u64; 4])> = instrs
         .iter()
@@ -582,7 +581,7 @@ pub(super) fn rc4_bytes(v: &mut Vec<u8>, r: &Rc) {
     }
 }
 
-/// One record of a `DBMAC004` file (little endian, LEB128 counts and words): the record's bodies
+/// One record of a `DBMAC005` file (little endian, LEB128 counts and words): the record's bodies
 /// once each (16 bytes each, in first use), then per run its body's number, its count and width,
 /// a flag for a stride that is not all zero (then the strides, zigzag), and its recipes
 /// ([`rc4_bytes`]); then the literal lanes, the three bases, the outputs, the `unread` offsets

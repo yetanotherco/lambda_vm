@@ -35,7 +35,7 @@ type Aff = Affine<GoldilocksExtension>;
 type Shape = InteractionShape<GoldilocksExtension>;
 
 /// The key's domain tag and version.
-pub(crate) const KC_SHAPE_DOMAIN: &[u8; 8] = b"KCSHAPE1";
+pub(crate) const KC_SHAPE_DOMAIN: &[u8; 8] = b"KCSHAPE2";
 
 /// The canonical key writer ([`KcShape`]'s grammar).
 pub(crate) struct KeyW {

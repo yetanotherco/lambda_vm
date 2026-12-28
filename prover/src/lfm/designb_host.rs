@@ -4180,7 +4180,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// Writes `rom` to `path` as the release ROM file (`DBROM003`, [`verify::rom_file`]), after the
+    /// Writes `rom` to `path` as the release ROM file (`DBROM004`, [`verify::rom_file`]), after the
     /// whole-ROM checks a verifier no longer runs: `order` must be the positional order of
     /// [`rom_digest`] (the release build's), and every body is stored under its own id.
     pub(crate) fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
@@ -4194,7 +4194,7 @@ pub(crate) mod tests {
         std::fs::write(path, verify::rom_file(held)).expect("write the ROM");
     }
 
-    /// Reads a release ROM file: `DBROM003` by the verifier's reader ([`verify::parse_rom`]), and
+    /// Reads a release ROM file: `DBROM004` by the verifier's reader ([`verify::parse_rom`]), and
     /// a `DBROM002` file (the format before per-body digests, for converting old release files)
     /// with its whole-ROM checks ([`load_rom2`]).
     pub(crate) fn load_rom(path: &str) -> Result<HashMap<u128, Option<Arc<Body>>>, String> {
@@ -4929,9 +4929,9 @@ mod release_rule_tests {
         assert!(r.is_err(), "the ROM build refuses it");
     }
 
-    /// Test release files only (`--ignored`; the release build writes `DBROM003` itself): the
+    /// Test release files only (`--ignored`; the release build writes `DBROM004` itself): the
     /// `DBROM002` ROM `KCROM_ROM_IN`, read with every whole-ROM check (ids, positional order, the
-    /// recomputed digest), written as `DBROM003` to `KCROM_ROM_OUT` and read back by the verifier's
+    /// recomputed digest), written as `DBROM004` to `KCROM_ROM_OUT` and read back by the verifier's
     /// reader.
     #[test]
     #[ignore = "converts the ROM file the environment names"]
@@ -4943,7 +4943,7 @@ mod release_rule_tests {
         let rom = load_rom(&from).expect("a DBROM002 ROM");
         let (dig, order) = rom_digest(&rom);
         save_rom(&to, &rom, &order);
-        let back = load_rom(&to).expect("the DBROM003 ROM reads");
+        let back = load_rom(&to).expect("the DBROM004 ROM reads");
         assert_eq!(rom_digest(&back).0, dig);
         let pin = verify::rom_index(&std::fs::read(&to).unwrap())
             .expect("an index")

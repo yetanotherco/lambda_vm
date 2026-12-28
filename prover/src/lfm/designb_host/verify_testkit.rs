@@ -22,7 +22,7 @@ pub(crate) fn body_bytes(b: &Body) -> Vec<u8> {
     v
 }
 
-/// ★ The `DBROM003` file of `bodies` (each under its id; [`parse_rom`]'s inverse): the index in id
+/// ★ The `DBROM004` file of `bodies` (each under its id; [`parse_rom`]'s inverse): the index in id
 /// order, its digest in the header ([`rom_index`]'s rule).
 pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Vec<u8> {
     let mut all: Vec<(u128, Vec<u8>)> = bodies.map(|(h, b)| (h, body_bytes(b))).collect();

@@ -1953,14 +1953,22 @@ fn expand_runs(
 }
 
 /// [`prologue_digest`] over the release constants as `(address, canonical lanes)`, in program
-/// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]).
+/// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]): the
+/// LAYOUT of the prologue. Every constant's address, and the value of each word of the VM's list
+/// ([`super::super::l1_release::is_release_word`]); a program's prepared root is stated as a root at
+/// its address, without its value. No admitted body reads a root (`kc_shape::admit`), so programs
+/// whose prologues are laid out alike share a key.
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"KCPROLOG");
+    h.update(b"KCPROLO2");
     h.update(&(consts.len() as u64).to_le_bytes());
     for (addr, value) in consts {
         h.update(&addr.to_le_bytes());
+        if !super::super::l1_release::is_release_word(value) {
+            h.update(&0u64.to_le_bytes());
+            continue;
+        }
         h.update(&(value.len() as u64).to_le_bytes());
         for v in value {
             h.update(&v.to_le_bytes());
@@ -2383,15 +2391,20 @@ enum GroupOut {
 
 /// The release prologue's digest (its constants in address order, the instructions before the
 /// `release_end` mark at `release_pos`), the `|rel..` suffix of every group key: a record's reads of
-/// release constants are fixed addresses, valid only under the same prologue. Shared by the walk
-/// and the prover's layout v3 (which finds a K / C group's release macro by the same key).
+/// release constants are fixed addresses, valid only under the same layout of the prologue. As
+/// [`prologue_digest_of`], it holds every constant's address and the VM's words' values, and a
+/// program's root by its address alone: a record names a root by address, never by value, and every
+/// use of a record is held to the group's own structural stream. Shared by the walk and the prover's layout v3 (which finds a K / C group's release macro by the same key).
 pub(crate) fn release_rel(instrs: &[Instr], release_pos: usize) -> u128 {
     let mut h = Fh(0x7e1, release_pos as u64);
     for ins in &instrs[..release_pos] {
         if let Instr::Const { out, value, .. } = ins {
             h.u(out.0);
-            for v in value {
-                h.u(canon(v));
+            let word: [u64; 4] = core::array::from_fn(|i| canon(&value[i]));
+            let vm = super::super::l1_release::is_release_word(&word);
+            h.u(u64::from(vm));
+            if vm {
+                word.iter().for_each(|&x| h.u(x));
             }
         }
     }
@@ -4049,7 +4062,7 @@ fn macro_key_class(key: &str) -> Option<char> {
 }
 
 /// The magic of a release macro file ([`macros_bytes`], [`MacroFile`]).
-const MACROS_MAGIC: &[u8; 8] = b"DBMAC004";
+const MACROS_MAGIC: &[u8; 8] = b"DBMAC005";
 
 /// The width in bytes of the suite's macro digests (the header's and each record's). A file
 /// states its width (the byte after the magic); a file of another width is refused by name.
@@ -4073,8 +4086,8 @@ enum MacroPart {
 /// chosen (BLAKE3 in its derive-key mode, a context per part).
 fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
     let mut h = blake3::Hasher::new_derive_key(match part {
-        MacroPart::Header => "lambda-vm DBMAC004 header",
-        MacroPart::Record => "lambda-vm DBMAC004 record",
+        MacroPart::Header => "lambda-vm DBMAC005 header",
+        MacroPart::Record => "lambda-vm DBMAC005 record",
     });
     for p in pieces {
         h.update(p);
@@ -4341,25 +4354,27 @@ impl MacroTop {
         Self::read(MacroSrc::File(f), len)
     }
 
-    /// ★ A `DBMAC004` file (little endian) starts with the magic, the width of its digests (one
+    /// ★ A `DBMAC005` file (little endian) starts with the magic, the width of its digests (one
     /// byte, the suite's [`MACRO_DIGEST`]), the header's digest ([`macro_header_digest`]) and the
     /// header's length; then the header ([`MacroFile::of_top`]) and the records. Reads the header
-    /// and checks it against the stated digest. Refuses a `DBMAC003` file by name, a file of
+    /// and checks it against the stated digest. Refuses a `DBMAC003` or `DBMAC004` file by name, a file of
     /// another digest width by name, a truncated top or header, a header digest that differs and
     /// a read the system refuses (its error named).
     fn read(src: MacroSrc, len: usize) -> Result<Self, String> {
         let top = src
             .read(0, MACROS_TOP.min(len))
             .map_err(|e| format!("reading its first bytes: {e}"))?;
-        if top.len() >= 8 && &top[..8] == b"DBMAC003" {
-            return Err("a DBMAC003 file: this verifier reads DBMAC004 only".into());
+        for old in ["DBMAC003", "DBMAC004"] {
+            if top.starts_with(old.as_bytes()) {
+                return Err(format!("a {old} file: this verifier reads DBMAC005 only"));
+            }
         }
         if top.len() < 9 || &top[..8] != MACROS_MAGIC {
-            return Err("not a DBMAC004 file".into());
+            return Err("not a DBMAC005 file".into());
         }
         if top[8] as usize != MACRO_DIGEST {
             return Err(format!(
-                "a DBMAC004 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
+                "a DBMAC005 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
                 top[8]
             ));
         }
@@ -4388,7 +4403,7 @@ impl MacroTop {
     }
 }
 
-/// A release macro file (`DBMAC004`). [`MacroTop`] reads and checks its header against the
+/// A release macro file (`DBMAC005`). [`MacroTop`] reads and checks its header against the
 /// header's digest (the digest a verifier key pins); [`Self::of_top`] parses it and indexes every
 /// key. A record is read, checked against its digest in the header, decoded and checked the first
 /// time it is asked for ([`Self::get`]), and kept: a verify reads, hashes and decodes only the few
@@ -4911,7 +4926,7 @@ mod tests {
         assert!(refused(&d).contains(differs));
         let mut d = good.clone();
         d[8] = 40;
-        assert!(refused(&d).contains("a DBMAC004 file of 40-byte digests"));
+        assert!(refused(&d).contains("a DBMAC005 file of 40-byte digests"));
         // The header's digest is of its own domain: the same bytes hashed as a record (or with
         // plain BLAKE3) are not it.
         let hl = u64::from_le_bytes(good[MACROS_TOP - 8..MACROS_TOP].try_into().unwrap()) as usize;
@@ -4922,10 +4937,12 @@ mod tests {
         assert_ne!(*blake3::hash(head).as_bytes(), header);
         let mut d = good.clone();
         d[0] = b'X';
-        assert!(refused(&d).contains("not a DBMAC004 file"));
+        assert!(refused(&d).contains("not a DBMAC005 file"));
         let mut d = good.clone();
-        d[..8].copy_from_slice(b"DBMAC003");
-        assert!(refused(&d).contains("a DBMAC003 file"));
+        for old in ["DBMAC003", "DBMAC004"] {
+            d[..8].copy_from_slice(old.as_bytes());
+            assert!(refused(&d).contains(&format!("a {old} file")));
+        }
         assert!(refused(&good[..good.len() - 3]).contains("truncated"));
         let mut long = good.clone();
         long.push(0);
@@ -5086,7 +5103,7 @@ mod tests {
     }
 
     /// ★ The release converter and its decode-equal check: every record of the `DBMAC003` file at
-    /// `MACROS3` decodes to the same record from the `DBMAC004` file at `MACROS4` (written here
+    /// `MACROS3` decodes to the same record from the `DBMAC005` file at `MACROS4` (written here
     /// from the first when it does not exist), the same keys and no other. Prints both sizes, the
     /// header's size and its digest (the key's pin).
     #[test]
@@ -5099,7 +5116,7 @@ mod tests {
         if !std::path::Path::new(&p4).exists() {
             std::fs::write(&p4, macros_bytes(&old)).expect("MACROS4");
         }
-        let f = MacroFile::open_path(&p4).expect("a DBMAC004 file");
+        let f = MacroFile::open_path(&p4).expect("a DBMAC005 file");
         assert_eq!(f.len(), old.len(), "record count");
         for (k, r) in &old {
             let got = f
@@ -5112,7 +5129,7 @@ mod tests {
         let top = std::fs::read(&p4).unwrap()[..MACROS_TOP].to_vec();
         let hl = u64::from_le_bytes(top[MACROS_TOP - 8..].try_into().unwrap());
         println!(
-            "DBMAC004 DECODE-EQUAL {} records: DBMAC003 {} B -> DBMAC004 {n4} B (header {hl} B, \
+            "DBMAC005 DECODE-EQUAL {} records: DBMAC003 {} B -> DBMAC005 {n4} B (header {hl} B, \
              digest {})",
             old.len(),
             d3.len(),
@@ -6138,7 +6155,7 @@ mod tests {
                 );
                 ix
             });
-        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC004` file), the verifier's
+        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC005` file), the verifier's
         // walk with them: frozen, K and C groups captured on a hit.
         let macros = std::env::var("S2_MACROS").ok().map(|path| {
             let m = parse_macros(&std::fs::read(&path).expect("the macro file"))
