@@ -63,8 +63,7 @@ pub enum ProgramCommand {
         /// rows. With several inputs the shapes that hold the smaller ones together get entries too
         #[arg(long, default_value = "0")]
         tier_rungs: u32,
-        /// Take this tier file, made before for the same length of public output, and do not run the
-        /// program. Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
+        /// Take this tier file, made before for any program and output, and do not run the program. Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
         /// Take only a file you made, or build its entries again with `check-package`
         #[arg(long, conflicts_with_all = ["input", "tier_rungs"], value_hint = ValueHint::FilePath)]
         tiers: Option<PathBuf>,
