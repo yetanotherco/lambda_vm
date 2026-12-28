@@ -1133,6 +1133,65 @@ mod tests {
         assert_eq!(recut_from(0, &w_join, &wide, three, 3, Some(3)), None);
     }
 
+    /// ★ A level that fits the wrap but whose instruction columns nearly fill a power of two and spill
+    /// into a second polynomial (33,265,760 cells of 2^25, in the table order) is not a chain's last:
+    /// the last level opens them as one, so a prover fails on it after its tier entry was made. The
+    /// same level with half as many select rows, which fit, is the last.
+    #[test]
+    fn a_level_whose_fixed_columns_spill_does_not_end_a_chain() {
+        use crate::lfm::levels::{self, ChainKind, LevelStop};
+        use crate::lfm::wlfm::{
+            WlfmPrebuild, WlfmPrep, closing_artifacts_from_shape, closing_stack_layout,
+        };
+        let last = crate::lfm::last_level::ProofCompression::Four.last();
+        let k = 1024usize;
+        // The level's build under any levers, from its shape: as many roots as its stack has trees.
+        let level = |muxes: usize| {
+            let rows = [1, 512, 512, 64, 128, 128, 64, 0, 256];
+            let lfm: Vec<Vec<usize>> = rows.map(|n| vec![(n * k).max(32)]).to_vec();
+            let b3l = lean(&[64 * k, 64 * k], &[32 * k], &[muxes]);
+            move |rate, levers| {
+                (1..4)
+                    .find_map(|roots| {
+                        let roots = vec![Commitment::default(); roots];
+                        closing_artifacts_from_shape(
+                            lfm.clone(),
+                            b3l.clone(),
+                            rate,
+                            levers,
+                            Some(2),
+                            roots,
+                        )
+                        .ok()
+                    })
+                    .map(WlfmPrebuild::of_shape)
+                    .ok_or_else(|| "a level's shape".to_string())
+            }
+        };
+        let decided = |muxes: usize| {
+            let levers = levels::levers_bound(last, ChainKind::TierClosing, 2, true);
+            let build = level(muxes)(last.rate, levers).expect("its shape");
+            let a = build.artifacts();
+            assert!(
+                levels::fits_wrap(a, last.rate, 2).expect("a size"),
+                "it fits"
+            );
+            let (_, fixed) =
+                closing_stack_layout(&a.counts, &a.table_num_vars, &a.config).expect("a layout");
+            let stop = LevelStop::Wrap { polys: 2 };
+            let kind = ChainKind::TierClosing;
+            let built = levels::prepare_as_level_bound(stop, 2, last, kind, level(muxes));
+            let prep = built.expect("a level").artifacts().prep;
+            (fixed.num_polys(), prep)
+        };
+        assert_eq!(
+            decided(128 * k),
+            (2, WlfmPrep::Closing),
+            "closed by another"
+        );
+        assert_eq!(decided(64 * k), (1, WlfmPrep::ClosingHost), "the last");
+    }
+
     /// Why a rebuild holds an entry past the wrap's stop
     /// ([`crate::lfm::levels::holds_old_last`]): the last level of entry 60 of design W's released
     /// one-card file fits the wrap as the chain's stop decision reads it, and does not once recut,
