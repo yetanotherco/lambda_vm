@@ -455,6 +455,7 @@ enum Commands {
     /// K / C walk in its shadow arm (the bundle's replay must equal capture). Passes when every
     /// proof verifies and every record of the bundle is visited; run it under `env -i` with only
     /// PATH and the design B paths (anything else refuses)
+    #[cfg(feature = "release-tools")]
     KcReleaseGate {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
@@ -589,8 +590,8 @@ fn main() -> ExitCode {
             | Commands::VerifierKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
-            | Commands::KcReleaseGate { .. }
     ) || is_program(&cli.command)
+        || is_release_gate(&cli.command)
     {
         // A LAMBDA_VM_* or LFM_* word this build does not read refuses the
         // command before anything runs (`prover::env_words`).
@@ -792,6 +793,7 @@ fn main() -> ExitCode {
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),
+        #[cfg(feature = "release-tools")]
         Commands::KcReleaseGate {
             elf,
             verifier_key,
@@ -817,17 +819,31 @@ fn is_program(command: &Commands) -> bool {
     }
 }
 
+/// Whether `command` is the release gate (built with `release-tools` only): it verifies proofs, so
+/// it takes the same posture as `verify`.
+fn is_release_gate(command: &Commands) -> bool {
+    #[cfg(feature = "release-tools")]
+    return matches!(command, Commands::KcReleaseGate { .. });
+    #[cfg(not(feature = "release-tools"))]
+    {
+        let _ = command;
+        false
+    }
+}
+
 /// `kc-release-gate`: the K / C bundle's release gate (`prover::lfm::kc_release::kc_release_gate`).
+#[cfg(feature = "release-tools")]
 fn cmd_kc_release_gate(
     elf: &Path,
     key: &Path,
     prover_bundle: &Path,
     proofs: &[PathBuf],
 ) -> Result<(), String> {
+    // The key first: one this build refuses is named before a release file is read.
+    let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let prover_bundle = std::fs::read(prover_bundle)
         .map_err(|e| format!("Failed to read {}: {e}", prover_bundle.display()))?;
-    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let key = read_verifier_key(Some(key))?.ok_or("no verifier key")?;
     let proofs = proofs
         .iter()
         .map(|p| Ok((p.display().to_string(), read_block_proof(p)?)))
@@ -1076,6 +1092,25 @@ fn bundle_field() -> String {
         .unwrap_or_default()
 }
 
+/// What a cluster series asks of its resident coordinator.
+trait SeriesCoordinator {
+    /// Proves `input` into the new file `output`: the proving seconds and the
+    /// cycles.
+    fn prove(&mut self, input: &Path, output: &Path) -> Result<(f64, u64), String>;
+    /// A block's end: the freed host pages of its job.
+    fn purge(&mut self);
+}
+
+impl SeriesCoordinator for cluster_runner::ResidentCoordinator {
+    fn prove(&mut self, input: &Path, output: &Path) -> Result<(f64, u64), String> {
+        self.prove_file_unchecked_to(input, output)
+            .map_err(|e| e.to_string())
+    }
+    fn purge(&mut self) {
+        cluster_runner::ResidentCoordinator::purge(self);
+    }
+}
+
 /// Prove the input series with one resident coordinator and workers.
 fn cmd_prove_cluster_series(
     elf: &Path,
@@ -1086,8 +1121,8 @@ fn cmd_prove_cluster_series(
     verifier_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
-    // Read here only to refuse a bad value before the first block: the join
-    // reads it for each block.
+    // Read here only to refuse a bad value before the first block: the proving
+    // path reads the setting when it needs it.
     prover::lfm::last_level::wrap_stream_setting()?;
     let key = read_verifier_key(verifier_key)?;
     // Read once, within the cluster's limit.
@@ -1100,6 +1135,20 @@ fn cmd_prove_cluster_series(
     let mut coordinator =
         cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
             .map_err(|e| format!("cluster: {e}"))?;
+    prove_cluster_blocks(&mut coordinator, blocks, &total, || {
+        flush_series_line(stdin)
+    })
+}
+
+/// Every block of the series to the coordinator, in order; a block it refuses
+/// is FAILED and the series goes on. `flush` sends a block's line out, before
+/// the coordinator's purge.
+fn prove_cluster_blocks(
+    coordinator: &mut impl SeriesCoordinator,
+    blocks: SeriesBlocks<'_>,
+    total: &str,
+    flush: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let series = Instant::now();
     let mut count = 0;
     let mut failed = 0;
@@ -1109,9 +1158,9 @@ fn cmd_prove_cluster_series(
         let (input, output) = match block? {
             Ok(paths) => paths,
             Err(unnamed) => {
-                print_unnamed_block(index, &total, unnamed);
+                print_unnamed_block(index, total, unnamed);
                 failed += 1;
-                flush_series_line(stdin)?;
+                flush()?;
                 continue;
             }
         };
@@ -1119,9 +1168,7 @@ fn cmd_prove_cluster_series(
         let wall = Instant::now();
         let lock_before = prover::block_whir::pinned_pool_lock_seconds();
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
-        let proved = coordinator
-            .prove_file_unchecked_to(&input, &output)
-            .map_err(|e| e.to_string());
+        let proved = coordinator.prove(&input, &output);
         let wall = wall.elapsed().as_secs_f64();
         let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
         let memory = ProcMemory::read().line(&before);
@@ -1149,7 +1196,7 @@ fn cmd_prove_cluster_series(
                 failed += 1;
             }
         }
-        flush_series_line(stdin)?;
+        flush()?;
         coordinator.purge();
     }
     println!(
@@ -1503,8 +1550,12 @@ fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String>
     path.map(|path| {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("Failed to read verifier key {}: {e}", path.display()))?;
-        VerifierKey::from_bytes(&bytes)
-            .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))
+        let key = VerifierKey::from_bytes(&bytes)
+            .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))?;
+        // Before the proof is read: its version alone would refuse it, naming no key.
+        key.check_build()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(key)
     })
     .transpose()
 }
@@ -2129,6 +2180,50 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    /// The cli's key reader takes a key that pins no release file in every build. One that pins some
+    /// is taken by a build with design B, and refused in another as soon as it is read, by its path
+    /// and by name: every command reads its key before it reads or makes a proof.
+    #[test]
+    fn a_pinning_key_is_refused_when_it_is_read_in_a_build_without_design_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str, key: VerifierKey| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, key.to_bytes()).unwrap();
+            read_verifier_key(Some(&path)).map(|key| key.expect("given"))
+        };
+        let key = || VerifierKey::new(b"the guest");
+        read("general.key", key()).expect("no pin");
+        let pinned = read("release.key", key().with_designb_macros([1; 32]));
+        // The linked prover says which build this is: its features can be on without the cli's.
+        match key().with_designb_macros([1; 32]).check_build() {
+            Ok(()) => assert_eq!(pinned.unwrap().designb_macros(), Some([1; 32])),
+            Err(why) => {
+                let e = pinned.unwrap_err();
+                assert!(e.ends_with(&why), "{e}");
+                assert!(e.contains("release.key: a design B verifier key"), "{e}");
+                assert!(e.contains("it pins the release macros"), "{e}");
+            }
+        }
+    }
+
+    /// The release gate asks its key before it reads the prover's bundle: with no bundle at the path
+    /// given, a build that refuses the key names the key, and one that takes it names the bundle.
+    #[cfg(feature = "release-tools")]
+    #[test]
+    fn the_release_gate_asks_its_key_before_it_reads_the_provers_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let key = VerifierKey::new(b"the guest").with_designb_kc_bundle([1; 32]);
+        std::fs::write(path("guest.elf"), b"the guest").unwrap();
+        std::fs::write(path("release.key"), key.to_bytes()).unwrap();
+        let (elf, bundle) = (path("guest.elf"), path("no-bundle"));
+        let e = cmd_kc_release_gate(&elf, &path("release.key"), &bundle, &[]).unwrap_err();
+        match key.check_build() {
+            Ok(()) => assert!(e.contains("no-bundle"), "{e}"),
+            Err(why) => assert!(e.contains("release.key: ") && e.ends_with(&why), "{e}"),
+        }
+    }
+
     /// A stream's line that names no file, or is not UTF-8, is its
     /// position's FAILED block and the series goes on at the next position;
     /// blank and `#` lines take none; only a failed read ends the series.
@@ -2186,16 +2281,54 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"an earlier proof");
     }
 
-    /// The cluster series hands every block to the coordinator, whatever its
-    /// input's size: the size says little about the block's cycles.
+    /// The cluster series hands every block to the coordinator once, whatever
+    /// its input's size (the size says little about the block's cycles), and
+    /// sends each block's line out before the purge; a block it refuses is
+    /// counted, and the series goes on and ends in error.
     #[test]
     fn the_cluster_series_sends_every_block_to_the_coordinator() {
-        let source = include_str!("main.rs");
-        let start = source.find("fn cmd_prove_cluster_series(").unwrap();
-        let body = &source[start..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        assert_eq!(body.matches(".prove_file_unchecked_to(").count(), 1);
-        assert!(!body.contains("prove_block_to("), "a one-card prove");
+        use std::cell::RefCell;
+        #[derive(Debug, PartialEq)]
+        enum Did {
+            Prove(PathBuf, PathBuf),
+            Flush,
+            Purge,
+        }
+        struct Fake<'a>(&'a RefCell<Vec<Did>>);
+        impl SeriesCoordinator for Fake<'_> {
+            fn prove(&mut self, input: &Path, output: &Path) -> Result<(f64, u64), String> {
+                let mut did = self.0.borrow_mut();
+                did.push(Did::Prove(input.to_owned(), output.to_owned()));
+                if input.ends_with("large.bin") {
+                    return Err("refused".into());
+                }
+                Ok((1.0, 1))
+            }
+            fn purge(&mut self) {
+                self.0.borrow_mut().push(Did::Purge);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sizes = [("small.bin", 1), ("large.bin", 8 << 20), ("last.bin", 512)];
+        let mut list = String::new();
+        for (name, bytes) in sizes {
+            let input = dir.path().join(name);
+            File::create(&input).unwrap().set_len(bytes).unwrap();
+            list += &format!("{}\n", input.display());
+        }
+        let expected: Vec<Did> = series_outputs(&list, dir.path())
+            .unwrap()
+            .into_iter()
+            .flat_map(|(input, output)| [Did::Prove(input, output), Did::Flush, Did::Purge])
+            .collect();
+        let did = RefCell::new(Vec::new());
+        let blocks = series_lines(list.as_bytes(), dir.path());
+        let ended = prove_cluster_blocks(&mut Fake(&did), blocks, "?", || {
+            did.borrow_mut().push(Did::Flush);
+            Ok(())
+        });
+        assert_eq!(did.into_inner(), expected);
+        assert_eq!(ended.unwrap_err(), "1 block(s) failed");
     }
 
     /// `verify` checks the chain configuration on both compression paths: the

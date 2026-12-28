@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::super::super::builder::kc_piece::{PieceLib, PieceRelease};
+#[cfg(test)]
 use super::super::super::instr::Instr;
 use super::super::super::whir_block::lean_plan::ShapeTable;
 use super::super::super::whir_block::{PartsOf, WhirBlockPlan};
@@ -53,17 +54,9 @@ pub(crate) struct PCut {
     pub(crate) spans: Vec<(usize, usize, &'static str)>,
     /// Per span its live key (the builder's exact lookup key, digested), or none (a scope span).
     pub(crate) keys: Vec<Option<[u8; 32]>>,
-    /// Leaves straddling a live call's edge (given to glue).
-    pub(crate) partial: usize,
-    pub(crate) instrs: usize,
-    pub(crate) straddle: usize,
-    pub(crate) emit_ms: f64,
-    pub(crate) cut_ms: f64,
-    /// Per span the builder state a replay must reproduce: instructions, constants, reads of
-    /// earlier constants (pool hits or constant ports), constants read after the span, front
-    /// reads, other port reads, out-wires (writes read after), selects with an output not read
-    /// inside the span (their unread decision lies outside), hints.
-    pub(crate) stats: Vec<[u64; 9]>,
+    /// The harness's measures of the cut.
+    #[cfg(test)]
+    pub(crate) measures: CutMeasures,
 }
 
 /// Group `g` of program `of` emitted after the front with its scope marks and the chain probes' steps, cut into
@@ -92,6 +85,7 @@ pub(crate) fn piece_cut(
     let _ = b.seal();
     let first = b.next_addr();
     b.resume_at(first, 0, &[])?;
+    #[cfg(test)]
     let t = Instant::now();
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
@@ -114,10 +108,14 @@ pub(crate) fn piece_cut(
     let lib = b.take_pieces();
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     let piece = b.seal();
+    #[cfg(test)]
     let emit_ms = t.elapsed().as_secs_f64() * 1e3;
+    #[cfg(test)]
     let n = piece.instrs.len();
+    #[cfg(test)]
     let t = Instant::now();
     let leaves = cut(&piece.instrs, &marks)?;
+    #[cfg(test)]
     let cut_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut inst: Vec<(usize, usize, &'static str)> = Vec::new();
     let mut stack: Vec<(usize, &'static str)> = Vec::new();
@@ -191,10 +189,13 @@ pub(crate) fn piece_cut(
     }
     spans.sort_by_key(|s| (s.0, std::cmp::Reverse(s.1)));
     let mut kept: Vec<(usize, usize, &'static str)> = Vec::new();
+    #[cfg(test)]
     let mut straddle = 0usize;
     for s in spans {
         match kept.last() {
-            Some(k) if s.0 < k.1 => {
+            Some(k) if s.0 < k.1 =>
+            {
+                #[cfg(test)]
                 if s.1 > k.1 {
                     straddle += 1;
                 }
@@ -202,83 +203,12 @@ pub(crate) fn piece_cut(
             _ => kept.push(s),
         }
     }
-    let end = piece.end_addr;
-    let na = end.saturating_sub(first) as usize;
-    let mut first_read = vec![u32::MAX; na];
-    let mut last_read = vec![0u32; na];
-    let mut wpos = vec![u32::MAX; na];
-    let mut wconst = vec![false; na];
-    let (mut rv, mut wv) = (Vec::new(), Vec::new());
-    for (i, ins) in piece.instrs.iter().enumerate() {
-        rv.clear();
-        ins.reads_into(&mut rv);
-        for a in &rv {
-            if a.0 >= first && a.0 < end {
-                let k = (a.0 - first) as usize;
-                if first_read[k] == u32::MAX {
-                    first_read[k] = i as u32;
-                }
-                last_read[k] = i as u32;
-            }
-        }
-        wv.clear();
-        ins.writes_into(&mut wv);
-        for a in &wv {
-            if a.0 >= first && a.0 < end {
-                let k = (a.0 - first) as usize;
-                wpos[k] = i as u32;
-                wconst[k] = matches!(ins, Instr::Const { .. });
-            }
-        }
-    }
-    let mut stats = Vec::with_capacity(kept.len());
-    for &(lo, hi, _) in &kept {
-        let mut st = [0u64; 9];
-        let read_after = |k: usize| first_read[k] != u32::MAX && last_read[k] as usize >= hi;
-        let unread_in = |k: usize| first_read[k] == u32::MAX || first_read[k] as usize >= hi;
-        for ins in &piece.instrs[lo..hi] {
-            st[0] += 1;
-            rv.clear();
-            ins.reads_into(&mut rv);
-            for a in &rv {
-                if a.0 < first {
-                    st[4] += 1;
-                } else if a.0 < end {
-                    let k = (a.0 - first) as usize;
-                    if (wpos[k] as usize) < lo {
-                        if wconst[k] {
-                            st[2] += 1;
-                        } else {
-                            st[5] += 1;
-                        }
-                    }
-                }
-            }
-            wv.clear();
-            ins.writes_into(&mut wv);
-            let ks: Vec<usize> = wv
-                .iter()
-                .filter(|a| a.0 >= first && a.0 < end)
-                .map(|a| (a.0 - first) as usize)
-                .collect();
-            match ins {
-                Instr::Const { .. } => {
-                    st[1] += 1;
-                    st[3] += ks.iter().filter(|&&k| read_after(k)).count() as u64;
-                }
-                Instr::Select { .. } => {
-                    st[7] += ks.iter().any(|&k| unread_in(k)) as u64;
-                }
-                Instr::Hint { .. } => st[8] += 1,
-                _ => {}
-            }
-            st[6] += ks.iter().filter(|&&k| read_after(k)).count() as u64;
-        }
-        stats.push(st);
-    }
+    #[cfg(test)]
+    let stats = span_stats(&piece, first, &kept);
     // A leaf goes to the outermost span holding its first instruction; a live call takes only
     // the leaves wholly inside it (a leaf over its edge is glue).
     let mut of = Vec::with_capacity(leaves.len());
+    #[cfg(test)]
     let mut partial = 0usize;
     let mut j = 0usize;
     for &(lo, hi, _) in &leaves {
@@ -288,11 +218,13 @@ pub(crate) fn piece_cut(
         let inside = j < kept.len() && kept[j].0 <= lo;
         let whole = inside && (!live_key.contains_key(&(kept[j].0, kept[j].1)) || hi <= kept[j].1);
         // A leaf over a live call's edge, from inside it or from before it.
+        #[cfg(test)]
         let straddles = live
             && !inside
             && j < kept.len()
             && kept[j].0 < hi
             && live_key.contains_key(&(kept[j].0, kept[j].1));
+        #[cfg(test)]
         if (inside && !whole) || straddles {
             partial += 1;
         }
@@ -306,13 +238,16 @@ pub(crate) fn piece_cut(
         leaves,
         of,
         keys,
-        partial,
         spans: kept,
-        instrs: n,
-        straddle,
-        emit_ms,
-        cut_ms,
-        stats,
+        #[cfg(test)]
+        measures: CutMeasures {
+            partial,
+            instrs: n,
+            straddle,
+            emit_ms,
+            cut_ms,
+            stats,
+        },
     })
 }
 
@@ -659,6 +594,12 @@ pub(crate) fn fit_cuts<'a>(
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "sched2_pcut_testkit.rs"]
+mod testkit;
+#[cfg(test)]
+pub(crate) use testkit::*;
 
 #[cfg(test)]
 mod tests {

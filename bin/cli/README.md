@@ -208,7 +208,8 @@ without them it is refused. The commands for one card (compression 4) and for de
 3) are in the top-level [README](../../README.md#release-files) and in the release folder's README.
 A pinning key is made by `lean_plan kcpin` from a key without a bundle; `cli verifier-key` makes a
 key of the general format, which pins no release file. A `--no-default-features` build verifies the
-general format and takes `--verifier-key` as an option.
+general format and takes `--verifier-key` as an option; it refuses, by name, a key that pins design B
+release files.
 
 `cli import-release` turns the release files and their key into a program package, which
 `cli verify-program` takes with no release word.

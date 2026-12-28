@@ -133,8 +133,8 @@ pub struct VmKey {
 /// The VM's own files: a ROM of no body and a macro library of no record.
 fn vm_files() -> (Vec<u8>, Vec<u8>) {
     (
-        host::rom_file(std::iter::empty()),
-        sched2::macros_bytes(&[]),
+        host::rom_file_of(&[], std::iter::empty()),
+        sched2::macros_file_of(&[]),
     )
 }
 
