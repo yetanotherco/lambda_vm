@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Subcommand, ValueHint};
-use executor::ethrex_output::ChainConfigHash;
+use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use prover::cluster_runner::{ensure_publishable, publish, publish_new_together};
 use prover::lfm::last_level::ProofCompression;
 use prover::lfm::output_slot;
@@ -197,7 +197,8 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 .iter()
                 .map(|path| read_private_input(Some(path)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let tiers = tiers.map(|path| read(&path)).transpose()?;
+            let given = tiers;
+            let tiers = given.as_deref().map(read).transpose()?;
             let new = NewProgram {
                 elf: &elf,
                 app: match (ethrex, digest) {
@@ -223,6 +224,13 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 made.tiers,
                 t.elapsed().as_secs_f64()
             );
+            if let Some(path) = given {
+                println!(
+                    "The tier entries were taken from {}, not derived: `check-package` builds them \
+                     again from the ELF",
+                    path.display()
+                );
+            }
             Ok(())
         }
         ProgramCommand::CheckPackage { package, input } => {
@@ -290,8 +298,10 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     Some((path, output_slot::output_of_run(&elf, input.clone())?))
                 }
             };
-            // The proof and the output are written together, once the proof's own statement is one
-            // the package's verifier takes and states that output.
+            // The files are placed once the proof's own statement is one the package's verifier takes
+            // and states that output. They are two steps, the output first: a reader can meet the
+            // output alone, never the proof alone (a power loss can leave either). A file already at
+            // either place makes the write fail, and is not replaced (`publish_new_together`).
             let write = |public_output: &[u8], proof: &[u8]| {
                 let refused = |e| format!("the proof is not written: {e}");
                 prover.takes(public_output).map_err(refused)?;
@@ -379,6 +389,36 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
 }
 
+/// What a verify takes from the package without deriving it again, and what settles it. The advice to
+/// run `check-package` is left out for an ethrex package: it may be a tuned release's, whose files
+/// `check-package` refuses because the ELF alone does not give them.
+fn trusted(app: App) -> String {
+    let said = "The package's prepared roots and tier entries were not derived from its ELF here: \
+                compare the program key with a known-good one";
+    match app {
+        App::Ethrex => said.into(),
+        App::Raw | App::Digest => format!("{said}, or derive them with `check-package`"),
+    }
+}
+
+/// The ethrex guest's output, a field a line.
+fn ethrex_lines(output: &EthrexOutput) -> String {
+    let count = &output.transaction_count;
+    let count = match count.split_last_chunk::<8>() {
+        Some((high, low)) if high.iter().all(|b| *b == 0) => u64::from_be_bytes(*low).to_string(),
+        _ => format!("0x{}", hex(count)),
+    };
+    format!(
+        "Initial state hash: 0x{}\nFinal state hash: 0x{}\nLast block hash: 0x{}\nChain ID: {}\n\
+         Transaction count: {count}\nChain configuration hash: {}",
+        hex(&output.initial_state_hash),
+        hex(&output.final_state_hash),
+        hex(&output.last_block_hash),
+        output.chain_id,
+        output.chain_config_hash
+    )
+}
+
 fn verify(
     package: &Path,
     proofs: &[PathBuf],
@@ -394,6 +434,7 @@ fn verify(
         hex(&verifier.program()),
         t.elapsed().as_secs_f64()
     );
+    println!("{}", trusted(verifier.app()));
     if !outputs.is_empty() && (verifier.app() != App::Digest || outputs.len() != proofs.len()) {
         return Err(format!(
             "--output-file is for a program in digest mode, one a proof: {} for {} proofs",
@@ -428,11 +469,9 @@ fn verify(
             (App::Raw, _) => verifier
                 .verify(&bytes)
                 .map(|v| (v.key, v.program, format!("Output: {}", hex(&v.output)))),
-            (App::Ethrex, _) => verifier.verify_ethrex(&bytes, chain).map(|v| {
-                let hash = v.output.chain_config_hash;
-                let said = format!("Chain configuration hash: {hash}");
-                (v.key, v.program, said)
-            }),
+            (App::Ethrex, _) => verifier
+                .verify_ethrex(&bytes, chain)
+                .map(|v| (v.key, v.program, ethrex_lines(&v.output))),
             (App::Digest, Some(output)) => verifier.verify_output(&bytes, output).map(|v| {
                 let n = output.len();
                 (v.key, v.program, format!("Output: the {n} bytes given"))
@@ -488,6 +527,44 @@ mod tests {
         ] {
             stamp(&bad).expect_err(&bad);
         }
+    }
+
+    /// A verify says what it took from the package, and names `check-package` only where that command
+    /// takes the package.
+    #[test]
+    fn a_verify_says_what_it_did_not_derive() {
+        for (app, advised) in [(App::Raw, true), (App::Digest, true), (App::Ethrex, false)] {
+            let said = trusted(app);
+            assert!(said.contains("not derived from its ELF here"), "{said}");
+            assert!(said.contains("compare the program key"), "{said}");
+            assert_eq!(said.contains("`check-package`"), advised, "{said}");
+        }
+    }
+
+    #[test]
+    fn an_ethrex_output_is_printed_by_field() {
+        let mut bytes = [0; 192];
+        for (i, field) in bytes.chunks_mut(32).enumerate() {
+            match i {
+                3 | 4 => field[30..].copy_from_slice(&[1, i as u8]),
+                _ => field.fill(i as u8 + 1),
+            }
+        }
+        let lines = |bytes: &[u8]| ethrex_lines(&EthrexOutput::decode(bytes).unwrap());
+        let of = |byte: &str| byte.repeat(32);
+        let want = format!(
+            "Initial state hash: 0x{}\nFinal state hash: 0x{}\nLast block hash: 0x{}\n\
+             Chain ID: 259\nTransaction count: 260\nChain configuration hash: 0x{}",
+            of("01"),
+            of("02"),
+            of("03"),
+            of("06")
+        );
+        assert_eq!(lines(&bytes), want);
+        // A count past 64 bits is not cut.
+        bytes[128] = 9;
+        let count = format!("Transaction count: 0x09{}0104", "00".repeat(29));
+        assert!(lines(&bytes).contains(&count));
     }
 
     #[test]
