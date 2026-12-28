@@ -232,8 +232,21 @@ fn import_it(dir: &Path) {
     );
     let three = ProofCompression::Three;
     refused(slot, three, release(false), None, "another chain rule");
-    let raw = (App::Raw, 32);
-    refused(raw, level, release(false), None, "another length of output");
+    // The release's files are for every output, so none of them contradicts a wrong length: the
+    // package made takes no proof of the program.
+    let wrong = dir.join("wrong-length.pkg");
+    let raw = import(
+        &vm,
+        &guest(),
+        (App::Raw, 32),
+        level,
+        (release(false), None),
+        &wrong,
+    )
+    .expect("a package for another length");
+    let e = raw.takes(&[0; SLOT_BYTES]).unwrap_err();
+    assert!(e.contains("states 48 public bytes"), "{e}");
+    std::fs::remove_dir_all(&wrong).unwrap();
     let short = (App::Digest, 32);
     refused(short, level, release(false), None, "32 public bytes");
     let wrong = (release(true), made.join("files").join(NAMES[ROM]));
