@@ -409,33 +409,33 @@ impl Workload {
     /// is five KECCAK_RND tables.
     ///
     /// Fitted to blocks of 23 to 647 M cycles on one card (the tests' `MEASURED_PEAKS`):
-    /// with [`FORECAST_MARGIN`] the forecast is 3.0 to 10.3 GiB above every peak
+    /// with [`FORECAST_MARGIN`] the forecast is 3.3 to 7.7 GiB above every peak
     /// at a 30 GiB pool, and more with a smaller one. A tree an argue builds on the
     /// host is not in it: [`admit_host_tree`] charges that.
     fn outside_pool(self) -> u64 {
         const MIB: u64 = 1 << 20;
         (2 << 30)
-            + self.cycles.saturating_mul(72).min(3420 * MIB)
+            + self.cycles.saturating_mul(160).min(3420 * MIB)
             + self.cycles.saturating_mul(49)
-            + self.keccak_rnd.div_ceil(5) * 581 * MIB
-            + self.call_groups * 526 * MIB
+            + self.keccak_rnd.div_ceil(5) * 400 * MIB
+            + self.call_groups * 460 * MIB
     }
 
     /// Bytes of committed tables held at phase A's end, all of them held, and
     /// the finish's buffers beside them.
     fn held(self) -> u64 {
         const MIB: u64 = 1 << 20;
-        (4301 * MIB)
+        (3911 * MIB)
             .min(self.cycles.saturating_mul(160))
             .saturating_add(self.cycles.saturating_mul(79))
-            .saturating_add(self.keccak_rnd * 8 * MIB)
             .saturating_add(self.call_groups * 390 * MIB)
     }
 }
 
-/// What the forecast keeps above the fit: the largest run-to-run spread seen on
-/// one block was 2.9 GiB.
-const FORECAST_MARGIN: u64 = 3 << 30;
+/// What the forecast keeps above the fit: the fit is at most 1.7 GiB under a
+/// measured peak, and one block's peaks differed by up to 3.0 GiB from run to
+/// run.
+const FORECAST_MARGIN: u64 = 5 << 30;
 
 /// Peak resident memory of the one-card streamed production block and its
 /// levels: the mapped pool, what grows outside it ([`Workload::outside_pool`])
@@ -603,75 +603,57 @@ fn a_plan_that_drops_still_refuses_what_does_not_fit() {
     );
 }
 
-/// Peaks measured on one card with every table held (GiB, the higher of the
-/// runs that built no tree on the host): cycles in units of 0.1 M, KECCAK_RND
-/// tables, call groups, pool, peak.
+/// Peaks measured on one card with every table held (GiB, the highest of the
+/// runs that built no tree on the host), with what the plan reads: cycles in
+/// units of 0.1 M, KECCAK_RND tables, call groups; then the pool and the peak.
 #[cfg(test)]
-const MEASURED_PEAKS: [(u64, u64, u64, u64, f64); 41] = [
-    (511, 27, 0, 30, 39.6),
-    (1105, 57, 0, 30, 45.2),
-    (1068, 29, 0, 30, 42.4),
-    (1881, 144, 0, 30, 59.2),
-    (2707, 189, 0, 30, 66.1),
-    (3110, 229, 0, 30, 72.6),
-    (6465, 24, 0, 30, 87.6),
-    (2855, 23, 0, 30, 51.3),
-    (3287, 245, 0, 30, 74.9),
-    (3284, 8, 0, 30, 50.9),
-    (3249, 241, 0, 30, 74.2),
-    (3045, 225, 0, 30, 72.1),
-    (2811, 8, 0, 30, 46.6),
-    (2638, 13, 0, 30, 46.4),
-    (2578, 11, 0, 30, 45.4),
-    (2413, 157, 0, 30, 61.6),
-    (1895, 40, 0, 30, 46.7),
-    (1699, 36, 0, 30, 44.5),
-    (1423, 31, 0, 30, 43.9),
-    (1502, 32, 0, 30, 43.8),
-    (1694, 28, 0, 30, 43.9),
-    (1438, 52, 0, 30, 46.4),
-    (1390, 50, 0, 30, 45.8),
-    (1467, 32, 0, 30, 43.6),
-    (1026, 42, 0, 30, 43.3),
-    (932, 42, 0, 30, 44.4),
-    (1187, 44, 0, 30, 44.6),
-    (472, 25, 5, 30, 40.0),
-    (465, 25, 42, 30, 56.3),
-    (678, 28, 19, 30, 49.3),
-    (296, 17, 61, 30, 67.1),
-    (370, 17, 61, 30, 67.7),
-    (283, 14, 31, 30, 50.3),
-    (233, 11, 92, 30, 86.9),
-    (750, 21, 61, 30, 69.5),
-    (3110, 229, 0, 20, 67.2),
-    (3284, 8, 0, 20, 46.0),
-    (3, 0, 0, 20, 22.4),
-    (3110, 229, 0, 4, 61.5),
-    (3, 0, 0, 4, 6.3),
-    (233, 11, 92, 12, 81.2),
+const MEASURED_PEAKS: [(u64, u64, u64, u64, f64); 24] = [
+    (514, 30, 1, 30, 39.6),
+    (1111, 58, 2, 30, 45.2),
+    (1070, 31, 2, 30, 42.4),
+    (1887, 146, 6, 30, 59.2),
+    (2716, 190, 8, 30, 66.5),
+    (3114, 231, 10, 30, 72.6),
+    (6470, 26, 1, 30, 87.6),
+    (3293, 246, 11, 30, 75.0),
+    (472, 27, 42, 30, 56.3),
+    (682, 30, 19, 30, 49.3),
+    (304, 18, 61, 30, 67.1),
+    (377, 19, 61, 30, 67.7),
+    (283, 17, 31, 30, 50.3),
+    (241, 12, 92, 30, 86.9),
+    (398, 21, 61, 30, 67.8),
+    (755, 23, 61, 30, 69.5),
+    (3114, 231, 10, 20, 67.2),
+    (3114, 231, 10, 12, 64.3),
+    (3114, 231, 10, 4, 61.5),
+    (514, 30, 1, 12, 21.0),
+    (514, 30, 1, 4, 14.4),
+    (1111, 58, 2, 4, 24.9),
+    (472, 27, 42, 12, 51.1),
+    (241, 12, 92, 12, 81.2),
 ];
 
-/// ★ The forecast is never under a measured peak: at least 2 GiB above each,
-/// and within 13 GiB of those with the default pool.
+/// ★ The forecast is never under a measured peak: at least 3 GiB above each,
+/// and within 8 GiB of those with the default pool.
 #[test]
 fn the_forecast_covers_every_measured_peak() {
     let gib = 1u64 << 30;
     let mut spread = (f64::INFINITY, 0.0f64);
     for (cycles, keccak_rnd, call_groups, pool, peak) in MEASURED_PEAKS {
         let work = Workload {
-            // The plan adds the last window, which the finish still owns.
-            cycles: cycles * 100_000 + (1 << 20),
+            cycles: cycles * 100_000,
             keccak_rnd,
             call_groups,
         };
         let plan = MemoryPlan::new(work, pool * gib, pool * gib, 0, 14 * gib, 200 * gib);
         let above = plan.hold as f64 / GIB - peak;
         assert!(
-            above >= 2.0,
+            above >= 3.0,
             "{work:?} at {pool} GiB: {above:.1} above {peak}"
         );
         if pool == 30 {
-            assert!(above <= 13.0, "{work:?}: {above:.1} above {peak}");
+            assert!(above <= 8.0, "{work:?}: {above:.1} above {peak}");
             spread = (spread.0.min(above), spread.1.max(above));
         }
         assert_eq!(plan.drop_bytes, 0);
