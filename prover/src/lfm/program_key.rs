@@ -433,7 +433,7 @@ impl ProgramKey {
         if self.key.designb_tiers() != Some(TierFile::digest(tiers)) {
             return Err("the tier file is not the one the program key pins: refused".into());
         }
-        let file = one_card_tiers(tiers, self.compression, self.output_len)?;
+        let file = one_card_tiers(tiers, self.compression)?;
         let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
         let statement = counted(&program, input).map_err(|e| format!("the program's run: {e}"))?;
         self.takes(&statement.public_output)?;
@@ -476,8 +476,8 @@ pub struct NewProgram<'a> {
     pub inputs: &'a [Vec<u8>],
     /// Entries above the largest run's, each 2^(1/4) more rows on every chip than the one before.
     pub rungs: u32,
-    /// A tier file made before for the same output length, trusted as the ELF is ([`tiers_given`]):
-    /// the program is not run.
+    /// A tier file made before, for any program and output, trusted as the ELF is ([`tiers_given`]): the
+    /// program is not run.
     pub tiers: Option<&'a [u8]>,
 }
 
@@ -491,10 +491,10 @@ struct Tiers {
 
 /// The entries of a tier file made before, taken as they are: a file is trusted as the ELF is, since
 /// an entry's closing roots ARE the last level's program, and a wrong one lets a false proof pass.
-/// [`check`] builds each again. An entry depends on the level-1 shape and on the public output's
-/// length, not on the program. A shape no entry covers is refused by name when the program proves.
-fn tiers_given(new: &NewProgram<'_>, output_len: u32, file: &[u8]) -> Result<Tiers, String> {
-    let read = one_card_tiers(file, new.compression, output_len)?;
+/// [`check`] builds each again. An entry depends on the level-1 shape alone, not on the program nor
+/// on its output. A shape no entry covers is refused by name when the program proves.
+fn tiers_given(new: &NewProgram<'_>, file: &[u8]) -> Result<Tiers, String> {
+    let read = one_card_tiers(file, new.compression)?;
     Ok(Tiers {
         file: file.to_vec(),
         entries: read.entries.len(),
@@ -509,12 +509,8 @@ fn verifiable(compression: ProofCompression) -> Result<(), String> {
 }
 
 /// The one-card tier file `file`, held to what a package claims with it: entries of one card's chain
-/// at `compression`, at least one, each for an output of `output_len` bytes.
-fn one_card_tiers(
-    file: &[u8],
-    compression: ProofCompression,
-    output_len: u32,
-) -> Result<TierFile, String> {
+/// at `compression`, at least one, each with a block's public words.
+fn one_card_tiers(file: &[u8], compression: ProofCompression) -> Result<TierFile, String> {
     verifiable(compression)?;
     let read = TierFile::from_bytes(file)?;
     if read.first != 1 {
@@ -524,7 +520,7 @@ fn one_card_tiers(
     if read.entries.is_empty() {
         return Err("a tier file with no entry, which covers no proof: refused".into());
     }
-    read.holds_output(output_len)?;
+    read.holds_public_words()?;
     Ok(read)
 }
 
@@ -633,7 +629,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     let roots_s = t.elapsed().as_secs_f64();
 
     let tiers = match new.tiers {
-        Some(file) => tiers_given(new, output_len, file)?,
+        Some(file) => tiers_given(new, file)?,
         None => tiers_of_runs(new, output_len, &key)?,
     };
     let bundles = [&vm.verifier, &vm.prover].map(|stamp| vm.empty_bundle(new.elf, stamp));
@@ -778,7 +774,7 @@ pub fn import(
             }
             ROM => drop(host::parse_rom(&bytes).map_err(named)?),
             BUNDLE => bundle_of(&bytes, &vm.verifier, &joined, elf).map_err(named)?,
-            TIERS => drop(one_card_tiers(&bytes, compression, output_len).map_err(named)?),
+            TIERS => drop(one_card_tiers(&bytes, compression).map_err(named)?),
             RANGE_TIERS => {
                 let read = TierFile::from_bytes(&bytes).map_err(named)?;
                 let (stop, last) = (compression.stop(), compression.last());
@@ -803,7 +799,7 @@ pub fn import(
                     named("the release's range tier file names none: unset it: refused".into())
                 })?;
                 let (stop, last) = (compression.stop(), compression.last());
-                let bits = cluster_levels::WPlanBits::of_output(output_len);
+                let bits = cluster_levels::WPlanBits::of_format();
                 let whole =
                     |n| rule == cluster_levels::w_rule(stop, last, n, &list.digest(), &bits);
                 if !(2..=MOST_MACHINES).any(whole) {
@@ -1295,7 +1291,7 @@ mod tests {
         let five = ProofCompression::Five;
         let rule = TierFile::rule(five.stop(), five.last());
         let file = TierFile::new(rule, Vec::new()).unwrap().to_bytes();
-        let e = one_card_tiers(&file, five, 48).unwrap_err();
+        let e = one_card_tiers(&file, five).unwrap_err();
         assert!(e.contains("before its own query grind"), "{e}");
         let e = verifiable(ProofCompression::FiveWide).unwrap_err();
         assert!(e.contains("compression level 6"), "{e}");

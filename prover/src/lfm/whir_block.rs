@@ -1452,12 +1452,12 @@ impl WhirBlockPlan {
 
     /// What a leaf and a non-top node publish.
     pub fn child_layout(&self) -> BlockLayout {
-        BlockLayout::child(self.state_words(), out_halves(&self.public_output).len())
+        BlockLayout::child(self.state_words())
     }
 
     /// What the top node publishes.
     pub fn top_layout(&self) -> BlockLayout {
-        BlockLayout::top(self.state_words(), out_halves(&self.public_output).len())
+        BlockLayout::top(self.state_words())
     }
 
     /// ★ The whole block verified by ONE program (the recursion's level 1): the
@@ -2279,32 +2279,6 @@ pub(crate) fn run_trees(
     first..last + 1
 }
 
-/// The public output as the statement's 32-bit halves, little-endian, the last
-/// one zero-padded.
-pub fn out_halves(bytes: &[u8]) -> Vec<FE> {
-    super::keccak_host::pack_stream(bytes)
-}
-
-/// D13 piece 5: [`out_halves`] from the output's byte cells (descriptor v5's OUTPUT record: one
-/// cell a byte, digest-bound): each half the little-endian `u32` of four bytes. The record has
-/// exactly the entry's 192 bytes, so no half is padded.
-fn emit_out_halves(
-    b: &mut LfmBuilder,
-    bytes: &[super::builder::Felt],
-) -> Vec<super::builder::Felt> {
-    let _cs = super::builder::census_hook::Scope::new("emit_out_halves");
-    assert_eq!(bytes.len() % 4, 0, "the pinned output is whole halves");
-    let radix = b.felt_const(FE::from(256u64));
-    bytes
-        .chunks_exact(4)
-        .map(|c| {
-            let hi = b.mul_add(c[3], radix, c[2]);
-            let hi = b.mul_add(hi, radix, c[1]);
-            b.mul_add(hi, radix, c[0])
-        })
-        .collect()
-}
-
 /// The public output's bytes as literal slots ([`super::builder::LfmBuilder::felt_lit`]), one a byte.
 fn out_byte_lits(b: &mut LfmBuilder, bytes: &[u8]) -> Vec<super::builder::Felt> {
     let _cs = super::builder::census_hook::Scope::new("out_byte_lits");
@@ -2439,20 +2413,19 @@ pub(crate) fn finish_program_unadmitted(b: LfmBuilder) -> LfmProgram {
 }
 
 /// Whether `words`, a top proof's published words, claim the block: the plan's
-/// id and the public output, in the top layout. The state is bound across the
-/// children by the nodes.
+/// id, in the top layout. The id is the digest of the statement, which holds the
+/// public output's length and bytes, so the output is no word of its own. The
+/// state is bound across the children by the nodes.
 pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
     let layout = plan.top_layout();
-    claims_block(&layout, &plan.id, &plan.public_output, words)
+    claims_block(&layout, &plan.id, words)
 }
 
 /// [`top_claims`] over its parts: whether `words`, in `layout`, publish the
-/// block id `id` (every one of its [`super::block_node::ID_WORDS`] words) and
-/// the output `output`.
+/// block id `id` (every one of its [`super::block_node::ID_WORDS`] words).
 pub(crate) fn claims_block(
     layout: &BlockLayout,
     id: &Commitment,
-    output: &[u8],
     words: &[(u32, LfmWord)],
 ) -> bool {
     if words.len() != layout.total()
@@ -2465,15 +2438,10 @@ pub(crate) fn claims_block(
     }
     let id = id_words(id);
     (0..super::block_node::ID_WORDS).all(|h| words[layout.id(h)].1 == id[h])
-        && out_halves(output)
-            .iter()
-            .enumerate()
-            .all(|(i, v)| words[layout.out_half(i)].1 == base_word(*v))
 }
 
 /// The final proof's public statement with placeholders for its state. The
-/// block id and output follow the same derivation as `top_claims`, and the
-/// caller supplies the instruction-column digests computed from its points.
+/// block id follows the same derivation as `top_claims`, and the caller supplies the instruction-column digests computed from its points.
 pub(crate) fn tight_public_words(
     plan: &WhirBlockPlan,
     digests: &[LfmWord],
@@ -2483,7 +2451,6 @@ pub(crate) fn tight_public_words(
     words.extend(id_words(plan.id()));
     let state = layout.state(0)..layout.state(layout.state_words);
     words.resize(state.end, base_word(FE::zero()));
-    words.extend(out_halves(&plan.public_output).into_iter().map(base_word));
     words.extend_from_slice(digests);
     (words, state)
 }
@@ -5458,22 +5425,13 @@ fn emit_leaf_tail(
     // ---- the publishes, in `BlockLayout::child`'s order (the top's when
     // closed: no sum).
     if b.uniform_literals() {
-        // The id words and the output are the statement's: literal slots, the output's
-        // halves recomposed from its byte slots (a short last half padded with the zero
-        // release constant).
+        // The id words are the statement's: literal slots.
         for word in id_words(&plan.id) {
             let cell = b.digest_lit(word).as_cell();
             b.public(cell);
         }
         for cell in state.iter() {
             b.public(*cell);
-        }
-        let mut out = out_byte_lits(b, &plan.public_output);
-        while !out.len().is_multiple_of(4) {
-            out.push(b.felt_const(FE::zero()));
-        }
-        for half in emit_out_halves(b, &out) {
-            b.public(half.as_cell());
         }
     } else {
         for word in id_words(&plan.id) {
@@ -5482,10 +5440,6 @@ fn emit_leaf_tail(
         }
         for cell in state.iter() {
             b.public(*cell);
-        }
-        for half in out_halves(&plan.public_output) {
-            let felt = b.felt_const(half);
-            b.public(felt.as_cell());
         }
     }
     if !closed {
@@ -8141,10 +8095,9 @@ mod r2_tail_tests {
         out
     }
 
-    /// The cell target and halves (over hinted byte cells) beside the constant ones (over the
-    /// honest bytes), at nontrivial `z, α`: publishes [cell target, constant target, cell halves..,
-    /// constant halves..].
-    fn run(arena_bytes: &[u8], honest: &[u8]) -> (FEE, FEE, Vec<LfmWord>, Vec<LfmWord>) {
+    /// The cell target (over hinted byte cells) beside the constant one (over the honest bytes), at
+    /// nontrivial `z, α`.
+    fn run(arena_bytes: &[u8], honest: &[u8]) -> (FEE, FEE) {
         let mut b = LfmBuilder::new();
         let arena = b.declare_arena(arena_bytes.len() as u32);
         let cells: Vec<crate::lfm::builder::Felt> = (0..arena_bytes.len() as u32)
@@ -8164,13 +8117,6 @@ mod r2_tail_tests {
         let t_const = emit_expected(&mut b, honest, 0, z, alpha);
         b.public(t_cells.as_cell());
         b.public(t_const.as_cell());
-        for h in emit_out_halves(&mut b, &cells) {
-            b.public(h.as_cell());
-        }
-        for h in out_halves(honest) {
-            let f = b.felt_const(h);
-            b.public(f.as_cell());
-        }
         let program = compile(b.finish());
         let words: Vec<LfmWord> = arena_bytes
             .iter()
@@ -8182,39 +8128,29 @@ mod r2_tail_tests {
             .iter()
             .map(|(_, w)| *w)
             .collect();
-        let n = honest.len() / 4;
         (
             word_as_ext(&p[0]).expect("ext"),
             word_as_ext(&p[1]).expect("ext"),
-            p[2..2 + n].to_vec(),
-            p[2 + n..2 + 2 * n].to_vec(),
         )
     }
 
     #[test]
     fn the_tail_from_output_cells_is_the_constant_tail() {
         let out = output();
-        let (tc, tk, hc, hk) = run(&out, &out);
+        let (tc, tk) = run(&out, &out);
         assert_eq!(tc, tk, "the COMMIT target from cells is the native one");
-        assert_eq!(
-            hc, hk,
-            "the published halves from cells are the native ones"
-        );
-        assert_eq!(hc.len(), 48);
     }
 
     /// The mutant `CommitReadsShadowByte`'s mirror: a changed live byte (the last, a zero byte,
-    /// and a middle one) moves the cell target and the halves: the tail reads the cells, so the
-    /// bus cannot close and the published output differs (the outer comparison refuses it).
+    /// and a middle one) moves the cell target: the tail reads the cells, so the bus cannot close.
     #[test]
-    fn a_changed_output_cell_moves_the_target_and_the_halves() {
+    fn a_changed_output_cell_moves_the_target() {
         let out = output();
         for at in [0usize, 95, 191] {
             let mut moved = out.clone();
             moved[at] = moved[at].wrapping_add(1);
-            let (tc, tk, hc, hk) = run(&moved, &out);
+            let (tc, tk) = run(&moved, &out);
             assert_ne!(tc, tk, "byte {at}: the target reads the cell");
-            assert_ne!(hc, hk, "byte {at}: the halves read the cell");
         }
     }
 }

@@ -259,11 +259,14 @@ fn recut_from(
     (recut_polys <= polys).then_some(recut)
 }
 
-/// The tier file's magic and version.
-const MAGIC: &[u8; 8] = b"DBTIER01";
+/// The tier file's magic and version (2: the public words hold the block's id and not its output, so
+/// an entry serves every output).
+const MAGIC: &[u8; 8] = b"DBTIER02";
 /// ★ Design B change U on two cards: the RANGE tier file's magic. Its entries are keyed by the
 /// range join's tier (level 2, [`TierFile::first`] = 2) and state the chain above the join.
-const MAGIC_RANGE: &[u8; 8] = b"DBTIERR1";
+const MAGIC_RANGE: &[u8; 8] = b"DBTIERR2";
+/// The files of version 1, whose entries were made for one length of public output.
+const MAGICS_OF_ONE_OUTPUT: [&[u8; 8]; 2] = [b"DBTIER01", b"DBTIERR1"];
 /// The most entries a tier file holds.
 const MAX_ENTRIES: usize = 1 << 20;
 /// The most roots or identities a list holds.
@@ -323,7 +326,7 @@ impl TierFile {
     ) -> Vec<u8> {
         let tiers = super::wlfm::canon_tiers::rule_digest();
         format!(
-            "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
+            "design B tier chain v2 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
              lean tail {:?} / {:?}",
             last.levers(),
             tiers.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -408,6 +411,13 @@ impl TierFile {
         let first = match &bytes[..MAGIC.len()] {
             m if m == MAGIC => 1,
             m if m == MAGIC_RANGE => 2,
+            m if MAGICS_OF_ONE_OUTPUT.iter().any(|old| m == *old) => {
+                return Err(
+                    "a tier file of version 1, whose entries are for one length of public output: \
+                     make it again: refused"
+                        .into(),
+                );
+            }
             _ => return Err("not a design B tier file (magic)".into()),
         };
         let (body, trailer) = bytes.split_at(bytes.len() - 32);
@@ -472,18 +482,15 @@ impl TierFile {
         })
     }
 
-    /// Refuses a one-card file with an entry made for another length of public output than
-    /// `output_len` bytes. The last level publishes the block's words and level 1's columns digest
-    /// and identity, one row of its PUBLIC table each, and an entry states that table's size: the
-    /// power of two that holds them. The lengths a package is made for (0, 32, 192, and a digest
-    /// slot's 48) have four sizes; two others may share one, which a proof under the entry then shows.
+    /// Refuses a one-card file with an entry whose last level publishes other words than a block's
+    /// (its id and state, level 1's columns digest and identity), one row of its PUBLIC table each:
+    /// an entry states that table's size, the power of two that holds them. The words are the same
+    /// for every program and every public output.
     #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
-    pub(crate) fn holds_output(&self, output_len: u32) -> Result<(), String> {
+    pub(crate) fn holds_public_words(&self) -> Result<(), String> {
         /// The PUBLIC table's place among an LFM level's groups.
         const PUBLIC: usize = 7;
-        let halves = super::keccak_host::num_stream_halves(output_len as usize);
-        let words = super::block_node::BlockLayout::top(super::whir_block::STATE_WORDS, halves)
-            .total()
+        let words = super::block_node::BlockLayout::top(super::whir_block::STATE_WORDS).total()
             + super::wlfm_leg::DIGEST_PUBLIC_WORDS
             + ID_WORDS;
         let want = words.next_power_of_two() as u64;
@@ -492,8 +499,8 @@ impl TierFile {
             let rows: u64 = rows.map(|&n| u64::from(n)).sum();
             if rows != want {
                 return Err(format!(
-                    "tier entry {i} has {rows} rows for the public words, and a proof with \
-                     {output_len} public bytes {want}: made for another length of output: refused"
+                    "tier entry {i} has {rows} rows for the public words, a block's take {want}: \
+                     refused"
                 ));
             }
         }
@@ -770,6 +777,33 @@ mod tests {
             upper_ids: vec![[x as u8; 32], [x as u8 + 1; 32]],
             last: shape(x / 2),
             last_roots: vec![[7; 32]],
+        }
+    }
+
+    /// A file of version 1 is refused by name, and an entry whose last level publishes another
+    /// count of words than a block's is refused.
+    #[test]
+    fn a_tier_file_for_one_output_length_is_refused() {
+        for (new, old) in [(MAGIC, b"DBTIER01"), (MAGIC_RANGE, b"DBTIERR1")] {
+            let first = if new == MAGIC { 1 } else { 2 };
+            let mut e = entry(64);
+            e.levels = first + 2;
+            let mut bytes = TierFile::new_at(first, b"rule".to_vec(), vec![e])
+                .unwrap()
+                .to_bytes();
+            TierFile::from_bytes(&bytes).expect("this version");
+            bytes[..8].copy_from_slice(old);
+            let end = bytes.len() - 32;
+            let digest = *blake3::hash(&bytes[..end]).as_bytes();
+            bytes[end..].copy_from_slice(&digest);
+            let e = TierFile::from_bytes(&bytes).unwrap_err();
+            assert!(e.contains("a tier file of version 1"), "{e}");
+        }
+        for (rows, takes) in [(8, true), (64, false), (16, false)] {
+            let mut e = entry(64);
+            e.last.lfm_chunks = vec![vec![rows]; 8];
+            let file = TierFile::new(b"rule".to_vec(), vec![e]).unwrap();
+            assert_eq!(file.holds_public_words().is_ok(), takes, "{rows}");
         }
     }
 

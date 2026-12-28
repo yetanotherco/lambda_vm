@@ -977,7 +977,7 @@ fn a_page_blocks_leg_holds_its_offset_at_the_blocks_height() {
 use crate::test_utils::asm_elf_bytes;
 
 use super::super::word::{LfmWord, word_as_ext};
-use super::{LeafChecks, block_leaf_arena, id_words, leaf_program_with, out_halves};
+use super::{LeafChecks, block_leaf_arena, id_words, leaf_program_with};
 
 /// The word format the box-tier tests prove and plan under: the Poseidon1
 /// base (the tree's), the default leaf scale.
@@ -1062,20 +1062,11 @@ fn share_sum(plan: &WhirBlockPlan, words: &[Vec<LfmWord>]) -> FEE {
         .fold(FEE::zero(), |a, b| a + b)
 }
 
-/// What every leaf publishes is the block's: the plan's id, one state, the
-/// public output; and the shares cancel.
-fn assert_leaves_claim_the_block(
-    name: &str,
-    plan: &WhirBlockPlan,
-    proof: &BlockWhirProof,
-    words: &[Vec<LfmWord>],
-) {
+/// What every leaf publishes is the block's: the plan's id and one state; and
+/// the shares cancel.
+fn assert_leaves_claim_the_block(name: &str, plan: &WhirBlockPlan, words: &[Vec<LfmWord>]) {
     let layout = plan.child_layout();
     let id = id_words(plan.id());
-    let out: Vec<LfmWord> = out_halves(&proof.public_output)
-        .into_iter()
-        .map(super::super::word::base_word)
-        .collect();
     for w in words {
         assert_eq!(w.len(), layout.total(), "{name}");
         let got: [LfmWord; super::super::block_node::ID_WORDS] =
@@ -1086,9 +1077,6 @@ fn assert_leaves_claim_the_block(
             words[0][layout.state(0)],
             "{name}: one state"
         );
-        for (i, half) in out.iter().enumerate() {
-            assert_eq!(w[layout.out_half(i)], *half, "{name}: the output");
-        }
     }
     assert_eq!(
         share_sum(plan, words),
@@ -1138,7 +1126,7 @@ fn word_block_leaves_execute_and_close_the_bus() {
         );
         let words = run_leaves(&plan, &proof, LeafChecks::ALL)
             .unwrap_or_else(|e| panic!("{name}: an honest leaf executes: {e}"));
-        assert_leaves_claim_the_block(name, &plan, &proof, &words);
+        assert_leaves_claim_the_block(name, &plan, &words);
         println!(
             "WORD BLOCK LEAVES {name}: {} groups · {} leaves · word tables {:?} · {} prepared",
             plan.num_groups(),
@@ -1406,7 +1394,7 @@ fn a_word_block_leaf_holds_its_prepared_pages() {
             "{settled:?}"
         );
         let words = run_leaves(&plan, &proof, LeafChecks::ALL).expect("the honest leaves");
-        assert_leaves_claim_the_block("prepared pages", &plan, &proof, &words);
+        assert_leaves_claim_the_block("prepared pages", &plan, &words);
         let page = honest
             .page_configs
             .iter()
@@ -1887,7 +1875,7 @@ fn word_block_leaves_over_page_blocks_execute_and_close_the_bus() {
         let name = format!("page runs 2^{run_log2}");
         let words = run_leaves(&plan, &proof, LeafChecks::ALL)
             .unwrap_or_else(|e| panic!("{name}: an honest leaf executes: {e}"));
-        assert_leaves_claim_the_block(&name, &plan, &proof, &words);
+        assert_leaves_claim_the_block(&name, &plan, &words);
         ids.push(*plan.id());
         println!(
             "WORD BLOCK LEAVES {name}: {} groups · {} leaves · {} page tables",

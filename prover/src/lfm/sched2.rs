@@ -63,7 +63,7 @@ pub(crate) mod prec;
 #[path = "sched2_stamp.rs"]
 pub(crate) mod stamp;
 
-/// Layout v3 ([`super::last_level::LAST_FILE_VERSION_DESIGNB_V3`]; 45 for design W): a K / C group's
+/// Layout v3 ([`super::last_level::LAST_FILE_VERSION_DESIGNB_V3`]; 57 for design W): a K / C group's
 /// closed items, from its release macro record.
 #[path = "sched2_kcclose.rs"]
 pub(crate) mod kcclose;

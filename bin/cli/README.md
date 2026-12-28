@@ -97,8 +97,8 @@ The first level verifies the base and each level above verifies the one below.
 The output file contains the block statement, the last level's proof, and the
 points at which the verifier evaluates each digested level's instruction columns.
 The file version is the profile's (`block_file_version`): in the default design B build
-44 at compression 4 and 45 at compression 3 (design W) for one card, 0xac for two cards
-with 0xad on W's last level. Older versions are refused by name.
+56 at compression 4 and 57 at compression 3 (design W) for one card, 0xb8 for two cards
+with 0xb9 on W's last level. Older versions are refused by name.
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
 **Design B is the cli's default build** (`designb-v3`). Its prove and verify read the release

@@ -986,14 +986,12 @@ fn the_join_refuses_a_root_changed_in_another_leafs_group() {
     refused_binding(&f.plan.child_layout(), &mixed, "state");
 }
 
-fn the_join_refuses_an_altered_share_and_an_altered_output() {
+fn the_join_refuses_an_altered_share() {
     let f = fixture();
     let layout = f.plan.child_layout();
-    for (index, check) in [(layout.sum(), "bus"), (layout.out_half(0), "out")] {
-        let mut changed = f.words.clone();
-        changed[1][index][0] += FE::from(1u64);
-        refused_binding(&layout, &changed, check);
-    }
+    let mut changed = f.words.clone();
+    changed[1][layout.sum()][0] += FE::from(1u64);
+    refused_binding(&layout, &changed, "bus");
 }
 
 fn the_join_refuses_no_carrier_and_two_carriers() {
@@ -2945,11 +2943,11 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
     let range_version = if cfg!(feature = "designb-v3") {
-        0xac
+        0xb8
     } else if cfg!(feature = "canon-tiers") {
-        0x89
+        0xbb
     } else {
-        0x88
+        0xba
     };
     assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_version);
     assert_eq!(CLUSTER_LAST_FILE_VERSION, 0x81);
@@ -3115,7 +3113,6 @@ fn three_leaves_refuse_a_tamper_in_the_last() {
         tampers.push((layout.id(half), 0, "id"));
     }
     tampers.push((layout.sum(), 0, "bus"));
-    tampers.push((layout.out_half(0), 0, "out"));
     for (index, lane, check) in tampers {
         let mut tampered = words.clone();
         tampered[2][index][lane] += FE::from(1u64);

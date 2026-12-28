@@ -27,9 +27,9 @@ use stark::proof::options::{BaseFormat, ProofOptions};
 use super::compiler::LfmProgram;
 use super::executor::execute;
 use super::instr::Instr;
-use super::whir_block::{WhirBlockPlan, block_leaf_arena, id_words, out_halves};
+use super::whir_block::{WhirBlockPlan, block_leaf_arena, id_words};
 use super::whir_chain::ChipRows;
-use super::word::{LfmWord, base_word, word_as_ext};
+use super::word::{LfmWord, word_as_ext};
 
 /// The small BLAKE3 blocks' format (`block_whir_b3_tests::many_groups`), argued
 /// batched under the WHIR round form: the in-guest verifier's one argue and
@@ -176,10 +176,6 @@ fn blake3_leaves_execute_and_close_the_bus() {
                     );
                 }
                 let id = id_words(plan.id());
-                let out: Vec<LfmWord> = out_halves(&proof.public_output)
-                    .into_iter()
-                    .map(base_word)
-                    .collect();
                 let mut sum = FEE::zero();
                 for w in &words {
                     assert_eq!(w.len(), layout.total(), "{label}");
@@ -192,9 +188,6 @@ fn blake3_leaves_execute_and_close_the_bus() {
                             words[0][layout.state(s)],
                             "{label}: one state across the leaves"
                         );
-                    }
-                    for (i, half) in out.iter().enumerate() {
-                        assert_eq!(w[layout.out_half(i)], *half);
                     }
                     sum += word_as_ext(&w[layout.sum()]).expect("an extension share");
                 }

@@ -1604,10 +1604,10 @@ fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'stat
 
 /// What this build's reader says of a file under version 2.
 const OLD_VERSION_2: &str = match super::last_level::LAST_FILE_VERSION_COMPRESSION {
-    14 => "LVLF version 2, expected version 14",
-    15 => "LVLF version 2, expected version 15",
+    58 => "LVLF version 2, expected version 58",
+    59 => "LVLF version 2, expected version 59",
     32 => "LVLF version 2, expected version 32",
-    44 => "LVLF version 2, expected version 44",
+    56 => "LVLF version 2, expected version 56",
     36 => "LVLF version 2, expected version 36",
     46 => "LVLF version 2, expected version 46",
     _ => panic!("a new file version: say here what its reader answers"),
