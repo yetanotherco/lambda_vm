@@ -299,6 +299,19 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   (`sched2::local_bodies`), and never one that a stored group names. The rule
   looks at the ROM alone, not at the command: under a non-empty ROM a body it
   lacks is refused, by `verify` and by a program package alike.
+  A package made over a ROM shared by programs has a second file, of the bodies
+  the program's own runs need and that ROM lacks. The program key pins it, and
+  it is read by the same rules, its pin first
+  (`verify::with_own_bodies`); a template both files hold is refused, and so is
+  a leaf whose body neither holds.
+- *Records shared by programs.* The keys of a K / C record and of a release
+  macro state the layout of level 1's constants: every address, the value of
+  each of the VM's own words, and a program's prepared root by its address
+  alone (`sched2::prologue_digest_of`, `sched2::release_rel`). No admitted K / C
+  body reads a root (`kc_shape::admit`), a request with no decided row inside
+  one is an error, and a macro is used only where its structural digest is that
+  of the group's own run. A bundle, whose records are replayed with nothing
+  emitted, is still refused under another program than the one it was made for.
 - *Stored groups of leaves* (the keccak and CPU group records, and the stored
   templates of repeated calls) are checked by the same two rules, the first
   once per record and the second at each use
