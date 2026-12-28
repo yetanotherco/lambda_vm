@@ -2540,7 +2540,7 @@ fn a_run_may_be_cut_after_any_cycle() {
                 3,
                 TRANSLATES,
                 three(first, second),
-                |k, w| (k as u64 + w) % 2 == 0,
+                |k, w| (k as u64 + w).is_multiple_of(2),
                 |_, _, _| {},
             );
             assert_eq!(segments.iter().map(|s| s.cycles).sum::<u64>(), 52);
@@ -2555,7 +2555,7 @@ fn a_run_may_be_cut_after_any_cycle() {
             5,
             TRANSLATES,
             three(first, u64::MAX),
-            |_, w| w % 2 == 0,
+            |_, w| w.is_multiple_of(2),
             |_, _, _| {},
         );
         assert_eq!(segments.iter().map(|s| s.cycles).sum::<u64>(), 96);
