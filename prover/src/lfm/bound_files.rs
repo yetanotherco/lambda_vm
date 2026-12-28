@@ -55,7 +55,7 @@ enum Source {
         )),
         allow(dead_code)
     )]
-    Package(Bound),
+    Package(Box<Bound>),
 }
 
 /// This process's source, decided once: by the first [`bind`], or by the first reader or guard that
@@ -161,11 +161,11 @@ pub(crate) fn bind(
         ));
     }
     match SOURCE.get_or_init(|| {
-        Source::Package(Bound {
+        Source::Package(Box::new(Bound {
             id,
             paths: paths.clone(),
             own_bodies: own_bodies.clone(),
-        })
+        }))
     }) {
         Source::Package(bound)
             if bound.id == id && bound.paths == paths && bound.own_bodies == own_bodies =>

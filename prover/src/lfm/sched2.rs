@@ -6900,7 +6900,7 @@ mod tests {
             let (dmap, memo, scratch) = Default::default();
             let mask = mult_mask();
             let next = AtomicUsize::new(0);
-            let totals = Mutex::new([0usize; 3]);
+            let totals = Mutex::new([0usize; 5]);
             let wrong = Mutex::new(Vec::new());
             std::thread::scope(|sc| {
                 for _ in 0..spec_workers {
@@ -6955,11 +6955,14 @@ mod tests {
                                 SHAPES.with(|s| s.set(None));
                                 let plan = plan?;
                                 let leaves = map.as_ref().map_or(1, |m| m.num_leaves());
+                                let mut classes = Vec::new();
                                 for k in 0..leaves {
                                     let of = match leaves {
                                         1 => PartsOf::Closed,
                                         _ => PartsOf::Leaf(k),
                                     };
+                                    let groups = plan.s2_groups_of(of)?;
+                                    classes.extend(plan.group_classes_of(&groups));
                                     schedule_entries(
                                         &ctx,
                                         &plan,
@@ -6970,43 +6973,56 @@ mod tests {
                                         None,
                                     )?;
                                 }
-                                Ok(())
+                                Ok(classes)
                             });
-                            if let Err(e) = walked {
-                                let e: String = e.chars().take(300).collect();
-                                wrong.lock().unwrap().push(format!("{spec:?}: {e}"));
-                                continue;
-                            }
-                            let with_record: Vec<&String> = st
+                            let classes = match walked {
+                                Ok(classes) => classes,
+                                Err(e) => {
+                                    let e: String = e.chars().take(300).collect();
+                                    wrong.lock().unwrap().push(format!("{spec:?}: {e}"));
+                                    continue;
+                                }
+                            };
+                            // The groups the walk may capture: of a macro's class, with a record.
+                            let (with_record, other): (Vec<_>, Vec<_>) = st
                                 .keys
                                 .iter()
-                                .filter(|k| file.recs.contains_key(*k))
-                                .collect();
-                            // Every group that has a record was captured by it.
-                            if st.captured != with_record.len() || st.capture_mismatch > 0 {
+                                .zip(&classes)
+                                .filter(|(k, _)| file.recs.contains_key(*k))
+                                .partition(|(_, c)| matches!(c, 'K' | 'C' | 'E'));
+                            // Each was captured by its record, or is one the admission leaves to the
+                            // full emission.
+                            let left = with_record.len().checked_sub(st.captured);
+                            if left != Some(st.kc_ineligible) || st.capture_mismatch > 0 {
                                 wrong.lock().unwrap().push(format!(
-                                    "{spec:?}: {} groups have a record, {} captured, {} misfits",
+                                    "{spec:?}: {} groups have a record, {} captured, {} not \
+                                     admitted, {} misfits; {} of another class {:?}",
                                     with_record.len(),
                                     st.captured,
-                                    st.capture_mismatch
+                                    st.kc_ineligible,
+                                    st.capture_mismatch,
+                                    other.len(),
+                                    other.iter().map(|o| o.1).collect::<BTreeSet<_>>()
                                 ));
                             }
                             let mut t = totals.lock().unwrap();
                             t[0] += 1;
                             t[1] += st.groups;
                             t[2] += st.captured;
+                            t[3] += st.kc_ineligible;
+                            t[4] += other.len();
                             let mut met = met.lock().unwrap();
-                            for k in with_record {
+                            for (k, _) in with_record {
                                 met.entry(k.clone()).or_default().insert(g);
                             }
                         }
                     });
                 }
             });
-            let [walks, groups, captured] = totals.into_inner().unwrap();
+            let [walks, groups, captured, not_admitted, other] = totals.into_inner().unwrap();
             println!(
                 "S2G guest {g}: {walks} statements equal to their full emission, {groups} groups, \
-                 {captured} captured"
+                 {captured} captured, {not_admitted} not admitted, {other} of another class"
             );
             failed.extend(
                 wrong
