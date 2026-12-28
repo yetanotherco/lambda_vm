@@ -15,7 +15,7 @@ use crate::vm::instruction::execution::{
     JUMPDEST_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
 };
 use crate::vm::logs::Log;
-use crate::vm::memory::{GuestMemory, Memory, MemoryError};
+use crate::vm::memory::{GuestMemory, Memory, MemoryError, PRIVATE_INPUT_START_INDEX};
 use proptest::prelude::*;
 
 /// A small layout: the low region's end at 1 MiB and the high region the top
@@ -2350,7 +2350,7 @@ fn same_machine(plain: &Executor, state: &crate::vm::fast::Checkpoint, at: &str)
 /// at each cut; and an interpreted run given a new history at each cut. Each
 /// segment's windows `lean(k, w)` picks (its last window too) are lean ones,
 /// with equal records in both runs. `ended` sees each segment as it ends, with
-/// the seconds its cut took. The segments, the exit code and the output.
+/// the state there and the seconds its cut took. The segments, the exit code and the output.
 fn run_in_segments(
     elf: &Elf,
     input: &[u8],
@@ -2358,7 +2358,7 @@ fn run_in_segments(
     translated: bool,
     length: impl Fn(usize) -> u64,
     lean: impl Fn(usize, u64) -> bool,
-    mut ended: impl FnMut(usize, &SegmentEnd, f64),
+    mut ended: impl FnMut(usize, &SegmentEnd, &crate::vm::fast::Checkpoint, f64),
 ) -> (Vec<SegmentEnd>, u64, Vec<u8>) {
     let mut plain = Executor::new(elf, input.to_vec()).unwrap();
     let mut run = lean_run(elf, input, translated);
@@ -2412,7 +2412,7 @@ fn run_in_segments(
         };
         if plain.pc() == 0 {
             assert!(run.restart_clock(false).is_err(), "a halted run restarted");
-            ended(k, &end, 0.0);
+            ended(k, &end, &before, 0.0);
             segments.push(end);
             break;
         }
@@ -2432,7 +2432,7 @@ fn run_in_segments(
         assert_eq!(after.cells.index, (end.output as u32, 1));
         assert_eq!(after.cells.pc, (before.pc, 1));
         assert!(after.same(&stamped_only(control.checkpoint().unwrap())));
-        ended(k, &end, seconds);
+        ended(k, &end, &before, seconds);
         segments.push(end);
     }
     let end = plain.finish().unwrap();
@@ -2502,7 +2502,7 @@ fn a_run_cut_in_three_is_the_uncut_run() {
             translated,
             three(38, 4),
             |_, w| w % 2 == 1,
-            |_, _, _| {},
+            |_, _, _, _| {},
         );
         assert_eq!(segments.len(), 3);
         assert_eq!((segments[0].cycles, segments[1].cycles), (38, 4));
@@ -2521,8 +2521,15 @@ fn a_run_cut_in_three_is_the_uncut_run() {
 
         // A halt on the third segment's last cycle: no fourth segment.
         let exact = |k: usize| [38, 4, total - 42].get(k).copied().unwrap_or(1);
-        let (segments, ..) =
-            run_in_segments(&elf, &[], 4, translated, exact, |_, _| false, |_, _, _| {});
+        let (segments, ..) = run_in_segments(
+            &elf,
+            &[],
+            4,
+            translated,
+            exact,
+            |_, _| false,
+            |_, _, _, _| {},
+        );
         assert_eq!(segments.len(), 3);
     }
 }
@@ -2541,7 +2548,7 @@ fn a_run_may_be_cut_after_any_cycle() {
                 TRANSLATES,
                 three(first, second),
                 |k, w| (k as u64 + w).is_multiple_of(2),
-                |_, _, _| {},
+                |_, _, _, _| {},
             );
             assert_eq!(segments.iter().map(|s| s.cycles).sum::<u64>(), 52);
             assert_eq!(output.len(), 14);
@@ -2556,7 +2563,7 @@ fn a_run_may_be_cut_after_any_cycle() {
             TRANSLATES,
             three(first, u64::MAX),
             |_, w| w.is_multiple_of(2),
-            |_, _, _| {},
+            |_, _, _, _| {},
         );
         assert_eq!(segments.iter().map(|s| s.cycles).sum::<u64>(), 96);
         assert_eq!(output.len(), 33);
@@ -2652,55 +2659,111 @@ fn resident_mib() -> (u64, u64) {
     (field("VmRSS:"), field("VmHWM:"))
 }
 
-/// The 256 KiB pages holding these 64 KiB ones.
-fn proof_pages(bases: impl IntoIterator<Item = u64>) -> usize {
-    let pages: std::collections::BTreeSet<u64> = bases.into_iter().map(|b| b >> 18).collect();
-    pages.len()
+/// The 256 KiB pages (the prover's) holding these 64 KiB ones (the
+/// executor's), by page number.
+fn proof_pages(bases: impl IntoIterator<Item = u64>) -> std::collections::BTreeSet<u64> {
+    bases.into_iter().map(|base| base >> 18).collect()
 }
 
-// ★ A run past one clock's cycles, cut every 2^28 cycles, against the uncut
-// reference run (`run_in_segments`): the first two windows and the last of
-// each segment lean, the rest the checkpoint pass.
-#[test]
-#[ignore = "a long run: SEGMENTS_ELF and SEGMENTS_INPUT name its files"]
-fn a_long_run_in_segments_is_the_uncut_run() {
+/// Words of 8 bytes in a 256 KiB page.
+const PROOF_PAGE_WORDS: usize = 1 << 15;
+
+/// The 64 KiB pages a cut carries to the next segment, from the ones carried
+/// into this segment and the ones touched in it: every page touched so far.
+/// The one place that says which pages cross a cut.
+fn carried_pages(
+    carried: &std::collections::BTreeSet<u64>,
+    touched: &[u64],
+) -> std::collections::BTreeSet<u64> {
+    carried.iter().chain(touched).copied().collect()
+}
+
+/// The long run in segments of `length` cycles against the uncut reference
+/// ([`run_in_segments`]): the first two windows and the last of each segment
+/// lean, the rest the checkpoint pass. Prints, for each segment, the pages and
+/// words touched in it and the pages carried at its end. An instruction fetch
+/// touches no page: the prover reads the program from its decode table.
+/// Returns the run's cycles.
+fn long_run_census(length: u64) -> u64 {
     let (elf, input) = long_run_files();
     let begin = std::time::Instant::now();
-    let mut seen = std::collections::BTreeSet::new();
+    // The program's data and the private input, touched or not.
+    let start = PRIVATE_INPUT_START_INDEX;
+    let mut image = proof_pages((start..start + 4 + input.len() as u64).step_by(1 << 16));
+    image.insert((start + 3 + input.len() as u64) >> 18);
+    for segment in &elf.data {
+        let end = segment.base_addr + 4 * segment.values.len() as u64;
+        image.extend(segment.base_addr >> 18..end.div_ceil(1 << 18));
+    }
+    println!("CENSUS program_and_input_pages_256k={}", image.len());
+    let mut carried = std::collections::BTreeSet::new();
+    // Every word touched so far: a bit a word, by 64 KiB page.
+    let mut words = std::collections::BTreeMap::<u64, Vec<u64>>::new();
     let mut total = 0u64;
     let (segments, exit, output) = run_in_segments(
         &elf,
         &input,
         1 << 20,
         TRANSLATES,
-        |_| SEGMENT_CYCLES,
+        |_| length,
         |_, w| w < 2,
-        |k, s, seconds| {
+        |k, s, state, seconds| {
             total = total.checked_add(s.cycles).unwrap();
-            let before = seen.len();
-            seen.extend(s.stamped.iter().copied());
+            let mut touched_words = 0;
+            for (base, stamps) in &state.shadow {
+                let seen = words
+                    .entry(*base)
+                    .or_insert_with(|| vec![0; stamps.len() / 64]);
+                for (i, _) in stamps.iter().enumerate().filter(|(_, ts)| **ts != 0) {
+                    seen[i / 64] |= 1 << (i % 64);
+                    touched_words += 1;
+                }
+            }
+            let words_so_far: u32 = words.values().flatten().map(|w| w.count_ones()).sum();
+            carried = carried_pages(&carried, &s.stamped);
+            let live = proof_pages(carried.iter().copied());
             let (now, peak) = resident_mib();
             println!(
-                "SEGMENT {k} cycles={} total={total} stamped={} stamped_256k={} listed={} new={} touched={} output={} cut_ms={:.3} at_s={:.1} rss_mib={now} peak_mib={peak}",
+                "CUT {k} cycles={} total={total} touched_64k={} touched_256k={} touched_words={touched_words} live_64k={} live_256k={} live_image_words={} words_touched_so_far={words_so_far} output={} cut_ms={:.3} rss_mib={now} peak_mib={peak}",
                 s.cycles,
                 s.stamped.len(),
-                proof_pages(s.stamped.iter().copied()),
-                s.listed,
-                seen.len() - before,
-                seen.len(),
+                proof_pages(s.stamped.iter().copied()).len(),
+                carried.len(),
+                live.len(),
+                live.len() * PROOF_PAGE_WORDS,
                 s.output,
                 seconds * 1e3,
-                begin.elapsed().as_secs_f64(),
             );
+            assert_eq!(carried.len(), s.listed, "the pages the history lists");
         },
     );
+    let live = proof_pages(carried);
     let hex: String = output.iter().map(|b| format!("{b:02x}")).collect();
     println!(
-        "SEGMENTS EQUAL cycles={total} segments={} exit={exit} seconds={:.1} output={hex}",
+        "SEGMENTS EQUAL cycles={total} segments={} exit={exit} never_touched_256k={} seconds={:.1} output={hex}",
         segments.len(),
+        image.difference(&live).count(),
         begin.elapsed().as_secs_f64()
     );
+    total
+}
+
+// ★ A run past one clock's cycles, cut every 2^28 cycles, is the uncut run.
+#[test]
+#[ignore = "a long run: SEGMENTS_ELF and SEGMENTS_INPUT name its files"]
+fn a_long_run_in_segments_is_the_uncut_run() {
+    let total = long_run_census(SEGMENT_CYCLES);
     assert!(total > crate::vm::history::HISTORY_MAX_CYCLES + 1);
+}
+
+// Any run cut every 2^28 cycles, then every 2^26.
+#[test]
+#[ignore = "a long run: SEGMENTS_ELF and SEGMENTS_INPUT name its files"]
+fn a_runs_pages_by_segment() {
+    for length in [SEGMENT_CYCLES, 1 << 26] {
+        println!("CENSUS cut_every={length}");
+        long_run_census(length);
+    }
 }
 
 // The same run on the checkpoint pass alone, timed: each segment and each cut.
