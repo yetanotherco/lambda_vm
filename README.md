@@ -174,6 +174,8 @@ cli verify-program guest.pkg guest.proof --output-file out.bin
 
 `program-key` runs the program to size its tier entries: once with no input, or once for each `--input`. A proof of a larger shape is refused by name, by the prover and by the verifier; `--tier-rungs N` adds N entries above the largest run, or fails. `--tiers one-card.tiers` takes a file made before, for any program and any output, and does not run the program: the entries depend on the shape of level 1 alone. Its entries are trusted as the ELF is, since a wrong one lets a false proof verify: take only a file you made, or run `check-package` on the package before you use it. A process serves one program in one role, and these packages take one-card proofs only.
 
+`--rom` and `--macros` take a ROM of level-1 bodies and a macro library made once for every program, in place of the VM's empty ones; `--tiers` may go with them. The bodies the program's runs need and the ROM lacks, a handful, go in `files/own-bodies.bin`, which the program key pins; a proof that needs a body in neither file is refused by name. What stays the program's own is then its key, its bundle, that file and the ELF: the ROM, the macro library and the tier file are the same bytes in every package. `check-package` takes your own copies of the two shared files and holds the rest to the ELF.
+
 `cli import-release` makes the same kind of package from copies of the Ethereum guest's release files, each held to the release's verifier key, and `verify-program` then checks its blocks at the same speed as `verify`.
 
 The general format, which design B builds refuse and which refuses theirs, is still there: `cargo build --release -p cli --no-default-features`.

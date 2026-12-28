@@ -2012,6 +2012,14 @@ impl TierBuilder {
         Ok(())
     }
 
+    /// Every template of the last statement's level 1, derived
+    /// ([`derived_bodies`](crate::lfm::designb_host::verify::derived_bodies)).
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn anchor_bodies(&self) -> Result<crate::lfm::designb_host::RomMap, String> {
+        let plan = self.anchor.as_ref().ok_or("no statement added: no plan")?;
+        crate::lfm::designb_host::verify::derived_bodies(plan)
+    }
+
     /// The builder anchored on `statement`'s plan for tiers built from rows alone (the plan gives
     /// the round form; its identity enters no upper level under change U).
     pub fn anchor_on(

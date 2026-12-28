@@ -404,6 +404,22 @@ fn rom_as_read() -> Result<Option<&'static RomRead>, String> {
     .map_err(Clone::clone)
 }
 
+/// ★ The bodies of a ROM shared by programs with the ones of the bound program's own file, `own`: a
+/// ROM file like it, held to the index digest `pin` of the program key before anything of it is
+/// parsed, then to every rule of [`parse_rom`]. Refuses a template both hold. A template neither holds
+/// is refused by the walk, as under a ROM alone.
+fn with_own_bodies(mut rom: RomMap, own: &[u8], pin: &[u8; 32]) -> Result<RomMap, String> {
+    if index_pin(own)? != *pin {
+        return Err("not the file the program key pins: refused before any body is read".into());
+    }
+    for (h, body) in parse_rom(own)? {
+        if rom.insert(h, body).is_some() {
+            return Err(format!("the template {h:032x} is the ROM's too: refused"));
+        }
+    }
+    Ok(rom)
+}
+
 /// Whether a ROM file is named and was read ([`KEY_ENV`]). Parses nothing.
 pub(crate) fn rom_given() -> bool {
     matches!(rom_as_read(), Ok(Some(_)))
@@ -425,6 +441,14 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
             format!("the design B release key {path}: its bytes were parsed already")
         })?;
         let rom = parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
+        let rom = match super::super::bound_files::own_bodies() {
+            None => rom,
+            Some((own, pin)) => {
+                let named = |e: String| format!("the program's own bodies {}: {e}", own.display());
+                let bytes = std::fs::read(own).map_err(|e| named(e.to_string()))?;
+                with_own_bodies(rom, &bytes, pin).map_err(named)?
+            }
+        };
         let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         eprintln!(
             "DBV KEY: the release key read in {:.0} ms ({} bodies; the index pinned, each body \
@@ -682,6 +706,44 @@ fn parse_body(b: usize, h: u128, d: &[u8]) -> Result<Body, String> {
         ));
     }
     Ok(body)
+}
+
+/// One body's bytes as [`parse_body`] reads them, under the label and with the instruction count
+/// `named` (diagnostics, which no reader but a test's keeps).
+#[cfg(any(test, feature = "designb-v3"))]
+pub(crate) fn named_body_bytes(b: &Body, named: (&str, u32)) -> Vec<u8> {
+    let (label, n_instrs) = named;
+    let cells: usize = b.cst.iter().map(Vec::len).sum();
+    let mut v = Vec::with_capacity(cells * 12 + 64 + label.len());
+    v.extend_from_slice(&(label.len() as u32).to_le_bytes());
+    v.extend_from_slice(label.as_bytes());
+    v.extend_from_slice(&n_instrs.to_le_bytes());
+    v.extend_from_slice(&b.n_words.to_le_bytes());
+    v.extend_from_slice(&b.val0.to_le_bytes());
+    for c in 0..NUM_CHIPS {
+        v.extend_from_slice(&b.rows[c].to_le_bytes());
+        v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
+        v.extend_from_slice(&(b.cst[c].len() as u64).to_le_bytes());
+        for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
+            v.extend_from_slice(&super::canon(x).to_le_bytes());
+            v.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    v
+}
+
+/// ★ The `DBROM004` file of bodies given as bytes ([`named_body_bytes`]), each under its id ([`parse_rom`]'s
+/// inverse): the index in id order, its digest in the header ([`rom_index`]'s rule).
+#[cfg(any(test, feature = "designb-v3"))]
+pub(crate) fn rom_file_of_bodies(mut all: Vec<(u128, Vec<u8>)>) -> Vec<u8> {
+    all.sort_unstable_by_key(|x| x.0);
+    let mut index = Vec::with_capacity(all.len() * ROM_ENTRY);
+    for (h, bytes) in &all {
+        index.extend_from_slice(&h.to_le_bytes());
+        index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        index.extend_from_slice(blake3::hash(bytes).as_bytes());
+    }
+    rom_file_of(&index, all.iter().map(|x| x.1.as_slice()))
 }
 
 /// The file of an index and its bodies, with the index's digest in the header: a program package's
@@ -1318,6 +1380,46 @@ fn walk_schedule(
     let walked = walk_on(state, (&mine.rom, &mine.dmap), t_state, plan, of, key, pin)?;
     lock_kept(&state.kept).merge(&key.rom, mine);
     Ok(walked)
+}
+
+/// ★ Every template level 1 of `plan` is made of, by its id: the walk with no ROM, no macro and no
+/// bundle, which emits every group and derives and checks each body itself. It reads no release file
+/// and keeps nothing for a later walk.
+#[cfg(feature = "designb-v3")]
+pub(crate) fn derived_bodies(
+    plan: &super::super::whir_block::WhirBlockPlan,
+) -> Result<RomMap, String> {
+    use super::sched2;
+    let (rom, dmap, memo, scratch) = Default::default();
+    let mask = super::mult_mask();
+    let ctx = sched2::Ctx {
+        rom: &rom,
+        dmap: &dmap,
+        memo: &memo,
+        mask: &mask,
+        table: super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?,
+        scratch: &scratch,
+        learn: false,
+        lean: false,
+        disk: sched2::Disk::None,
+        capture: false,
+        kc: sched2::KcWalk::Off,
+    };
+    let (none, facts, preps) = Default::default();
+    let walked = sched2::schedule_entries(
+        &ctx,
+        plan,
+        super::super::whir_block::PartsOf::Closed,
+        &Default::default(),
+        rayon::current_num_threads(),
+        &mut sched2::Stats::default(),
+        Some((&none, &facts, &preps)),
+    )?;
+    match (walked.missing.first(), walked.local) {
+        (None, Some((rom, _))) => Ok(rom),
+        (Some(h), _) => Err(format!("the template {h:032x} was not derived by its walk")),
+        (None, None) => Err("level 1 has no template".into()),
+    }
 }
 
 /// The bodies and leaf shapes the walks of a process hand on to the next ones. Both are caches: an
@@ -2809,6 +2911,21 @@ mod tests {
         let mut magic = good.clone();
         magic[7] = b'9';
         assert!(refused(&magic).contains("not a DBROM004 file"));
+        // A program's own bodies beside a shared ROM: under their pin alone, none of the ROM's.
+        let of = |h: u128, b: &Body| rom_file([(h, b)].into_iter());
+        let (shared, own) = (of(ia, &a), of(ib, &b));
+        let pin = index_pin(&own).unwrap();
+        let both = with_own_bodies(parse_rom(&shared).unwrap(), &own, &pin).expect("both");
+        assert_eq!(both.len(), 2);
+        let with = |own: &[u8], pin: &[u8; 32]| {
+            let e = with_own_bodies(parse_rom(&shared).unwrap(), own, pin);
+            e.map(drop).unwrap_err()
+        };
+        assert!(with(&own, &[0; 32]).contains("not the file the program key pins"));
+        assert!(with(&shared, &index_pin(&shared).unwrap()).contains("is the ROM's too"));
+        let mut bad = own.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(with(&bad, &pin).contains("not its index digest's"));
         assert!(refused(&good[..good.len() - 1]).contains("past the file's end"));
         let mut long = good.clone();
         long.push(0);

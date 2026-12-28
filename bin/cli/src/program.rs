@@ -9,7 +9,7 @@ use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use prover::cluster_runner::{ensure_publishable, publish, publish_new_together};
 use prover::lfm::last_level::ProofCompression;
 use prover::lfm::output_slot;
-use prover::lfm::program_key::{self, App, NewProgram, Prover, Verifier, VmKey};
+use prover::lfm::program_key::{self, App, NewProgram, Prover, SharedFiles, Verifier, VmKey};
 use prover::lfm::verify_stamps;
 
 use super::{
@@ -66,8 +66,16 @@ pub enum ProgramCommand {
         /// Take this tier file, made before for any program and output, and do not run the program.
         /// Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
         /// Take only a file you made, or build its entries again with `check-package`
-        #[arg(long, conflicts_with_all = ["input", "tier_rungs"], value_hint = ValueHint::FilePath)]
+        #[arg(long, conflicts_with = "tier_rungs", value_hint = ValueHint::FilePath)]
         tiers: Option<PathBuf>,
+        /// Take this ROM of level-1 bodies, made once for every program, in place of the VM's empty
+        /// one. The bodies the program's runs need and the ROM lacks go in a file of the package; a
+        /// proof that needs another is refused by name
+        #[arg(long, requires = "macros", value_hint = ValueHint::FilePath)]
+        rom: Option<PathBuf>,
+        /// Take this macro library, made once for every program with the ROM
+        #[arg(long, requires = "rom", value_hint = ValueHint::FilePath)]
+        macros: Option<PathBuf>,
         /// The compression profile the program is proved at
         #[arg(long, value_parser = compression_parser(), default_value = "4")]
         compression: ProofCompression,
@@ -88,6 +96,12 @@ pub enum ProgramCommand {
         /// The input the program is run on, once (default: the empty one)
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Option<PathBuf>,
+        /// Your own copy of the shared ROM the package was made with
+        #[arg(long, requires = "macros", value_hint = ValueHint::FilePath)]
+        rom: Option<PathBuf>,
+        /// Your own copy of the shared macro library the package was made with
+        #[arg(long, requires = "rom", value_hint = ValueHint::FilePath)]
+        macros: Option<PathBuf>,
     },
 
     /// Make the package of the ethrex guest from its tuned release files
@@ -187,6 +201,8 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             input,
             tier_rungs,
             tiers,
+            rom,
+            macros,
             compression,
             output,
         } => {
@@ -199,6 +215,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 .collect::<Result<Vec<_>, _>>()?;
             let given = tiers;
             let tiers = given.as_deref().map(read).transpose()?;
+            let shared = shared(rom.zip(macros))?;
             let new = NewProgram {
                 elf: &elf,
                 app: match (ethrex, digest) {
@@ -211,6 +228,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 inputs: &inputs,
                 rungs: tier_rungs,
                 tiers: tiers.as_deref(),
+                shared: shared.as_ref(),
             };
             let made = program_key::create(&vm, &new, &output)?;
             let [roots, runs, tiers] = made.seconds;
@@ -224,6 +242,12 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 made.tiers,
                 t.elapsed().as_secs_f64()
             );
+            if shared.is_some() {
+                println!(
+                    "Its own level-1 bodies, beside the shared ROM: {}",
+                    made.own_bodies
+                );
+            }
             if let Some(path) = given {
                 println!(
                     "The tier entries were taken from {}, not derived: `check-package` builds them \
@@ -233,18 +257,24 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             }
             Ok(())
         }
-        ProgramCommand::CheckPackage { package, input } => {
+        ProgramCommand::CheckPackage {
+            package,
+            input,
+            rom,
+            macros,
+        } => {
             let t = Instant::now();
             let input = read_private_input(input.as_ref())?;
-            let held = program_key::check(&package, input)?;
+            let held = program_key::check(&package, input, shared(rom.zip(macros))?.as_ref())?;
             println!("Program key: {}", hex(&held.key));
             println!("Program: {} (BLAKE3 of the ELF)", hex(&held.program));
             println!(
-                "Package {}: {} prepared stacks and {} tier entries are the ones its ELF gives, in \
-                 {:.3}s",
+                "Package {}: {} prepared stacks, {} tier entries and {} own bodies are the ones its \
+                 ELF gives, in {:.3}s",
                 package.display(),
                 held.stacks,
                 held.tiers,
+                held.own_bodies,
                 t.elapsed().as_secs_f64()
             );
             Ok(())
@@ -372,6 +402,13 @@ fn writable(proof: &Path, output: Option<&Path>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A shared ROM and macro library, read and held whole.
+fn shared(paths: Option<(PathBuf, PathBuf)>) -> Result<Option<SharedFiles>, String> {
+    paths
+        .map(|(rom, macros)| SharedFiles::of(read(&rom)?, read(&macros)?))
+        .transpose()
 }
 
 /// A stamp's 64 hex digits.

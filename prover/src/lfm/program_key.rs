@@ -29,7 +29,7 @@ use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 
 use super::bound_files::{self, BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST};
 use super::cluster_levels;
-use super::designb_host::{sched2, verify as host};
+use super::designb_host::{Body, RomMap, sched2, template_difference, verify as host};
 use super::designb_tier::TierFile;
 use super::kc_bundle::{self, KC_SOURCE_DIGEST};
 use super::last_level::ProofCompression;
@@ -42,7 +42,8 @@ use crate::block_whir::OwnedBlockStatement;
 use crate::tables::trace_builder::estimate;
 
 const VM_MAGIC: &[u8; 8] = b"LVVMKEY\x01";
-const PROGRAM_MAGIC: &[u8; 8] = b"LVPROGK\x01";
+/// Version 2: the flags byte with bit 1, the pin of the program's own bodies beside a shared ROM.
+const PROGRAM_MAGIC: &[u8; 8] = b"LVPROGK\x02";
 
 /// The most machines a range tier file is looked up for.
 const MOST_MACHINES: usize = 16;
@@ -60,6 +61,8 @@ const NAMES: [&str; FILES.len()] = [
     "w.list",
 ];
 const PROVER_BUNDLE: &str = "bundle-prover.bin";
+/// The program's own level-1 bodies, beside a ROM shared by programs.
+const OWN_BODIES: &str = "own-bodies.bin";
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -233,13 +236,17 @@ impl VmKey {
     }
 
     /// The empty bundle of a program for the build of stamp `stamp`: every section empty, made for
-    /// `elf`, its shape table and the VM's own ROM and macros.
-    fn empty_bundle(&self, elf: &[u8], stamp: &[u8; 32]) -> Result<Vec<u8>, String> {
+    /// `elf`, its shape table and the ROM and the macros of the digests given.
+    fn empty_bundle(
+        elf: &[u8],
+        stamp: &[u8; 32],
+        (rom, macros): ([u8; 32], [u8; 32]),
+    ) -> Result<Vec<u8>, String> {
         let ids = kc_bundle::ReleaseIds {
             elf: *blake3::hash(elf).as_bytes(),
             shape_table: release_table(elf)?.digest(),
-            rom: self.rom,
-            macros: self.macros,
+            rom,
+            macros,
         };
         let none = Default::default();
         Ok(kc_bundle::write_bundle_with(
@@ -299,6 +306,9 @@ pub struct ProgramKey {
     output_len: u32,
     /// The bundle a prover of this program reads (the card build's); the verifier's is `key`'s pin.
     prover_bundle: Option<[u8; 32]>,
+    /// The file of the program's own level-1 bodies (its index digest), beside a ROM shared by
+    /// programs, which `key` pins.
+    own_bodies: Option<[u8; 32]>,
     /// The ELF's digest, its prepared roots and the pins of the program's own files.
     key: VerifierKey,
 }
@@ -314,8 +324,10 @@ impl ProgramKey {
         });
         out.push(self.compression.code());
         out.extend_from_slice(&self.output_len.to_le_bytes());
-        out.push(u8::from(self.prover_bundle.is_some()));
+        let flags = [&self.prover_bundle, &self.own_bodies].map(|pin| u8::from(pin.is_some()));
+        out.push(flags[0] | flags[1] << 1);
         out.extend(self.prover_bundle.iter().flatten());
+        out.extend(self.own_bodies.iter().flatten());
         out.extend(self.key.to_bytes());
         out
     }
@@ -327,6 +339,13 @@ impl ProgramKey {
             return Err(
                 "a verifier key of the format before program keys (LVKEY): make the package again \
                  with `cli import-release`: refused"
+                    .into(),
+            );
+        }
+        if magic == b"LVPROGK\x01" {
+            return Err(
+                "a program key of version 1, whose files are of an earlier format: make the \
+                 package again: refused"
                     .into(),
             );
         }
@@ -346,11 +365,12 @@ impl ProgramKey {
         };
         let compression = ProofCompression::from_compression_code(r.take(1)?[0])?;
         let output_len = u32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));
-        let prover_bundle = match r.take(1)?[0] {
-            0 => None,
-            1 => Some(array(&mut r)?),
-            x => return Err(format!("a program key's flags byte {x:#x}: refused")),
-        };
+        let flags = r.take(1)?[0];
+        if flags > 3 {
+            return Err(format!("a program key's flags byte {flags:#x}: refused"));
+        }
+        let mut pin = |bit: u8| (flags & bit != 0).then(|| array(&mut r)).transpose();
+        let (prover_bundle, own_bodies) = (pin(1)?, pin(2)?);
         let key = VerifierKey::from_bytes(r.rest())?;
         let out = Self {
             vm,
@@ -358,8 +378,15 @@ impl ProgramKey {
             compression,
             output_len,
             prover_bundle,
+            own_bodies,
             key,
         };
+        if own_bodies.is_some() && out.key.designb_rom().is_none() {
+            return Err(
+                "a program key with a file of the program's own bodies and no shared ROM: refused"
+                    .into(),
+            );
+        }
         if app.output_len().is_some_and(|n| n != output_len) {
             return Err(format!(
                 "a program key of {app:?} output with {output_len} public bytes: refused"
@@ -402,15 +429,26 @@ impl ProgramKey {
         self.app.takes(public_output)
     }
 
-    /// [`check`] of this key, `elf`'s, and the tier file `tiers`.
-    fn check(&self, elf: &[u8], tiers: &[u8], input: Vec<u8>) -> Result<(usize, usize), String> {
+    /// [`check`] of this key, `elf`'s, and the files `files` of its package.
+    fn check(
+        &self,
+        elf: &[u8],
+        (tiers, own): (&[u8], Option<&[u8]>),
+        input: Vec<u8>,
+        shared: Option<&SharedFiles>,
+    ) -> Result<(usize, usize, usize), String> {
+        let ids = shared.map_or((self.vm.rom, self.vm.macros), |s| (s.rom, s.macros));
         let bundle = |stamp| -> Result<Option<[u8; 32]>, String> {
-            let bytes = self.vm.empty_bundle(elf, stamp)?;
+            let bytes = VmKey::empty_bundle(elf, stamp, ids)?;
             Ok(Some(*blake3::hash(&bytes).as_bytes()))
         };
+        let named = shared.map(|_| ids);
         for (what, holds) in [
-            ("ROM", self.key.designb_rom().is_none()),
-            ("macro library", self.key.designb_macros().is_none()),
+            ("ROM", self.key.designb_rom() == named.map(|n| n.0)),
+            (
+                "macro library",
+                self.key.designb_macros() == named.map(|n| n.1),
+            ),
             ("range tier file", self.key.designb_range_tiers().is_none()),
             (
                 "verifier's bundle",
@@ -423,8 +461,12 @@ impl ProgramKey {
         ] {
             if !holds {
                 return Err(format!(
-                    "the package pins a {what} that is not made from the ELF alone, so nothing here \
-                     can derive it again: refused"
+                    "the package pins a {what} that is not made from the ELF alone{}, so nothing \
+                     here can derive it again: refused",
+                    match shared {
+                        Some(_) => " and the shared ROM and macro library given",
+                        None => "",
+                    }
                 ));
             }
         }
@@ -438,11 +480,28 @@ impl ProgramKey {
         let statement = counted(&program, input).map_err(|e| format!("the program's run: {e}"))?;
         self.takes(&statement.public_output)?;
         let mut builder = TierBuilder::new(self.compression.code())?;
-        super::levels::on_own_tiers(|| {
+        let own = super::levels::on_own_tiers(|| {
             builder.anchor_on(elf, statement.view(), &fresh)?;
-            builder.holds_entries(&file)
+            let own = match (shared, own, self.own_bodies) {
+                (None, None, None) => 0,
+                (Some(shared), Some(own), Some(pin)) => {
+                    if host::index_pin(own)? != pin {
+                        return Err("the file of the program's own bodies is not the one the \
+                                    program key pins: refused"
+                            .into());
+                    }
+                    shared.holds_own(&builder.anchor_bodies()?, own)?
+                }
+                _ => {
+                    return Err(
+                        "a file of the program's own bodies goes with a shared ROM: refused".into(),
+                    );
+                }
+            };
+            builder.holds_entries(&file)?;
+            Ok::<_, String>(own)
         })?;
-        Ok((fresh.stack_count(), file.entries.len()))
+        Ok((fresh.stack_count(), file.entries.len(), own))
     }
 
     /// The one key a verifier (or, with `prover`, a prover) of this program holds its files to.
@@ -465,6 +524,94 @@ impl ProgramKey {
     }
 }
 
+/// A ROM and a macro library made once for every program, held whole: each body and each record to
+/// its digest and its own rules.
+pub struct SharedFiles {
+    rom_file: Vec<u8>,
+    macros_file: Vec<u8>,
+    bodies: RomMap,
+    /// The pins a key holds: the ROM's index digest and the macros' header digest.
+    rom: [u8; 32],
+    macros: [u8; 32],
+}
+
+impl SharedFiles {
+    /// Refuses a file that does not read whole, and a ROM of no body (a package without a shared ROM
+    /// has the VM's empty one).
+    pub fn of(rom_file: Vec<u8>, macros_file: Vec<u8>) -> Result<Self, String> {
+        let named = |e: String| format!("the shared ROM: {e}");
+        let rom = host::index_pin(&rom_file).map_err(named)?;
+        let bodies = host::parse_rom(&rom_file).map_err(named)?;
+        if bodies.is_empty() {
+            return Err(named("no body: refused".into()));
+        }
+        let named = |e: String| format!("the shared macro library: {e}");
+        let top = sched2::MacroTop::of_bytes(macros_file.clone()).map_err(named)?;
+        let macros = top.digest;
+        sched2::MacroFile::of_top(top)
+            .and_then(|m| m.check_records())
+            .map_err(named)?;
+        Ok(Self {
+            rom_file,
+            macros_file,
+            bodies,
+            rom,
+            macros,
+        })
+    }
+
+    /// Adds to `own` the bodies among `derived` that the ROM lacks. One id names one body: another
+    /// body under an id the ROM or `own` holds is refused.
+    fn lacks(&self, derived: RomMap, own: &mut RomMap) -> Result<(), String> {
+        for (h, body) in derived {
+            let held = self.bodies.get(&h).or_else(|| own.get(&h));
+            match held {
+                None => drop(own.insert(h, body)),
+                Some(held) => same_body(h, held, &body)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Holds the file `own` of a program's own bodies to the ones a run gives, `derived`: each one the
+    /// ROM lacks is in it, the same, and it holds none of the ROM's. Its bodies this run does not use
+    /// (another run's) are named. Returns how many it holds.
+    fn holds_own(&self, derived: &RomMap, own: &[u8]) -> Result<usize, String> {
+        let own = host::parse_rom(own)?;
+        if let Some(h) = own.keys().find(|h| self.bodies.contains_key(h)) {
+            return Err(format!("the template {h:032x} is the ROM's too: refused"));
+        }
+        for (h, body) in derived {
+            let held = self.bodies.get(h).or_else(|| own.get(h));
+            let held = held.ok_or_else(|| {
+                format!("the template {h:032x} of this run is in no file of the package: refused")
+            })?;
+            same_body(*h, held, body)?;
+        }
+        let idle = own.keys().filter(|h| !derived.contains_key(h)).count();
+        if idle > 0 {
+            eprintln!("OWN BODIES: {idle} of {} are not this run's", own.len());
+        }
+        Ok(own.len())
+    }
+}
+
+/// Refuses two bodies under one template id.
+fn same_body(h: u128, a: &Body, b: &Body) -> Result<(), String> {
+    match template_difference(a, b) {
+        None => Ok(()),
+        Some(what) => Err(format!(
+            "two bodies of the template {h:032x} ({what}): refused"
+        )),
+    }
+}
+
+/// The file of a program's own bodies.
+fn own_file(own: &RomMap) -> Vec<u8> {
+    let bytes = |(h, b): (&u128, &std::sync::Arc<Body>)| (*h, host::named_body_bytes(b, ("", 0)));
+    host::rom_file_of_bodies(own.iter().map(bytes).collect())
+}
+
 /// How a program package is made ([`create`]).
 pub struct NewProgram<'a> {
     pub elf: &'a [u8],
@@ -476,30 +623,22 @@ pub struct NewProgram<'a> {
     pub inputs: &'a [Vec<u8>],
     /// Entries above the largest run's, each 2^(1/4) more rows on every chip than the one before.
     pub rungs: u32,
-    /// A tier file made before, for any program and output, trusted as the ELF is ([`tiers_given`]): the
-    /// program is not run.
+    /// A tier file made before, for any program and output, trusted as the ELF is ([`tiers_of_runs`]): the
+    /// program is not run, but for its own bodies.
     pub tiers: Option<&'a [u8]>,
+    /// A ROM and a macro library made once for every program, in place of the VM's empty ones. The
+    /// bodies of the runs that the ROM lacks, the program's own, go in a file of the package.
+    pub shared: Option<&'a SharedFiles>,
 }
 
 /// The tier entries of a program's runs.
 struct Tiers {
     file: Vec<u8>,
     entries: usize,
+    /// The bodies of the runs that a shared ROM lacks.
+    own: RomMap,
     /// Seconds of the runs and of the entries.
     seconds: [f64; 2],
-}
-
-/// The entries of a tier file made before, taken as they are: a file is trusted as the ELF is, since
-/// an entry's closing roots ARE the last level's program, and a wrong one lets a false proof pass.
-/// [`check`] builds each again. An entry depends on the level-1 shape alone, not on the program nor
-/// on its output. A shape no entry covers is refused by name when the program proves.
-fn tiers_given(new: &NewProgram<'_>, file: &[u8]) -> Result<Tiers, String> {
-    let read = one_card_tiers(file, new.compression)?;
-    Ok(Tiers {
-        file: file.to_vec(),
-        entries: read.entries.len(),
-        seconds: [0.0; 2],
-    })
 }
 
 /// Refuses a compression whose proofs no verifier of this build takes, or that a key can't name.
@@ -530,6 +669,8 @@ pub struct Created {
     pub key: [u8; 32],
     pub stacks: usize,
     pub tiers: usize,
+    /// The program's own bodies, beside a shared ROM.
+    pub own_bodies: usize,
     /// Seconds of the prepared roots, of the runs and of the tier entries.
     pub seconds: [f64; 3],
 }
@@ -548,12 +689,29 @@ fn counted(program: &Elf, input: Vec<u8>) -> Result<OwnedBlockStatement, String>
     })
 }
 
-/// The entries of the program's runs, and of `rungs` shapes above the largest.
+/// The entries of the program's runs, and of `rungs` shapes above the largest; and, beside a shared
+/// ROM, the bodies the runs need that it lacks.
+///
+/// The entries of a tier file made before are taken as they are: a file is trusted as the ELF is, since
+/// an entry's closing roots ARE the last level's program, and a wrong one lets a false proof pass.
+/// [`check`] builds each again. An entry depends on the level-1 shape alone, not on the program nor on
+/// its output. A shape no entry covers is refused by name when the program proves.
 fn tiers_of_runs(
     new: &NewProgram<'_>,
     output_len: u32,
     key: &VerifierKey,
 ) -> Result<Tiers, String> {
+    let given = new.tiers.map(|file| one_card_tiers(file, new.compression));
+    let given = given.transpose()?;
+    let mut own = RomMap::default();
+    if let (Some(read), Some(file), None) = (&given, new.tiers, new.shared) {
+        return Ok(Tiers {
+            file: file.to_vec(),
+            entries: read.entries.len(),
+            own,
+            seconds: [0.0; 2],
+        });
+    }
     let program = Elf::load(new.elf).map_err(|e| format!("ELF: {e}"))?;
     let mut builder = TierBuilder::new(new.compression.code())?;
     let (mut run_s, mut tier_s) = (0.0, 0.0);
@@ -577,19 +735,37 @@ fn tiers_of_runs(
         let form = new.app.takes(&statement.public_output);
         form.map_err(|e| format!("run {i} of the program: {e}"))?;
         let t = std::time::Instant::now();
-        let (fresh, rows, _) =
-            super::levels::on_own_tiers(|| builder.add(new.elf, statement.view(), key))?;
+        super::levels::on_own_tiers(|| {
+            if given.is_some() {
+                builder.anchor_on(new.elf, statement.view(), key)?;
+            } else {
+                let (fresh, rows, _) = builder.add(new.elf, statement.view(), key)?;
+                eprintln!("PROGRAM KEY run {i}: tier of {rows} rows, new {fresh}");
+            }
+            if let Some(shared) = new.shared {
+                shared.lacks(builder.anchor_bodies()?, &mut own)?;
+                eprintln!(
+                    "PROGRAM KEY run {i}: {} bodies of its own so far",
+                    own.len()
+                );
+            }
+            Ok::<_, String>(())
+        })?;
         tier_s += t.elapsed().as_secs_f64();
-        eprintln!("PROGRAM KEY run {i}: tier of {rows} rows, new {fresh}");
     }
     if new.rungs > 0 {
         let t = std::time::Instant::now();
         super::levels::on_own_tiers(|| builder.climb(new.rungs))?;
         tier_s += t.elapsed().as_secs_f64();
     }
+    let (entries, file) = match (given, new.tiers) {
+        (Some(read), Some(file)) => (read.entries.len(), file.to_vec()),
+        _ => (builder.len(), builder.finish()?),
+    };
     Ok(Tiers {
-        entries: builder.len(),
-        file: builder.finish()?,
+        entries,
+        file,
+        own,
         seconds: [run_s, tier_s],
     })
 }
@@ -621,49 +797,60 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
             TierBuilder::MOST_RUNGS
         ));
     }
-    if new.tiers.is_some() && (new.rungs > 0 || !new.inputs.is_empty()) {
+    if new.tiers.is_some() && (new.rungs > 0 || (new.shared.is_none() && !new.inputs.is_empty())) {
         return Err("a tier file made before, and runs or entries to make one: refused".into());
     }
     let t = std::time::Instant::now();
     let key = VerifierKey::from_elf(new.elf)?;
     let roots_s = t.elapsed().as_secs_f64();
 
-    let tiers = match new.tiers {
-        Some(file) => tiers_given(new, file)?,
-        None => tiers_of_runs(new, output_len, &key)?,
-    };
-    let bundles = [&vm.verifier, &vm.prover].map(|stamp| vm.empty_bundle(new.elf, stamp));
+    let tiers = tiers_of_runs(new, output_len, &key)?;
+    let ids = new
+        .shared
+        .map_or((vm.rom, vm.macros), |s| (s.rom, s.macros));
+    let bundles = [&vm.verifier, &vm.prover].map(|stamp| VmKey::empty_bundle(new.elf, stamp, ids));
     let [bundle, prover_bundle] = bundles;
     let (bundle, prover_bundle) = (bundle?, prover_bundle?);
+    let own = new.shared.map(|_| own_file(&tiers.own));
+    let key = match new.shared {
+        Some(s) => key.with_designb_rom(s.rom).with_designb_macros(s.macros),
+        None => key,
+    };
     let key = ProgramKey {
         vm: vm.clone(),
         app: new.app,
         compression: new.compression,
         output_len,
         prover_bundle: Some(*blake3::hash(&prover_bundle).as_bytes()),
+        own_bodies: own.as_deref().map(host::index_pin).transpose()?,
         key: key
             .with_designb_tiers(TierFile::digest(&tiers.file))
             .with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes()),
     };
-    let (rom, macros) = vm_files();
+    let (vm_rom, vm_macros) = vm_files();
+    let (rom, macros) = match new.shared {
+        Some(s) => (&s.rom_file, &s.macros_file),
+        None => (&vm_rom, &vm_macros),
+    };
+    let key_bytes = key.to_bytes();
     let in_files = |name: &str| Path::new("files").join(name);
-    publish(
-        dst,
-        &[
-            (in_files(NAMES[TIERS]), &tiers.file),
-            (in_files(NAMES[BUNDLE]), &bundle),
-            (in_files(PROVER_BUNDLE), &prover_bundle),
-            (in_files(NAMES[ROM]), &rom),
-            (in_files(NAMES[MACROS]), &macros),
-            ("guest.elf".into(), new.elf),
-            ("program.key".into(), &key.to_bytes()),
-        ],
-    )?;
+    let mut files: Vec<(PathBuf, &[u8])> = vec![
+        (in_files(NAMES[TIERS]), &tiers.file),
+        (in_files(NAMES[BUNDLE]), &bundle),
+        (in_files(PROVER_BUNDLE), &prover_bundle),
+        (in_files(NAMES[ROM]), rom),
+        (in_files(NAMES[MACROS]), macros),
+        ("guest.elf".into(), new.elf),
+        ("program.key".into(), &key_bytes),
+    ];
+    files.extend(own.iter().map(|own| (in_files(OWN_BODIES), &own[..])));
+    publish(dst, &files)?;
     Ok(Created {
         program: key.program(),
         key: key.digest(),
         stacks: key.key.stack_count(),
         tiers: tiers.entries,
+        own_bodies: tiers.own.len(),
         seconds: [roots_s, tiers.seconds[0], tiers.seconds[1]],
     })
 }
@@ -728,6 +915,7 @@ pub fn import(
         compression,
         output_len,
         prover_bundle: prover_pin,
+        own_bodies: None,
         key: verifier,
     };
     // The reader's own rules for the application, its output and the compression.
@@ -891,7 +1079,13 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
     // The process is bound under the whole program key and the role: what a handle reports and applies
     // beyond the files (the output's mode and length, the compression) is one for the process too.
     let id = [&program.digest()[..], &[u8::from(prover)]].concat();
-    bound_files::bind(blake3::derive_key("lambda-vm bound program v2", &id), paths)?;
+    let own = program.own_bodies.filter(|_| !prover);
+    let own = own.map(|pin| (files.join(OWN_BODIES), pin));
+    bound_files::bind(
+        blake3::derive_key("lambda-vm bound program v2", &id),
+        paths,
+        own,
+    )?;
     Ok(Bound { program, key, elf })
 }
 
@@ -946,19 +1140,30 @@ impl Prover {
 /// run on `input`. A proof's verify trusts them. `Ok` names the program key held: a package checked
 /// here is the one a verifier is bound to later only if that key's digest is the same. The files of a
 /// tuned release are not made from the ELF alone, so its package is refused here by name.
-pub fn check(package: &Path, input: Vec<u8>) -> Result<Checked, String> {
+///
+/// A package made with a ROM and a macro library shared by programs is held to `shared`, the caller's
+/// own copy of them, and its file of the program's own bodies to the ones the run gives.
+pub fn check(
+    package: &Path,
+    input: Vec<u8>,
+    shared: Option<&SharedFiles>,
+) -> Result<Checked, String> {
     bound_files::none_yet()?;
     let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)?;
     program.vm.of_this_vm()?;
     let elf = read(&package.join("guest.elf"))?;
     program.key.check(&elf)?;
     let tiers = read(&package.join("files").join(NAMES[TIERS]))?;
-    let (stacks, tiers) = program.check(&elf, &tiers, input)?;
+    let own = package.join("files").join(OWN_BODIES);
+    let own = program.own_bodies.map(|_| read(&own)).transpose()?;
+    let files = (&tiers[..], own.as_deref());
+    let (stacks, tiers, own_bodies) = program.check(&elf, files, input, shared)?;
     Ok(Checked {
         key: program.digest(),
         program: program.program(),
         stacks,
         tiers,
+        own_bodies,
     })
 }
 
@@ -970,6 +1175,7 @@ pub struct Checked {
     pub program: [u8; 32],
     pub stacks: usize,
     pub tiers: usize,
+    pub own_bodies: usize,
 }
 
 /// A proof that verified: the program it is of, and what the program wrote.
@@ -1131,6 +1337,7 @@ mod tests {
             compression: ProofCompression::Four,
             output_len: 32,
             prover_bundle: None,
+            own_bodies: None,
             key: pins(VerifierKey::new(elf).with_designb_tiers([4; 32])),
         }
     }
@@ -1255,8 +1462,8 @@ mod tests {
     fn the_empty_bundles_differ_in_their_stamp_alone() {
         let elf = include_bytes!("testdata/poc_rodata_commit.elf");
         let vm = VmKey::of_this_build(Some([9; 32])).unwrap();
-        let mine = vm.empty_bundle(elf, &vm.verifier).unwrap();
-        let other = vm.empty_bundle(elf, &vm.prover).unwrap();
+        let mine = VmKey::empty_bundle(elf, &vm.verifier, (vm.rom, vm.macros)).unwrap();
+        let other = VmKey::empty_bundle(elf, &vm.prover, (vm.rom, vm.macros)).unwrap();
         assert_eq!((mine.len(), other.len()), (204, 204));
         let b = kc_bundle::KcBundle::parse(&mine).expect("this build's");
         assert!(b.records.is_empty() && b.pieces_len == 0 && b.closed.is_empty());
@@ -1276,7 +1483,7 @@ mod tests {
         let key = VerifierKey::new(elf)
             .with_designb_rom(vm.rom)
             .with_designb_macros(vm.macros);
-        let mut bundle = vm.empty_bundle(elf, &vm.verifier).unwrap();
+        let mut bundle = VmKey::empty_bundle(elf, &vm.verifier, (vm.rom, vm.macros)).unwrap();
         bundle_of(&bundle, &vm.verifier, &key, elf).expect("its own");
         // After the magic, the version, the domain, the stamp and the ELF's id.
         bundle[88] ^= 1;
@@ -1372,11 +1579,12 @@ mod tests {
             inputs: std::slice::from_ref(&input),
             rungs: 0,
             tiers: None,
+            shared: None,
         };
         let vm = VmKey::of_this_build(None).unwrap();
         let made = create(&vm, &new, &package).expect("made");
         assert_eq!(made.tiers, 1);
-        let held = check(&package, input.clone()).expect("held");
+        let held = check(&package, input.clone(), None).expect("held");
         assert_eq!((held.stacks, held.tiers), (made.stacks, 1));
         assert_eq!((held.key, held.program), (made.key, made.program));
 
@@ -1388,14 +1596,18 @@ mod tests {
         let root = ProgramKey::from_bytes(&root).unwrap();
         assert_eq!(root.program(), made.program);
         assert_ne!(root.digest(), made.key);
-        let e = root.check(&elf, &tiers, input.clone()).unwrap_err();
+        let e = root
+            .check(&elf, (&tiers, None), input.clone(), None)
+            .unwrap_err();
         assert!(e.contains("prepared stacks are not the ELF's"), "{e}");
         // A file with no entry, pinned again.
         let rule = TierFile::from_bytes(&tiers).unwrap().rule;
         let none = TierFile::new(rule, Vec::new()).unwrap().to_bytes();
         let mut empty = key();
         empty.key = empty.key.with_designb_tiers(TierFile::digest(&none));
-        let e = empty.check(&elf, &none, input.clone()).unwrap_err();
+        let e = empty
+            .check(&elf, (&none, None), input.clone(), None)
+            .unwrap_err();
         assert!(e.contains("no entry"), "{e}");
         // An entry with another closing root and the identity it gives, as a verifier would take it.
         let mut file = TierFile::from_bytes(&tiers).unwrap();
@@ -1407,7 +1619,7 @@ mod tests {
         let tiers = file.to_bytes();
         let mut pinned = key();
         pinned.key = pinned.key.with_designb_tiers(TierFile::digest(&tiers));
-        let e = pinned.check(&elf, &tiers, input).unwrap_err();
+        let e = pinned.check(&elf, (&tiers, None), input, None).unwrap_err();
         assert!(e.contains("tier entry 0"), "{e}");
 
         let verifier = Verifier::bind(&package).expect("bound in the process that made it");
@@ -1422,6 +1634,97 @@ mod tests {
         write(&package.join("program.key"), &raw.to_bytes()).unwrap();
         let e = Verifier::bind(&package).err().expect("another key");
         assert!(e.contains("bound to another program"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ★ A ROM shared by programs: the package holds the bodies the program's run needs and the ROM
+    /// lacks, in a file its key pins. The check derives them again and refuses the package without the
+    /// shared files, with another file of own bodies, and with one that lacks a body of the run; the
+    /// key has one encoding, and none without a shared ROM.
+    #[test]
+    fn a_package_over_a_shared_rom_holds_its_own_bodies() {
+        let name = "lfm::program_key::tests::a_package_over_a_shared_rom_holds_its_own_bodies";
+        if !bound_files::alone(name, &[]) {
+            return;
+        }
+        let elf = output_slot::tests::digest_guest();
+        let input = b"an output".to_vec();
+        let program = Elf::load(&elf).unwrap();
+        let statement = counted(&program, input.clone()).unwrap();
+        let mut builder = TierBuilder::new(ProofCompression::Four.code()).unwrap();
+        let key = VerifierKey::from_elf(&elf).unwrap();
+        let all = super::super::levels::on_own_tiers(|| {
+            builder.anchor_on(&elf, statement.view(), &key)?;
+            builder.anchor_bodies()
+        })
+        .unwrap();
+        // The shared ROM: all of the run's bodies but three.
+        let mut ids: Vec<u128> = all.keys().copied().collect();
+        ids.sort_unstable();
+        let (own, rest) = ids.split_at(3);
+        let part = |ids: &[u128]| -> RomMap { ids.iter().map(|h| (*h, all[h].clone())).collect() };
+        let shared = |rom: &[u128]| SharedFiles::of(own_file(&part(rom)), vm_files().1);
+        let e = shared(&[]).err().expect("an empty ROM");
+        assert!(e.contains("no body"), "{e}");
+        let shared = shared(rest).expect("shared files");
+
+        let dir = std::env::temp_dir().join(format!("shared-rom-{}", std::process::id()));
+        let package = dir.join("guest.pkg");
+        let new = NewProgram {
+            elf: &elf,
+            app: App::Digest,
+            output_len: None,
+            compression: ProofCompression::Four,
+            inputs: std::slice::from_ref(&input),
+            rungs: 0,
+            tiers: None,
+            shared: Some(&shared),
+        };
+        let vm = VmKey::of_this_build(None).unwrap();
+        let made = create(&vm, &new, &package).expect("made");
+        assert_eq!(made.own_bodies, 3);
+        let held = check(&package, input.clone(), Some(&shared)).expect("held");
+        assert_eq!((held.key, held.own_bodies), (made.key, 3));
+        let e = check(&package, input.clone(), None)
+            .err()
+            .expect("no shared files");
+        assert!(e.contains("pins a ROM"), "{e}");
+
+        let key = || ProgramKey::from_bytes(&read(&package.join("program.key")).unwrap()).unwrap();
+        assert_eq!(key().key.designb_rom(), Some(shared.rom));
+        let tiers = read(&package.join("files/one-card.tiers")).unwrap();
+        let with = |own: &[u8], pin| {
+            let mut key = key();
+            key.own_bodies = pin;
+            let files = (&tiers[..], Some(own));
+            key.check(&elf, files, input.clone(), Some(&shared))
+                .unwrap_err()
+        };
+        let pin = |file: &[u8]| Some(host::index_pin(file).unwrap());
+        let two = own_file(&part(&own[1..]));
+        let e = with(&two, key().own_bodies);
+        assert!(e.contains("not the one the program key pins"), "{e}");
+        let e = with(&two, pin(&two));
+        assert!(e.contains("in no file of the package"), "{e}");
+        let twice = own_file(&part(&ids[..4]));
+        let e = with(&twice, pin(&twice));
+        assert!(e.contains("is the ROM's too"), "{e}");
+        let e = with(&two, None);
+        assert!(e.contains("goes with a shared ROM"), "{e}");
+
+        // The key's encoding: a pin of own bodies stands only beside a pinned ROM.
+        assert_eq!(
+            key().to_bytes(),
+            read(&package.join("program.key")).unwrap()
+        );
+        let mut bare = self::program(b"elf", |k| k);
+        bare.own_bodies = Some([7; 32]);
+        let e = ProgramKey::from_bytes(&bare.to_bytes()).unwrap_err();
+        assert!(e.contains("no shared ROM"), "{e}");
+        let mut old = key().to_bytes();
+        old[7] = 1;
+        let e = ProgramKey::from_bytes(&old).unwrap_err();
+        assert!(e.contains("program key of version 1"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

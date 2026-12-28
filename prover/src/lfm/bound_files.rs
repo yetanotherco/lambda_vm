@@ -28,6 +28,20 @@ pub(crate) const W_LIST: usize = 5;
 struct Bound {
     id: [u8; 32],
     paths: [Option<PathBuf>; FILES.len()],
+    /// The file of the program's own level-1 bodies beside a ROM shared by programs, and the index
+    /// digest the program key pins for it. No environment word names such a file.
+    own_bodies: Option<OwnBodies>,
+}
+
+/// A file of a program's own bodies: its path and the index digest its key pins.
+pub(crate) type OwnBodies = (PathBuf, [u8; 32]);
+
+/// The bound program's file of its own bodies, for the reader of the ROM.
+pub(crate) fn own_bodies() -> Option<&'static OwnBodies> {
+    match SOURCE.get()? {
+        Source::Package(bound) => bound.own_bodies.as_ref(),
+        Source::Environment => None,
+    }
 }
 
 /// Where a process's release files come from.
@@ -136,7 +150,11 @@ fn in_environment() -> Option<(&'static str, &'static str)> {
     )),
     allow(dead_code)
 )]
-pub(crate) fn bind(id: [u8; 32], paths: [Option<PathBuf>; FILES.len()]) -> Result<(), String> {
+pub(crate) fn bind(
+    id: [u8; 32],
+    paths: [Option<PathBuf>; FILES.len()],
+    own_bodies: Option<OwnBodies>,
+) -> Result<(), String> {
     if let Some((name, env)) = in_environment() {
         return Err(format!(
             "{env} names a {name} beside a program package, which has its own: refused"
@@ -146,9 +164,14 @@ pub(crate) fn bind(id: [u8; 32], paths: [Option<PathBuf>; FILES.len()]) -> Resul
         Source::Package(Bound {
             id,
             paths: paths.clone(),
+            own_bodies: own_bodies.clone(),
         })
     }) {
-        Source::Package(bound) if bound.id == id && bound.paths == paths => Ok(()),
+        Source::Package(bound)
+            if bound.id == id && bound.paths == paths && bound.own_bodies == own_bodies =>
+        {
+            Ok(())
+        }
         Source::Package(_) => Err(
             "this process is bound to another program key, or to this one in the other role or from \
              another directory: refused (one program and one role a process)"
@@ -210,12 +233,12 @@ mod tests {
             return;
         }
         none_yet().expect("neither bound nor named");
-        bind([1; 32], paths("a")).expect("the first");
+        bind([1; 32], paths("a"), None).expect("the first");
         let e = none_yet().unwrap_err();
         assert!(e.contains("is bound to a program package"), "{e}");
-        bind([1; 32], paths("a")).expect("the same again");
+        bind([1; 32], paths("a"), None).expect("the same again");
         for (id, dir) in [([2; 32], "a"), ([1; 32], "b")] {
-            let e = bind(id, paths(dir)).unwrap_err();
+            let e = bind(id, paths(dir), None).unwrap_err();
             assert!(e.contains("bound to another program"), "{e}");
         }
         assert_eq!(named(FILES[ROM].1), Some("a/2".into()));
@@ -230,7 +253,7 @@ mod tests {
             return;
         }
         assert_eq!(named(FILES[MACROS].1), None);
-        let e = bind([1; 32], paths("a")).unwrap_err();
+        let e = bind([1; 32], paths("a"), None).unwrap_err();
         assert!(e.contains("before a program package was bound"), "{e}");
         assert_eq!(named(FILES[MACROS].1), None);
     }
@@ -253,7 +276,7 @@ mod tests {
                 })
                 .collect();
             start.wait();
-            let bound = bind([1; 32], paths("a")).is_ok();
+            let bound = bind([1; 32], paths("a"), None).is_ok();
             for r in readers {
                 assert_eq!(r.join().unwrap(), bound);
             }
@@ -270,7 +293,7 @@ mod tests {
         ) {
             return;
         }
-        let e = bind([1; 32], paths("a")).unwrap_err();
+        let e = bind([1; 32], paths("a"), None).unwrap_err();
         assert!(
             e.contains(FILES[TIERS].1) && e.contains("beside a program package"),
             "{e}"
@@ -310,7 +333,7 @@ mod tests {
         let raw = PathBuf::from(std::ffi::OsString::from_vec(b"dir\xff/rom.bin".to_vec()));
         let mut paths = paths("a");
         paths[ROM] = Some(raw);
-        bind([1; 32], paths).expect("bound");
+        bind([1; 32], paths, None).expect("bound");
         let named = named(FILES[ROM].1).expect("the ROM");
         assert_eq!(named.as_os_str().as_bytes(), b"dir\xff/rom.bin");
     }

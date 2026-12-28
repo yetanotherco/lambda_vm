@@ -60,6 +60,7 @@ fn make(dir: &Path) {
         inputs: &[INPUT.to_vec()],
         rungs: 0,
         tiers: None,
+        shared: None,
     };
     let vm = VmKey::of_this_build(None).unwrap();
     let package = dir.join("guest.pkg");
@@ -68,7 +69,7 @@ fn make(dir: &Path) {
     std::os::unix::fs::symlink("guest.pkg/files/rom.bin", dir.join("rom-link")).unwrap();
 
     // What is refused before any work: a place taken, another VM's key, and a tier file that covers
-    // nothing or is for another length of output.
+    // nothing.
     let elsewhere = dir.join("other.pkg");
     let e = create(&vm, &new, &package).err().unwrap();
     assert!(e.contains("already exists"), "{e}");
@@ -107,8 +108,18 @@ fn make(dir: &Path) {
     }
     let e = with(&none, App::Digest, None);
     assert!(e.contains("no entry"), "{e}");
-    let e = with(&file, App::Raw, Some(32));
-    assert!(e.contains("made for another length of output"), "{e}");
+    // The file serves a program with another output.
+    let raw = NewProgram {
+        app: App::Raw,
+        output_len: Some(32),
+        tiers: Some(&file),
+        inputs: &[],
+        ..new
+    };
+    create(&vm, &raw, &elsewhere).expect("one tier file for every output");
+    let same = read(&elsewhere.join("files/one-card.tiers")).unwrap();
+    assert_eq!(same, file);
+    std::fs::remove_dir_all(&elsewhere).unwrap();
     let left = std::fs::read_dir(dir).unwrap().count();
     assert_eq!(left, 2, "the package and the link alone");
 }
