@@ -85,7 +85,8 @@ pub fn kc_bundle_of_proofs(
         not(feature = "blake2b-320")
     )))]
     {
-        let _ = (elf, key, proofs);
+        let _ = (elf, proofs);
+        key.check_build()?;
         Err("kcbundle needs the design B walk (build with --features designb-v3)".into())
     }
 }
@@ -146,8 +147,8 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
     Ok(())
 }
 
-/// Review R-KCREPLAY-RO C1, the release gate, run by the shipped verifier binary (`cli
-/// kc-release-gate`): each of `proofs` (name, published bytes) verified under `key` (a version-7
+/// Review R-KCREPLAY-RO C1, the release gate, run by the cli built with its `release-tools` feature
+/// (`cli kc-release-gate`), which links the very prover library the shipped cli links: each of `proofs` (name, published bytes) verified under `key` (a version-7
 /// key pinning the bundle `LAMBDA_DESIGNB_KC_BUNDLE` names) with the K / C walk in its shadow arm
 /// (capture, and the bundle's replay must equal it, else the proof is refused). Passes when every
 /// proof verifies (0 differences), no group that has a release macro misses it
@@ -162,8 +163,9 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// verifier's and `elf`'s and pins the ROM, the release macros and the bundle this process
 /// loaded, the bundle was made for the key's release, and `prover_bundle`, the bundle the
 /// prover's build reads, equals this build's in every byte but the stamp
-/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds every
-/// record closed already, counts none as closed from the bundle and fails.
+/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds closed
+/// already the records the first one's proofs used, and fails if its own proofs use no other (none
+/// is then counted as closed from the bundle).
 pub fn kc_release_gate(
     elf: &[u8],
     key: &VerifierKey,
@@ -310,6 +312,7 @@ pub fn kc_release_gate(
     )))]
     {
         let _ = (elf, prover_bundle, proofs);
+        key.check_build()?;
         Err(
             "the K / C release gate needs the design B walk (build with --features designb-v3)"
                 .into(),
@@ -324,8 +327,9 @@ mod tests {
     /// Test release files only (`--ignored`; never a release): a format-3 K / C bundle
     /// (`KCROM_BUNDLE_IN`) made format 4 by appending section (e), every release macro's closed
     /// items searched and checked here (`check_every_release_macro`, under LAMBDA_DESIGNB_KEY and
-    /// LAMBDA_DESIGNB_MACROS), written to `KCROM_BUNDLE_OUT`. The stamp is the caller's to set;
-    /// the release gate then checks section (e) against its own search.
+    /// LAMBDA_DESIGNB_MACROS), written to `KCROM_BUNDLE_OUT` with the ids of that ROM and those
+    /// macros. The stamp is the caller's to set; the release gate then checks section (e) against
+    /// its own search.
     #[cfg(all(
         feature = "parallel",
         feature = "canon-tiers",
@@ -343,6 +347,13 @@ mod tests {
         let (_, file) = super::super::designb_host::verify::release_macros()
             .expect("read")
             .expect("given");
+        // The ROM and the macros the bundle is for: the ones read here, whose pins (`DBROM003`'s and
+        // `DBMAC004`'s) are not those a format-3 bundle states.
+        let rom = super::super::designb_host::verify::release_key()
+            .expect("read")
+            .expect("given")
+            .file_digest;
+        super::super::kc_bundle::set_release_files(&mut b, &rom, &file.digest);
         let sec = super::super::designb_host::sched2::kcclose::closed_lib()
             .expect("a library")
             .expect("given")
@@ -361,6 +372,20 @@ mod tests {
             sec.values().map(Vec::len).sum::<usize>(),
             b.len()
         );
+    }
+
+    /// A build without design B makes no K / C bundle: a key that pins design B release files is
+    /// refused by name, one that pins none for the walk the build lacks.
+    #[cfg(not(feature = "canon-tiers"))]
+    #[test]
+    fn a_build_without_design_b_names_the_key_it_makes_no_bundle_under() {
+        let elf = b"the guest";
+        let key = VerifierKey::new(elf);
+        let why = kc_bundle_of_proofs(elf, &key, &[]).unwrap_err();
+        assert!(why.contains("needs the design B walk"), "{why}");
+        let key = key.with_designb_macros([1; 32]);
+        let why = kc_bundle_of_proofs(elf, &key, &[]).unwrap_err();
+        assert_eq!(Err(why), key.check_build());
     }
 
     /// The release gate refuses, before it reads a file or a proof: no proof at all, a key of

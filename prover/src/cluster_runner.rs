@@ -203,12 +203,15 @@ fn read_limited_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 /// A coordinator whose own release files are not the ones the release's key pins would have every
 /// file it proves refused, a local fallback's too: with a key given it does not start, and the
-/// error names the file.
+/// error names the file. A key this build cannot verify under ([`VerifierKey::check_build`]) is
+/// refused first: no file it proves could be checked.
 fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunError> {
     let Some(key) = key else {
         return Ok(());
     };
     key.check(elf)?;
+    key.check_build()
+        .map_err(|why| format!("--verifier-key: {why}"))?;
     ReleaseFiles::hold_loaded(key).map_err(|why| format!("--verifier-key: {why}: refused").into())
 }
 
@@ -863,6 +866,48 @@ mod tests {
         fallback_has_a_key(true, true).unwrap();
         let refused = fallback_has_a_key(true, false);
         assert_eq!(refused.is_err(), crate::lfm::release_files::RELEASE_BUILD);
+    }
+
+    /// A coordinator of a build without design B refuses a key that pins a design B release file, by
+    /// name, before it starts a job: the one-shot prove publishes nothing, and the resident one is
+    /// refused before it reads its topology. The resident call under a key that pins none gets past
+    /// it, to the topology that is not there.
+    #[cfg(all(not(feature = "canon-tiers"), not(feature = "blake2b-320")))]
+    #[test]
+    fn a_coordinator_without_design_b_refuses_a_design_b_key_at_its_start() {
+        let elf = include_bytes!("lfm/testdata/basic-program.elf");
+        let dir = scratch("design-b-key");
+        let (guest, output) = (dir.join("guest.elf"), dir.join("block.proof"));
+        let topology = dir.join("topology");
+        fs::write(&guest, elf).unwrap();
+        let resident = |key: &VerifierKey| {
+            let absent = dir.join("no-topology");
+            let level = ProofCompression::DEFAULT;
+            match ResidentCoordinator::new(&absent, elf.to_vec(), level, "", Some(key)) {
+                Ok(_) => panic!("no topology"),
+                Err(e) => e.to_string(),
+            }
+        };
+        let plain = VerifierKey::new(elf);
+        let unpinned = resident(&plain);
+        assert!(!unpinned.contains("design B"), "{unpinned}");
+        let pinned = VerifierKey::new(elf).with_designb_macros([1; 32]);
+        let want = "--verifier-key: a design B verifier key (it pins the release macros)";
+        let e = resident(&pinned);
+        assert!(e.starts_with(want), "{e}");
+        // No worker listens at the topology's address: the refusal comes before one is asked.
+        fs::write(
+            &topology,
+            "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 -\nwindows auto\n",
+        )
+        .unwrap();
+        let runs = NonZeroUsize::MIN;
+        let e = prove(&topology, &guest, None, &output, runs, None, Some(&pinned))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with(want), "{e}");
+        assert!(!output.exists(), "nothing is published");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

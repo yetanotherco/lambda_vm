@@ -554,39 +554,6 @@ pub(crate) fn close(rec: &GroupRec, pmax: usize) -> Result<KcClosed, String> {
     Ok(c)
 }
 
-/// Every leaf of the items in recipe form: item repeat `q`'s word = its first repeat's recipe
-/// moved by `q x delta`.
-#[cfg(test)]
-fn expansion(c: &KcClosed) -> Result<Vec<(u128, Vec<Rc>)>, String> {
-    let mut out = Vec::new();
-    for it in &c.items {
-        let per = it.per as usize;
-        if per == 0 || it.n == 0 || it.bodies.len() != per || it.woff.len() != per + 1 {
-            return Err("layout v3: a closed item of no leaf".into());
-        }
-        if it.rc0.len() != it.delta.len() || it.woff[per] as usize != it.rc0.len() {
-            return Err("layout v3: a closed item's words do not match its deltas".into());
-        }
-        for q in 0..i64::from(it.n) {
-            for j in 0..per {
-                let (a, b) = (it.woff[j] as usize, it.woff[j + 1] as usize);
-                if a > b {
-                    return Err("layout v3: a closed item's word offsets go back".into());
-                }
-                out.push((
-                    it.bodies[j],
-                    it.rc0[a..b]
-                        .iter()
-                        .zip(&it.delta[a..b])
-                        .map(|(r, &d)| rc_moved(r, d.wrapping_mul(q)))
-                        .collect(),
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// The shipped form of a record's closed items (the K / C bundle's section (e)): the record's
 /// distinct leaf bodies (a count, then each id), then per item its leaves a repeat, its repeats,
 /// per leaf its body's place in that list and its word count, then per word its recipe (a tag,
@@ -1329,50 +1296,11 @@ pub(crate) fn kc_groups(plan: &WhirBlockPlan, of: PartsOf) -> Result<Vec<bool>, 
         .collect())
 }
 
-/// A record of `reps` repeats of [A(own o), B(own o + 1, carried 2, val 7)] (own moving by 5 a
-/// repeat), then one leaf with a literal lane, then 3 more repeats at another start (tests).
 #[cfg(test)]
-pub(crate) fn test_rec(reps: u32) -> GroupRec {
-    let run = |body: u128, count: u32, base: Vec<Rc>, stride: Vec<i64>| Run {
-        body,
-        count,
-        base,
-        stride,
-    };
-    let mut runs = Vec::new();
-    for q in 0..u64::from(reps) {
-        runs.push(run(0xa, 1, vec![Rc::Own(5 * q)], vec![0]));
-        runs.push(run(
-            0xb,
-            1,
-            vec![Rc::Own(5 * q + 1), Rc::Carried(2), Rc::Val(7)],
-            vec![0, 0, 0],
-        ));
-    }
-    runs.push(run(0xc, 1, vec![Rc::Slot(0), Rc::Own(9)], vec![0, 0]));
-    for q in 0..3u64 {
-        runs.push(run(0xa, 1, vec![Rc::Own(100 + 5 * q)], vec![0]));
-        runs.push(run(
-            0xb,
-            1,
-            vec![Rc::Own(100 + 5 * q + 1), Rc::Carried(2), Rc::Val(7)],
-            vec![0, 0, 0],
-        ));
-    }
-    GroupRec {
-        runs,
-        slots: vec![42],
-        addrs: 200,
-        b3: 0,
-        b2: 0,
-        outputs: Vec::new(),
-        unread: Vec::new(),
-        front_reads: Vec::new(),
-        label: 0,
-        label_fixed: false,
-        stream: [0; 32],
-    }
-}
+#[path = "sched2_kcclose_testkit.rs"]
+mod testkit;
+#[cfg(test)]
+pub(crate) use testkit::*;
 
 #[cfg(test)]
 mod tests {

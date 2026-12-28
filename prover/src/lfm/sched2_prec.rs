@@ -519,12 +519,14 @@ mod tests {
                 (6, 7, "hint"),
             ],
             keys: vec![Some(d), None, None, None],
-            partial: 0,
-            instrs: 6,
-            straddle: 0,
-            emit_ms: 0.0,
-            cut_ms: 0.0,
-            stats: vec![[0; 9]; 4],
+            measures: super::super::pcut::CutMeasures {
+                partial: 0,
+                instrs: 6,
+                straddle: 0,
+                emit_ms: 0.0,
+                cut_ms: 0.0,
+                stats: vec![[0; 9]; 4],
+            },
         };
         let calls = cut_calls(&pc, &fl, &kinds);
         assert_eq!(

@@ -147,13 +147,18 @@ fn main() {
             // `lean_plan keyplan <verifier key> <jobs.tsv>`: design B's key-path plan (the lean
             // parts) against the full verifier plan, both under the strict release key, on every
             // statement and (LP_FAULTS != 0) its faults; with LAMBDA_DESIGNB_KEY set and
-            // LP_ROWS=1, level 1's rows by chip by the count pass and by the walk.
+            // LP_ROWS=1, level 1's rows by chip by the count pass and by the walk (a build with the
+            // design B features only: refused here, before any job, in another).
+            let rows_on = std::env::var("LP_ROWS").is_ok_and(|v| v == "1");
+            if rows_on && let Err(why) = lean_plan::key_rows_have_the_walk() {
+                eprintln!("lean_plan keyplan: {why}");
+                std::process::exit(1);
+            }
             let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
                 .expect("a verifier key");
             let jobs = std::fs::read_to_string(&args[3]).expect("jobs");
             let faults_on = std::env::var("LP_FAULTS").map_or(true, |v| v != "0");
-            let rows_on = std::env::var("LP_ROWS").is_ok_and(|v| v == "1");
             let (mut agree, mut disagree, mut fault_agree, mut fault_disagree) = (0, 0, 0, 0);
             let (mut rows_equal, mut rows_differ) = (0, 0);
             let (mut today_ms, mut lean_ms) = (Vec::new(), Vec::new());
