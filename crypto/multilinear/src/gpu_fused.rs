@@ -1926,3 +1926,24 @@ mod grid_split_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod next_upload_tests {
+    use super::*;
+
+    /// The hook runs once, only inside its argue, and an argue without one
+    /// gives nothing back.
+    #[test]
+    fn the_next_upload_is_given_back_once() {
+        assert!(!take_back_next_upload());
+        with_next_upload(Some(Box::new(|| true)), || {
+            assert!(take_back_next_upload());
+            assert!(!take_back_next_upload());
+        });
+        with_next_upload(Some(Box::new(|| false)), || {
+            assert!(!take_back_next_upload(), "the card had declined it");
+        });
+        with_next_upload(Some(Box::new(|| true)), || {});
+        assert!(!take_back_next_upload(), "gone with its argue");
+    }
+}

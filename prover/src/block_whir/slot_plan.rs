@@ -8,7 +8,8 @@
 //! non-last tail group pinned at 4 polynomials x 2^27, the last at its own polynomial count.
 //! It is part of the proof format: the prover commits under the plan's group labels, and the
 //! verifier derives the same plan from the statement and admits it (`l1_admit`). Under the
-//! slot plan no table is dropped for live regeneration (`regen::regen_off`).
+//! slot plan live regeneration drops streamed tables only, and only as a memory plan asks
+//! (`regen::regen_off`).
 #![allow(
     clippy::type_complexity,
     reason = "route 2's slot plan: tuple shapes kept as written"

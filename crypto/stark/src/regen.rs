@@ -700,6 +700,38 @@ mod tests {
             .unwrap_or_else(|_| panic!("{what}: hung"))
     }
 
+    /// ★ A group that closed ahead of lower ranks takes rank 2 first: the window
+    /// holds one table, so ranks 1 and 2 are admitted only because a reader waits
+    /// for 2. Rank 3 stays held until the ranks before it are taken.
+    #[test]
+    fn a_waiting_reader_admits_every_rank_up_to_its_own() {
+        let tables: Vec<NarrowColumns> = (0..4).map(|i| packed(64, i)).collect();
+        let (window, producer) = RegenWindow::new(tables[0].data().len() as u64);
+        let slots: Vec<RegenSlot> = (0..4).map(|i| window.slot(&tables[i], i as u64)).collect();
+        let (theirs, held) = (slots.clone(), window.clone());
+        let generator = std::thread::spawn(move || {
+            let _producer = producer;
+            for (slot, table) in theirs.iter().zip(tables) {
+                slot.deposit(table).expect("deposits");
+            }
+        });
+        let (first, theirs) = (slots[2].clone(), slots.clone());
+        within(20, "rank 2 before ranks 0 and 1", move || {
+            first.wait();
+            first.take().expect("rank 2");
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!slots[3].is_ready(), "rank 3 is past the window");
+        assert!(held.parked() > 0);
+        within(20, "the others in order", move || {
+            for rank in [0usize, 1, 3] {
+                theirs[rank].wait();
+                theirs[rank].take().expect("in order");
+            }
+        });
+        generator.join().expect("the generator");
+    }
+
     /// ★ The digest is [`crate::narrow::NarrowMain`]'s: packed columns and a
     /// `NarrowMain` of the same parts digest alike, and one flipped bit, one
     /// row fewer or another width map changes it.

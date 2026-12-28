@@ -179,10 +179,11 @@ tunnel to keep inputs confidential.
 #### Running on a smaller machine
 
 `prove` sizes its host memory to a target: by default the smaller of the cgroup's memory limit and the
-machine's `MemTotal`, less 10 GiB. Every table stays in memory until it is opened, so the target does not lower what a
-block takes: a block whose forecast passes it is refused by name during the execution, with the forecast, the target
-and the host's memory, and a series goes on with the next block. To leave room for other processes, set the target
-yourself:
+machine's `MemTotal`, less 10 GiB. A block whose forecast fits keeps every table in memory until it is opened. On one
+card, a block whose forecast passes the target drops part of its execution tables after committing them and rebuilds
+them for their openings by executing the block again; the proof's bytes are the same. A block that does not fit even so
+is refused by name, with its floor and the target, and a series goes on with the next block. To leave room for other
+processes, set the target yourself:
 
 ```sh
 LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB=24 cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof
@@ -190,9 +191,8 @@ LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB=24 cli prove <PROGRAM.elf> --input <INPUT.bin>
 
 The value is in GiB (fractions allowed); the proof's bytes do not depend on it. The `BLOCK MEMORY PLAN` line on stderr
 gives the forecast and the target. The check runs for one card with the production options; elsewhere a
-`BLOCK MEMORY WARNING` line says that a block is past the target, and the block goes on. Dropping tables and rebuilding
-them for the openings (live regeneration, `LAMBDA_VM_BLOCK_REGEN`) is off in this version. The old name
-`LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
+`BLOCK MEMORY WARNING` line says that a block is past the target, and the block goes on with every table held. The old
+name `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
 
 ### Verify
 

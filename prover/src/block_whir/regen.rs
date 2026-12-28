@@ -88,7 +88,8 @@ pub(crate) fn production_regen_from(regen: Option<&str>) -> Option<RegenMode> {
 }
 
 /// Why a prove under route 2's slot plan drops no table.
-pub(crate) const REGEN_OFF_UNDER_SLOTS: &str = "live regeneration is off under route 2's slot plan where no memory plan prices the block";
+pub(crate) const REGEN_OFF_UNDER_SLOTS: &str =
+    "live regeneration is off under route 2's slot plan where no memory plan prices the block";
 
 /// Whether a prove whose groups the slot plan cuts (`slots`) must drop no table. The slot plan
 /// closes groups out of hand-out order: the recorder notes each group's hand-out places as it
@@ -595,7 +596,10 @@ fn live_regeneration_under_the_slot_plan_needs_a_memory_plan() {
     }
     assert!(!regen_off(RegenMode::Always, false, false).unwrap());
     for planned in [false, true] {
-        let why = format!("{:?}", regen_off(RegenMode::Always, true, planned).unwrap_err());
+        let why = format!(
+            "{:?}",
+            regen_off(RegenMode::Always, true, planned).unwrap_err()
+        );
         assert!(why.contains("refused"), "{why}");
     }
 }

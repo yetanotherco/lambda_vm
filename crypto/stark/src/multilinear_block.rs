@@ -7657,9 +7657,9 @@ where
                     let argue_end = Instant::now();
                     // `None` inside: the argue took its room back, and the
                     // group's columns go up at its own turn.
-                    let next_store = uploader.zip(early).map(|(handle, early)| {
-                        handle.join().map(|()| early.take())
-                    });
+                    let next_store = uploader
+                        .zip(early)
+                        .map(|(handle, early)| handle.join().map(|()| early.take()));
                     let joined = argue_end.elapsed().as_secs_f64();
                     // What of the previous group's openings outlasted the argue
                     // and the upload: the overlap's cost on this thread.
@@ -9578,10 +9578,10 @@ mod spill_tests {
         use std::sync::Arc;
         let packed = || NarrowColumns::pack_row_major(&[1, 2, 3, 4], 2).expect("packs");
         let bytes = packed().data().len() as u64;
-        let parked = |rank, pageable| {
+        let parked = |rank, pageable: bool| {
             Arc::new(Parked {
                 len: bytes,
-                pageable,
+                pageable: if pageable { bytes } else { 0 },
                 cells: 0,
                 rank: Some((0, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
