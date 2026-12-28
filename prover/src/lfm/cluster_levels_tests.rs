@@ -783,7 +783,7 @@ fn two_leaf_fixture_checks_bindings_and_files() {
     the_join_refuses_a_leaf_of_another_proof_of_the_same_block();
     the_join_refuses_a_leaf_of_another_block();
     the_join_refuses_a_root_changed_in_another_leafs_group();
-    the_join_refuses_an_altered_share_and_an_altered_output();
+    the_join_refuses_an_altered_share();
     the_join_refuses_no_carrier_and_two_carriers();
     the_join_refuses_leaf_proofs_in_another_order();
     the_join_refuses_todays_closed_level_1_as_a_leaf();

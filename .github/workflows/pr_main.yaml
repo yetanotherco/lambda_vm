@@ -448,7 +448,10 @@ jobs:
                 | test(the_evaluators_match_the_sum_over_the_rows) | test(macros_pin) | test(macro_file) | test(macro_top)
                 | test(only_a_walk_that_returns_changes_the_kept_caches) | test(only_an_emitted_template_is_taken_from_the_walk)
                 | test(program_key::) | test(output_slot::) | test(bound_files::) | test(a_template_the_rom_lacks_fails_the_gate)
-                | test(the_w_rule_of_an_outputs_length_is_the_released_files)'
+                | test(the_w_rule_is_the_formats_text) | test(a_tier_file_for_one_output_length_is_refused)
+                | test(the_prologues_digest_holds_no_programs_root) | test(every_programs_shape_table_is_one)
+                | test(a_pieces_body_names_what_its_key_and_ports_hold) | test(a_captured_name_is_seen)
+                | test(release_constants_are_checked_by_word)'
 
   test-prover-comprehensive:
     name: Prover comprehensive tests
