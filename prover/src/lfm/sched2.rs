@@ -6539,9 +6539,10 @@ mod tests {
                 &k[k.len().saturating_sub(48)..]
             );
             r.slots.clear();
-            // The commit label of whichever group the sweep recorded: no walk that captures reads
-            // it, and the file is to be one whatever the sweep's order.
-            r.label = 0;
+            // The commit label of whichever group the sweep recorded, and whether it met another: no
+            // walk that captures reads them, and the file is to be one whatever the sweep's order. A
+            // walk that does not capture takes the record for no other label.
+            (r.label, r.label_fixed) = (0, true);
             recs.push((k.clone(), r));
         }
         // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1-all` / `1-<classes>`: every record's
