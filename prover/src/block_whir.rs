@@ -11246,14 +11246,7 @@ fn prove_streamed_on_host<'a>(
         let requested = planned_drops.load(std::sync::atomic::Ordering::Relaxed);
         if requested > 0 {
             let dropped = block.regen().map_or(0, |regen| regen.report().bytes);
-            if dropped < requested {
-                let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-                return Err(Error::Prover(format!(
-                    "block memory target {:.2} GiB is below the estimated floor {:.2} GiB after all available drops",
-                    g(target),
-                    g(target.saturating_add(requested - dropped)),
-                )));
-            }
+            regen::check_drops(requested, dropped, target)?;
             // The drop worker has finished. Return free pageable extents before
             // opening groups beside the generators.
             crate::alloc_purge::purge_now();

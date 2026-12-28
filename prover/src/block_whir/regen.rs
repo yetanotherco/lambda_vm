@@ -490,6 +490,53 @@ impl MemoryPlan {
     }
 }
 
+/// Refuses, before phase B, a block whose tables could not give back what its plan asked
+/// (`requested`): `dropped` is what they did.
+pub(super) fn check_drops(requested: u64, dropped: u64, target: u64) -> Result<(), Error> {
+    if dropped >= requested {
+        return Ok(());
+    }
+    Err(Error::Prover(format!(
+        "block memory target {:.2} GiB is below the estimated floor {:.2} GiB after all available drops",
+        target as f64 / GIB,
+        target.saturating_add(requested - dropped) as f64 / GIB,
+    )))
+}
+
+/// ★ Dropping streamed tables admits only what the plan prices under the target: past it the block
+/// is refused by name, and so is one whose tables did not give back what the plan asked.
+#[test]
+fn a_plan_that_drops_still_refuses_what_does_not_fit() {
+    let gib = 1u64 << 30;
+    let target = 110 * gib;
+    let plan = |cycles| {
+        let workspace = memory_workspace_bytes(cycles, [4 * gib, 4 * gib], true);
+        MemoryPlan::new(cycles, 30 * gib, 30 * gib, 0, workspace, target)
+    };
+    let admitted = plan(646_971_392);
+    assert!(
+        admitted.hold > target && admitted.floor() <= target,
+        "{admitted:?}"
+    );
+    assert!(admitted.drop_bytes > 0 && admitted.check_target(target).is_ok());
+    assert!(
+        admitted.held().check_target(target).is_err(),
+        "held, it does not fit"
+    );
+    let refused = plan(1 << 30);
+    assert_eq!(refused.drop_bytes, 0, "{refused:?}");
+    let why = format!("{:?}", refused.check_target(target).unwrap_err());
+    assert!(why.contains("is below the estimated floor"), "{why}");
+
+    let asked = admitted.drop_bytes;
+    assert!(check_drops(asked, asked, target).is_ok());
+    let why = format!("{:?}", check_drops(asked, asked - gib, target).unwrap_err());
+    assert!(
+        why.contains("floor 111.00 GiB after all available drops"),
+        "{why}"
+    );
+}
+
 #[test]
 fn memory_plan_keeps_measured_work_when_it_fits() {
     let gib = 1u64 << 30;
