@@ -198,6 +198,36 @@ pub fn host_tree_lean() -> bool {
     *ON.get_or_init(|| math::env_word::switch_or(HOST_TREE_LEAN_ENV, false))
 }
 
+/// Whether the host has room for a tree of these bytes; a refusal names why.
+pub type HostTreeAdmission = fn(u64) -> Result<(), &'static str>;
+
+static HOST_TREE_ADMISSION: std::sync::OnceLock<HostTreeAdmission> = std::sync::OnceLock::new();
+
+/// Sets who admits a refused tree to the host ([`admit_host_tree`]): the
+/// prover, which knows its memory target. The first one stays.
+pub fn set_host_tree_admission(admission: HostTreeAdmission) {
+    let _ = HOST_TREE_ADMISSION.set(admission);
+}
+
+/// What a tree built on the host takes at its peak: the table's factors lifted
+/// (`factors` of them, 32 B a cell with their base words) and the tree over
+/// `cells` padded cells (two layers' worth of two extension words).
+pub fn host_tree_bytes(rows: usize, factors: usize, cells: usize) -> u64 {
+    (rows as u64)
+        .saturating_mul(factors as u64)
+        .saturating_mul(32)
+        .saturating_add((cells as u64).saturating_mul(96))
+}
+
+/// Charges a host tree against the memory target before it allocates. Without
+/// an admission set (no block prover in this process) every tree is admitted.
+pub fn admit_host_tree(bytes: u64) -> Result<(), Error> {
+    let Some(admission) = HOST_TREE_ADMISSION.get() else {
+        return Ok(());
+    };
+    admission(bytes).map_err(|stage| Error::DeviceFailed { stage })
+}
+
 /// [`input_layer`] of `interactions` over a table's factors, lifting only the
 /// factors the interactions read ([`crate::constraint_argument::TraceData::factors_at`])
 /// rather than the whole trace: the same layer, cell for cell. For a wide

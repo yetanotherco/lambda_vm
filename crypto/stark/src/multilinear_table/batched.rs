@@ -2016,6 +2016,15 @@ where
     let queue = multilinear::round_slot::argue_round_slot()
         != multilinear::round_slot::RoundSlotSetting::Off;
     let host_built = |t: usize, list: &[Interaction<E>]| -> Result<BinTree<E>, MlError> {
+        // Only on a card's refusal: a build without a card always builds here.
+        if multilinear::gpu::reserve_budget() != 0 {
+            let rows = 1usize << tables[class[t]].trace.num_vars();
+            logup::admit_host_tree(logup::host_tree_bytes(
+                rows,
+                tables[class[t]].num_committed_columns(),
+                rows * list.len().next_power_of_two(),
+            ))?;
+        }
         // Lean: only the factors this tree's interactions read are lifted
         // (`LAMBDA_VM_ARGUE_HOST_TREE_LEAN`); the same layer either way.
         let layer = if logup::host_tree_lean() {

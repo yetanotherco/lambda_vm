@@ -372,11 +372,74 @@ pub(crate) fn regen_reserve_bytes() -> u64 {
     gib_knob("LAMBDA_VM_BLOCK_REGEN_RESERVE_GIB", 10.0)
 }
 
-/// Peak RSS for the one-card streamed production block and its levels. The
-/// Peak measurements of the two anchor blocks and the mainnet timing suite
-/// give a pageable peak fit of 4 GiB + 74 bytes per guest cycle at a 30 GiB
-/// pool. Keep 2 GiB above the fit and allow for more pageable uploads when
-/// the locked pool is smaller.
+/// What fixes a block's peak: its counts once the finish has stated its tables
+/// and built none. During the walk the tables are not known yet and count 0,
+/// so the forecast is then a lower bound.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Workload {
+    pub(super) cycles: u64,
+    /// KECCAK_RND tables, streamed and built at the finish.
+    pub(super) keccak_rnd: u64,
+    /// The finish groups its call tables fill at least
+    /// ([`super::slot_plan::finish_groups_floor`]): with BLAKE2B's rounds they
+    /// can outweigh the cycles.
+    pub(super) call_groups: u64,
+}
+
+impl Workload {
+    /// The counts of a finish's header, over a run of `cycles`.
+    pub(super) fn of(cycles: u64, keccak_rnd: usize, call_counts: &[[u64; 2]]) -> Self {
+        let kinds = call_counts
+            .iter()
+            .filter_map(|&[id, tables]| {
+                let kind = crate::call_tables::CallTable::from_id(id)?;
+                Some((kind.name().to_string(), tables as usize))
+            })
+            .collect();
+        Self {
+            cycles,
+            keccak_rnd: keccak_rnd as u64,
+            call_groups: super::slot_plan::finish_groups_floor(&kinds).0 as u64,
+        }
+    }
+
+    /// Peak resident bytes outside the pool if every table fitted in it: the
+    /// process's own, and level 1's program, which runs beside phase B and
+    /// grows with the base's groups (K, C and W, and the finish's). A K group
+    /// is five KECCAK_RND tables.
+    ///
+    /// Fitted to blocks of 23 to 647 M cycles on one card (the tests' `MEASURED_PEAKS`):
+    /// with [`FORECAST_MARGIN`] the forecast is 3.0 to 10.3 GiB above every peak
+    /// at a 30 GiB pool, and more with a smaller one. A tree an argue builds on the
+    /// host is not in it: [`admit_host_tree`] charges that.
+    fn outside_pool(self) -> u64 {
+        const MIB: u64 = 1 << 20;
+        (2 << 30)
+            + self.cycles.saturating_mul(72).min(3420 * MIB)
+            + self.cycles.saturating_mul(49)
+            + self.keccak_rnd.div_ceil(5) * 581 * MIB
+            + self.call_groups * 526 * MIB
+    }
+
+    /// Bytes of committed tables held at phase A's end, all of them held, and
+    /// the finish's buffers beside them.
+    fn held(self) -> u64 {
+        const MIB: u64 = 1 << 20;
+        (4301 * MIB)
+            .min(self.cycles.saturating_mul(160))
+            .saturating_add(self.cycles.saturating_mul(79))
+            .saturating_add(self.keccak_rnd * 8 * MIB)
+            .saturating_add(self.call_groups * 390 * MIB)
+    }
+}
+
+/// What the forecast keeps above the fit: the largest run-to-run spread seen on
+/// one block was 2.9 GiB.
+const FORECAST_MARGIN: u64 = 3 << 30;
+
+/// Peak resident memory of the one-card streamed production block and its
+/// levels: the mapped pool, what grows outside it ([`Workload::outside_pool`])
+/// and the held tables the locked pool cannot take ([`Workload::held`]).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MemoryPlan {
     pub(super) hold: u64,
@@ -389,48 +452,22 @@ pub(super) struct MemoryPlan {
 
 impl MemoryPlan {
     pub(super) fn new(
-        cycles: u64,
+        work: Workload,
         mapped_pool: u64,
         locked_pool: u64,
         observed: u64,
         regen_workspace: u64,
         target: u64,
     ) -> Self {
-        let gib = 1u64 << 30;
-        let pageable_spill =
-            ((16 * gib).saturating_sub(locked_pool) + (12 * gib).saturating_sub(locked_pool)) / 2;
-        // A short execution cannot fill the whole pool or the finish gate.
-        // Reach the intercept before the smallest block in the calibration.
-        let fixed_pageable = 2 * gib + cycles.saturating_mul(96).min(4 * gib);
-        let pageable_spill = pageable_spill.min(cycles.saturating_mul(160));
-        // A smaller pool still holds the median block's working buffers, but
-        // the large anchor put another 9.5 GiB outside a 16 GiB pool. Charge
-        // the larger working set as the workload grows, up to the pool
-        // capacity lost against the 30 GiB calibration runs.
-        let displaced_pool = (30 * gib)
-            .saturating_sub(locked_pool)
-            .min(cycles.saturating_sub(128 << 20).saturating_mul(96));
-        // The 318-million-cycle KZG and pairing benchmark had a higher
-        // pageable peak than the original fit. Increase the allowance above
-        // 256 Mi cycles, outside both memory-matrix anchors.
-        let large_workload = cycles.saturating_sub(256 << 20).saturating_mul(96);
-        // The pool is prefaulted before registration. Pieces the driver
-        // refuses can stay resident even though they cannot serve DMA.
         let fixed = mapped_pool
-            .saturating_add(fixed_pageable + pageable_spill + displaced_pool)
-            .saturating_add(large_workload);
-        let modeled_hold = fixed.saturating_add(cycles.saturating_mul(74));
+            .saturating_add(work.outside_pool())
+            .saturating_add(FORECAST_MARGIN);
+        let past_pool = work.held().saturating_sub(locked_pool);
+        let modeled_hold = fixed.saturating_add(past_pool);
         let hold = modeled_hold.max(observed);
-        // Give at most 42 bytes/cycle of credit for dropping pageable packed
-        // columns. Phase A inputs, non-replayable traces, host commitments,
-        // retained tops and recursion are still present in this forecast.
-        let reducible = cycles.saturating_mul(42);
-        let phase_a_floor = fixed.saturating_add(cycles.saturating_mul(36));
-        let full_regen = modeled_hold
-            .saturating_sub(reducible)
-            .saturating_add(regen_workspace)
-            .max(phase_a_floor)
-            .max(observed);
+        // Dropping can take the tables past the pool, and no more: what is in
+        // the pool is resident either way.
+        let full_regen = fixed.saturating_add(regen_workspace).max(observed);
         let drop_bytes = if hold > target && full_regen <= target {
             modeled_hold
                 .saturating_add(regen_workspace)
@@ -490,6 +527,30 @@ impl MemoryPlan {
     }
 }
 
+/// Whether the host has room for an argue tree the card refused, of `bytes`
+/// at its peak: the resident set and the tree stay under the memory target,
+/// after a purge if they do not at first. Called before the tree allocates.
+pub(super) fn admit_host_tree(bytes: u64) -> Result<(), &'static str> {
+    let target = super::memory_target_bytes();
+    let fits = || {
+        crate::alloc_purge::resident_bytes().is_none_or(|now| now.saturating_add(bytes) <= target)
+    };
+    if fits() {
+        return Ok(());
+    }
+    crate::alloc_purge::purge_now();
+    if fits() {
+        return Ok(());
+    }
+    eprintln!(
+        "BLOCK MEMORY REFUSAL: an argue tree the card refused takes about {:.2} GiB on the host, past \
+         the target {:.2} GiB",
+        bytes as f64 / GIB,
+        target as f64 / GIB,
+    );
+    Err("argue: the card refused a tree and the host's memory target has no room for it")
+}
+
 /// Refuses, before phase B, a block whose tables could not give back what its plan asked
 /// (`requested`): `dropped` is what they did.
 pub(super) fn check_drops(requested: u64, dropped: u64, target: u64) -> Result<(), Error> {
@@ -508,10 +569,15 @@ pub(super) fn check_drops(requested: u64, dropped: u64, target: u64) -> Result<(
 #[test]
 fn a_plan_that_drops_still_refuses_what_does_not_fit() {
     let gib = 1u64 << 30;
-    let target = 110 * gib;
+    let target = 88 * gib;
     let plan = |cycles| {
         let workspace = memory_workspace_bytes(cycles, [4 * gib, 4 * gib], true);
-        MemoryPlan::new(cycles, 30 * gib, 30 * gib, 0, workspace, target)
+        let work = Workload {
+            cycles,
+            keccak_rnd: 24,
+            call_groups: 0,
+        };
+        MemoryPlan::new(work, 30 * gib, 30 * gib, 0, workspace, target)
     };
     let admitted = plan(646_971_392);
     assert!(
@@ -532,50 +598,106 @@ fn a_plan_that_drops_still_refuses_what_does_not_fit() {
     assert!(check_drops(asked, asked, target).is_ok());
     let why = format!("{:?}", check_drops(asked, asked - gib, target).unwrap_err());
     assert!(
-        why.contains("floor 111.00 GiB after all available drops"),
+        why.contains("floor 89.00 GiB after all available drops"),
         "{why}"
     );
 }
 
+/// Peaks measured on one card with every table held (GiB, the higher of the
+/// runs that built no tree on the host): cycles in units of 0.1 M, KECCAK_RND
+/// tables, call groups, pool, peak.
+#[cfg(test)]
+const MEASURED_PEAKS: [(u64, u64, u64, u64, f64); 41] = [
+    (511, 27, 0, 30, 39.6),
+    (1105, 57, 0, 30, 45.2),
+    (1068, 29, 0, 30, 42.4),
+    (1881, 144, 0, 30, 59.2),
+    (2707, 189, 0, 30, 66.1),
+    (3110, 229, 0, 30, 72.6),
+    (6465, 24, 0, 30, 87.6),
+    (2855, 23, 0, 30, 51.3),
+    (3287, 245, 0, 30, 74.9),
+    (3284, 8, 0, 30, 50.9),
+    (3249, 241, 0, 30, 74.2),
+    (3045, 225, 0, 30, 72.1),
+    (2811, 8, 0, 30, 46.6),
+    (2638, 13, 0, 30, 46.4),
+    (2578, 11, 0, 30, 45.4),
+    (2413, 157, 0, 30, 61.6),
+    (1895, 40, 0, 30, 46.7),
+    (1699, 36, 0, 30, 44.5),
+    (1423, 31, 0, 30, 43.9),
+    (1502, 32, 0, 30, 43.8),
+    (1694, 28, 0, 30, 43.9),
+    (1438, 52, 0, 30, 46.4),
+    (1390, 50, 0, 30, 45.8),
+    (1467, 32, 0, 30, 43.6),
+    (1026, 42, 0, 30, 43.3),
+    (932, 42, 0, 30, 44.4),
+    (1187, 44, 0, 30, 44.6),
+    (472, 25, 5, 30, 40.0),
+    (465, 25, 42, 30, 56.3),
+    (678, 28, 19, 30, 49.3),
+    (296, 17, 61, 30, 67.1),
+    (370, 17, 61, 30, 67.7),
+    (283, 14, 31, 30, 50.3),
+    (233, 11, 92, 30, 86.9),
+    (750, 21, 61, 30, 69.5),
+    (3110, 229, 0, 20, 67.2),
+    (3284, 8, 0, 20, 46.0),
+    (3, 0, 0, 20, 22.4),
+    (3110, 229, 0, 4, 61.5),
+    (3, 0, 0, 4, 6.3),
+    (233, 11, 92, 12, 81.2),
+];
+
+/// ★ The forecast is never under a measured peak: at least 2 GiB above each,
+/// and within 13 GiB of those with the default pool.
 #[test]
-fn memory_plan_keeps_measured_work_when_it_fits() {
+fn the_forecast_covers_every_measured_peak() {
     let gib = 1u64 << 30;
-    for (cycles, pool, target) in [
-        (121_000_000, 16, 54),
-        (245_000_000, 16, 54),
-        (121_000_000, 12, 38),
-    ] {
-        let plan = MemoryPlan::new(cycles, pool * gib, pool * gib, 0, 24 * gib, target * gib);
-        assert!(plan.hold <= target * gib, "{plan:?}");
+    let mut spread = (f64::INFINITY, 0.0f64);
+    for (cycles, keccak_rnd, call_groups, pool, peak) in MEASURED_PEAKS {
+        let work = Workload {
+            // The plan adds the last window, which the finish still owns.
+            cycles: cycles * 100_000 + (1 << 20),
+            keccak_rnd,
+            call_groups,
+        };
+        let plan = MemoryPlan::new(work, pool * gib, pool * gib, 0, 14 * gib, 200 * gib);
+        let above = plan.hold as f64 / GIB - peak;
+        assert!(
+            above >= 2.0,
+            "{work:?} at {pool} GiB: {above:.1} above {peak}"
+        );
+        if pool == 30 {
+            assert!(above <= 13.0, "{work:?}: {above:.1} above {peak}");
+            spread = (spread.0.min(above), spread.1.max(above));
+        }
         assert_eq!(plan.drop_bytes, 0);
     }
+    eprintln!("above the peaks by {:.1} to {:.1} GiB", spread.0, spread.1);
 }
 
+/// A lower bound during the walk: more tables, or more cycles, never forecast
+/// less, and a pool the driver did not lock holds nothing for the tables.
 #[test]
-fn memory_plan_counts_the_large_blocks_pageable_spill() {
+fn the_forecast_grows_with_every_count() {
     let gib = 1u64 << 30;
-    let ample = MemoryPlan::new(245_000_000, 16 * gib, 16 * gib, 0, 25 * gib, 54 * gib);
-    assert!(ample.hold >= 48 * gib && ample.hold <= 54 * gib);
-    assert_eq!(ample.drop_bytes, 0);
-    let tight = MemoryPlan::new(245_000_000, 12 * gib, 12 * gib, 0, 25 * gib, 38 * gib);
-    assert!(tight.floor() >= 44 * gib);
-    assert_eq!(tight.drop_bytes, 0);
-}
-
-#[test]
-fn memory_plan_does_not_charge_short_blocks_for_a_full_finish() {
-    let gib = 1u64 << 30;
-    let plan = MemoryPlan::new(1 << 20, 0, 0, 0, 18 * gib, 4 * gib);
-    assert!(plan.hold < 3 * gib);
-    assert_eq!(plan.drop_bytes, 0);
-}
-
-#[test]
-fn memory_plan_covers_the_largest_measured_pageable_peak() {
-    let gib = 1u64 << 30;
-    let plan = MemoryPlan::new(318_301_512, 30 * gib, 30 * gib, 0, 26 * gib, 102 * gib);
-    assert!(plan.hold >= 62 * gib && plan.hold <= 63 * gib, "{plan:?}");
-    assert_eq!(plan.drop_bytes, 0);
+    let hold = |cycles, keccak_rnd, call_groups, locked| {
+        let work = Workload {
+            cycles,
+            keccak_rnd,
+            call_groups,
+        };
+        MemoryPlan::new(work, 30 * gib, locked * gib, 0, 14 * gib, 200 * gib).hold
+    };
+    let base = hold(300_000_000, 50, 4, 30);
+    assert!(hold(310_000_000, 50, 4, 30) > base);
+    assert!(hold(300_000_000, 60, 4, 30) > base);
+    assert!(hold(300_000_000, 50, 5, 30) > base);
+    assert!(hold(300_000_000, 50, 4, 10) > base);
+    assert!(hold(300_000_000, 0, 0, 30) < base);
 }
 
 /// ★ Where no table may be dropped, a block only regeneration would fit is refused by name with its
@@ -583,17 +705,22 @@ fn memory_plan_covers_the_largest_measured_pageable_peak() {
 #[test]
 fn memory_plan_refuses_by_its_hold_when_nothing_drops() {
     let gib = 1u64 << 30;
-    let plan =
-        |cycles, target| MemoryPlan::new(cycles, 30 * gib, 30 * gib, 0, 26 * gib, target * gib);
-    let large = plan(1_060_000_000, 178);
-    assert!(large.hold > 178 * gib && large.drop_bytes > 0, "{large:?}");
-    assert!(large.check_target(178 * gib).is_ok());
+    let plan = |cycles, target| {
+        let work = Workload {
+            cycles,
+            ..Workload::default()
+        };
+        MemoryPlan::new(work, 30 * gib, 30 * gib, 0, 14 * gib, target * gib)
+    };
+    let large = plan(1_060_000_000, 110);
+    assert!(large.hold > 110 * gib && large.drop_bytes > 0, "{large:?}");
+    assert!(large.check_target(110 * gib).is_ok());
     let held = large.held();
     assert_eq!(held.drop_bytes, 0);
-    let why = format!("{:?}", held.check_target(178 * gib).unwrap_err());
+    let why = format!("{:?}", held.check_target(110 * gib).unwrap_err());
     for part in [
         format!("{:.2} GiB, is past", held.hold as f64 / GIB),
-        "target, 178.00 GiB".into(),
+        "target, 110.00 GiB".into(),
         "host memory".into(),
         REGEN_OFF_UNDER_SLOTS.into(),
     ] {
@@ -654,13 +781,17 @@ fn live_regeneration_under_the_slot_plan_needs_a_memory_plan() {
 #[test]
 fn memory_plan_budgets_only_feasible_savings() {
     let gib = 1u64 << 30;
-    let target = 135 * gib;
-    let plan = MemoryPlan::new(800_000_000, 16 * gib, 16 * gib, 40 * gib, 26 * gib, target);
-    assert!(plan.hold > target);
+    let target = 100 * gib;
+    let work = Workload {
+        cycles: 800_000_000,
+        ..Workload::default()
+    };
+    let plan = MemoryPlan::new(work, 16 * gib, 16 * gib, 40 * gib, 14 * gib, target);
+    assert!(plan.hold > target, "{plan:?}");
     assert!(plan.full_regen <= target);
     assert_eq!(plan.drop_bytes, plan.hold + plan.regen_workspace - target);
-    let impossible = MemoryPlan::new(800_000_000, 16 * gib, 16 * gib, 137 * gib, 26 * gib, target);
-    assert!(impossible.floor() >= 137 * gib);
+    let impossible = MemoryPlan::new(work, 16 * gib, 16 * gib, 101 * gib, 14 * gib, target);
+    assert!(impossible.floor() >= 101 * gib);
     assert_eq!(impossible.drop_bytes, 0);
 }
 
