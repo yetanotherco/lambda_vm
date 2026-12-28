@@ -34,7 +34,7 @@ use super::{
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
-        wlfm_leg_arena, wlfm_leg_builder, wlfm_leg_program,
+        wlfm_leg_arena, wlfm_leg_builder,
     },
 };
 use crate::{
@@ -635,14 +635,7 @@ pub(crate) enum LeafArena {
 }
 
 impl LeafArena {
-    pub(crate) fn prove(self, level: &Level, clock: Clock) -> Result<WlfmProof, String> {
-        match self {
-            Self::Whole(arena) => prove_level_staged(level, &arena, clock, "leaf"),
-            Self::Streamed(filled) => prove_filled_level(level, *filled, clock, "leaf"),
-        }
-    }
-
-    /// [`Self::prove`], handing `sink` the join's leg arena over this leaf in
+    /// Proves the leaf, handing `sink` the join's leg arena over this leaf in
     /// pieces as the prove opens its groups: the front (index 0) once its
     /// roots and answers exist, then group `g`'s words (index `g + 1`). The
     /// same words as the leg arena of the proof ([`wlfm_leg_arena`]), and the
@@ -1339,26 +1332,6 @@ pub(crate) fn prebuild_weakened_leaf(
     )
 }
 
-pub(crate) fn prove_closed_leaf(
-    plan: &WhirBlockPlan,
-    pre: LeafPrebuild,
-    last: LastLevel,
-    clock: Clock,
-    prove: impl FnOnce(&Level) -> Result<WlfmProof, String>,
-) -> Result<WlfmProof, String> {
-    let (child, proof) = pre.prove(0, clock, |level| {
-        Ok((levels::child_of(plan, level), prove(level)?))
-    })?;
-    let arena = wlfm_leg_arena(&child, &proof)?;
-    prove_join_program(
-        || Ok(wlfm_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail)),
-        &[arena],
-        level_rounds(plan),
-        last,
-        clock,
-    )
-}
-
 /// Each leaf's group points in leaf order: what a range file carries
 /// (`last_level::CLUSTER_COMPRESSION_FILE_VERSION`). Empty for stacked leaves.
 pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
@@ -1374,8 +1347,7 @@ pub(crate) struct JoinFormat {
 }
 
 impl JoinFormat {
-    /// A range leaf's, and a one-leaf run's closed program: every level's
-    /// stop, the pinned last level.
+    /// A range leaf's: every level's stop, the pinned last level.
     pub(crate) fn leaf() -> Self {
         Self {
             stop: LevelStop::DEFAULT,
@@ -3054,26 +3026,6 @@ pub(crate) fn build_early_join(
     })
 }
 
-fn prove_join_program(
-    program: impl FnOnce() -> Result<LfmProgram, String>,
-    arenas: &[Vec<super::LfmWord>],
-    rounds: Option<u8>,
-    last: LastLevel,
-    clock: Clock,
-) -> Result<WlfmProof, String> {
-    let level = build_join_program(
-        program,
-        rounds,
-        JoinFormat {
-            last,
-            ..JoinFormat::leaf()
-        },
-        None,
-        clock,
-    )?;
-    prove_level_staged(&level, arenas, clock, "join")
-}
-
 fn build_join_program(
     program: impl FnOnce() -> Result<LfmProgram, String>,
     rounds: Option<u8>,
@@ -3699,51 +3651,50 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             options,
             compression,
         )
-        .map(|(cluster_tcp::RangeOutcome::Levels(levels), clock, cycles)| (*levels, clock, cycles))
     };
-    let ((statement, map, proof, points, join_level, plan), clock, cycles) =
-        match retry_disconnected(resident, run) {
-            Ok(result) => {
-                if let Some(session) = guest.session() {
-                    session.all_back();
-                }
-                result
+    let (outcome, clock, cycles) = match retry_disconnected(resident, run) {
+        Ok(result) => {
+            if let Some(session) = guest.session() {
+                session.all_back();
             }
-            // The handshake cannot tell which side's files or build are the wrong ones. Only a
-            // coordinator held to the release's key knows that its own proof will be taken.
-            Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
-                return Err(format!(
-                    "{error}; `fallback local` proves a refused worker's block only under \
+            result
+        }
+        // The handshake cannot tell which side's files or build are the wrong ones. Only a
+        // coordinator held to the release's key knows that its own proof will be taken.
+        Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
+            return Err(format!(
+                "{error}; `fallback local` proves a refused worker's block only under \
                      --verifier-key, which holds this coordinator's own files to the release"
-                ));
-            }
-            Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
-                if let Some(session) = guest.session() {
-                    let workers = topology.workers();
-                    match &error {
-                        crate::Error::ClusterStalled(id, _) => session.passed_a_limit(*id, workers),
-                        crate::Error::ClusterFailed(id, why) => session.reported(*id, workers, why),
-                        _ => {}
-                    }
+            ));
+        }
+        Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
+            if let Some(session) = guest.session() {
+                let workers = topology.workers();
+                match &error {
+                    crate::Error::ClusterStalled(id, _) => session.passed_a_limit(*id, workers),
+                    crate::Error::ClusterFailed(id, why) => session.reported(*id, workers, why),
+                    _ => {}
                 }
-                forget();
-                let cuts = topology.resolved_cuts(program, input, options)?;
-                let count = cluster_tcp::count_local_fallback();
-                if let Some(session) = guest.session() {
-                    session.log_missing_workers();
-                }
-                eprintln!(
-                    "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
-                );
-                #[cfg(test)]
-                FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
-                return prove_reference_for_program(program, input, options, &cuts, compression);
             }
-            Err(error) => return Err(error.to_string()),
-        };
-    let Some(map) = map else {
+            forget();
+            let cuts = topology.resolved_cuts(program, input, options)?;
+            let count = cluster_tcp::count_local_fallback();
+            if let Some(session) = guest.session() {
+                session.log_missing_workers();
+            }
+            eprintln!(
+                "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
+            );
+            #[cfg(test)]
+            FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
+            return prove_reference_for_program(program, input, options, &cuts, compression);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let cluster_tcp::RangeOutcome::Levels(levels) = outcome else {
         return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
+    let (statement, map, proof, points, join_level, plan) = *levels;
     compressed_join_shipment(
         program,
         statement,

@@ -291,7 +291,7 @@ The CUDA test groups run only on a machine with an NVIDIA GPU and `nvcc`:
 - `make test-multilinear-cuda` — multilinear crate device tests (`.config/cuda-multilinear-tests.txt`)
 - `make test-prover-cuda` — device test selection in `.config/cuda-prover-tests.txt`
 - `make test-prover-comprehensive-cuda` — production-posture proof through the CUDA levels driver
-- `make test-cluster-cuda-smoke` — a TCP range proof compared with the local proof
+- `make test-cluster-cuda-smoke` — a TCP range proof and one-window blocks, compared with the local proof
 
 The dedicated box targets `make test-cluster-cuda` and `make test-prover-identities-cuda`
 run their full scenario lists.

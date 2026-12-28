@@ -23,11 +23,11 @@
 //! The arenas' hooks carve each extent from the pool, or take it from
 //! jemalloc's default hooks once the pool is spent. They never decommit or
 //! unmap an extent, and never merge two extents that lie in different pieces
-//! of the pool (each piece is locked apart). A purge returns the pages of a
-//! free extent the default hooks made and keeps its addresses for reuse; it
-//! never touches the pool's. They allocate nothing and lock nothing (their
-//! bookkeeping is atomics in statics), so jemalloc is never re-entered and no
-//! driver call waits on them.
+//! of the pool (each piece is locked apart). A purge asks the default hooks to
+//! return the pages of a free extent they made (they can refuse) and keeps its
+//! addresses for reuse; it never touches the pool's. They allocate nothing and
+//! lock nothing (their bookkeeping is atomics in statics), so jemalloc is never
+//! re-entered and no driver call waits on them.
 //!
 //! A copy from or into page-locked memory returns before the DMA ends, where
 //! one through pageable memory returns after it. The buffers made here are
@@ -668,10 +668,11 @@ pub fn shrink<T>(list: &mut Vec<T>) -> u64 {
 }
 
 /// What the arenas hold and no allocation does: free memory of the pool, and
-/// what they took past it. Both are resident in jemalloc's figures. A purge
-/// returns only the pages outside the pool ([`hook_purge_forced`]).
-/// A reading of the allocator's resident bytes takes it off as the host's
-/// readings take [`unused_bytes`] off. 0 without a pool, after
+/// what they took past it. Both are resident in jemalloc's figures, and both
+/// serve the block's later allocations, so a reading that forecasts the
+/// allocator's growth takes them off, as the host's readings take
+/// [`unused_bytes`] off. A decision on a purge reads
+/// [`unreturnable_free_bytes`] instead. 0 without a pool, after
 /// [`retire_netting`], or where jemalloc keeps no figures.
 pub fn arena_free_bytes() -> u64 {
     if !netting() {
@@ -703,6 +704,103 @@ pub fn arena_free_bytes() -> u64 {
         resident += bytes as u64;
     }
     resident.saturating_sub(live)
+}
+
+/// The arenas' free pages that jemalloc counts resident and a purge cannot
+/// return: their dirty pages less what is resident outside the pool. The
+/// dirty pages leave out what a live allocation holds, its rounding included.
+/// Resident pages outside the pool are read from the system (jemalloc does not
+/// say where an arena's free pages lie), live ones too: while allocations
+/// outside the pool are live this can read low, never high. Of the last
+/// statistics refresh, so that it goes with the caller's own reading. 0
+/// without a pool, after [`retire_netting`], or where jemalloc keeps no figures.
+pub fn unreturnable_free_bytes() -> u64 {
+    if !netting() {
+        return 0;
+    }
+    let dirty = arenas_if_made().and_then(|arenas| {
+        let page = control::<usize>("arenas.page")?;
+        let mut pages = 0;
+        for id in arenas.all() {
+            pages += control::<usize>(&format!("stats.arenas.{id}.pdirty"))?;
+        }
+        Some((pages * page) as u64)
+    });
+    match dirty {
+        None | Some(0) => 0,
+        Some(dirty) => dirty.saturating_sub(overflow_resident_bytes()),
+    }
+}
+
+/// How many times jemalloc's statistics were refreshed, without a refresh.
+pub fn stats_epoch() -> Option<u64> {
+    control("epoch")
+}
+
+/// A jemalloc control's value; `T` is the control's own type.
+fn control<T: Default>(name: &str) -> Option<T> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let (mut value, mut len) = (T::default(), std::mem::size_of::<T>());
+    // SAFETY: jemalloc writes at most `len` bytes, and refuses a `len` that is
+    // not the control's size; the name is NUL-terminated.
+    let rc = unsafe {
+        jem::mallctl(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(value)
+}
+
+/// The resident bytes of the extents the default hooks made for the arenas;
+/// all they ever made when an extent was not recorded ([`MAX_CHUNKS`]).
+fn overflow_resident_bytes() -> u64 {
+    let n = NCHUNKS.load(Ordering::Acquire);
+    if n > MAX_CHUNKS {
+        return SPILLED_BYTES.load(Ordering::Relaxed);
+    }
+    CHUNKS[..n]
+        .iter()
+        .filter(|c| c.ready.load(Ordering::Acquire) && !c.pool.load(Ordering::Relaxed))
+        .map(|c| {
+            resident_of(
+                c.base.load(Ordering::Relaxed),
+                c.len.load(Ordering::Relaxed),
+            )
+        })
+        .sum()
+}
+
+/// How many of the mapped, page-aligned `len` bytes from `at` are resident.
+/// A range the system will not answer for counts whole.
+#[cfg(target_os = "linux")]
+fn resident_of(at: usize, len: usize) -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+    let mut pages = [0u8; 1 << 14];
+    let mut resident = 0;
+    for start in (at..at + len).step_by(pages.len() * page) {
+        let bytes = (at + len - start).min(pages.len() * page);
+        // SAFETY: `mincore` reads no memory of the range, and `pages` has a
+        // byte for each of its pages.
+        let rc = unsafe { libc::mincore(start as *mut c_void, bytes, pages.as_mut_ptr().cast()) };
+        resident += match rc {
+            0 => {
+                let pages = &pages[..bytes.div_ceil(page)];
+                pages.iter().filter(|&&p| p & 1 != 0).count() * page
+            }
+            _ => bytes,
+        };
+    }
+    resident as u64
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_of(_at: usize, len: usize) -> u64 {
+    len as u64
 }
 
 /// The block's prove is over: the pool's free bytes stop being room for its
@@ -947,18 +1045,7 @@ fn make_arenas() -> Option<Arenas> {
                 (&raw mut limit).cast(),
                 std::mem::size_of::<usize>(),
             );
-            // No decay: free pages go back only at an explicit purge.
-            for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
-                let name = std::ffi::CString::new(format!("arena.{id}.{knob}")).ok()?;
-                let mut never: isize = -1;
-                let _ = jem::mallctl(
-                    name.as_ptr(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    (&raw mut never).cast(),
-                    std::mem::size_of::<isize>(),
-                );
-            }
+            never_decay(*id);
         }
         let mut ids = [0u32; ARENAS];
         ids.copy_from_slice(&made[..ARENAS]);
@@ -968,6 +1055,29 @@ fn make_arenas() -> Option<Arenas> {
             tcache_max,
         })
     }
+}
+
+/// No decay in `arena`: its free pages go back only at an explicit purge.
+/// Whether jemalloc took both settings.
+fn never_decay(arena: u32) -> bool {
+    let never = |knob: &str| {
+        let Ok(name) = std::ffi::CString::new(format!("arena.{arena}.{knob}")) else {
+            return false;
+        };
+        let mut never: isize = -1;
+        // SAFETY: the control takes an `ssize_t`; the name is NUL-terminated.
+        let rc = unsafe {
+            jem::mallctl(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                (&raw mut never).cast(),
+                std::mem::size_of::<isize>(),
+            )
+        };
+        rc == 0
+    };
+    never("dirty_decay_ms") & never("muzzy_decay_ms")
 }
 
 /// This thread's arena, as jemalloc has it.
@@ -1172,7 +1282,7 @@ unsafe extern "C" fn hook_alloc(
 
 /// Kept: no extent's addresses go back to the system while the process lives
 /// (jemalloc retains them and reuses them). The pages of an extent outside
-/// the pool do, at a purge ([`hook_purge_forced`]).
+/// the pool can, at a purge ([`hook_purge_forced`]).
 unsafe extern "C" fn hook_dalloc(
     _hooks: *mut jem::extent_hooks_t,
     _addr: *mut c_void,
@@ -1189,9 +1299,10 @@ fn in_pool(at: usize, len: usize) -> bool {
     at < base + POOL_LEN.load(Ordering::Relaxed) && base < at + len
 }
 
-/// Returns a free extent's pages through the default hooks, which leave its
-/// addresses mapped and reading as zeros. Refused (`true`) for the pool: the
-/// card keeps the pages it locked, and the addresses must stay theirs.
+/// Asks the default hooks to return a free extent's pages; where they do, its
+/// addresses stay mapped and read as zeros, and their refusal (`true`) is
+/// passed on. Always refused for the pool: the card keeps the pages it locked,
+/// and the addresses must stay theirs.
 unsafe extern "C" fn hook_purge_forced(
     _hooks: *mut jem::extent_hooks_t,
     addr: *mut c_void,
@@ -1481,8 +1592,12 @@ mod tests {
         give(again, bytes);
     }
 
-    /// An arena of the test's own, so no other test takes what it frees. A
-    /// request larger than a piece never fits the pool: it overflows.
+    /// An arena of the test's own, with no decay as the pool's have none, so
+    /// no other test takes what it frees and only the explicit purge can
+    /// return it. A request larger than a piece never fits the pool: it
+    /// overflows. What is freed is looked at by address (`mincore`), never
+    /// read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_purge_returns_the_overflow_and_leaves_the_pool() {
         let _ = on();
@@ -1500,6 +1615,10 @@ mod tests {
             )
         };
         assert_eq!(rc, 0, "arenas.create");
+        assert!(never_decay(arena));
+        for knob in ["dirty_decay_ms", "muzzy_decay_ms"] {
+            assert_eq!(control::<isize>(&format!("arena.{arena}.{knob}")), Some(-1));
+        }
         let flags = jem::MALLOCX_ARENA(arena as usize) | jem::MALLOCX_TCACHE_NONE;
         let written = 16 << 20;
         let take = |bytes: usize| {
@@ -1514,36 +1633,50 @@ mod tests {
         let (pooled, overflow) = (take(written), take(PIECE + 1));
         assert!(is_pinned(pooled, written));
         assert!(!in_pool(overflow as usize, PIECE + 1));
-        let name = std::ffi::CString::new(format!("arena.{arena}.purge")).expect("a name");
-        // SAFETY: both came from `take`; the purge takes no value.
+        // The whole system pages written, by address: how many bytes, and how
+        // many of them are resident. A probe that fails, fails the test.
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let pages = |ptr: *mut u8| {
+            let from = ptr.addr().next_multiple_of(page);
+            (from, (ptr.addr() + written) / page * page - from)
+        };
+        let resident = |(at, len): (usize, usize)| {
+            let mut held = vec![0u8; len / page];
+            // SAFETY: `mincore` reads no memory of the range, and `held` has
+            // a byte for each of its pages.
+            let rc = unsafe { libc::mincore(at as *mut c_void, len, held.as_mut_ptr().cast()) };
+            assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+            held.iter().filter(|&&p| p & 1 != 0).count() * page
+        };
+        let (pool_pages, overflow_pages) = (pages(pooled), pages(overflow));
+        // SAFETY: both came from `take`.
         unsafe {
             jem::sdallocx(pooled.cast(), written, flags);
             jem::sdallocx(overflow.cast(), PIECE + 1, flags);
-            let rc = jem::mallctl(
+        }
+        assert_eq!(resident(pool_pages), pool_pages.1, "freed, still held");
+        assert_eq!(resident(overflow_pages), overflow_pages.1, "and here");
+        let name = std::ffi::CString::new(format!("arena.{arena}.purge")).expect("a name");
+        // SAFETY: a control that takes no value.
+        let rc = unsafe {
+            jem::mallctl(
                 name.as_ptr(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 0,
-            );
-            assert_eq!(rc, 0, "arena purge");
-        }
-        // A returned page reads as zeros, a kept one as it was written.
-        let every = |ptr: *mut u8, byte: u8| {
-            (0..written).step_by(PAGE).all(|at| {
-                // SAFETY: the hooks unmap nothing, and only this test uses
-                // the arena.
-                unsafe { ptr.add(at).read_volatile() == byte }
-            })
+            )
         };
-        assert!(every(pooled, 0xab), "the pool's pages stay");
-        assert!(every(overflow, 0), "the overflow's pages went back");
+        assert_eq!(rc, 0, "arena purge");
+        assert_eq!(resident(pool_pages), pool_pages.1, "the pool's pages stay");
+        assert_eq!(resident(overflow_pages), 0, "the overflow's went back");
         // The same extent serves the next request, and its pages can be
         // written again. (jemalloc moves a large allocation's start by a
         // random offset inside the extent's first page.)
         let again = take(PIECE + 1);
-        assert_eq!(again as usize / PAGE, overflow as usize / PAGE);
-        assert!(every(again, 0xab));
+        assert_eq!(again.addr() / page, overflow.addr() / page);
+        assert_eq!(resident(pages(again)), pages(again).1);
         // SAFETY: `again` came from `take`.
         unsafe { jem::sdallocx(again.cast(), PIECE + 1, flags) };
     }

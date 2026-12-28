@@ -65,13 +65,33 @@ pub fn unused_pool_bytes() -> u64 {
     0
 }
 
-/// What the page-locked pool's arenas hold free: in the allocator's resident
-/// figure. A purge returns only the part outside the pool. 0 without a pool.
+/// What the page-locked pool's arenas hold free, in the pool and past it: in
+/// the allocator's resident figure. 0 without a pool.
 pub fn arena_free_bytes() -> u64 {
     #[cfg(feature = "cuda")]
     return math_cuda::pinned::arena_free_bytes();
     #[cfg(not(feature = "cuda"))]
     0
+}
+
+/// The free pages of the page-locked pool's arenas that the allocator counts
+/// resident and a purge cannot return, as of the last refresh of its
+/// statistics. 0 without a pool.
+pub fn unreturnable_free_bytes() -> u64 {
+    #[cfg(feature = "cuda")]
+    return math_cuda::pinned::unreturnable_free_bytes();
+    #[cfg(not(feature = "cuda"))]
+    0
+}
+
+/// How many times the allocator's statistics were refreshed, for a reading
+/// that needs [`unreturnable_free_bytes`] and the allocator's own figures from
+/// one refresh. `None` without the card.
+pub fn stats_epoch() -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    return math_cuda::pinned::stats_epoch();
+    #[cfg(not(feature = "cuda"))]
+    None
 }
 
 /// Whether the page-locked pool is locked and handing out its memory: an

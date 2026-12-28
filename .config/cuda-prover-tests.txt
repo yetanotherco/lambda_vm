@@ -1,5 +1,6 @@
 # Nextest binary ID and test-name glob. Include CUDA-specific tests and tests
 # that check a device path explicitly. Ignored cases have their own targets.
+lambda-vm-prover alloc_purge::tests::free_overflow_past_the_pool_counts_as_kept
 lambda-vm-prover block_whir::card_rows_refusal_tests::*
 lambda-vm-prover tables::keccak_rnd::card_tests::*
 lambda-vm-prover tables::trace_builder::windowed::card_records_card_tests::*
