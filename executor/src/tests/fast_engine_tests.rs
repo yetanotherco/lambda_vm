@@ -2303,6 +2303,445 @@ fn the_checkpoint_pass_leaves_the_lean_streams_state() {
     }
 }
 
+// --- a run in segments, the clock restarted at each cut ---------------------------
+
+/// Whether this build translates the checkpoint pass.
+const TRANSLATES: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+/// What one segment left at its end.
+#[derive(Debug)]
+struct SegmentEnd {
+    cycles: u64,
+    /// The 64 KiB pages stamped in this segment.
+    stamped: Vec<u64>,
+    /// The pages the history lists, stamped in this segment or before.
+    listed: usize,
+    output: usize,
+}
+
+/// The stamped pages of a checkpoint, without the ones holding no timestamp
+/// (a restarted history lists the pages of the segments before).
+fn stamped_only(mut state: crate::vm::fast::Checkpoint) -> crate::vm::fast::Checkpoint {
+    state
+        .shadow
+        .retain(|(_, cells)| cells.iter().any(|&ts| ts != 0));
+    state
+}
+
+/// The run's state is the reference's: pc, registers, every byte of memory
+/// and the public output.
+fn same_machine(plain: &Executor, state: &crate::vm::fast::Checkpoint, at: &str) {
+    assert_eq!(plain.pc(), state.pc, "{at}: pc");
+    assert_eq!(plain.registers().to_array(), state.regs, "{at}: registers");
+    assert_eq!(
+        plain.memory().public_output(),
+        state.public_output,
+        "{at}: output"
+    );
+    assert!(
+        plain.memory().snapshot().same_bytes(&state.memory),
+        "{at}: memory"
+    );
+}
+
+/// `elf` run to its halt in segments of `length(k)` cycles, three engines in
+/// step: the reference executor, which has no clock and is never cut; the
+/// checkpoint pass (translated where asked) whose clock is restarted in place
+/// at each cut; and an interpreted run given a new history at each cut. Each
+/// segment's windows `lean(k, w)` picks (its last window too) are lean ones,
+/// with equal records in both runs. `ended` sees each segment as it ends, with
+/// the seconds its cut took. The segments, the exit code and the output.
+fn run_in_segments(
+    elf: &Elf,
+    input: &[u8],
+    window: u64,
+    translated: bool,
+    length: impl Fn(usize) -> u64,
+    lean: impl Fn(usize, u64) -> bool,
+    mut ended: impl FnMut(usize, &SegmentEnd, f64),
+) -> (Vec<SegmentEnd>, u64, Vec<u8>) {
+    let mut plain = Executor::new(elf, input.to_vec()).unwrap();
+    let mut run = lean_run(elf, input, translated);
+    let mut control = lean_run(elf, input, false);
+    let mut segments = Vec::new();
+    loop {
+        let k = segments.len();
+        let (length, mut cycles) = (length(k), 0u64);
+        while cycles < length && plain.pc() != 0 {
+            let left = length - cycles;
+            let limit = left.min(window) as usize;
+            let want = plain
+                .resume_with_limit(limit)
+                .unwrap()
+                .map_or(0, |logs| logs.len());
+            let at = format!("segment {k}, cycle {cycles}");
+            let got = if left <= window || lean(k, cycles / window) {
+                let a = run.resume_word_lean(limit).unwrap();
+                let b = control.resume_word_lean(limit).unwrap();
+                assert!(a == b, "{at}: the lean windows differ");
+                a.map_or(0, |(n, _)| n)
+            } else {
+                let n = run.advance_stamps(limit).unwrap();
+                assert_eq!(n, control.advance_stamps(limit).unwrap(), "{at}");
+                n
+            };
+            assert_eq!(got, want, "{at}: cycles");
+            assert_eq!(run.pc(), plain.pc(), "{at}: pc");
+            assert_eq!(
+                run.registers().to_array(),
+                plain.registers().to_array(),
+                "{at}: registers"
+            );
+            cycles += got as u64;
+            assert_eq!((run.cycles(), control.cycles()), (cycles, cycles), "{at}");
+        }
+        let at = format!("the end of segment {k}");
+        let before = run.checkpoint().unwrap();
+        same_machine(&plain, &before, &at);
+        let listed = before.shadow.len();
+        let before = stamped_only(before);
+        assert!(
+            before.same(&stamped_only(control.checkpoint().unwrap())),
+            "{at}: not the state of a run started at the cut before"
+        );
+        let mut end = SegmentEnd {
+            cycles,
+            stamped: before.shadow.iter().map(|(base, _)| *base).collect(),
+            listed,
+            output: before.public_output.len(),
+        };
+        if plain.pc() == 0 {
+            assert!(run.restart_clock(false).is_err(), "a halted run restarted");
+            ended(k, &end, 0.0);
+            segments.push(end);
+            break;
+        }
+        let start = std::time::Instant::now();
+        let stamped = run.restart_clock(false).unwrap();
+        let seconds = start.elapsed().as_secs_f64();
+        assert_eq!(stamped, end.stamped, "{at}");
+        assert_eq!(control.restart_clock(true).unwrap(), end.stamped, "{at}");
+        end.stamped = stamped;
+
+        // After the cut: the same machine, no timestamp left.
+        let after = stamped_only(run.checkpoint().unwrap());
+        same_machine(&plain, &after, "after the cut");
+        assert_eq!((after.cycles, after.shadow.len()), (0, 0));
+        assert_eq!(after.budget, before.budget);
+        assert_eq!(after.cells.regs, before.regs.map(|value| (value, 1)));
+        assert_eq!(after.cells.index, (end.output as u32, 1));
+        assert_eq!(after.cells.pc, (before.pc, 1));
+        assert!(after.same(&stamped_only(control.checkpoint().unwrap())));
+        ended(k, &end, seconds);
+        segments.push(end);
+    }
+    let end = plain.finish().unwrap();
+    assert_eq!(
+        end.memory_values,
+        run.finish().unwrap().memory_values,
+        "the output"
+    );
+    (segments, end.register_values.0 as u64, end.memory_values)
+}
+
+/// Three stretches: a store to pages 0x2_0000 and 0x3_0000 and a commit of 5
+/// bytes; then page 0x2_0000 alone, with a store across its lower edge; then
+/// page 0x3_0000's word read back, changed and committed (9 bytes).
+fn dormant_page_program() -> Elf {
+    let mut regs: Vec<u64> = (1..32).map(|r| r * 0x0101_0101).collect();
+    regs[2] = 0x2_0000; // x3
+    regs[3] = 0x3_0000; // x4
+    regs.extend([1, 0x2_0000, 5, 64, 0x3_0000, 9]); // the calls' operands, from 31
+    program(
+        0x1000,
+        &regs,
+        &[],
+        &[
+            s(0, 5, 3, 3), // sd x5, 0(x3)
+            s(0, 6, 4, 3), // sd x6, 0(x4)
+            ld_data(10, 31),
+            ld_data(11, 32),
+            ld_data(12, 33),
+            ld_data(17, 34),
+            0x73, // commit 5 bytes: body word 6
+            i(0x03, 0, 3, 3, 7),
+            i(0x13, 1, 7, 0, 7),
+            s(8, 7, 3, 3),
+            s(-4, 7, 3, 3), // across the page's edge: body word 10
+            i(0x03, -4, 3, 3, 8),
+            i(0x03, 0, 4, 3, 9), // page 0x3_0000 again: body word 12
+            r(0x33, 0, 7, 9, 0, 9),
+            s(0, 9, 4, 3),
+            ld_data(10, 31),
+            ld_data(11, 35),
+            ld_data(12, 36),
+            0x73, // commit 9 bytes: body word 18
+        ],
+    )
+}
+
+/// The segments a run is cut in: `first`, `second`, then the rest.
+fn three(first: u64, second: u64) -> impl Fn(usize) -> u64 {
+    move |k| [first, second].get(k).copied().unwrap_or(u64::MAX)
+}
+
+// ★ A run in three segments, each with its clock from 0, is the reference's
+// uncut run: a page left untouched by the middle segment, a store across a
+// page edge as a segment's last cycle, the output in two parts with a cut
+// between them, and a halt on a segment's last cycle.
+#[test]
+fn a_run_cut_in_three_is_the_uncut_run() {
+    let elf = dormant_page_program();
+    let engines: &[bool] = if TRANSLATES { &[false, true] } else { &[false] };
+    for &translated in engines {
+        // The prologue is 31 cycles: cuts after body words 6 and 10.
+        let (segments, exit, output) = run_in_segments(
+            &elf,
+            &[],
+            4,
+            translated,
+            three(38, 4),
+            |_, w| w % 2 == 1,
+            |_, _, _| {},
+        );
+        assert_eq!(segments.len(), 3);
+        assert_eq!((segments[0].cycles, segments[1].cycles), (38, 4));
+        let total: u64 = segments.iter().map(|s| s.cycles).sum();
+        assert_eq!(total, 31 + 19 + 2);
+        let holds = |k: usize, base: u64| segments[k].stamped.contains(&base);
+        assert!(holds(0, 0x3_0000) && !holds(1, 0x3_0000) && holds(2, 0x3_0000));
+        assert!(
+            holds(1, 0x1_0000) && holds(1, 0x2_0000),
+            "both sides of the edge"
+        );
+        let outputs: Vec<usize> = segments.iter().map(|s| s.output).collect();
+        assert_eq!(outputs, [5, 5, 14]);
+        // The exit code is x10: the last commit's count.
+        assert_eq!((exit, output.len()), (9, 14));
+
+        // A halt on the third segment's last cycle: no fourth segment.
+        let exact = |k: usize| [38, 4, total - 42].get(k).copied().unwrap_or(1);
+        let (segments, ..) =
+            run_in_segments(&elf, &[], 4, translated, exact, |_, _| false, |_, _, _| {});
+        assert_eq!(segments.len(), 3);
+    }
+}
+
+// Every pair of cuts of that program, and every single cut of a program making
+// each ECALL the executor accepts: before, at and after each access and call.
+#[test]
+fn a_run_may_be_cut_after_any_cycle() {
+    let elf = dormant_page_program();
+    for first in 31..51 {
+        for second in 1..52 - first {
+            let (segments, _, output) = run_in_segments(
+                &elf,
+                &[],
+                3,
+                TRANSLATES,
+                three(first, second),
+                |k, w| (k as u64 + w) % 2 == 0,
+                |_, _, _| {},
+            );
+            assert_eq!(segments.iter().map(|s| s.cycles).sum::<u64>(), 52);
+            assert_eq!(output.len(), 14);
+        }
+    }
+    let elf = every_ecall_program();
+    for first in 31..95 {
+        let (segments, _, output) = run_in_segments(
+            &elf,
+            &[],
+            5,
+            TRANSLATES,
+            three(first, u64::MAX),
+            |_, w| w % 2 == 0,
+            |_, _, _| {},
+        );
+        assert_eq!(segments.iter().map(|s| s.cycles).sum::<u64>(), 96);
+        assert_eq!(output.len(), 33);
+    }
+}
+
+// The call budgets are a run's, not a segment's: the call over the cap is
+// refused at the same cycle whether or not the clock restarted before it, and
+// a refused window's history is not restarted.
+#[test]
+fn a_clock_restart_gives_no_call_budget_back() {
+    // Six rows in all: under a cap of five the third call is refused.
+    let (elf, _) = three_jumpdest_calls();
+    let engines: &[bool] = if TRANSLATES { &[false, true] } else { &[false] };
+    for &translated in engines {
+        let stop = |cut_every: u64| {
+            let mut run = lean_run(&elf, &[], translated);
+            run.set_jumpdest_cap(5);
+            let mut total = 0;
+            let refusal = loop {
+                match run.resume_word_lean(1) {
+                    Ok(Some((n, _))) => total += n as u64,
+                    Ok(None) => panic!("the run halted over its cap"),
+                    Err(e) => break error(&e),
+                }
+                if run.cycles() == cut_every {
+                    run.restart_clock(false).unwrap();
+                }
+            };
+            assert!(run.restart_clock(false).is_err(), "restarted in a window");
+            (refusal, total, run.pc(), run.checkpoint().unwrap().budget)
+        };
+        let uncut = stop(u64::MAX);
+        for cut_every in [1, 2, 7, 20] {
+            assert_eq!(stop(cut_every), uncut, "cut every {cut_every}");
+        }
+    }
+}
+
+// What a restart refuses.
+#[test]
+fn a_clock_restart_needs_a_history_and_a_cycle() {
+    let elf = looping_program();
+    let mut run = FastExecutor::new(&elf, vec![]).unwrap();
+    run.resume_with_limit(4).unwrap();
+    assert!(run.restart_clock(false).is_err(), "no history");
+    let mut run = lean_run(&elf, &[], false);
+    assert!(run.restart_clock(false).is_err(), "no cycle yet");
+    run.advance_stamps(5).unwrap();
+    run.restart_clock(false).unwrap();
+    assert!(run.restart_clock(false).is_err(), "an empty segment");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let mut run = lean_run(&elf, &[], true);
+        run.advance_stamps(5).unwrap();
+        assert!(run.restart_clock(true).is_err(), "the old pages' addresses");
+    }
+}
+
+/// Cycles of one segment of a long run: 128 CPU chunks of 2^21 rows, 256
+/// windows of 2^20 cycles.
+const SEGMENT_CYCLES: u64 = 1 << 28;
+
+/// The guest and input the long runs take, from `SEGMENTS_ELF` and
+/// `SEGMENTS_INPUT`.
+fn long_run_files() -> (Elf, Vec<u8>) {
+    let read = |name: &str| {
+        let path = std::env::var(name).unwrap_or_else(|_| panic!("{name} names no file"));
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    (
+        Elf::load(&read("SEGMENTS_ELF")).unwrap(),
+        read("SEGMENTS_INPUT"),
+    )
+}
+
+/// This process's memory now and at its peak, in MiB (zero off Linux).
+fn resident_mib() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(name)?
+                    .split_whitespace()
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0u64)
+            / 1024
+    };
+    (field("VmRSS:"), field("VmHWM:"))
+}
+
+/// The 256 KiB pages holding these 64 KiB ones.
+fn proof_pages(bases: impl IntoIterator<Item = u64>) -> usize {
+    let pages: std::collections::BTreeSet<u64> = bases.into_iter().map(|b| b >> 18).collect();
+    pages.len()
+}
+
+// ★ A run past one clock's cycles, cut every 2^28 cycles, against the uncut
+// reference run (`run_in_segments`): the first two windows and the last of
+// each segment lean, the rest the checkpoint pass.
+#[test]
+#[ignore = "a long run: SEGMENTS_ELF and SEGMENTS_INPUT name its files"]
+fn a_long_run_in_segments_is_the_uncut_run() {
+    let (elf, input) = long_run_files();
+    let begin = std::time::Instant::now();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    let (segments, exit, output) = run_in_segments(
+        &elf,
+        &input,
+        1 << 20,
+        TRANSLATES,
+        |_| SEGMENT_CYCLES,
+        |_, w| w < 2,
+        |k, s, seconds| {
+            total = total.checked_add(s.cycles).unwrap();
+            let before = seen.len();
+            seen.extend(s.stamped.iter().copied());
+            let (now, peak) = resident_mib();
+            println!(
+                "SEGMENT {k} cycles={} total={total} stamped={} stamped_256k={} listed={} new={} touched={} output={} cut_ms={:.3} at_s={:.1} rss_mib={now} peak_mib={peak}",
+                s.cycles,
+                s.stamped.len(),
+                proof_pages(s.stamped.iter().copied()),
+                s.listed,
+                seen.len() - before,
+                seen.len(),
+                s.output,
+                seconds * 1e3,
+                begin.elapsed().as_secs_f64(),
+            );
+        },
+    );
+    let hex: String = output.iter().map(|b| format!("{b:02x}")).collect();
+    println!(
+        "SEGMENTS EQUAL cycles={total} segments={} exit={exit} seconds={:.1} output={hex}",
+        segments.len(),
+        begin.elapsed().as_secs_f64()
+    );
+    assert!(total > crate::vm::history::HISTORY_MAX_CYCLES + 1);
+}
+
+// The same run on the checkpoint pass alone, timed: each segment and each cut.
+#[test]
+#[ignore = "a long run: SEGMENTS_ELF and SEGMENTS_INPUT name its files"]
+fn a_long_run_in_segments_timed() {
+    let (elf, input) = long_run_files();
+    let mut run = lean_run(&elf, &input, TRANSLATES);
+    let (mut total, mut k) = (0u64, 0);
+    let (mut running, mut cutting) = (0.0, 0.0);
+    while run.pc() != 0 {
+        let start = std::time::Instant::now();
+        while run.cycles() < SEGMENT_CYCLES && run.advance_stamps(1 << 20).unwrap() > 0 {}
+        let ran = start.elapsed().as_secs_f64();
+        let cycles = run.cycles();
+        total = total.checked_add(cycles).unwrap();
+        let start = std::time::Instant::now();
+        let stamped = if run.pc() == 0 {
+            Vec::new()
+        } else {
+            run.restart_clock(false).unwrap()
+        };
+        let cut = start.elapsed().as_secs_f64();
+        let (now, peak) = resident_mib();
+        println!(
+            "TIMED {k} cycles={cycles} run_s={ran:.3} mhz={:.0} cut_ms={:.3} stamped={} rss_mib={now} peak_mib={peak}",
+            cycles as f64 / ran / 1e6,
+            cut * 1e3,
+            stamped.len(),
+        );
+        running += ran;
+        cutting += cut;
+        k += 1;
+    }
+    println!(
+        "TIMED TOTAL cycles={total} segments={k} run_s={running:.3} cuts_ms={:.3} output={}",
+        cutting * 1e3,
+        run.memory().public_output_bytes().len()
+    );
+}
+
 // --- trap words and the way out of a run ----------------------------------------
 
 /// Where a run stopped: its error (or `Ok` once halted), pc and registers.

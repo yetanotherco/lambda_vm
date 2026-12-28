@@ -638,6 +638,36 @@ impl WordShadow {
         *known = self.pages.len();
     }
 
+    /// Every timestamp back to zero, in place: the bases of the pages that
+    /// held one, by address. The flat pages stay listed and mapped where they
+    /// are, because a translated run writes through their addresses without
+    /// marking them again; the pages outside the flat regions are dropped.
+    #[cfg(test)]
+    pub(crate) fn clear_stamps(&mut self) -> Vec<u64> {
+        let low_pages = (self.layout.low_len() >> PAGE_BITS) as u64;
+        let mut live: Vec<u64> = std::mem::take(&mut self.other)
+            .into_keys()
+            .map(|page| page << PAGE_BITS)
+            .collect();
+        for &page in &self.pages {
+            let base = if page < low_pages {
+                page << PAGE_BITS
+            } else {
+                self.layout.high_base + ((page - low_pages) << PAGE_BITS)
+            };
+            let cell = self.flat(base).expect("a flat page");
+            // SAFETY: a whole page of cells inside one live region, held
+            // exclusively.
+            let cells = unsafe { std::slice::from_raw_parts_mut(cell, PAGE_WORDS) };
+            if cells.iter().any(|&ts| ts != 0) {
+                cells.fill(0);
+                live.push(base);
+            }
+        }
+        live.sort_unstable();
+        live
+    }
+
     /// Every page holding a stamped word: its base address and its 8,192
     /// word timestamps (the word at `base + 8·k` at `k`).
     pub fn pages(&self) -> Vec<(u64, &[u32])> {

@@ -806,6 +806,62 @@ impl FastExecutor {
         self.word_history.as_ref().map(|h| &h.shadow)
     }
 
+    /// Restarts the word history's clock between two windows of a run that
+    /// has not halted: the machine state, the public output and the call
+    /// budgets stay, every word is at timestamp 0 and every register cell at
+    /// timestamp 1 with its value now, and the next cycle is cycle 0. Returns
+    /// the bases of the pages stamped since the last restart.
+    ///
+    /// `fresh` puts a new history in place of the cleared one (what a run
+    /// starting from this state would hold); an interpreted run only, since a
+    /// translated one keeps the addresses of the old history's pages.
+    #[cfg(test)]
+    pub(crate) fn restart_clock(&mut self, fresh: bool) -> Result<Vec<u64>, ExecutorError> {
+        let refuse = |why: &str| Err(ExecutorError::History(format!("clock restart: {why}")));
+        let Some(history) = self.word_history.as_deref_mut() else {
+            return refuse("the word history is off");
+        };
+        if self.pc == 0 {
+            return refuse("the run has halted");
+        }
+        if self.cycles == 0 {
+            return refuse("no cycle since the last one");
+        }
+        if history.window.registers.is_some() {
+            return refuse("inside a window");
+        }
+        let Ok(index) = u32::try_from(self.memory.public_output_bytes().len()) else {
+            return refuse("the public output's length");
+        };
+        let mut cells = RegisterCells::at_start(self.pc);
+        for (cell, &value) in cells.regs.iter_mut().zip(&self.regs) {
+            cell.0 = value;
+        }
+        cells.index.0 = index;
+        // The old cells must hold the machine's values: the next segment
+        // starts from what this one ends with.
+        let old = &history.cells;
+        if old.regs.map(|(value, _)| value) != self.regs
+            || old.index.0 != index
+            || old.pc.0 != self.pc
+        {
+            return refuse("the register cells are not the machine's registers");
+        }
+        let stamped = history.shadow.clear_stamps();
+        if fresh {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if self.native.is_some() {
+                return refuse("a fresh history under a translated run");
+            }
+            let lean = history.lean;
+            *history = WordHistory::new(self.memory.layout(), self.pc)?;
+            history.lean = lean;
+        }
+        history.cells = cells;
+        self.cycles = 0;
+        Ok(stamped)
+    }
+
     /// The register cells now, as the walk holds them (history mode, either
     /// history).
     pub fn history_registers(&self) -> Option<RegisterCells> {
