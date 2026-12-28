@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn a_build_without_design_b_refuses_a_design_b_key_by_name() {
         let elf = include_bytes!("testdata/basic-program.elf");
-        let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
+        let bytes = include_bytes!("testdata/basic-program-levels-v58.wproof");
         let (level, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
         let key = || VerifierKey::new(elf);
         assert_eq!(key().check_build(), Ok(()));

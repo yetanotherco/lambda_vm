@@ -462,7 +462,9 @@ fn canon_choose(
         let polys = layouts.iter().map(|l| l.num_polys()).sum();
         let is_last = match stop {
             LevelStop::Wrap { polys } => {
-                index >= WRAP_MIN_LEVEL && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+                index >= WRAP_MIN_LEVEL
+                    && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+                    && opens_as_last(kind, &f.shapes, &f.counts, last.rate)?
             }
             _ => is_last_level(stop, index, f.sizes.len()),
         };
@@ -479,7 +481,9 @@ fn canon_choose(
             let slow_polys: usize = layouts.iter().map(|l| l.num_polys()).sum();
             let slow_last = match stop {
                 LevelStop::Wrap { polys } => {
-                    index >= WRAP_MIN_LEVEL && fits_wrap(a, last.rate, polys)?
+                    index >= WRAP_MIN_LEVEL
+                        && fits_wrap(a, last.rate, polys)?
+                        && opens_as_last(kind, &a.shapes(&a.airs()), &a.counts, last.rate)?
                 }
                 _ => is_last_level(stop, index, a.sizes.len()),
             };
@@ -879,7 +883,9 @@ pub(crate) fn prepare_as_level_bound(
             // selector); kept so that a c5w3 ask derives as before.
             let wide_own = ProofCompression::WIDE.is_some_and(|w| last == w.last());
             let min = if wide_own { 4 } else { WRAP_MIN_LEVEL };
-            let fits = index >= min && fits_wrap(a, last.rate, polys)?;
+            let fits = index >= min
+                && fits_wrap(a, last.rate, polys)?
+                && opens_as_last(kind, &a.shapes(&a.airs()), &a.counts, last.rate)?;
             if fits {
                 wrap_polys = Some(polys);
             }
@@ -987,6 +993,25 @@ pub(crate) fn fits_wrap_shapes(
             .map_err(|e| format!("wrap layout: {e:?}"))?
             .num_polys()
             <= max_polys)
+}
+
+/// Whether a level of these shapes can be a chain's last under `kind`. A tier chain's last level opens
+/// its instruction columns, the first `counts` of each table, as ONE polynomial beside the rest. Their
+/// layout keeps the table order, so columns that nearly fill a power of two can spill into a second
+/// one, which the opening does not take: such a level is closed by another above it.
+fn opens_as_last(
+    kind: ChainKind,
+    shapes: &[(usize, usize)],
+    counts: &[usize],
+    rate: WlfmRate,
+) -> Result<bool, String> {
+    if kind != ChainKind::TierClosing {
+        return Ok(true);
+    }
+    let heights: Vec<u8> = shapes.iter().map(|&(_, n)| n as u8).collect();
+    let config = super::wlfm::wlfm_config(rate, shapes);
+    let (_, fixed) = super::wlfm::closing_stack_layout(counts, &heights, &config)?;
+    Ok(fixed.num_polys() == 1)
 }
 
 /// The wrap's post-condition (`LevelStop::Wrap`'s contract): the level taken as the last one is
@@ -8625,5 +8650,30 @@ mod canon_choice_tests {
             "CANON CHOICE TEST: {} cases, {differ} where compression 1 and 2 differ",
             cases.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod last_level_stack_tests {
+    use super::*;
+
+    /// A tier chain's last level opens its instruction columns as one polynomial: a level whose columns
+    /// fill 15 of a stack's 16 parts, and spill past it in the table order, is not taken as the last;
+    /// the same tables in an order that packs are. Another kind of chain has no such stack.
+    #[test]
+    fn a_level_whose_fixed_columns_spill_is_not_the_last() {
+        let rate = super::super::last_level::ProofCompression::Four.last().rate;
+        let ask = |kind, counts: [usize; 3], heights: [usize; 3]| {
+            let shapes: Vec<(usize, usize)> = counts
+                .iter()
+                .zip(heights)
+                .map(|(c, h)| (c + 2, h))
+                .collect();
+            opens_as_last(kind, &shapes, &counts, rate).expect("a layout")
+        };
+        let (spill, packed) = (([1, 3, 2], [12, 14, 12]), ([3, 1, 2], [14, 12, 12]));
+        assert!(!ask(ChainKind::TierClosing, spill.0, spill.1));
+        assert!(ask(ChainKind::TierClosing, packed.0, packed.1));
+        assert!(ask(ChainKind::Unbound, spill.0, spill.1));
     }
 }

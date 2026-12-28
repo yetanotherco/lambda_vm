@@ -3287,7 +3287,7 @@ mod tests {
         assert_eq!(key_rows_have_the_walk().is_ok(), walk);
         #[cfg(not(any(feature = "canon-tiers", feature = "blake2b-320")))]
         {
-            let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
+            let bytes = include_bytes!("testdata/basic-program-levels-v58.wproof");
             let statement = statement_of_published(bytes).expect("the fixture's statement");
             let key = crate::lfm::verifier_key::VerifierKey::new(b"no guest");
             let e = compare_key_rows(b"no guest", statement.view(), &key).unwrap_err();
@@ -3301,7 +3301,7 @@ mod tests {
     #[test]
     fn every_programs_shape_table_is_one() {
         let of = |elf: &[u8]| ShapeTable::from_release(elf).expect("a table").digest();
-        let other = include_bytes!("testdata/range-levels-v88.elf");
+        let other = include_bytes!("testdata/range-levels-vba.elf");
         assert_ne!(ELF, other);
         assert_eq!(of(ELF), of(other));
         assert_eq!(of(ELF), of(include_bytes!("testdata/basic-program.elf")));

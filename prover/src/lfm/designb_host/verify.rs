@@ -1403,7 +1403,7 @@ pub(crate) fn derived_bodies(
         lean: false,
         disk: sched2::Disk::None,
         capture: false,
-        kc: Default::default(),
+        kc: sched2::KcWalk::Off,
     };
     let (none, facts, preps) = Default::default();
     let walked = sched2::schedule_entries(

@@ -6859,6 +6859,7 @@ mod tests {
     /// walks them, the groups captured by the macros `S2_MACROS` over the ROM `S2_ROM`, and every
     /// walk's leaves are held to its full emission's. Fails on a difference, on a group that has a
     /// record and does not fit it, and unless every record is used by a statement of two guests.
+    /// `S2_MACROS_OUT`: where to write a library of the records that were.
     #[test]
     #[ignore = "the shared macros' gate: needs S2_ROM, S2_MACROS and S2_ELFS; box CPU only"]
     fn a_shared_macro_library_serves_two_programs() {
@@ -6902,6 +6903,8 @@ mod tests {
             let next = AtomicUsize::new(0);
             let totals = Mutex::new([0usize; 5]);
             let wrong = Mutex::new(Vec::new());
+            // The layouts of level 1's constants met: each one's groups and its first statement.
+            let layouts: Mutex<BTreeMap<String, (usize, String)>> = Default::default();
             std::thread::scope(|sc| {
                 for _ in 0..spec_workers {
                     sc.spawn(|| {
@@ -6983,13 +6986,24 @@ mod tests {
                                     continue;
                                 }
                             };
-                            // The groups the walk may capture: of a macro's class, with a record.
+                            // The groups with a record that the walk may capture: of a macro's class,
+                            // or holding a kind whose values are the table's own (the walk's rule for
+                            // an instance group; here no piece library takes the F, W and P groups).
+                            let own_values = |key: &str| {
+                                let kinds = key.split('|').next().unwrap_or("").split(';');
+                                kinds.map(|t| t.split('/').next()).any(|k| {
+                                    matches!(
+                                        k,
+                                        Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")
+                                    )
+                                })
+                            };
                             let (with_record, other): (Vec<_>, Vec<_>) = st
                                 .keys
                                 .iter()
                                 .zip(&classes)
                                 .filter(|(k, _)| file.recs.contains_key(*k))
-                                .partition(|(_, c)| matches!(c, 'K' | 'C' | 'E'));
+                                .partition(|(k, c)| matches!(c, 'K' | 'C' | 'E') || own_values(k));
                             // Each was captured by its record, or is one the admission leaves to the
                             // full emission.
                             let left = with_record.len().checked_sub(st.captured);
@@ -7004,6 +7018,13 @@ mod tests {
                                     other.len(),
                                     other.iter().map(|o| o.1).collect::<BTreeSet<_>>()
                                 ));
+                            }
+                            for k in &st.keys {
+                                let layout = k.rsplit('|').next().unwrap_or("").to_string();
+                                let mut l = layouts.lock().unwrap();
+                                l.entry(layout)
+                                    .or_insert_with(|| (0, format!("{spec:?}")))
+                                    .0 += 1;
                             }
                             let mut t = totals.lock().unwrap();
                             t[0] += 1;
@@ -7022,8 +7043,12 @@ mod tests {
             let [walks, groups, captured, not_admitted, other] = totals.into_inner().unwrap();
             println!(
                 "S2G guest {g}: {walks} statements equal to their full emission, {groups} groups, \
-                 {captured} captured, {not_admitted} not admitted, {other} of another class"
+                 {captured} captured, {not_admitted} not admitted, {other} with a record no walk \
+                 of their class takes"
             );
+            for (layout, (n, first)) in layouts.into_inner().unwrap() {
+                println!("S2G guest {g}: layout {layout}: {n} groups, first in {first}");
+            }
             failed.extend(
                 wrong
                     .into_inner()
@@ -7051,6 +7076,19 @@ mod tests {
             println!("S2G WRONG {f}");
         }
         let short = by(0).len() + by(1).len();
+        // `S2_MACROS_OUT`: the library of the records two guests used, for a gate of its own.
+        if let Ok(out) = std::env::var("S2_MACROS_OUT") {
+            let mut kept: Vec<(String, GroupRec)> = (2..=guests.len())
+                .flat_map(by)
+                .map(|k| {
+                    let rec = file.get(k).expect("held").expect("a record");
+                    (k.to_string(), (*rec).clone())
+                })
+                .collect();
+            kept.sort_by(|a, b| a.0.cmp(&b.0));
+            std::fs::write(&out, macros_bytes(&kept)).expect("write the kept records");
+            println!("S2G WROTE {} records to {out}", kept.len());
+        }
         println!(
             "S2G SUMMARY records {} used by two guests or more {} | wrong {} | {}",
             file.len(),

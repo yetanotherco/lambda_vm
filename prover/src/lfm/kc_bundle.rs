@@ -2311,11 +2311,21 @@ mod tests {
         );
         assert_eq!(
             entries.into_iter().collect::<Vec<_>>(),
-            vec![(
-                "lfm/designb_host/verify.rs".to_string(),
-                "walk_on".to_string()
-            )]
+            ["derived_bodies", "walk_on"]
+                .map(|f| ("lfm/designb_host/verify.rs".to_string(), f.to_string()))
         );
+        // The walk that derives a program's own bodies takes no record, no replay and no ROM.
+        let text = std::fs::read_to_string(root.join("lfm/designb_host/verify.rs")).unwrap();
+        let at = text.find(concat!("fn ", "derived_bodies(")).unwrap();
+        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
+        for x in [
+            "disk: sched2::Disk::None,",
+            "capture: false,",
+            "kc: sched2::KcWalk::Off,",
+            "let (rom, dmap, memo, scratch) = Default::default();",
+        ] {
+            assert!(body.contains(x), "{x}");
+        }
     }
 
     /// The verifier walk's mode: a pinned bundle replays by default and shadows only under the

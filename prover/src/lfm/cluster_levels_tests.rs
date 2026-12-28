@@ -241,7 +241,7 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
     }
 }
 
-/// ★ The shipped 0x88 range fixture (two leaves at test security, its join
+/// ★ The shipped 0xba range fixture (two leaves at test security, its join
 /// the final proof; [`generate_range_test_fixture`]) verifies, and one
 /// coordinate changed in either leaf's point set is refused by the final
 /// proof: each leaf's digest is derived on the host at the file's points
@@ -253,11 +253,11 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
 #[test]
 #[cfg_attr(
     feature = "canon-tiers",
-    ignore = "the fixture is a version 0x88 file, the build without features'"
+    ignore = "the fixture is a version 0xba file, the build without features'"
 )]
 fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
-    let elf = include_bytes!("testdata/range-levels-v88.elf");
-    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
+    let elf = include_bytes!("testdata/range-levels-vba.elf");
+    let bytes = include_bytes!("testdata/range-levels-vba.wproof");
     let (leaves, sets, refusals) =
         range_file_with_a_changed_point(elf, bytes, RANGE_FIXTURE_PROFILE, &[0, 1]);
     assert_eq!(
@@ -276,17 +276,17 @@ fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
 /// ★ Each range leaf the verifier derives in pieces
 /// (`levels::level_in_pieces`, as `check_range_compression` does) is its
 /// whole build (`build_leaf`): the same shape field by field, the same
-/// identity, and at the shipped 0x88 fixture's points the same columns
+/// identity, and at the shipped 0xba fixture's points the same columns
 /// digest; and a leaf's point set given to the other leaf is refused or
 /// digests differently.
 #[test]
 #[cfg_attr(
     feature = "canon-tiers",
-    ignore = "the fixture is a version 0x88 file, the build without features'"
+    ignore = "the fixture is a version 0xba file, the build without features'"
 )]
 fn the_range_leaves_in_pieces_are_their_whole_builds() {
-    let elf = include_bytes!("testdata/range-levels-v88.elf");
-    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
+    let elf = include_bytes!("testdata/range-levels-vba.elf");
+    let bytes = include_bytes!("testdata/range-levels-vba.wproof");
     let (plan, bounds, points) = super::range_file_leaves(elf, bytes, RANGE_FIXTURE_PROFILE);
     assert_eq!(points.len(), 2, "two leaves");
     let in_pieces = |leaf: usize, at: &[Vec<crate::tables::types::FEE>]| {
@@ -334,7 +334,7 @@ fn the_range_leaves_in_pieces_are_their_whole_builds() {
     }
 }
 
-/// ★ The shipped 0x88 range fixture's point sets are read as their leaves'
+/// ★ The shipped 0xba range fixture's point sets are read as their leaves'
 /// own, in order: each leaf's digest is derived at its own set. The fixture
 /// states one group point a leaf (16 and 17 coordinates), so: the two sets
 /// swapped is refused by leaf 0's point shape, and the two points' common
@@ -347,11 +347,11 @@ fn the_range_leaves_in_pieces_are_their_whole_builds() {
 #[test]
 #[cfg_attr(
     feature = "canon-tiers",
-    ignore = "the fixture is a version 0x88 file, the build without features'"
+    ignore = "the fixture is a version 0xba file, the build without features'"
 )]
 fn the_range_fixture_refuses_its_leaves_points_exchanged() {
-    let elf = include_bytes!("testdata/range-levels-v88.elf");
-    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
+    let elf = include_bytes!("testdata/range-levels-vba.elf");
+    let bytes = include_bytes!("testdata/range-levels-vba.wproof");
     let edits: Vec<PointsEdit> = vec![
         Box::new(|points: &mut LeafPoints| points.swap(0, 1)),
         Box::new(|points: &mut LeafPoints| {
@@ -393,7 +393,7 @@ fn the_range_fixture_refuses_its_leaves_points_exchanged() {
     }
 }
 
-/// Generates the shipped range fixture (`testdata/range-levels-v88.wproof`
+/// Generates the shipped range fixture (`testdata/range-levels-vba.wproof`
 /// and its ELF, into `LAMBDA_VM_TEST_RANGE_FIXTURE_DIR`) at test security.
 /// With `LAMBDA_VM_TEST_RANGE_ELF`, `LAMBDA_VM_TEST_RANGE_INPUT` and
 /// `LAMBDA_VM_TEST_RANGE_CUTS` set it proves that block's range file instead
@@ -453,8 +453,8 @@ fn generate_range_test_fixture() {
         RANGE_FIXTURE_PROFILE,
         &options(),
     );
-    std::fs::write(dir.join("range-levels-v88.elf"), elf).unwrap();
-    std::fs::write(dir.join("range-levels-v88.wproof"), bytes).unwrap();
+    std::fs::write(dir.join("range-levels-vba.elf"), elf).unwrap();
+    std::fs::write(dir.join("range-levels-vba.wproof"), bytes).unwrap();
 }
 
 /// The shipped range fixture's program, cuts and profile.

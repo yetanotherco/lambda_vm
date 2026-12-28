@@ -237,16 +237,16 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(LAST_FILE_HEADER, 7);
     // The published file: `LVBLOCK3`, its version, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
-    // Version 14 since level 1's page order version 2; 15 under the canonical
-    // tiers and 44 under design B (a format each, refused by the other builds
+    // Version 58 since no level publishes the block's output; 59 under the canonical
+    // tiers and 56 under design B (a format each, refused by the other builds
     // by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
     let version = if cfg!(feature = "designb-v3") {
-        44
+        56
     } else if cfg!(feature = "canon-tiers") {
-        15
+        59
     } else {
-        14
+        58
     };
     assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, version);
     // A tier chain's file closes with its Merkle frontiers; every other file carries paths.

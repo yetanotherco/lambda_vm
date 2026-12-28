@@ -751,6 +751,14 @@ mod tests {
                 &include_bytes!("testdata/range-levels-v85.wproof")[..],
                 "level 1 paged before the Pack-lane relocation rule",
             ),
+            (
+                &include_bytes!("testdata/basic-program-levels-v14.wproof")[..],
+                "publish the block's output beside the block's id",
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v88.wproof")[..],
+                "publish the block's output beside the block's id",
+            ),
         ];
         for (bytes, why) in files {
             for error in [
