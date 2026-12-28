@@ -2182,6 +2182,15 @@ where
                 on_card = tree;
                 refused = refusal.or(refused);
             }
+            // Only a refused promise: what more room can answer.
+            if on_card.is_none()
+                && refused.is_some()
+                && multilinear::gpu::give_back_next_upload(rows, slots)
+            {
+                let (tree, refusal) = attempt(true, false);
+                on_card = tree;
+                refused = refusal.or(refused);
+            }
             let tree = match on_card {
                 Some(tree) => {
                     split.trees_card += 1;

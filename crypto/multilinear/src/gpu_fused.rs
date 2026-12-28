@@ -644,6 +644,41 @@ pub fn with_opening_release<R>(
     argue()
 }
 
+thread_local! {
+    /// Gives back the columns of the next group that went up beside this
+    /// thread's argue ([`with_next_upload`]); taken by its one call.
+    static NEXT_UPLOAD: std::cell::Cell<Option<Box<dyn FnOnce() -> bool>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `argue` with `give_back`, which drops the next group's columns from
+/// the card (they then go up at that group's own turn) and says whether it
+/// did. An argue whose tree the card refuses calls it once
+/// ([`take_back_next_upload`]) before it builds the tree on the host.
+#[doc(hidden)]
+pub fn with_next_upload<R>(
+    give_back: Option<Box<dyn FnOnce() -> bool>>,
+    argue: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<Box<dyn FnOnce() -> bool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NEXT_UPLOAD.with(|slot| slot.set(self.0.take()));
+        }
+    }
+    let _restore = Restore(NEXT_UPLOAD.with(|slot| slot.replace(give_back)));
+    argue()
+}
+
+/// The next group's columns off the card, when this argue runs beside their
+/// upload and has not taken them back yet. `true`: the ledger has their room
+/// again.
+pub(crate) fn take_back_next_upload() -> bool {
+    NEXT_UPLOAD
+        .with(|slot| slot.take())
+        .is_some_and(|give_back| give_back())
+}
+
 /// Wait for the neighboring opening to drop its working set. One tree can
 /// wait per argue. On timeout the zerocheck can still use the signal.
 #[cfg(feature = "cuda")]
