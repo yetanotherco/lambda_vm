@@ -428,21 +428,6 @@ impl WhirBlockPlan {
     }
 }
 
-/// The public output's length the entry pins (192 bytes, the ethrex guest's): governance's rule 2.
-pub(crate) const FRONT_OUTPUT_LEN: usize = 192;
-
-/// D13 piece 6 (the lead's ruling): whether the route-2 leaf governs a statement with this public
-/// output: exactly the entry's pinned length ([`FRONT_OUTPUT_LEN`], 192
-/// bytes). Any other length takes today's leaf (not a refusal). A verifier constant of the
-/// admitted statement, the same at the prover's and the verifier's derivation.
-pub(crate) fn route2_output_governed(output: &[u8]) -> bool {
-    #[cfg(test)]
-    if R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.get()) {
-        return true;
-    }
-    output.len() == FRONT_OUTPUT_LEN
-}
-
 /// What governance hands the derivation of a governed statement ([`r2_governs_in`]): the ladder
 /// capacities its leaf's bounded ladders run at.
 pub(crate) struct R2Governed {
@@ -451,13 +436,12 @@ pub(crate) struct R2Governed {
 
 /// ★ Route-2 GOVERNANCE (the lead's ruling D14), rules 0-4: whether this admitted statement's
 /// level-1 leaf runs its ladders in the bounded counted-step form. A pure function of the admitted
-/// statement (its frame, its public output) and verifier constants (the format); never of the
+/// statement's frame and verifier constants (the format); never of the
 /// proof, never of an environment word. The prover's and the verifier's derivation call this one
 /// function (the plan's `derive_under`, one call). A statement it refuses is not governed: straight
 /// ladders (main's), the reason printed; nothing is refused here.
 pub(crate) fn r2_governs_in(
     frame: &BlockFrame,
-    statement: &BlockStatement<'_>,
     format: &BlockFormat,
 ) -> Result<R2Governed, String> {
     #[cfg(test)]
@@ -468,7 +452,7 @@ pub(crate) fn r2_governs_in(
     // refusal (`levels::refuse_a_panic`). A rule that panics on a statement makes the statement NOT
     // GOVERNED, by name, never refused. Deterministic: the same statement panics on both sides.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        r2_governs_parts(frame, statement, format, skip)
+        r2_governs_parts(frame, format, skip)
     })) {
         Ok(verdict) => verdict,
         Err(panic) => {
@@ -482,15 +466,9 @@ pub(crate) fn r2_governs_in(
     }
 }
 
-/// Governance rules 0-2 (the format is route 2's, local lookups, the output pin), for the deriver's
-/// governance (route 2's fixed-key verifier, which also called it, is removed).
-/// `rule1` / `rule2`: tests' mutants leave one out (production passes `true`).
-pub(crate) fn r2_rules_0_to_2(
-    format: &BlockFormat,
-    public_output: &[u8],
-    rule1: bool,
-    rule2: bool,
-) -> Result<(), String> {
+/// Governance rules 0 and 1 (the format is route 2's, with local lookups): the format's alone, for
+/// the deriver's governance. `rule1`: tests' mutants leave it out (production passes `true`).
+pub(crate) fn r2_rules_0_and_1(format: &BlockFormat, rule1: bool) -> Result<(), String> {
     if !crate::block_whir::ROUTE2_SLOT_GROUPS
         || !crate::block_whir::slot_plan::route2_governs(format)
     {
@@ -502,14 +480,6 @@ pub(crate) fn r2_rules_0_to_2(
             R2_GOV_RULES[1]
         ));
     }
-    if rule2 && !route2_output_governed(public_output) {
-        return Err(format!(
-            "{}: the public output is {} bytes, not the entry's {}",
-            R2_GOV_RULES[2],
-            public_output.len(),
-            FRONT_OUTPUT_LEN
-        ));
-    }
     Ok(())
 }
 
@@ -517,7 +487,6 @@ pub(crate) fn r2_rules_0_to_2(
 /// mutants) leaves out the rules whose bits it sets.
 fn r2_governs_parts(
     frame: &BlockFrame,
-    statement: &BlockStatement<'_>,
     format: &BlockFormat,
     skip: u32,
 ) -> Result<R2Governed, String> {
@@ -527,7 +496,7 @@ fn r2_governs_parts(
         panic!("test panic in rule {rule}");
     }
     let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
-    r2_rules_0_to_2(format, statement.public_output, on(1), on(2))?;
+    r2_rules_0_and_1(format, on(1))?;
     // Rules 3 and 4: ONE call of the admission core through its frame front end
     // (`l1_admit`, design N2): the schedule and the statement rules, and the ladder caps.
     let desc = super::l1_admit::Desc::of_frame(frame).map_err(named(3))?;
@@ -538,11 +507,13 @@ fn r2_governs_parts(
     })
 }
 
-/// The names of [`r2_governs_in`]'s rules, in its order (a refusal's reason starts with one).
+/// The names of [`r2_governs_in`]'s rules, in its order (a refusal's reason starts with one). Rule 2
+/// held the public output to one program's 192 bytes and is gone: a statement of any output length is
+/// governed. Its place stays, so the other rules keep their numbers.
 pub(crate) const R2_GOV_RULES: [&str; 11] = [
     "governance: format",
     "governance: local lookups",
-    "governance: output pin",
+    "governance: (no rule 2)",
     "governance: statement rules",
     "governance: ladder steps",
     "governance: stream routes",
@@ -859,7 +830,7 @@ impl WhirBlockPlan {
                 let verdict = match lean {
                     // Ladders mode (a verifier's): rules 0-4 over the statement's keyed descriptor.
                     Some(table) => lean_plan::lean_governs(table, &statement, format),
-                    None => r2_governs_in(&frame, &statement, format),
+                    None => r2_governs_in(&frame, format),
                 };
                 match verdict {
                     Ok(g) => Some(g),
@@ -6970,19 +6941,15 @@ mod d10_tests {
         }
     }
 
-    /// Governance (D14) over `frame` with the output pin off (the small statements' outputs are
-    /// not the entry's 192 bytes): its refusal reason, or `None` when it governs.
+    /// Governance (D14) over `frame`: its refusal reason, or `None` when it governs.
     fn governance_reason(
         _elf: &[u8],
-        st: &crate::block_whir::OwnedBlockStatement,
+        _st: &crate::block_whir::OwnedBlockStatement,
         frame: &BlockFrame,
         format: &BlockFormat,
         _opts: &crate::ProofOptions,
     ) -> Option<String> {
-        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
-        let r = r2_governs_in(frame, &st.view(), format).err();
-        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
-        r
+        r2_governs_in(frame, format).err()
     }
 
     /// D10 for PAGE_* (the lead's ruling, conditions (2) and (4)): a frame whose page table sits at
@@ -7094,20 +7061,17 @@ mod r2_gov_tests {
     use super::*;
     use crate::block_whir::OwnedBlockStatement;
 
-    /// Governance over `st` under DEFAULT with the output pin `pin` and rule `skip` left out (the
-    /// mutant), on this thread; the thread-locals restored.
+    /// Governance over `st` under DEFAULT with rule `skip` left out (the mutant), on this thread; the
+    /// thread-local restored.
     fn gov(
         _elf: &[u8],
-        st: &OwnedBlockStatement,
+        _st: &OwnedBlockStatement,
         frame: &BlockFrame,
-        pin: bool,
         skip: Option<usize>,
     ) -> Result<R2Governed, String> {
         let format = BlockFormat::DEFAULT;
-        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(!pin));
         R2_GOV_SKIP_FOR_TEST.with(|c| c.set(skip.map_or(0, |r| 1 << r)));
-        let r = r2_governs_in(frame, &st.view(), &format);
-        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+        let r = r2_governs_in(frame, &format);
         R2_GOV_SKIP_FOR_TEST.with(|c| c.set(0));
         r
     }
@@ -7129,11 +7093,10 @@ mod r2_gov_tests {
     /// ★ D14: governance is ONE decision, by named rule, that the plan's derivation takes for both
     /// the ladder form and the leaf; a statement it refuses is admitted (no refusal) and takes
     /// today's leaf with straight ladders. Per rule a refusal and its mutant (the rule left out:
-    /// the same statement passes that rule): the output pin (a small statement's output is not
-    /// 192 bytes); the statement rules (the P group first: the classes out of canonical order);
-    /// the ladder steps (a class capacity lowered on this thread below the statement's F bin); the
-    /// stream routes (the small statement's F group outside the entry's envelope). The honest small
-    /// statement's result with the pin off is printed (the census on real statements is the box's).
+    /// the same statement passes that rule): the statement rules (the P group first: the classes out
+    /// of canonical order); the ladder steps (a class capacity lowered on this thread below the
+    /// statement's F bin). The honest small statement, whose output is not 192 bytes, passes rules 0
+    /// to 4, so an output of another length is governed.
     #[test]
     fn governance_refuses_by_rule_and_each_rule_is_load_bearing() {
         use crate::lfm::l1_counts::CAP_OVERRIDE;
@@ -7141,9 +7104,10 @@ mod r2_gov_tests {
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let (elf, st) = words_tests::route2_small_statement(2, false);
         let frame = frame_of(elf, &st);
-        let honest = gov(elf, &st, &frame, false, None);
+        let honest = gov(elf, &st, &frame, None);
+        assert_ne!(st.public_output.len(), 192);
         println!(
-            "R2GOV honest small statement (pin off): {}",
+            "R2GOV honest small statement: {}",
             honest.as_ref().err().map_or("governed", String::as_str)
         );
         assert!(
@@ -7151,17 +7115,11 @@ mod r2_gov_tests {
             "the honest small statement passes rules 0-4: {:?}",
             honest.as_ref().err()
         );
-        // Rule 2, the output pin.
-        let r = gov(elf, &st, &frame, true, None);
-        assert_eq!(rule_of(&r), Some(2), "{:?}", r.as_ref().err());
-        let m = gov(elf, &st, &frame, true, Some(2));
-        assert_ne!(rule_of(&m), Some(2), "the pin's mutant passes the pin");
-
         // Rule 3, the statement rules: the P group moved first.
         let mut moved = st.clone();
         moved.groups.rotate_right(1);
         let moved_frame = frame_of(elf, &moved);
-        let r = gov(elf, &moved, &moved_frame, false, None);
+        let r = gov(elf, &moved, &moved_frame, None);
         assert_eq!(rule_of(&r), Some(3), "{:?}", r.as_ref().err());
         assert!(
             r.as_ref()
@@ -7177,12 +7135,10 @@ mod r2_gov_tests {
         // statement is NOT governed (rule 4) and the plan takes straight ladders. Both branches run.
         const LATE: u32 = 0b111_1110_0000;
         let derive = |late: u32, cap: Option<(char, usize)>| {
-            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
             R2_GOV_SKIP_FOR_TEST.with(|c| c.set(late));
             CAP_OVERRIDE.with(|c| c.set(cap));
-            let g = r2_governs_in(&frame, &st.view(), &format);
+            let g = r2_governs_in(&frame, &format);
             let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None);
-            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
             R2_GOV_SKIP_FOR_TEST.with(|c| c.set(0));
             CAP_OVERRIDE.with(|c| c.set(None));
             (g.map(|g| g.ladder_caps), plan)
@@ -7221,15 +7177,15 @@ mod r2_gov_tests {
 
     /// The lead's check on the panic guard (2): governance never depends on process history. With
     /// the kind-AIR cache's lock POISONED (a thread panicked holding it), the same statement gets
-    /// the same governance result as before (here: the small statement's reason, rule 5, with the
-    /// pin off) and the plan derives.
+    /// the same governance result as before (here: the small statement's reason) and the plan
+    /// derives.
     #[test]
     fn a_poisoned_kind_air_cache_does_not_change_governance() {
         let format = BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let (elf, st) = words_tests::route2_small_statement(2, false);
         let frame = frame_of(elf, &st);
-        let before = gov(elf, &st, &frame, false, None).err();
+        let before = gov(elf, &st, &frame, None).err();
         let _ = std::thread::spawn(|| {
             let _guard = KIND_AIRS
                 .lock()
@@ -7238,7 +7194,7 @@ mod r2_gov_tests {
         })
         .join();
         assert!(KIND_AIRS.is_poisoned(), "the lock is poisoned");
-        let after = gov(elf, &st, &frame, false, None).err();
+        let after = gov(elf, &st, &frame, None).err();
         assert_eq!(after, before, "governance is the same after the poison");
         WhirBlockPlan::derive(elf, &opts, &format, st.view(), None)
             .unwrap_or_else(|e| panic!("the plan derives after the poison: {e}"));
@@ -7254,7 +7210,7 @@ mod r2_gov_tests {
         let (elf, st) = words_tests::route2_small_statement(2, false);
         let frame = frame_of(elf, &st);
         R2_GOV_PANIC_FOR_TEST.with(|c| c.set(Some(5)));
-        let r = r2_governs_in(&frame, &st.view(), &format);
+        let r = r2_governs_in(&frame, &format);
         let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None);
         R2_GOV_PANIC_FOR_TEST.with(|c| c.set(None));
         let e = r.err().expect("not governed");
@@ -7263,9 +7219,7 @@ mod r2_gov_tests {
             "{e}"
         );
         let plan = plan.unwrap_or_else(|e| panic!("the plan derives: {e}"));
-        // Nested governance (B9): the default deriver is in `Ladders` mode, which never runs rule
-        // 5, so the panic there does not reach it: rules 0-4 govern (the output pin is on here, so
-        // rule 2 refuses and the ladders stay straight).
+        // The plan's derivation asks the same function, so it is not governed either.
         assert!(plan.ladder_caps.is_empty());
     }
 
@@ -7355,16 +7309,16 @@ mod r2_gov_tests {
         );
     }
 
-    /// Governance with the rules of `mask` (bits of [`R2_GOV_RULES`]) left out, the pin ON.
+    /// Governance with the rules of `mask` (bits of [`R2_GOV_RULES`]) left out.
     fn gov_mask(
         _elf: &[u8],
-        st: &OwnedBlockStatement,
+        _st: &OwnedBlockStatement,
         frame: &BlockFrame,
         mask: u32,
     ) -> Result<R2Governed, String> {
         let format = BlockFormat::DEFAULT;
         R2_GOV_SKIP_FOR_TEST.with(|c| c.set(mask));
-        let r = r2_governs_in(frame, &st.view(), &format);
+        let r = r2_governs_in(frame, &format);
         R2_GOV_SKIP_FOR_TEST.with(|c| c.set(0));
         r
     }

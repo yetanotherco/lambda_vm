@@ -136,7 +136,7 @@ pub fn profile_today(
         }
         admit.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
-        let g = r2_governs_in(&frame, &st, &format);
+        let g = r2_governs_in(&frame, &format);
         gov.push(t.elapsed().as_secs_f64());
         if let Err(e) = &g
             && !flaps.contains_key("gov_reason")
@@ -931,7 +931,7 @@ pub(crate) fn lean_governs(
 ) -> Result<R2Governed, String> {
     let rules = || -> Result<R2Governed, String> {
         let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
-        r2_rules_0_to_2(format, statement.public_output, true, true)?;
+        r2_rules_0_and_1(format, true)?;
         let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
         let (_, desc) = super::super::l1_admit::Desc::of_statement_keyed(
             *statement,
@@ -1015,7 +1015,7 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
     lap(1);
     // Governance in the ladders mode: rules 0-2, then the admission core's caps; a statement it
     // does not govern takes straight ladders.
-    let ladder_caps = r2_rules_0_to_2(&format, statement.public_output, true, true)
+    let ladder_caps = r2_rules_0_and_1(&format, true)
         .ok()
         .and_then(|()| {
             super::super::l1_admit::admit(
@@ -3354,7 +3354,6 @@ mod tests {
     use crate::block_whir::slot_plan;
     use crate::lfm::cluster_levels::{LeafMap, cluster_plan_from, range_leaf_source};
     use crate::lfm::designb_host::tests::{Spec, spec_statement, two_card_map};
-    use crate::lfm::whir_block::FRONT_OUTPUT_LEN;
 
     const ELF: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
 
@@ -3387,7 +3386,7 @@ mod tests {
         ];
         specs.map(|(spec, byte)| {
             let mut st = spec_statement(ELF, &spec).expect("a block-like statement");
-            st.public_output = vec![byte; FRONT_OUTPUT_LEN];
+            st.public_output = vec![byte; 32];
             in_the_provers_order(st)
         })
     }
@@ -3665,7 +3664,7 @@ mod tests {
         // `Ok`: the caps; `Err`: the rule that refused (both sides').
         let both = |name: &str, st: &OwnedBlockStatement, frame: &BlockFrame| {
             let s = st.view();
-            let full = r2_governs_in(frame, &s, &format);
+            let full = r2_governs_in(frame, &format);
             let lean = lean_governs(table, &s, &format);
             match (full, lean) {
                 (Ok(f), Ok(l)) => {
@@ -3685,7 +3684,7 @@ mod tests {
         let (mut honest, mut governed, mut refused, mut edges) = (0, 0, 0, 0);
         let gov = [8, 10].map(|h| {
             let mut st = spec_statement(ELF, &Spec::Gov { h }).expect("a statement");
-            st.public_output = vec![0; FRONT_OUTPUT_LEN];
+            st.public_output = Vec::new();
             in_the_provers_order(st)
         });
         for st in two_statements().into_iter().chain(gov) {

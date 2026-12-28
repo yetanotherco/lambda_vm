@@ -3815,7 +3815,7 @@ mod tests {
             committed.insert(st.view().public_output.len());
             slot_plan::l1_admit(&frame, &format).unwrap_or_else(|e| panic!("{path}: {e}"));
             // D14: governance per statement (the census count the lead asked for).
-            match crate::lfm::whir_block::r2_governs_in(&frame, &st.view(), &format) {
+            match crate::lfm::whir_block::r2_governs_in(&frame, &format) {
                 Ok(_) => {
                     governed += 1;
                     println!("R2GOV {path}: governed");
@@ -4075,7 +4075,7 @@ mod tests {
         slot_plan::check_f_degrees(&frame, &schedule.classes).expect("degrees pass");
         // D14: both paths ADMIT the shifted HALT (route-2 admission refuses nothing); governance
         // does not govern it, by the no-shift rule's name (today's leaf, with claim reduction).
-        let g = crate::lfm::whir_block::r2_governs_in(&frame, &st.view(), &format)
+        let g = crate::lfm::whir_block::r2_governs_in(&frame, &format)
             .err()
             .expect("not governed");
         assert!(

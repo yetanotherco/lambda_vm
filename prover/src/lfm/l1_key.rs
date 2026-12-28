@@ -230,10 +230,8 @@ pub(crate) mod tests {
     #[test]
     #[cfg(all(feature = "blake2b-320", not(feature = "route2-160")))]
     fn no_format_is_route_2s_under_the_160_bit_suite() {
-        let output = [0u8; crate::lfm::whir_block::FRONT_OUTPUT_LEN];
         let err =
-            crate::lfm::whir_block::r2_rules_0_to_2(&BlockFormat::DEFAULT, &output, true, true)
-                .unwrap_err();
+            crate::lfm::whir_block::r2_rules_0_and_1(&BlockFormat::DEFAULT, true).unwrap_err();
         assert!(err.contains("not route 2's"), "{err}");
     }
 }
