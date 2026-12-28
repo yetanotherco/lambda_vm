@@ -6853,6 +6853,202 @@ mod tests {
         assert!(same, "the memo file does not read back");
     }
 
+    /// ★ The gate of a macro library shared by programs. The synthetic statements of the release sweep
+    /// (`DBH_HEIGHTS`, `DBH_BLOCKS`, `DBH_TWO`, as [`sched2_memo_release`]) under each guest of
+    /// `S2_ELFS` (paths, `:` between them; two at least, which must differ) are walked as a verify
+    /// walks them, the groups captured by the macros `S2_MACROS` over the ROM `S2_ROM`, and every
+    /// walk's leaves are held to its full emission's. Fails on a difference, on a group that has a
+    /// record and does not fit it, and unless every record is used by a statement of two guests.
+    #[test]
+    #[ignore = "the shared macros' gate: needs S2_ROM, S2_MACROS and S2_ELFS; box CPU only"]
+    fn a_shared_macro_library_serves_two_programs() {
+        use super::super::tests::{release_blocks, release_specs, spec_statement, two_card_map};
+        use std::collections::{BTreeMap, BTreeSet};
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let count = |k: &str, d| std::env::var(k).map_or(d, |v| v.parse().expect(k));
+        let (spec_workers, walk_workers) = (count("S2_SPEC_WORKERS", 4), count("S2_WORKERS", 3));
+        let heights: Vec<usize> = std::env::var("DBH_HEIGHTS").map_or_else(
+            |_| (0..=21).collect(),
+            |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+        );
+        let loaded = super::super::tests::load_rom(&env("S2_ROM")).expect("a release ROM");
+        let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
+        let rom: Rom = Mutex::new(loaded);
+        let file = MacroFile::open_path(&env("S2_MACROS")).expect("macros");
+        file.check_records().expect("the records' digests");
+        let guests: Vec<Vec<u8>> = env("S2_ELFS")
+            .split(':')
+            .map(|p| std::fs::read(p).expect("a guest"))
+            .collect();
+        let distinct: BTreeSet<&[u8]> = guests.iter().map(|g| &g[..]).collect();
+        assert!(
+            distinct.len() == guests.len() && guests.len() >= 2,
+            "two guests"
+        );
+        super::super::FULL_CHECK.store(true, Ordering::SeqCst);
+        // Each record's guests, and per guest its walks and captured groups.
+        let met: Mutex<BTreeMap<String, BTreeSet<usize>>> = Default::default();
+        let mut failed: Vec<String> = Vec::new();
+        let specs = release_specs(&heights, &release_blocks());
+        for (g, elf) in guests.iter().enumerate() {
+            let table: &'static ShapeTable = Box::leak(Box::new(
+                ShapeTable::from_release(elf).expect("shape table"),
+            ));
+            let key = Mutex::new(
+                super::super::super::verifier_key::VerifierKey::from_elf(elf).expect("the key"),
+            );
+            let (dmap, memo, scratch) = Default::default();
+            let mask = mult_mask();
+            let next = AtomicUsize::new(0);
+            let totals = Mutex::new([0usize; 3]);
+            let wrong = Mutex::new(Vec::new());
+            std::thread::scope(|sc| {
+                for _ in 0..spec_workers {
+                    sc.spawn(|| {
+                        let ctx = Ctx {
+                            rom: &rom,
+                            dmap: &dmap,
+                            memo: &memo,
+                            mask: &mask,
+                            table,
+                            scratch: &scratch,
+                            learn: false,
+                            lean: false,
+                            disk: Disk::Macros(&file),
+                            capture: true,
+                            kc: Default::default(),
+                        };
+                        while let Some(spec) = specs.get(next.fetch_add(1, Ordering::SeqCst)) {
+                            let mut st = Stats::default();
+                            let walked = spec_statement(elf, spec).and_then(|statement| {
+                                use super::super::super::levels::level_plan_with;
+                                use super::super::super::verifier_key::KeyMode;
+                                use super::super::super::whir_block::PreparedRootsFrom;
+                                use super::super::super::whir_block::s2::SHAPES;
+                                let format = crate::block_whir::BlockFormat::DEFAULT;
+                                let opts = super::super::super::proof::block_base_options_under(
+                                    &format.zf,
+                                );
+                                let two = matches!(spec, super::super::tests::Spec::Two(_));
+                                let map = two
+                                    .then(|| two_card_map(statement.groups.len()))
+                                    .transpose()?;
+                                let from =
+                                    PreparedRootsFrom::Verifier(KeyMode::CaptureInputs(&key));
+                                SHAPES.with(|s| s.set(Some(table)));
+                                let (elf, view) = (elf.as_slice().into(), statement.view());
+                                let plan = match &map {
+                                    None => level_plan_with(
+                                        elf, &opts, &format, view, from, None, false,
+                                    ),
+                                    Some(m) => {
+                                        super::super::super::cluster_levels::cluster_plan_from(
+                                            elf,
+                                            &opts,
+                                            &format,
+                                            view,
+                                            from,
+                                            Some(m),
+                                        )
+                                    }
+                                };
+                                SHAPES.with(|s| s.set(None));
+                                let plan = plan?;
+                                let leaves = map.as_ref().map_or(1, |m| m.num_leaves());
+                                for k in 0..leaves {
+                                    let of = match leaves {
+                                        1 => PartsOf::Closed,
+                                        _ => PartsOf::Leaf(k),
+                                    };
+                                    schedule_entries(
+                                        &ctx,
+                                        &plan,
+                                        of,
+                                        &release,
+                                        walk_workers,
+                                        &mut st,
+                                        None,
+                                    )?;
+                                }
+                                Ok(())
+                            });
+                            if let Err(e) = walked {
+                                let e: String = e.chars().take(300).collect();
+                                wrong.lock().unwrap().push(format!("{spec:?}: {e}"));
+                                continue;
+                            }
+                            let with_record: Vec<&String> = st
+                                .keys
+                                .iter()
+                                .filter(|k| file.recs.contains_key(*k))
+                                .collect();
+                            // Every group that has a record was captured by it.
+                            if st.captured != with_record.len() || st.capture_mismatch > 0 {
+                                wrong.lock().unwrap().push(format!(
+                                    "{spec:?}: {} groups have a record, {} captured, {} misfits",
+                                    with_record.len(),
+                                    st.captured,
+                                    st.capture_mismatch
+                                ));
+                            }
+                            let mut t = totals.lock().unwrap();
+                            t[0] += 1;
+                            t[1] += st.groups;
+                            t[2] += st.captured;
+                            let mut met = met.lock().unwrap();
+                            for k in with_record {
+                                met.entry(k.clone()).or_default().insert(g);
+                            }
+                        }
+                    });
+                }
+            });
+            let [walks, groups, captured] = totals.into_inner().unwrap();
+            println!(
+                "S2G guest {g}: {walks} statements equal to their full emission, {groups} groups, \
+                 {captured} captured"
+            );
+            failed.extend(
+                wrong
+                    .into_inner()
+                    .unwrap()
+                    .into_iter()
+                    .map(|w| format!("guest {g}: {w}")),
+            );
+        }
+        let met = met.into_inner().unwrap();
+        let by = |n: usize| {
+            file.keys()
+                .filter(|k| met.get(*k).map_or(0, BTreeSet::len) == n)
+                .collect::<Vec<_>>()
+        };
+        for n in 0..2 {
+            for k in by(n) {
+                println!(
+                    "S2G used by {n} guests: {}..{}",
+                    &k[..40],
+                    &k[k.len() - 40..]
+                );
+            }
+        }
+        for f in &failed {
+            println!("S2G WRONG {f}");
+        }
+        let short = by(0).len() + by(1).len();
+        println!(
+            "S2G SUMMARY records {} used by two guests or more {} | wrong {} | {}",
+            file.len(),
+            file.len() - short,
+            failed.len(),
+            if short == 0 && failed.is_empty() {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+        assert!(short == 0 && failed.is_empty());
+    }
+
     /// The plan's parts (`take_plan_split`: frame, local lookups, prepared stacks, group costs,
     /// local receivers, probes) with the prepared roots committed, then given (as a key holds
     /// them), and the walk; the RSS split (`VmRSS` after the ROM, after each block; the memo's
