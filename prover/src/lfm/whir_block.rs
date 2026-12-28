@@ -3312,17 +3312,7 @@ fn hint_front(
 }
 
 /// The front's main transcript over the hinted cells: the statement, the roots, the commit-time
-/// answers, then `z, α, β`. With `live` (route 2's front at data shape, one entry an answer
-/// slot: `None` a slot live in every statement of the tuple, `Some([t > p])` a variable group's
-/// slot from its descriptor opening cells) the live answers are compacted in group order
-/// ([`super::l1_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ t`
-/// values before the draws: the native bytes in the native order.
-///
-/// With `seed` (D13 piece 4, route 2's `-chain` leaf; `live` is then `Some`) the sponge starts
-/// from the seed's cells, the transcript's state after the statement: the statement is not
-/// emitted; the roots are one fixed run; each answer slot is absorbed in slot order, by
-/// `absorb_ext` when always live and by `absorb_exts_if` under its `[t > p]` bit otherwise (a
-/// bounded tail after a seed is refused by name). Without a seed: today's front.
+/// answers, then `z, α, β`.
 fn front_transcript(
     b: &mut LfmBuilder,
     plan: &WhirBlockPlan,
@@ -3453,25 +3443,21 @@ fn legacy_emit_commit_ood_transcript(
     (powers, transcript)
 }
 
-/// [`emit_commit_ood_transcript`] over group `g`'s prefix with its label as `label`: the constant
-/// prefix ([`stark::multilinear_block::commit_ood_prefix`]) for a constant, else the same bytes
-/// with the label's eight absorbed from its cell (route 2: the descriptor's LABEL cell).
+/// [`emit_commit_ood_transcript`] over group `g`'s prefix with its label as `label`
+/// ([`stark::multilinear_block::commit_ood_prefix`]).
 pub(crate) fn emit_commit_ood_transcript_labelled(
     b: &mut LfmBuilder,
-    label: CommitLabel,
+    label: u64,
     layout: &multilinear::stacking::StackedLayout,
     config: &multilinear::whir_chain::ChainConfig,
     roots: &[Cell],
 ) -> (Vec<Ext>, WhirTranscript) {
     let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
-    // The value-blind body's ([`kc_body::block::emit_commit_ood_labelled`]) for a constant label;
-    // a label cell (route 2) and the 160-bit suite (BLAKE2b) keep the form below.
-    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
-        && !kc_legacy()
-        && let Some(c) = label.constant()
-    {
+    // The value-blind body's ([`kc_body::block::emit_commit_ood_labelled`]); the 160-bit suite
+    // (BLAKE2b) keeps the form below.
+    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) && !kc_legacy() {
         let prefix = stark::multilinear_block::commit_ood_prefix(
-            super::builder::census_hook::absorbed_label(c) as usize,
+            super::builder::census_hook::absorbed_label(label) as usize,
             layout,
             config,
         );
@@ -3487,13 +3473,8 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
         return (point, transcript);
     }
     let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
-    #[cfg(test)]
-    if let CommitLabel::Cell(_) = label {
-        return emit_commit_ood_transcript_cell(b, label, layout, config, roots);
-    }
-    let c = label.constant().expect("a constant label");
     let prefix = stark::multilinear_block::commit_ood_prefix(
-        super::builder::census_hook::absorbed_label(c) as usize,
+        super::builder::census_hook::absorbed_label(label) as usize,
         layout,
         config,
     );
@@ -3505,36 +3486,13 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
     emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size)
 }
 
-/// A group's commit-time label in level 1: a program constant (today's chains), or, in tests
-/// only, the descriptor's own LABEL cell (route 2's leaf: one program serves every split of a
-/// tuple; review R-ROUTE2-PAIR-FMT F1 / F7). Absorbed as the native prefix's
-/// `label.to_le_bytes()`: a cell as the runtime halves `[label, 0]` (the bound digest fixes it
-/// below 2^32).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum CommitLabel {
-    Const(u64),
-    #[cfg(test)]
-    Cell(super::builder::Felt),
-}
-
-impl CommitLabel {
-    /// The label's constant; `None` for a label cell (tests only).
-    pub(crate) fn constant(self) -> Option<u64> {
-        match self {
-            CommitLabel::Const(c) => Some(c),
-            #[cfg(test)]
-            CommitLabel::Cell(_) => None,
-        }
-    }
-}
-
 /// Group `g`'s commit-time label in level 1: the plan's constant.
 fn group_commit_label(
     plan: &WhirBlockPlan,
     _front: Option<&LeafFront>,
     g: usize,
-) -> Result<CommitLabel, String> {
-    Ok(CommitLabel::Const(plan.commit_label(g) as u64))
+) -> Result<u64, String> {
+    Ok(plan.commit_label(g) as u64)
 }
 
 /// A group's local challenges, emitted ([`emit_local_challenges`]): its
@@ -3564,7 +3522,7 @@ fn emit_local_challenges(
     local: &PlanLocal,
     roots: &[Cell],
     answers: &[Ext],
-    label: CommitLabel,
+    label: u64,
 ) -> Result<LocalChallenges, String> {
     let _cs = super::builder::census_hook::Scope::new("emit_local_challenges");
     let config = &plan.frame.config;
@@ -3665,12 +3623,11 @@ fn emit_local_argue(
     answers: &[Ext],
     arena: super::instr::ArenaId,
     at: &mut u32,
-    label: CommitLabel,
+    label: u64,
 ) -> Result<LocalLeaf, String> {
-    // The value-blind body's ([`kc_body::block::emit_local_argue`]): a constant label, a local
-    // tree, BLAKE3; a test's mutant keeps the pre-port form.
-    if let Some(c) = label.constant()
-        && !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
+    // The value-blind body's ([`kc_body::block::emit_local_argue`]): a local tree, BLAKE3; a
+    // test's mutant keeps the pre-port form.
+    if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         && classes.local.plan.trees() > 0
         && !local_fault_any()
         && !kc_legacy()
@@ -3693,7 +3650,7 @@ fn emit_local_argue(
             tables: plan.groups[g].len(),
         };
         let prefix = stark::multilinear_block::commit_ood_prefix(
-            super::builder::census_hook::absorbed_label(c) as usize,
+            super::builder::census_hook::absorbed_label(label) as usize,
             layout,
             config,
         );
@@ -4351,31 +4308,26 @@ fn emit_leaf_group(
     emit_leaf_group_inner(b, plan, front, g, checks, at)
 }
 
-/// The K / C body's stage marks ([`kc_body::block::BodyProbe`]): the test-only stage marks the
-/// pre-port sequence takes after the ladder powers, the local argue, the walk and the commit-time
-/// point.
+/// The K / C body's probe ([`kc_body::block::BodyProbe`]), called after the ladder powers, the local
+/// argue, the walk and the commit-time point: it records nothing.
 struct KcStages;
 
 impl kc_body::block::BodyProbe<LfmBuilder> for KcStages {
     #[inline(always)]
     fn routed(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("routed-cells", _b.emitted());
+        // Nothing to record.
     }
     #[inline(always)]
     fn local_argued(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("local-argue", _b.emitted());
+        // Nothing to record.
     }
     #[inline(always)]
     fn walked(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("walk", _b.emitted());
+        // Nothing to record.
     }
     #[inline(always)]
     fn ood_point(&mut self, _b: &LfmBuilder) {
-        #[cfg(test)]
-        stage_marks::mark("ood-point", _b.emitted());
+        // Nothing to record.
     }
 }
 
@@ -4756,7 +4708,7 @@ fn emit_kc_group(
         return Ok(None);
     }
     // A label or cap the pre-port sequence would refuse is refused there.
-    let Ok(CommitLabel::Const(label)) = group_commit_label(plan, Some(front), g) else {
+    let Ok(label) = group_commit_label(plan, Some(front), g) else {
         return Ok(None);
     };
     // Test only: the decoded arm's label is its classifier's (the emitter's own function).
@@ -4895,10 +4847,6 @@ fn emit_kc_group(
     b.set_kc_codes(None);
     // The point keys' derivation, checked against the walk's claimed points (fail closed).
     super::whir_stacked::assert_point_keys(layout, &keys, &vars, &walk.column_points());
-    #[cfg(test)]
-    for stage in ["opening", "prepared", "carried-entry"] {
-        stage_marks::mark(stage, b.emitted());
-    }
     Ok(Some(walk.outputs))
 }
 
@@ -5024,8 +4972,6 @@ fn emit_leaf_group_inner(
     let answer_at = plan.answer_start(g);
     let trees = plan.trees(layout);
     let group_roots = &carried[dw * root_at..dw * (root_at + trees.len())];
-    #[cfg(test)]
-    stage_marks::mark("routed-cells", b.emitted());
     // A group under local lookups argues its local class first, on its
     // own transcript: its commit-time one, continued.
     let planning = batched_cap(config)?;
@@ -5046,8 +4992,6 @@ fn emit_leaf_group_inner(
         _ => None,
     };
 
-    #[cfg(test)]
-    stage_marks::mark("local-argue", b.emitted());
     let mut fork = front.front.transcript.clone();
     // The value-blind body's fork entry ([`kc_body::block::emit_fork_entry`]: the index, then the
     // local state) when no local mutant is on, not KC_LEGACY; anything else keeps the pre-port
@@ -5200,8 +5144,6 @@ fn emit_leaf_group_inner(
         },
     };
 
-    #[cfg(test)]
-    stage_marks::mark("walk", b.emitted());
     if let Some(local) = &local
         && local_fault!(LocalStateLast)
     {
@@ -5238,8 +5180,6 @@ fn emit_leaf_group_inner(
     };
     #[cfg(not(test))]
     let group_answers: &[Ext] = &answers[answer_at..answer_at + layout.num_polys()];
-    #[cfg(test)]
-    stage_marks::mark("ood-point", b.emitted());
     let chain = plan.chain_shape(layout.n_stack());
     #[cfg(test)]
     let verify_opening = checks.opening;
@@ -5339,12 +5279,9 @@ fn emit_leaf_group_inner(
             &walk,
             None,
             None,
-            None,
         );
     }
 
-    #[cfg(test)]
-    stage_marks::mark("opening", b.emitted());
     for p in plan.prepared.iter().filter(|p| p.group == g) {
         let shape = plan.chain_shape(p.layout.n_stack());
         let held = hint_group_chains_shaped(b, arena, at, p.layout.num_polys(), &shape);
@@ -5395,10 +5332,6 @@ fn emit_leaf_group_inner(
             b, &mut fork, &p.layout, &chains, &points, &values, None, &shape, &p.domain,
         );
     }
-    #[cfg(test)]
-    stage_marks::mark("prepared", b.emitted());
-    #[cfg(test)]
-    stage_marks::mark("carried-entry", b.emitted());
     Ok(walk.outputs.to_vec())
 }
 
@@ -6446,7 +6379,7 @@ mod d10_tests {
         };
         let cb = bus_of(&canon);
         // Review R-ROUTE2-D10 L2: `δ` and the extras from the emission's own code paths
-        // ([`r2_cpu_instance_delta`], [`l1_phase_c::emit_cpu_extras`]).
+        // ([`r2_cpu_instance_delta`], [`l1_kind_rules::emit_cpu_extras`]).
         let (delta, _) = r2_cpu_instance_delta(&*canon, &*unit, &*canon, width, vars, 0)
             .expect("the canonical is its own instance at ts_base 0");
         let on: usize = delta.iter().flatten().filter(|&&x| x).count();
@@ -6477,8 +6410,9 @@ mod d10_tests {
                 .map(|i| b.hint_word(a, (3 + iv + i) as u32).as_ext())
                 .collect();
             let powers = super::super::whir_poly::emit_challenge_powers(&mut b, alpha, np);
-            let ex: Option<Vec<Ext>> = extras
-                .then(|| super::super::l1_phase_c::emit_cpu_extras(&mut b, &delta, theta, &powers));
+            let ex: Option<Vec<Ext>> = extras.then(|| {
+                super::super::l1_kind_rules::emit_cpu_extras(&mut b, &delta, theta, &powers)
+            });
             let out = super::super::whir_bus::emit_claim_statements_with(
                 &mut b,
                 shapes,
@@ -6533,7 +6467,7 @@ mod d10_tests {
         );
         // Review R-ROUTE2-D10 section D, mutants (a) and (b) of the extras: each executes, to
         // another value than the native instance's at the same ts_base.
-        use super::super::l1_phase_c::{D10_MUTANT, D10Mutant};
+        use super::super::l1_kind_rules::{D10_MUTANT, D10Mutant};
         let native_big = run(&program(&bus_of(&air(big)), false), 0);
         for mutant in [
             D10Mutant::ExtraDropped,
@@ -6557,7 +6491,7 @@ mod d10_tests {
         );
     }
 
-    /// Review R-ROUTE2-D10 L2 and mutants (c)-(e): [`l1_phase_c::emit_cpu_ts_bases`] on hinted
+    /// Review R-ROUTE2-D10 L2 and mutants (c)-(e): [`l1_kind_rules::emit_cpu_ts_bases`] on hinted
     /// B1 cells (classes `CFFP`: six CPU slots, then five in each F group with other kinds
     /// between) equals `tables::cpu::timestamp_bases` over the present CPU slots in record order,
     /// with absent CPU slots before present ones (inside an F group and across groups) and
@@ -6565,8 +6499,9 @@ mod d10_tests {
     /// `θ` in reversed record order, an absent slot's rows counted, `θ` without the stride.
     #[test]
     fn cpu_ts_bases_on_hinted_b1_cells_are_the_timestamp_bases() {
-        use super::super::l1_descriptor::{HEIGHT_CAP, SlotCells, slots_of};
-        use super::super::l1_phase_c::{D10_MUTANT, D10Mutant, emit_cpu_ts_bases};
+        use super::super::l1_kind_rules::{
+            D10_MUTANT, D10Mutant, HEIGHT_CAP, SlotCells, emit_cpu_ts_bases, slots_of,
+        };
         let classes = "CFFP";
         let kinds = slots_of(classes).expect("slots");
         let cpu = crate::block_whir::slot_plan::RECORD_KINDS
@@ -6626,14 +6561,7 @@ mod d10_tests {
                     let unary: Vec<_> = (1..=HEIGHT_CAP as u32)
                         .map(|k| b.hint_felt(a, at + k))
                         .collect();
-                    let zero = b.felt_const(FE::zero());
-                    SlotCells {
-                        presence,
-                        height: zero,
-                        unary,
-                        offset: zero,
-                        aux: zero,
-                    }
+                    SlotCells { presence, unary }
                 })
                 .collect();
             let ts = emit_cpu_ts_bases(&mut b, classes, &slots).expect("ts bases");
@@ -6997,7 +6925,7 @@ mod d10_tests {
                 .unwrap_or_else(|e| panic!("{shape}: the frame takes the mutant: {e:?}"));
             let sched = slot_schedule(&frame).expect("the schedule takes the mutant");
             check_f_degrees(&frame, &sched.classes).expect("the F degrees take the mutant");
-            crate::lfm::l1_phase_c::check_no_shift(&frame).expect("no shift");
+            crate::lfm::l1_kind_rules::check_no_shift(&frame).expect("no shift");
             let e = r2_statement_checks(&frame, &format).expect_err("refused by the rule");
             assert!(e.contains(NAME), "{shape}: refused by name: {e}");
             // D14: governance, not a refusal. The host entry and the recursion plan's derivation
@@ -7013,6 +6941,71 @@ mod d10_tests {
                 "{shape}: not governed, by name: {reason}"
             );
             println!("{shape}: {reason}");
+        }
+    }
+
+    /// A statement whose HALT reads a shifted row ([`crate::table_airs::create_shifted_halt_air`]) is
+    /// admitted by the host and by the plan's derivation, and not governed, by the no-shift rule's
+    /// name: the plan takes straight ladders. The schedule and the F degrees take the shifted frame,
+    /// so the no-shift rule alone stops it. The control, the release HALT on the same statement, is
+    /// governed and its plan takes the bounded ladders.
+    ///
+    /// Mutation: `l1_admit::admit` without its shifted-row check (the shifted statement is governed).
+    #[test]
+    fn a_shifted_halt_is_admitted_and_not_governed_by_name() {
+        use crate::block_whir::slot_plan::{check_f_degrees, slot_schedule};
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::SHIFTED_HALT_FOR_TEST.with(|c| c.set(false));
+                R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            }
+        }
+        let _reset = Reset;
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        for shifted in [false, true] {
+            crate::SHIFTED_HALT_FOR_TEST.with(|c| c.set(shifted));
+            let (frame, _) =
+                crate::block_whir::admit_block_statement(st.view(), elf, &opts, &format)
+                    .unwrap_or_else(|e| panic!("shifted {shifted}: the host entry admits: {e:?}"));
+            let refs = frame.airs.air_refs();
+            let halt = refs
+                .iter()
+                .position(|a| a.name() == "HALT")
+                .expect("a HALT table");
+            let (width, vars) = frame.shapes[halt];
+            let layout =
+                crate::multilinear_prove::layout_of(refs[halt], width, vars).expect("a layout");
+            assert_eq!(
+                stark::multilinear_table::ArgueShape::of(&layout.statement()).shifted,
+                shifted,
+                "the frame holds the HALT asked for"
+            );
+            let schedule = slot_schedule(&frame).expect("the schedule takes it");
+            check_f_degrees(&frame, &schedule.classes).expect("the F degrees take it");
+            let reason = governance_reason(elf, &st, &frame, &format, &opts);
+            // The derivation's own governance, with the output pin off as in `governance_reason`.
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+            let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None)
+                .unwrap_or_else(|e| panic!("shifted {shifted}: the plan derives: {e}"));
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            if shifted {
+                let want = format!(
+                    "{}: route 2: table {halt} (kind HALT) reads a shifted row: a tuple program has \
+                     no claim reduction",
+                    R2_GOV_RULES[3]
+                );
+                assert_eq!(reason, Some(want), "not governed, by name");
+                assert!(plan.ladder_caps.is_empty(), "straight ladders");
+            } else {
+                assert_eq!(reason, None, "the release HALT is governed");
+                assert!(
+                    plan.ladder_caps.iter().any(Option::is_some),
+                    "bounded ladders"
+                );
+            }
         }
     }
 
@@ -7487,7 +7480,7 @@ mod r2_gov_tests {
                     for &a in &own {
                         let (w, n) = frame.shapes[a];
                         // Doublings up to 2^14 columns: the tight F caps are thousands of
-                        // columns over a group's census maximum (`tight_f_column_cap`).
+                        // columns over a group's census maximum.
                         let mut d = 1usize;
                         while d <= 1 << 14 {
                             wide.push((a, (w + d, n)));
@@ -7669,21 +7662,6 @@ pub(crate) enum LabelRegime {
     RangeMap,
 }
 
-/// Test only: where [`emit_leaf_group`]'s stages end, by instructions emitted.
-#[cfg(test)]
-pub(crate) mod stage_marks {
-    use std::cell::RefCell;
-    thread_local! {
-        static MARKS: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
-    }
-    pub(crate) fn mark(stage: &'static str, at: usize) {
-        MARKS.with(|m| m.borrow_mut().push((stage, at)));
-    }
-    pub(crate) fn take() -> Vec<(&'static str, usize)> {
-        MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()))
-    }
-}
-
 /// Route 2 piece A (8t A.1): the canonical kind AIRs and their emission check.
 #[cfg(test)]
 mod kind_airs_tests {
@@ -7782,75 +7760,6 @@ mod kind_airs_tests {
             kind_leg("MUL", 1).is_err(),
             "an unknown preprocessed kind is refused"
         );
-    }
-
-    #[test]
-    fn a_slot_leg_checks_its_tables_route() {
-        use super::super::l1_phase_c::{FixedLeg, SlotLeg};
-        let cfg = crate::tables::page::PageConfig::with_data(0x20_0000, vec![7u8; 64]);
-        let cols = crate::tables::page_w::preprocessed_columns(&cfg);
-        let sparse = SlotLeg::Fixed {
-            vars: 15,
-            form: FixedLeg::PageW {
-                init: cols[1..].to_vec(),
-                aux: 0x200,
-            },
-        };
-        let dense = SlotLeg::Fixed {
-            vars: 15,
-            form: FixedLeg::PageWPrepared { aux: 0x200 },
-        };
-        let prepared = Route::Prepared {
-            settled: 5,
-            num_vars: 15,
-        };
-        // The shape the first M4 card run met on the real ELF: a dense PAGE_W is a prepared table.
-        assert!(r2_leg_checks_route(&dense, &prepared, 5, 0));
-        assert!(!r2_leg_checks_route(&sparse, &prepared, 5, 0));
-        assert!(!r2_leg_checks_route(
-            &dense,
-            &Route::Prepared {
-                settled: 4,
-                num_vars: 15
-            },
-            5,
-            0
-        ));
-        assert!(r2_leg_checks_route(
-            &sparse,
-            &Route::Page(cols.clone()),
-            5,
-            0
-        ));
-        assert!(!r2_leg_checks_route(
-            &dense,
-            &Route::Page(cols.clone()),
-            5,
-            0
-        ));
-        let mut other = cols.clone();
-        other[2][3] = FE::from(9u64);
-        assert!(!r2_leg_checks_route(&sparse, &Route::Page(other), 5, 0));
-        assert!(r2_leg_checks_route(
-            &SlotLeg::Timestamp,
-            &Route::Timestamp,
-            1,
-            0
-        ));
-        assert!(!r2_leg_checks_route(
-            &SlotLeg::Ramp,
-            &Route::Timestamp,
-            1,
-            0
-        ));
-        assert!(r2_leg_checks_route(
-            &SlotLeg::Ramp,
-            &Route::Page(vec![crate::tables::page_w::offset_column_of(1 << 16)]),
-            1,
-            0
-        ));
-        assert!(r2_leg_checks_route(&SlotLeg::Prepared, &prepared, 5, 0));
-        assert!(!r2_leg_checks_route(&SlotLeg::None, &prepared, 5, 0));
     }
 
     #[test]
@@ -7969,7 +7878,7 @@ mod kind_airs_tests {
             }
             let canon = kinds.get(&kind).expect("a canonical AIR");
             let width = stark::traits::AIR::trace_layout(air).0;
-            let cap = crate::lfm::l1_phase_c::kind_capacity(&kind).unwrap_or(4);
+            let cap = crate::lfm::l1_kind_rules::kind_capacity(&kind).unwrap_or(4);
             for vars in [4usize, cap.max(4)] {
                 r2_kind_air_check(canon, air, width, vars)
                     .unwrap_or_else(|e| panic!("{} at 2^{vars}: {e}", air.name()));
@@ -8056,72 +7965,6 @@ mod kind_airs_tests {
              pass; refused: another kind; {}",
             kinds.kinds().count(),
             refused.join("; ")
-        );
-    }
-}
-
-#[cfg(test)]
-mod local_any_tests {
-    use super::emit_local_any;
-    use crate::lfm::builder::LfmBuilder;
-    use crate::lfm::compiler::compile;
-    use crate::lfm::executor::execute;
-    use crate::lfm::word::base_word;
-    use crate::tables::types::FE;
-
-    /// Review R-ROUTE2-LOCALARGUE M2: over EVERY presence vector of an F group's local units
-    /// (KECCAK_RND x 3 then LOCAL_BYTES: 2^4) and of the last K's (x 5 then LOCAL_BYTES: 2^6), the
-    /// structural asserts execute exactly when the KECCAK_RND presences are a prefix and
-    /// LOCAL_BYTES' equals the first KECCAK_RND's, and then `any` is the OR of every local
-    /// presence. The twin with ONLY the prefix assert dropped executes on `[0, 1, 0, 0]` with
-    /// `any = 0` and a local table present (the prefix assert's own effect).
-    #[test]
-    fn any_local_is_the_or_exactly_on_prefix_presence_vectors() {
-        let run = |n: usize, v: &[u64], prefix: bool| -> Option<u64> {
-            let mut b = LfmBuilder::new();
-            let a = b.declare_arena(n as u32);
-            let cells: Vec<_> = (0..n as u32).map(|i| b.hint_felt(a, i)).collect();
-            let any = emit_local_any(&mut b, &cells, prefix, true);
-            b.public(any.as_cell());
-            let p = compile(b.finish());
-            let words = v.iter().map(|&x| base_word(FE::from(x))).collect();
-            execute(&p, &[words]).ok().map(|o| {
-                crate::lfm::word::word_as_base(&o.public_words[0].1)
-                    .expect("base")
-                    .canonical()
-            })
-        };
-        for n in [4usize, 6] {
-            let mut admitted = 0;
-            for mask in 0u32..(1 << n) {
-                let v: Vec<u64> = (0..n).map(|i| u64::from((mask >> i) & 1)).collect();
-                let k = &v[..n - 1];
-                let is_prefix = k.windows(2).all(|w| w[1] <= w[0]);
-                let tied = v[n - 1] == k[0];
-                let or = u64::from(v.contains(&1));
-                let got = run(n, &v, true);
-                if is_prefix && tied {
-                    admitted += 1;
-                    assert_eq!(got, Some(or), "{v:?}: executes, any = the OR");
-                } else {
-                    assert_eq!(got, None, "{v:?}: refused");
-                }
-            }
-            // The admitted vectors: KECCAK_RND count 0..n-1, LOCAL_BYTES = [count >= 1].
-            assert_eq!(
-                admitted, n,
-                "{n} units: one admitted vector a KECCAK_RND count"
-            );
-        }
-        assert_eq!(
-            run(4, &[0, 1, 0, 0], false),
-            Some(0),
-            "the prefix assert dropped: any 0 with KECCAK_RND_1 present"
-        );
-        assert_eq!(
-            run(4, &[0, 1, 0, 0], true),
-            None,
-            "the honest program refuses it"
         );
     }
 }

@@ -921,7 +921,8 @@ fn decode_buses_at(key: &[u8]) -> Option<(KcBusesIn, usize)> {
 /// ★ A K / C group's fork entry as its key holds it (tags 9 and 10): the entry transcript's
 /// structure ([`super::super::transcript_replay::TranscriptReplay::kc_shape`]: the pending
 /// segment's length, the cursor, each append's kind and length, the buffer and its cached
-/// unpacks, the bounded tail, live cell and front seed flags) and the release prologue's digest.
+/// unpacks, three flags: a live cell between two that are always false) and the release
+/// prologue's digest.
 /// The transcript's wires and the constant bytes' values are ports (the front's).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KcEntry {
@@ -1373,11 +1374,8 @@ impl WhirBlockPlan {
         // The trailer: the section's length ([`KcShape::config_section`]).
         let len = w.written() - section;
         w.usize(len);
-        // The commit label as the emitter takes it ([`super::group_commit_label`]): a constant.
-        let Ok(super::CommitLabel::Const(label)) = super::group_commit_label(self, Some(front), g)
-        else {
-            return Ok(KcVerdict::NotEligible("a commit label cell"));
-        };
+        // The commit label as the emitter takes it ([`super::group_commit_label`]).
+        let label = super::group_commit_label(self, Some(front), g)?;
         Ok(KcVerdict::Eligible(Box::new(KcCall {
             class,
             shape: w.finish(),
