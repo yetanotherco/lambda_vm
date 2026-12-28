@@ -1565,9 +1565,10 @@ pub struct BlockSpill {
 /// regeneration slot before the group's upload (`restore_group`).
 struct Parked {
     len: u64,
-    /// Packed bytes outside the page-locked pool. Records can refer to pooled
-    /// windows shared with other tables, so they do not count toward savings.
-    pageable: bool,
+    /// Its bytes outside the page-locked pool: what dropping it gives back to
+    /// the host. Records share a window's buffers with the neighboring table,
+    /// so a run of dropped tables gives back all but its two ends' windows.
+    pageable: u64,
     /// The main cells committed once it was, its own included
     /// ([`BlockRegen::keep_cells`]).
     cells: u64,
@@ -2031,8 +2032,8 @@ impl BlockRegen {
     }
 
     fn park_candidate(&self, state: &mut RegenState, parked: Arc<Parked>, back: bool) {
-        if parked.pageable && state.remaining_drop_bytes > 0 {
-            state.remaining_drop_bytes = state.remaining_drop_bytes.saturating_sub(parked.len);
+        if parked.pageable > 0 && state.remaining_drop_bytes > 0 {
+            state.remaining_drop_bytes = state.remaining_drop_bytes.saturating_sub(parked.pageable);
             Self::queue(state, parked, back);
         } else if self.partial && state.settled {
             if let Some(rank) = parked.rank {
@@ -2341,8 +2342,18 @@ where
         };
         let parked = Arc::new(Parked {
             len: len as u64,
-            pageable: matches!(&held, ParkedState::Resident(packed)
-                if !multilinear::pinned::is_pinned(packed.data().as_ptr(), packed.data().len())),
+            pageable: match &held {
+                ParkedState::Resident(packed)
+                    if !multilinear::pinned::is_pinned(
+                        packed.data().as_ptr(),
+                        packed.data().len(),
+                    ) =>
+                {
+                    packed.data().len() as u64
+                }
+                ParkedState::ResidentRecords(records) => records.fill().pageable_bytes() as u64,
+                _ => 0,
+            },
             cells,
             rank,
             state: std::sync::Mutex::new(held),
@@ -9609,7 +9620,7 @@ mod spill_tests {
         let parked = |class: usize, rank: u64| {
             Arc::new(Parked {
                 len: packed().data().len() as u64,
-                pageable: true,
+                pageable: packed().data().len() as u64,
                 cells: 0,
                 rank: Some((class, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -9675,7 +9686,7 @@ mod spill_tests {
         let parked = |rank: u64| {
             Arc::new(Parked {
                 len,
-                pageable: true,
+                pageable: len,
                 cells: 0,
                 rank: Some((0, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -9781,7 +9792,7 @@ mod spill_tests {
         let parked = |rank: u64, cells: u64| {
             Arc::new(Parked {
                 len,
-                pageable: true,
+                pageable: len,
                 cells,
                 rank: Some((0, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -9930,7 +9941,7 @@ mod spill_tests {
         let parked = |rank: u64, cells: u64| {
             Arc::new(Parked {
                 len,
-                pageable: true,
+                pageable: len,
                 cells,
                 rank: Some((0, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -10032,7 +10043,7 @@ mod spill_tests {
         let held = records(5);
         let parked = Arc::new(Parked {
             len: held.bytes() as u64,
-            pageable: false,
+            pageable: 0,
             cells: 0,
             rank: Some((0, 4)),
             state: std::sync::Mutex::new(ParkedState::ResidentRecords(held.clone())),

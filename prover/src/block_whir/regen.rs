@@ -76,9 +76,10 @@ pub(crate) fn production_regen() -> Option<RegenMode> {
 /// The production default (#1013's 1a9853790): unset, regeneration is `auto`:
 /// whenever it arms, the tables phase B can build again (the streamed chunks,
 /// KECCAK_RND's and LT's) are dropped and rebuilt in phase B, and the rest
-/// stays; except under the slot plan, where `auto` holds every table and the
-/// memory plan refuses a block past its target ([`regen_off`]). A set knob is read when the prove starts (`None`, so a value it does
-/// not know refuses the prove).
+/// stays. Under the slot plan only the streamed chunks drop, and only where a
+/// memory plan prices the block; elsewhere `auto` holds every table there
+/// ([`regen_off`]). A set knob is read when the prove starts (`None`, so a
+/// value it does not know refuses the prove).
 pub(crate) fn production_regen_from(regen: Option<&str>) -> Option<RegenMode> {
     match regen {
         Some(_) => None,
@@ -87,23 +88,23 @@ pub(crate) fn production_regen_from(regen: Option<&str>) -> Option<RegenMode> {
 }
 
 /// Why a prove under route 2's slot plan drops no table.
-pub(crate) const REGEN_OFF_UNDER_SLOTS: &str =
-    "live regeneration is off under route 2's slot plan (groups close out of hand-out order)";
+pub(crate) const REGEN_OFF_UNDER_SLOTS: &str = "live regeneration is off under route 2's slot plan where no memory plan prices the block";
 
-/// Whether a prove whose groups the slot plan cuts (`slots`) must drop no table. Live regeneration
-/// finds a dropped table by its place in the hand-out and rebuilds them in that order; the slot
-/// plan holds tables back to the finish, so a place names another table (the prove then fails at
-/// its digest), and phase B takes them in another order than the window lets them in. Both need an
-/// answer before it is on again: with the places alone right, a block with more dropped than the
-/// window holds would wait forever. `auto` then holds every table, under the memory plan's
-/// refusal ([`MemoryPlan::held`]); `always` is refused. `shadow` drops nothing.
-pub(crate) fn regen_off(mode: RegenMode, slots: bool) -> Result<bool, Error> {
+/// Whether a prove whose groups the slot plan cuts (`slots`) must drop no table. The slot plan
+/// closes groups out of hand-out order: the recorder notes each group's hand-out places as it
+/// closes ([`Recorder::committed`]), and the window admits what phase B waits for
+/// ([`stark::regen`]), so the streamed chunks may drop. The rest's tables have no such places and
+/// stay held. `auto` drops only what a memory plan asks (`planned`: the calibrated one-card
+/// prove), and holds every table without one; `always` is refused. `shadow` drops nothing.
+pub(crate) fn regen_off(mode: RegenMode, slots: bool, planned: bool) -> Result<bool, Error> {
     if slots && mode == RegenMode::Always {
-        return Err(Error::Prover(format!(
-            "LAMBDA_VM_BLOCK_REGEN=always: {REGEN_OFF_UNDER_SLOTS}: refused"
-        )));
+        return Err(Error::Prover(
+            "LAMBDA_VM_BLOCK_REGEN=always under route 2's slot plan, whose finish tables cannot be \
+             rebuilt: refused"
+                .into(),
+        ));
     }
-    Ok(slots && mode.live())
+    Ok(slots && mode.live() && !planned)
 }
 
 /// The warning of a run whose memory no plan checks and whose tables must all be held
@@ -579,20 +580,24 @@ fn an_uncovered_run_past_its_target_is_warned_of_with_both_figures() {
     }
 }
 
-/// `always` is refused under the slot plan and nowhere else; `auto` holds every table there.
+/// `always` is refused under the slot plan and nowhere else; `auto` holds every table there unless
+/// a memory plan prices the block.
 #[test]
-fn live_regeneration_is_off_under_the_slot_plan() {
+fn live_regeneration_under_the_slot_plan_needs_a_memory_plan() {
     for (mode, off) in [
         (RegenMode::Off, false),
         (RegenMode::Shadow, false),
         (RegenMode::Auto, true),
     ] {
-        assert_eq!(regen_off(mode, true).unwrap(), off, "{mode:?}");
-        assert!(!regen_off(mode, false).unwrap(), "{mode:?}");
+        assert_eq!(regen_off(mode, true, false).unwrap(), off, "{mode:?}");
+        assert!(!regen_off(mode, true, true).unwrap(), "{mode:?}");
+        assert!(!regen_off(mode, false, false).unwrap(), "{mode:?}");
     }
-    assert!(!regen_off(RegenMode::Always, false).unwrap());
-    let why = format!("{:?}", regen_off(RegenMode::Always, true).unwrap_err());
-    assert!(why.contains(REGEN_OFF_UNDER_SLOTS), "{why}");
+    assert!(!regen_off(RegenMode::Always, false, false).unwrap());
+    for planned in [false, true] {
+        let why = format!("{:?}", regen_off(RegenMode::Always, true, planned).unwrap_err());
+        assert!(why.contains("refused"), "{why}");
+    }
 }
 
 #[test]
@@ -611,8 +616,17 @@ fn memory_plan_budgets_only_feasible_savings() {
 /// Replay state, outstanding log windows and generator outputs, plus the
 /// two deposit windows. Generator space covers the frontier of each window,
 /// which may admit a single table larger than its configured byte limit.
-pub(super) fn memory_workspace_bytes(cycles: u64, windows: [u64; 2]) -> u64 {
-    let workers = (regen_generators() + rest_generators()) as u64;
+///
+/// Where only the streamed chunks drop (`streamed_only`, the slot plan) the
+/// rest's regenerator never starts: neither its generators nor its window
+/// are charged.
+pub(super) fn memory_workspace_bytes(cycles: u64, windows: [u64; 2], streamed_only: bool) -> u64 {
+    let (rest, windows) = if streamed_only {
+        (0, [windows[0], 0])
+    } else {
+        (rest_generators(), windows)
+    };
+    let workers = (regen_generators() + rest) as u64;
     let generator = cycles
         .saturating_mul(74)
         .min(18 << 30)

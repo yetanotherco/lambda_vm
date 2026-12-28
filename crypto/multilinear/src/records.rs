@@ -428,6 +428,25 @@ impl RecordsFill<'_> {
         }
     }
 
+    /// The bytes of a CPU or SHIFT table's records that lie outside the
+    /// page-locked pool: what letting them go can give back to the host. 0 for
+    /// the other kinds, whose tables no regenerator rebuilds.
+    pub fn pageable_bytes(&self) -> usize {
+        fn outside<T>(pieces: &[&[T]]) -> usize {
+            pieces
+                .iter()
+                .map(|p| (p.as_ptr().cast::<u8>(), std::mem::size_of_val(*p)))
+                .filter(|&(at, bytes)| !crate::pinned::is_pinned(at, bytes))
+                .map(|(_, bytes)| bytes)
+                .sum()
+        }
+        match self {
+            Self::Cpu { logs, sides, .. } => outside(logs) + outside(sides),
+            Self::Shift { ops } => outside(ops),
+            _ => 0,
+        }
+    }
+
     /// The records' count: ops, logs or rows.
     pub fn len(&self) -> usize {
         match self {

@@ -8909,16 +8909,15 @@ fn prove_streamed_on_host<'a>(
         Some(mode) => mode,
         None => regen::regen_mode()?,
     };
-    // Under the slot plan no table is dropped: the forced mode is refused here, before any work.
-    let regen_off = regen::regen_off(
-        regen_mode,
-        ROUTE2_SLOT_GROUPS && !replicated && !deviations.regen_under_slots,
-    )?;
     let calibrated = !replicated && options.calibrated_memory(format);
     let planned_auto = calibrated
         && regen_mode == regen::RegenMode::Auto
         && deviations.memory_target.is_none()
         && !deviations.hand_off_all;
+    // Under the slot plan only a memory plan's drops run, and only of the streamed chunks: the
+    // forced mode is refused here, before any work.
+    let slots = ROUTE2_SLOT_GROUPS && !replicated && !deviations.regen_under_slots;
+    let regen_off = regen::regen_off(regen_mode, slots, planned_auto)?;
     let regen_ahead = match deviations.regen_windows {
         Some((streamed, _)) => regen::AheadPolicy::Fixed(streamed),
         None => match (planned_auto, regen::ahead_policy()) {
@@ -8988,7 +8987,13 @@ fn prove_streamed_on_host<'a>(
                     recorder
                         .handout_place_of(p, t)
                         .and_then(|r| recorder.chunk_at(r).map(|_| (0, r as u64)))
-                        .or_else(|| recorder.rest_at(t).map(|_| (1, t as u64)))
+                        // The slot plan packs the rest out of its order, so
+                        // `t` does not name its table there: held.
+                        .or_else(|| {
+                            (!slots)
+                                .then(|| recorder.rest_at(t).map(|_| (1, t as u64)))
+                                .flatten()
+                        })
                 }),
                 &regen_windows,
                 regen_mode == regen::RegenMode::Always,
@@ -9620,7 +9625,7 @@ fn prove_streamed_on_host<'a>(
                     // rest of the walk can materialize its traces.
                     if planned_auto && own.windows.is_multiple_of(16) {
                         let rss = crate::alloc_purge::resident_bytes().unwrap_or(0);
-                        let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
+                        let workspace = regen::memory_workspace_bytes(cycles, regen_windows, slots);
                         let memory = regen::MemoryPlan::new(
                             cycles, mapped_pool, locked_pool, rss, workspace, target,
                         );
@@ -10051,7 +10056,7 @@ fn prove_streamed_on_host<'a>(
                     // needs room even when its trace is shorter than a window.
                     let cycles = cycles.saturating_add(window as u64);
                     let reading = HostReading::now();
-                    let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
+                    let workspace = regen::memory_workspace_bytes(cycles, regen_windows, slots);
                     let memory = regen::MemoryPlan::new(
                         cycles, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
                     );

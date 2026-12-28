@@ -2,7 +2,9 @@
 //!
 //! [`RegenWindow`] admits deposits within a byte budget starting at the lowest
 //! pending rank, counting reserved slots before they arrive. It always admits
-//! the frontier so later ranks cannot block the group that must open next.
+//! the frontier so later ranks cannot block the group that must open next, and
+//! every rank up to the highest one a reader waits for: a group that closed
+//! ahead of tables of lower rank then never waits on a deposit the window holds.
 //! [`RegenWindow::set_ahead`] adjusts admission for future deposits.
 //!
 //! Check regenerated shape and digest against the retained slot before device
@@ -131,6 +133,9 @@ struct Shared {
     /// The slots not yet taken or failed, by (rank, id), with their bytes:
     /// the first is the frontier, and the window is reserved from it.
     live: BTreeMap<(u64, usize), u64>,
+    /// The highest slot a reader has waited for: it and every slot before it
+    /// deposit whatever the window's bytes.
+    awaited: Option<(u64, usize)>,
     /// Bytes deposited and not taken, and the most at once.
     parked: u64,
     high_water: u64,
@@ -181,10 +186,11 @@ impl Shared {
         slot.settled.store(true, Ordering::Release);
     }
 
-    /// Whether slot `key` may deposit now: it is the frontier, or the slots
-    /// from the frontier up to it reserve at most `ahead` bytes.
+    /// Whether slot `key` may deposit now: it is the frontier, a reader waits
+    /// for it or for a later one, or the slots from the frontier up to it
+    /// reserve at most `ahead` bytes.
     fn admits(&self, key: (u64, usize), ahead: u64) -> bool {
-        if self.live.keys().next() == Some(&key) {
+        if self.live.keys().next() == Some(&key) || self.awaited.is_some_and(|last| key <= last) {
             return true;
         }
         let mut reserved = 0u64;
@@ -603,6 +609,11 @@ impl RegenSlot {
     pub fn wait(&self) {
         let t = Instant::now();
         let mut shared = lock(&self.window.shared);
+        let key = (self.rank, self.id);
+        if shared.settled(self.id).is_none() && shared.awaited < Some(key) {
+            shared.awaited = Some(key);
+            self.window.changed.notify_all();
+        }
         while shared.settled(self.id).is_none() {
             shared = self
                 .window
