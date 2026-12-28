@@ -155,22 +155,6 @@ pub fn emit_sumcheck_round(
     kc_body::poly::emit_sumcheck_round(b, claim, evaluations, challenge)
 }
 
-/// A test-only deviation of [`emit_sumcheck_round_3_or_5`]: each breaks one rule so a test can
-/// show it is load-bearing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum MixedRoundMutation {
-    Honest,
-    /// The quintic inner level (`Δ⁴`, `Δ⁵`) whatever the bit.
-    CubicReadsHigh,
-    /// `g(4)` read as zero.
-    QuinticIgnoresV4,
-    /// `g(5)` read as zero.
-    QuinticIgnoresV5,
-    /// The inner level selected by the negated bit.
-    WrongDegree,
-}
-
 /// A group of rounds against a running claim, which is what every caller of
 /// `sumcheck::verify_rounds` actually asks for. Returns the claim the group
 /// leaves; the point is the challenges it was handed, so there is nothing to
@@ -502,7 +486,7 @@ fn legacy_emit_sumcheck_round(
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
-pub(crate) use testkit::*;
+use testkit::*;
 
 #[cfg(test)]
 mod kc_port_tests {

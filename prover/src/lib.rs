@@ -627,7 +627,7 @@ thread_local! {
 thread_local! {
     /// Test only: on this thread, every HALT AIR the frame builds is the shifted variant
     /// ([`crate::table_airs::create_shifted_halt_air`]): a concrete shifted AIR for the route-2
-    /// admission tests (`l1_phase_c::check_no_shift`).
+    /// admission tests (`l1_kind_rules::check_no_shift`).
     pub(crate) static SHIFTED_HALT_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }

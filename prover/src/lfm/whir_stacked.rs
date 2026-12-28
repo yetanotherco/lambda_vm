@@ -410,7 +410,7 @@ pub fn emit_stacked_verify_chains(
 ) -> Ext {
     let _cs = super::builder::census_hook::Scope::new("emit_stacked_verify_chains");
     emit_stacked_verify_chains_gamma(
-        b, transcript, layout, chains, points, values, ood, shape, domain, None, None, None,
+        b, transcript, layout, chains, points, values, ood, shape, domain, None, None,
     )
 }
 
@@ -432,15 +432,12 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
     domain: &Domain<GoldilocksField>,
     gamma: Option<Ext>,
     after_gamma: Option<&mut Option<WhirTranscript>>,
-    bounded: Option<&BoundedChain<'_>>,
 ) -> Ext {
     // The value-blind body's ([`kc_body::stacked::emit_stacked_chains`]) for a native opening
-    // (route 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port
-    // form, as does the 160-bit suite).
+    // (a carried `γ` and a transcript after `γ` keep the pre-port form, as does the 160-bit suite).
     let typed = !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         && gamma.is_none()
         && after_gamma.is_none()
-        && bounded.is_none()
         && shape.digest_words == kc_body::hint::NODE_WORDS;
     if !typed {
         return emit_stacked_verify_chains_any(
@@ -455,7 +452,6 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
             domain,
             gamma,
             after_gamma,
-            bounded,
         );
     }
     assert_eq!(
@@ -566,7 +562,6 @@ pub(crate) fn emit_stacked_verify_chains_any(
     domain: &Domain<GoldilocksField>,
     gamma: Option<Ext>,
     after_gamma: Option<&mut Option<WhirTranscript>>,
-    bounded: Option<&BoundedChain<'_>>,
 ) -> Ext {
     assert_eq!(
         values.len(),
@@ -604,21 +599,7 @@ pub(crate) fn emit_stacked_verify_chains_any(
             gamma
         }
     };
-    // Route 2, B7a (`-chain`): the replacing mode emits no native batching (the bounded run's
-    // data-shape claim and weight replace it); the differential's bounded run takes a fork BEFORE
-    // `γ′`, which its answer share draws itself.
-    let native = bounded.is_none_or(|bc| bc.differential);
-    #[cfg(test)]
-    let mut bounded_fork = bounded
-        .filter(|bc| bc.differential)
-        .map(|_| transcript.clone());
-    #[cfg(test)]
-    let ood_wires = ood;
-    let weights = if native {
-        emit_challenge_powers(b, gamma, values.len())
-    } else {
-        Vec::new()
-    };
+    let weights = emit_challenge_powers(b, gamma, values.len());
 
     let claims: Vec<ColumnClaim<'_>> = weights
         .iter()
@@ -630,22 +611,12 @@ pub(crate) fn emit_stacked_verify_chains_any(
         .collect();
     // The commit-time answers' batching, drawn after the claims' as the host
     // draws it, and each polynomial's scale `γ'^(i+1)`.
-    let ood = ood.filter(|_| native).map(|ood| {
+    let ood = ood.map(|ood| {
         assert_eq!(
             ood.answers.len(),
             layout.num_polys(),
             "one answer per stacked polynomial"
         );
-        // Review R-ROUTE2-DESC-LEAF H1: a bounded group's point comes from the data-shape
-        // commit-OOD entry at the widest admitted height; the differential's native chain reads
-        // its first `n_stack` coordinates (the same cells).
-        let ood = match bounded {
-            Some(_) if ood.point.len() > layout.n_stack() => OodWires {
-                point: &ood.point[..layout.n_stack()],
-                answers: ood.answers,
-            },
-            _ => ood,
-        };
         assert_eq!(
             ood.point.len(),
             layout.n_stack(),
@@ -678,88 +649,6 @@ pub(crate) fn emit_stacked_verify_chains_any(
                 RootLanes::unpack(b, WrapDigest::from_cells(cells))
             })
             .collect();
-        // Route 2, B7a: the composed data-shape chain on the run's own
-        // wires, its claim and its layout weight from the members' data-shape shares; the
-        // differential runs it on a fork, then the native chain, and asserts the claim, `γ′`, the
-        // weight at the bounded point, the final value and the outgoing draw equal; otherwise it
-        // replaces the native chain. Test only: outside tests no bounded chain exists.
-        #[cfg(test)]
-        if let Some(bc) = bounded {
-            let tr: &mut WhirTranscript = match bounded_fork.as_mut() {
-                Some(fork) => fork,
-                None => &mut *transcript,
-            };
-            let ood_wires = ood_wires.expect("a variable-shape group carries its answers");
-            let out = emit_bounded_run(
-                b,
-                tr,
-                layout,
-                run.clone(),
-                points,
-                values,
-                gamma,
-                ood_wires,
-                &roots,
-                chain,
-                shape,
-                bc,
-            );
-            if !bc.differential {
-                continue;
-            }
-            let mut claimed = emit_claimed(b, layout, run.clone(), values, &weights);
-            let (wires, scales) = ood.as_ref().expect("the native answers' scales");
-            for i in run.clone() {
-                claimed = b.emul_add(scales[i], wires.answers[i], claimed);
-            }
-            let pairs_claim = [(out.claimed, claimed), (out.gamma_p, scales[0])];
-            let native_weight = run_layout_weight(
-                b,
-                layout,
-                run.clone(),
-                &claims,
-                ood.as_ref(),
-                &out.at,
-                &out.eqs,
-                out.k0m,
-            );
-            let mut pairs = pairs_claim.to_vec();
-            pairs.push((out.weight, native_weight));
-            emit_one_run(
-                b,
-                transcript,
-                layout,
-                chain,
-                &roots,
-                claimed,
-                &claims,
-                &ood,
-                shape,
-                domain,
-                run.clone(),
-            );
-            pairs.push((chain.final_value, out.final_value));
-            let fork = bounded_fork.as_mut().expect("the differential's fork");
-            let x = fork.sample_ext(b);
-            let y = transcript.clone().sample_ext(b);
-            pairs.push((x, y));
-            // Test only: publish each pair instead of asserting it (which one differs).
-            #[cfg(test)]
-            if bounded_debug::get() {
-                for (x, y) in pairs {
-                    b.public(x.as_cell());
-                    b.public(y.as_cell());
-                }
-                continue;
-            }
-            let only: Option<usize> = None;
-            for (k, (x, y)) in pairs.into_iter().enumerate() {
-                if only.is_none_or(|o| o == k) {
-                    b.assert_eq_ext(x, y);
-                }
-            }
-            continue;
-        }
         let mut claimed = emit_claimed(b, layout, run.clone(), values, &weights);
         if let Some((wires, scales)) = ood.as_ref() {
             for i in run.clone() {
@@ -774,69 +663,6 @@ pub(crate) fn emit_stacked_verify_chains_any(
     }
 
     gamma
-}
-
-/// Outside tests no [`BoundedChain`] can be built (route 2's leaf left the shipped build): every
-/// shipped caller passes `None`.
-#[cfg(not(test))]
-#[allow(dead_code)]
-pub(crate) struct BoundedChain<'a> {
-    pub(crate) differential: bool,
-    never: std::convert::Infallible,
-    life: std::marker::PhantomData<&'a ()>,
-}
-
-/// Route 2, B7a: a variable-shape group's chain verified by the composed
-/// data-shape chain ([`super::l1_open::emit_chain_bounded`]) at its class's envelope
-/// (`cases`: each admitted `h`'s [`super::l1_open::ChainCase`] at the frame's config).
-#[cfg(test)]
-pub(crate) struct BoundedChain<'a> {
-    pub(crate) cases: Vec<(usize, super::l1_open::ChainCase)>,
-    /// Both chains run and the bounded one's outgoing state and final value are asserted equal to
-    /// the native one's; off: the bounded chain replaces the native one.
-    pub(crate) differential: bool,
-    /// The group's members' column counts in layout (member) order (the walk's widths); with
-    /// `row_point` (SHARES H2, the replacing mode's typed groups) every SLOT of the group's list,
-    /// absent ones included (their descriptor cells zero them).
-    pub(crate) members: Vec<usize>,
-    /// SHARES H2: the group's row point as data (phase C's whole counted point, `HEIGHT_CAP`
-    /// coordinates) instead of the longest member point; with it the members are the slot list and
-    /// `member_cells` is required.
-    pub(crate) row_point: Option<Vec<Ext>>,
-    /// The replacing mode's carried stream table (its first `C` cells are the group's column
-    /// values); `None` (the differential): a table over the column values is built here.
-    pub(crate) stream: Option<&'a super::l1_open::StreamTable>,
-    /// Bits of a column ordinal (`2^ord_bits` above the class's column capacity).
-    pub(crate) ord_bits: usize,
-    /// The tests' program arm (`share-ordinal`); `Honest` otherwise.
-    pub(crate) share: super::l1_open::ShareMutation,
-    /// The chain's dead slots: zero constants in the leaf; hinted junk in the composed test.
-    pub(crate) dead: std::cell::RefCell<super::l1_open::DeadCells>,
-    /// Item 3 (review R-ROUTE2-CHAIN H1): the group's opening cells from descriptor v4 (the leaf);
-    /// `h` and `t`'s one-hots drive every selector of the chain. `None` (the composed test): the
-    /// layout's `(h, t)` as program constants.
-    pub(crate) opening: Option<super::l1_open::OpeningCells>,
-    /// Item 3 (b): each member's descriptor cells (member order): B1's presence and unary height
-    /// (the SAME cells phase C reads) and the member record's ordinal and pieces. `None` (the
-    /// composed test): plan constants.
-    pub(crate) member_cells: Option<
-        Vec<(
-            super::l1_open::MemberOpenCells,
-            Vec<crate::lfm::builder::Felt>,
-        )>,
-    >,
-    /// The closing's data-row test fault ([`super::l1_open::DataRowMutation`]); `Honest`
-    /// otherwise.
-    pub(crate) data_row: super::l1_open::DataRowMutation,
-    /// Route 2's front at data shape: the group's commit-time answer SLOTS (its class's `t_cap`
-    /// front cells, dead ones held zero by the answer share's `[t > p]` assert); `None` (the
-    /// composed test, a Rust-shaped front): the `t` answers padded with constant zeros.
-    pub(crate) answer_slots: Option<&'a [Ext]>,
-    /// Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): the replacing mode's chain wires,
-    /// hinted at the class envelope's fixed offsets ([`super::l1_open::hint_envelope`]; taken
-    /// once). `None`: placed from the native chain's wires ([`super::l1_open::ChainWiresOwned::from_native_with`]:
-    /// the differential and the composed test's native-hint modes).
-    pub(crate) wires: std::cell::RefCell<Option<super::l1_open::ChainWiresOwned>>,
 }
 
 /// One run's native chain: [`emit_verify_weighted`] for one polynomial, [`emit_verify_grouped`]
@@ -1056,26 +882,6 @@ pub fn stacked_verify_cost_ood(
         chain_perms,
         schedule,
         chains: runs.len(),
-    }
-}
-
-#[cfg(test)]
-mod testkit;
-#[cfg(test)]
-use testkit::*;
-
-/// Test only: the differential publishes its five pairs (claim, `γ′`, weight, final value, next
-/// draw; bounded then native) instead of asserting them.
-#[cfg(test)]
-pub(crate) mod bounded_debug {
-    std::thread_local! {
-        static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    pub(crate) fn get() -> bool {
-        ON.with(std::cell::Cell::get)
-    }
-    pub(crate) fn set(on: bool) {
-        ON.with(|c| c.set(on));
     }
 }
 

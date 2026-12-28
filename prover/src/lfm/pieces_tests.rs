@@ -1825,7 +1825,7 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         // Held below: compared with the fresh row's address, nothing else.
         ("kc_adapter.rs", "ext_const_use", ".next_addr()", 1),
         ("kc_adapter.rs", "felt_const_use", ".next_addr()", 1),
-        // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
+        // Route 2, marks only (part ends, a fault probe's address range): no emission reads them.
         // The walk's drivers (held below).
         ("sched2.rs", "kc_decoded_run", ".next_addr()", 2),
         ("sched2.rs", "kc_decoded_run", ".seal()", 1),
@@ -1891,7 +1891,6 @@ fn no_emitter_reads_the_instructions_it_emitted() {
     for (file, f) in [
         ("verify_stamps.rs", "mark_part_end"),
         ("verify_stamps.rs", "poc_mark"),
-        ("whir_block.rs", "mark"),
     ] {
         let src = flat(&sources[file]);
         let at = src.find(&format!("fn {f}(")).expect("the mark");
@@ -1941,7 +1940,7 @@ fn no_emitter_reads_the_instructions_it_emitted() {
 }
 
 /// The marks: what they are given goes to a thread's record, never back to an emission.
-const MARKS: [&str; 3] = ["poc_mark(", "stage_marks::mark(", "mark_part_end("];
+const MARKS: [&str; 2] = ["poc_mark(", "mark_part_end("];
 
 /// The level-1 walk's drivers, shared by the prover's page order and the verifier: each runs the
 /// plan's emission of one part on a builder of the walk and seals what came out.

@@ -481,7 +481,7 @@ pub fn emit_group_walk_chains(
     walk: &TableWalk,
 ) -> Vec<Ext> {
     let _cs = super::builder::census_hook::Scope::new("emit_group_walk_chains");
-    emit_group_walk_chains_gamma(b, transcript, groups, sizes, walk, None, None, None)
+    emit_group_walk_chains_gamma(b, transcript, groups, sizes, walk, None, None)
 }
 
 /// [`emit_group_walk_chains`] for ONE group whose column absorb and `γ` the caller's route-2
@@ -494,15 +494,12 @@ pub(crate) fn emit_group_walk_chains_gamma(
     walk: &TableWalk,
     gamma: Option<Ext>,
     mut after_gamma: Option<&mut Option<WhirTranscript>>,
-    bounded: Option<&super::whir_stacked::BoundedChain<'_>>,
 ) -> Vec<Ext> {
-    // The value-blind body's ([`kc_body::stacked::emit_group_walk`]) for native openings (route
-    // 2's carried `γ`, its transcript after `γ` and its bounded run keep the pre-port walk, as
-    // does the 160-bit suite).
+    // The value-blind body's ([`kc_body::stacked::emit_group_walk`]) for native openings (a
+    // carried `γ` and a transcript after `γ` keep the pre-port walk, as does the 160-bit suite).
     if !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"))
         && gamma.is_none()
         && after_gamma.is_none()
-        && bounded.is_none()
         && groups
             .iter()
             .all(|g| g.shape.digest_words == kc_body::hint::NODE_WORDS)
@@ -589,7 +586,6 @@ pub(crate) fn emit_group_walk_chains_gamma(
             group.domain,
             gamma,
             after_gamma.as_deref_mut(),
-            bounded,
         ));
         statement_at += size;
         column_at += width;
@@ -663,7 +659,6 @@ pub fn emit_group_walk_chains_kept(
         group.ood,
         group.shape,
         group.domain,
-        None,
         None,
         None,
     ))

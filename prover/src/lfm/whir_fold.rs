@@ -237,18 +237,6 @@ impl RoundFold {
     ) -> Ext {
         emit_fold_coset_lean(b, values, domain, index_bits, &self.0)
     }
-
-    /// [`Self::fold`] at a point computed by the caller ([`emit_fold_coset_lean_at`]).
-    #[cfg(test)]
-    pub(crate) fn fold_at(
-        &self,
-        b: &mut LfmBuilder,
-        values: &[Ext],
-        domain: &Domain<GoldilocksField>,
-        x_inv: super::builder::Felt,
-    ) -> Ext {
-        emit_fold_coset_lean_at(b, values, domain, x_inv, &self.0)
-    }
 }
 
 /// The pre-port emitter, kept as the stage-2 test oracle.

@@ -444,7 +444,7 @@ impl kc_body::tr::Transcript<LfmBuilder> for WhirTranscript {
 const NONCE_FELTS: usize = 1;
 
 /// Check the grinding nonce against the transcript's state with
-/// [`super::epoch::emit_grinding_check`], then absorb the nonce as the host does.
+/// [`super::epoch::emit_grinding_check_live`], then absorb the nonce as the host does.
 pub fn emit_grind_check(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -485,6 +485,3 @@ pub const fn grind_check_rows(bits: usize) -> usize {
     let range = 1 + 2 * bits;
     seed_unpack + inner + outer + digest_unpack + range
 }
-
-#[cfg(test)]
-mod testkit;

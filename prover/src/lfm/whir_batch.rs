@@ -332,8 +332,7 @@ pub(crate) struct Tap<'a> {
 }
 
 /// Route 2, B7a: phase G's results handed to a walk by a routed stream
-/// ([`super::l1_routing::emit_routed_group_g`]): each class member's claim and output, and
-/// `ξ` already drawn on the stream's transcript pair (the walk's transcript is the pair collapsed).
+/// (no caller builds one): each class member's claim and output, and `ξ` already drawn on the stream's transcript pair (the walk's transcript is the pair collapsed).
 pub(crate) struct RoutedG {
     pub claims: Vec<ClassClaim>,
     pub outputs: Vec<(Ext, Ext)>,
@@ -1570,8 +1569,7 @@ pub(crate) fn push_batched_words(
 }
 
 /// Route 2, B7a: a batched argue's words after phase G (constraint rounds, factor values,
-/// reductions), in [`hint_batched_after_g`]'s order: a routed group's G words are
-/// `l1_routing::push_routed_words`'.
+/// reductions), in [`hint_batched_after_g`]'s order.
 pub(crate) fn push_batched_words_after_g(
     words: &mut Vec<super::word::LfmWord>,
     argue: &stark::multilinear_table::BatchedArgue<crate::tables::types::GoldilocksExtension>,
