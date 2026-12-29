@@ -176,7 +176,7 @@ cli verify-program guest.pkg guest.proof --output-file out.bin
 
 `--rom` and `--macros` take a ROM of level-1 bodies and a macro library made once for every program, in place of the VM's empty ones; `--tiers` may go with them. The bodies the program's runs need and the ROM lacks, a handful, go in `files/own-bodies.bin`, which the program key pins; a run that needs a body in neither file is refused by name, by `prove-program` before it proves level 1 (no proof is written) and by the verifier. `program-key`, `check-package` and `import-release` refuse a macro library that names a body its ROM lacks; `prove-program` and `verify-program` do not read the whole library, and a verify refuses the proof that uses such a record. What stays the program's own is then its key, its bundle, that file and the ELF: the ROM, the macro library and the tier file are the same bytes in every package. `check-package` takes your own copies of the two shared files, which it does not derive, and holds the rest to the ELF: with every `--input` the package was made with it derives the program's own bodies again, and refuses a file that lacks one, holds another body under its id, or holds one that no given run derives. A template that a macro or bundle record names is taken from the shared ROM alone, never from the program's own file.
 
-`cli import-release` makes the same kind of package from copies of the Ethereum guest's release files, each held to the release's verifier key, and `verify-program` then checks its blocks at the same speed as `verify`.
+**Optional, and for the Ethereum guest only: a tuned release.** Larger files, recorded once from synthetic statements and a list of blocks, let the verifier check a block of `ethrex_gp2` in about a third to two thirds of the generic package's time; proving time and proof size stay the same. `cli import-release` makes the same kind of package from copies of those files, each held to the release's verifier key, and `verify-program` then checks its blocks at the same speed as `verify`. [Making a tuned release](./docs/tuned_release.md) gives every input, command and digest, so that you can make one again and compare, and says what can be checked in one that someone else made.
 
 The general format, which design B builds refuse and which refuses theirs, is still there: `cargo build --release -p cli --no-default-features`.
 
@@ -235,6 +235,7 @@ High-level documentation lives in [`docs/`](./docs/):
 
 - [Overview of VM flow](./docs/general_flow.md) — the pipeline from source code to proof
 - [Proof system overview](./docs/cryptography/proof_system.md) — design goals and primitives
+- [Making a tuned release](./docs/tuned_release.md) — the Ethereum guest's optional release files, step by step
 - [Lookup arguments](./docs/cryptography/lookup.md) — how tables are linked via LogUp
 - [Recommended reading](./docs/other_resources.md) — papers and tutorials
 

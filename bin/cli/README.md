@@ -292,7 +292,7 @@ that ignores it, are refused only after the prove.
 
 `import-release` copies the release's files and refuses a release that can't do what the package claims:
 no one-card tier file, another compression, a file cut short, or two bundles not made from the same
-recordings.
+recordings. How those files are made: [Making a tuned release](../../docs/tuned_release.md).
 
 ### Prove across machines
 
