@@ -7005,6 +7005,12 @@ mod tests {
             |_| (0..=21).collect(),
             |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
         );
+        let [out, keep] = ["S2_MACROS_OUT", "S2_MACROS_KEEP"].map(|k| std::env::var(k).ok());
+        let at = |p: &Option<String>| p.as_ref().map(|p| std::path::absolute(p).expect("a path"));
+        assert!(
+            out.is_none() || at(&out) != at(&keep),
+            "S2_MACROS_OUT and S2_MACROS_KEEP name one file"
+        );
         let loaded = super::super::tests::load_rom(&env("S2_ROM")).expect("a release ROM");
         let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
         let rom: Rom = Mutex::new(loaded);
@@ -7220,17 +7226,14 @@ mod tests {
         }
         let short = by(0).len() + by(1).len();
         // `S2_MACROS_OUT`: the library itself, once the gate passes on it. `S2_MACROS_KEEP`: the records
-        // two guests used, for a gate of their own, of a library that failed for no other reason.
+        // two guests used, for a gate of their own, of a library that failed for no other reason. So a
+        // shortfall of coverage writes it and still fails, on purpose: it is not a library that passed.
         let pass = short == 0 && failed.is_empty();
-        let word = |k: &str| std::env::var(k).ok();
-        if let (Some(out), false) = (word("S2_MACROS_OUT"), pass) {
+        if let (Some(out), false) = (&out, pass) {
             println!("S2G NOT WRITTEN {out}: the gate fails");
         }
-        let kept = word("S2_MACROS_KEEP").filter(|_| failed.is_empty());
-        for out in kept
-            .into_iter()
-            .chain(word("S2_MACROS_OUT").filter(|_| pass))
-        {
+        let keep = keep.filter(|_| failed.is_empty());
+        for out in keep.into_iter().chain(out.filter(|_| pass)) {
             let mut kept: Vec<(String, GroupRec)> = (2..=guests.len())
                 .flat_map(by)
                 .map(|k| {
