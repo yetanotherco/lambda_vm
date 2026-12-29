@@ -1757,3 +1757,36 @@ fn the_census_flags_every_write_form() {
         );
     }
 }
+
+/// ★ A tree the card declined asks before the host builds it, with its rows,
+/// its factors and its padded cells; a refusal is the host's memory, never a
+/// card's failure. Without a card, or without a plan, nothing asks.
+#[test]
+fn a_declined_tree_is_charged_before_the_host_builds_it() {
+    // A size no other test's tree has, so the ones beside this are admitted.
+    const ROWS: usize = 8;
+    const FACTORS: usize = 12_345;
+    fn only_this(bytes: u64) -> Result<(), &'static str> {
+        let this = multilinear::logup::host_tree_bytes(ROWS, FACTORS, ROWS * 4);
+        assert_eq!(
+            this,
+            (ROWS * FACTORS * 32 + ROWS * 4 * 96) as u64,
+            "32 B a lifted cell, 96 B a padded one"
+        );
+        if bytes == this {
+            Err("no room")
+        } else {
+            Ok(())
+        }
+    }
+    let charge = |card| super::charge_host_tree(card, ROWS, FACTORS, 3);
+    multilinear::logup::set_host_tree_admission(Some(only_this));
+    assert!(charge(0).is_ok(), "no card");
+    let refused = charge(1);
+    multilinear::logup::set_host_tree_admission(None);
+    assert!(
+        matches!(refused, Err(MlError::HostMemory { reason: "no room" })),
+        "{refused:?}"
+    );
+    assert!(charge(1).is_ok(), "no plan");
+}

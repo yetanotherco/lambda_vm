@@ -6432,6 +6432,13 @@ where
 /// answer when the other card's own failure is there.
 const OTHER_CARD_FAILED: &str = "the other card's phase B failed";
 
+/// Whether a card's phase-B error is the card's own failure, which takes it out
+/// of use for the process: not the other card's, and not a refusal for the
+/// host's memory.
+fn blames_card(error: &MlError) -> bool {
+    matches!(error, MlError::DeviceFailed { stage } if *stage != OTHER_CARD_FAILED)
+}
+
 struct PhaseBDriverError {
     error: MlError,
     backend: Option<usize>,
@@ -8282,7 +8289,7 @@ where
             Ok(out) => outs.push(out),
             Err(PhaseBDriverError { error, backend }) => {
                 let cancelled = matches!(&error, MlError::DeviceFailed { stage } if *stage == OTHER_CARD_FAILED);
-                if !cancelled && !split_on_host && matches!(&error, MlError::DeviceFailed { .. }) {
+                if !split_on_host && blames_card(&error) {
                     if indexed {
                         multilinear::gpu::mark_indexed_card_failed(
                             backend.unwrap_or(cards[lane]),
@@ -10408,5 +10415,55 @@ mod overlap_plan_tests {
             6 * GIB,
         );
         assert_eq!(need, 3 * GIB + 15 * GIB + OVERLAP_MARGIN_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod early_upload_tests {
+    use super::{EarlyState, EarlyUpload};
+    use std::sync::Arc;
+
+    /// Declined columns are not given back: the next turn reads the card's
+    /// answer. An upload whose thread died leaves nothing to wait for and
+    /// nothing to take, and columns are given back or taken only once.
+    #[test]
+    fn an_early_upload_is_answered_once_and_never_waited_for_in_vain() {
+        let declined = Arc::new(EarlyUpload::default());
+        let waiting = Arc::clone(&declined);
+        let asked = std::thread::spawn(move || waiting.give_back());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!asked.is_finished(), "the upload has not answered");
+        declined.rising().done(None);
+        assert!(!asked.join().expect("answers"), "nothing on the card");
+        assert!(matches!(declined.take(), Some(None)), "the card's answer");
+        assert!(declined.take().is_none(), "taken once");
+
+        let died = Arc::new(EarlyUpload::default());
+        drop(died.rising());
+        assert!(!died.give_back());
+        assert!(died.take().is_none());
+
+        let gone = EarlyUpload::default();
+        gone.set(EarlyState::Gone);
+        assert!(
+            gone.take().is_none(),
+            "given back: up again at its own turn"
+        );
+    }
+}
+
+#[cfg(test)]
+mod card_blame_tests {
+    use super::{MlError, OTHER_CARD_FAILED, blames_card};
+
+    /// ★ Only a card's own failure takes it out of use: a tree refused for the
+    /// host's memory leaves both cards proving the next block.
+    #[test]
+    fn a_host_memory_refusal_never_blames_the_card() {
+        assert!(blames_card(&MlError::DeviceFailed { stage: "encode" }));
+        assert!(!blames_card(&MlError::DeviceFailed {
+            stage: OTHER_CARD_FAILED
+        }));
+        assert!(!blames_card(&MlError::HostMemory { reason: "a tree" }));
     }
 }

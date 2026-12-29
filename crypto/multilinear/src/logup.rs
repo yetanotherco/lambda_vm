@@ -201,12 +201,24 @@ pub fn host_tree_lean() -> bool {
 /// Whether the host has room for a tree of these bytes; a refusal names why.
 pub type HostTreeAdmission = fn(u64) -> Result<(), &'static str>;
 
-static HOST_TREE_ADMISSION: std::sync::OnceLock<HostTreeAdmission> = std::sync::OnceLock::new();
+static HOST_TREE_ADMISSION: std::sync::RwLock<Option<HostTreeAdmission>> =
+    std::sync::RwLock::new(None);
 
-/// Sets who admits a refused tree to the host ([`admit_host_tree`]): the
-/// prover, which knows its memory target. The first one stays.
-pub fn set_host_tree_admission(admission: HostTreeAdmission) {
-    let _ = HOST_TREE_ADMISSION.set(admission);
+/// Sets who admits a declined tree to the host ([`admit_host_tree`]) from now
+/// on: the prover's memory plan, for a prove it covers and its levels; `None`
+/// for any other prove, whose trees are all built.
+pub fn set_host_tree_admission(admission: Option<HostTreeAdmission>) {
+    *HOST_TREE_ADMISSION
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = admission;
+}
+
+/// Whether a prove's trees are charged now.
+pub fn host_trees_are_charged() -> bool {
+    HOST_TREE_ADMISSION
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
 /// What a tree built on the host takes at its peak: the table's factors lifted
@@ -220,12 +232,16 @@ pub fn host_tree_bytes(rows: usize, factors: usize, cells: usize) -> u64 {
 }
 
 /// Charges a host tree against the memory target before it allocates. Without
-/// an admission set (no block prover in this process) every tree is admitted.
+/// an admission set every tree is admitted. It reserves nothing: a covered
+/// prove argues one group at a time, so its trees ask one after another.
 pub fn admit_host_tree(bytes: u64) -> Result<(), Error> {
-    let Some(admission) = HOST_TREE_ADMISSION.get() else {
+    let admission = *HOST_TREE_ADMISSION
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(admission) = admission else {
         return Ok(());
     };
-    admission(bytes).map_err(|stage| Error::DeviceFailed { stage })
+    admission(bytes).map_err(|reason| Error::HostMemory { reason })
 }
 
 /// [`input_layer`] of `interactions` over a table's factors, lifting only the

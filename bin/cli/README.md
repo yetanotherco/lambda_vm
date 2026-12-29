@@ -182,15 +182,19 @@ tunnel to keep inputs confidential.
 machine's `MemTotal`, less 10 GiB. A block whose forecast fits keeps every table in memory until it is opened. On one
 card, a block whose forecast passes the target drops part of its execution tables after committing them and rebuilds
 them for their openings by executing the block again; the proof's bytes are the same. A block that does not fit even so
-is refused by name, with its floor and the target, and a series goes on with the next block. To leave room for other
-processes, set the target yourself:
+is refused by name, with its floor and the target, and a series goes on with the next block. The forecast grows with
+the guest's cycles and with the tables of its keccak and accelerator calls. Its cycles are checked while the block
+executes, its tables when the execution has ended and before the last of them are built. Later still, if the card has
+no room for part of a proof, that part is built in host memory, tens of GiB at a time; it is refused first when it
+would pass the target, which can be tens of seconds into the block. To leave room for other processes, set the target
+yourself:
 
 ```sh
 LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB=24 cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof
 ```
 
 The value is in GiB (fractions allowed); the proof's bytes do not depend on it. The `BLOCK MEMORY PLAN` line on stderr
-gives the forecast and the target. The check runs for one card with the production options; elsewhere a
+gives the forecast and the target. These checks run for one card with the production options; elsewhere a
 `BLOCK MEMORY WARNING` line says that a block is past the target, and the block goes on with every table held. The old
 name `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
 

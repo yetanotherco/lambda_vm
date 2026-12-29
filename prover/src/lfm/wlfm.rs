@@ -2493,6 +2493,20 @@ pub struct WlfmPrebuild {
 }
 
 impl WlfmPrebuild {
+    /// A prebuild that is `artifacts` alone, for a test of what a chain decides from a level's shape.
+    #[cfg(test)]
+    pub(crate) fn of_shape(artifacts: WlfmArtifacts) -> Self {
+        Self {
+            artifacts,
+            prove_layouts: None,
+            stacks: None,
+            secs: 0.0,
+            split: [0.0; 3],
+            chip_prefixes: Vec::new(),
+            chip_prefix_secs: 0.0,
+        }
+    }
+
     /// This prebuild under [`WlfmArtifacts::with_frontier`].
     pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
         self.artifacts = self.artifacts.with_frontier()?;

@@ -380,12 +380,21 @@ pub(super) struct Workload {
     /// KECCAK_RND tables, streamed and built at the finish.
     pub(super) keccak_rnd: u64,
     /// The finish groups its call tables fill at least
-    /// ([`super::slot_plan::finish_groups_floor`]): with BLAKE2B's rounds they
-    /// can outweigh the cycles.
+    /// ([`super::slot_plan::finish_groups_floor`]): the most any one kind
+    /// needs, since kinds share groups. With BLAKE2B's rounds they can
+    /// outweigh the cycles. Kinds without slots there (P-256's) count none.
     pub(super) call_groups: u64,
 }
 
 impl Workload {
+    /// The walk's part: its cycles, no table counted yet.
+    pub(super) fn cycles(cycles: u64) -> Self {
+        Self {
+            cycles,
+            ..Self::default()
+        }
+    }
+
     /// The counts of a finish's header, over a run of `cycles`.
     pub(super) fn of(cycles: u64, keccak_rnd: usize, call_counts: &[[u64; 2]]) -> Self {
         let kinds = call_counts
@@ -409,15 +418,18 @@ impl Workload {
     ///
     /// Fitted to blocks of 23 to 647 M cycles on one card (the tests' `MEASURED_PEAKS`):
     /// with [`FORECAST_MARGIN`] the forecast is 3.3 to 7.7 GiB above every peak
-    /// at a 30 GiB pool, and more with a smaller one. A tree an argue builds on the
+    /// at a 30 GiB pool, and more with a smaller one. The runs had a target
+    /// well above their peak: under a tight one the allocator returns more
+    /// pages and a block can peak lower, so the forecast then reads high. A tree an argue builds on the
     /// host is not in it: [`admit_host_tree`] charges that.
     fn outside_pool(self) -> u64 {
         const MIB: u64 = 1 << 20;
-        (2 << 30)
-            + self.cycles.saturating_mul(160).min(3420 * MIB)
-            + self.cycles.saturating_mul(49)
-            + self.keccak_rnd.div_ceil(5) * 400 * MIB
-            + self.call_groups * 460 * MIB
+        self.cycles
+            .saturating_mul(240)
+            .min(5468 * MIB)
+            .saturating_add(self.cycles.saturating_mul(49))
+            .saturating_add(self.keccak_rnd.div_ceil(5).saturating_mul(400 * MIB))
+            .saturating_add(self.call_groups.saturating_mul(460 * MIB))
     }
 
     /// Bytes of committed tables held at phase A's end, all of them held, and
@@ -427,7 +439,7 @@ impl Workload {
         (3911 * MIB)
             .min(self.cycles.saturating_mul(160))
             .saturating_add(self.cycles.saturating_mul(79))
-            .saturating_add(self.call_groups * 390 * MIB)
+            .saturating_add(self.call_groups.saturating_mul(390 * MIB))
     }
 }
 
@@ -435,6 +447,90 @@ impl Workload {
 /// measured peak, and one block's peaks differed by up to 3.0 GiB from run to
 /// run.
 const FORECAST_MARGIN: u64 = 5 << 30;
+
+/// What grows outside the pool, with the forecast's margin. A run too short to
+/// fill a table or a finish cannot reach either; it still takes 2 GiB.
+fn counted_fixed(work: Workload, mapped_pool: u64) -> u64 {
+    let margin = FORECAST_MARGIN.min(work.cycles.saturating_mul(240));
+    let short = (2u64 << 30)
+        .saturating_add(work.cycles.saturating_mul(170))
+        .min(4 << 30);
+    mapped_pool.saturating_add(work.outside_pool().saturating_add(margin).max(short))
+}
+
+/// Whether the host has room for an argue tree the card declined, of `bytes`
+/// at its peak: the resident set and the tree stay under the memory target,
+/// after a purge if they do not at first. Called before the tree allocates,
+/// in a prove the memory plan covers and in its levels.
+pub(super) fn admit_host_tree(bytes: u64) -> Result<(), &'static str> {
+    // The tree is ordinary memory, which the pool never serves: the pool's
+    // unused part is as resident as the rest.
+    admit_tree(
+        bytes,
+        super::memory_target_bytes(),
+        crate::alloc_purge::raw_resident_bytes,
+        || {
+            crate::alloc_purge::purge_now();
+        },
+    )
+}
+
+/// Why a tree is refused, as the block's error says it; the line on stderr
+/// has the bytes and the target.
+const HOST_TREE_REFUSED: &str = "an argue tree the card declined would pass the host's memory \
+                                 target (LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB) if built on the host";
+
+/// [`admit_host_tree`] on readings given. A host whose resident set cannot be
+/// read admits, as the walk's check does.
+fn admit_tree(
+    bytes: u64,
+    target: u64,
+    resident: impl Fn() -> Option<u64>,
+    purge: impl FnOnce(),
+) -> Result<(), &'static str> {
+    let fits = || resident().is_none_or(|now| now.saturating_add(bytes) <= target);
+    if fits() {
+        return Ok(());
+    }
+    purge();
+    if fits() {
+        return Ok(());
+    }
+    eprintln!(
+        "BLOCK MEMORY REFUSAL: an argue tree the card declined takes about {:.2} GiB on the host, past \
+         the target {:.2} GiB",
+        bytes as f64 / GIB,
+        target as f64 / GIB,
+    );
+    Err(HOST_TREE_REFUSED)
+}
+
+/// ★ A tree is admitted while it fits, or once a purge makes room; else it is
+/// refused, on the raw resident set and the exact byte.
+#[test]
+fn a_host_tree_is_admitted_only_under_the_target() {
+    let gib = 1u64 << 30;
+    let now = std::cell::Cell::new(82 * gib);
+    let purges = std::cell::Cell::new(0);
+    let admit = |bytes, freed: u64| {
+        admit_tree(
+            bytes,
+            110 * gib,
+            || Some(now.get()),
+            || {
+                purges.set(purges.get() + 1);
+                now.set(now.get() - freed);
+            },
+        )
+    };
+    assert!(admit(28 * gib, 0).is_ok());
+    assert_eq!(purges.get(), 0, "it fits as it is");
+    let why = admit(28 * gib + 1, 0).unwrap_err();
+    assert!(why.contains("the host's memory target"), "{why}");
+    assert_eq!(purges.get(), 1);
+    assert!(admit(30 * gib, 2 * gib).is_ok(), "the purge made room");
+    assert!(admit_tree(u64::MAX, 1, || None, || panic!("no reading, no purge")).is_ok());
+}
 
 /// Peak resident memory of the one-card streamed production block and its
 /// levels: the mapped pool, what grows outside it ([`Workload::outside_pool`])
@@ -458,9 +554,7 @@ impl MemoryPlan {
         regen_workspace: u64,
         target: u64,
     ) -> Self {
-        let fixed = mapped_pool
-            .saturating_add(work.outside_pool())
-            .saturating_add(FORECAST_MARGIN);
+        let fixed = counted_fixed(work, mapped_pool);
         let past_pool = work.held().saturating_sub(locked_pool);
         let modeled_hold = fixed.saturating_add(past_pool);
         let hold = modeled_hold.max(observed);
@@ -526,28 +620,108 @@ impl MemoryPlan {
     }
 }
 
-/// Whether the host has room for an argue tree the card refused, of `bytes`
-/// at its peak: the resident set and the tree stay under the memory target,
-/// after a purge if they do not at first. Called before the tree allocates.
-pub(super) fn admit_host_tree(bytes: u64) -> Result<(), &'static str> {
-    let target = super::memory_target_bytes();
-    let fits = || {
-        crate::alloc_purge::resident_bytes().is_none_or(|now| now.saturating_add(bytes) <= target)
-    };
-    if fits() {
-        return Ok(());
+/// Peaks measured on one card with every table held (GiB, the highest of the
+/// runs that built no tree on the host, most of them on builds that also give
+/// the next group's early upload back to a refused tree), with what the plan reads: cycles in
+/// units of 0.1 M, KECCAK_RND tables, call groups; then the pool and the peak.
+#[cfg(test)]
+const MEASURED_PEAKS: [(u64, u64, u64, u64, f64); 24] = [
+    (514, 30, 1, 30, 39.6),
+    (1111, 58, 2, 30, 45.2),
+    (1070, 31, 2, 30, 42.4),
+    (1887, 146, 6, 30, 59.2),
+    (2716, 190, 8, 30, 66.5),
+    (3114, 231, 10, 30, 72.6),
+    (6470, 26, 1, 30, 87.6),
+    (3293, 246, 11, 30, 75.0),
+    (472, 27, 42, 30, 56.3),
+    (682, 30, 19, 30, 49.3),
+    (304, 18, 61, 30, 67.1),
+    (377, 19, 61, 30, 67.7),
+    (283, 17, 31, 30, 50.3),
+    (241, 12, 92, 30, 86.9),
+    (398, 21, 61, 30, 67.8),
+    (755, 23, 61, 30, 69.5),
+    (3114, 231, 10, 20, 67.2),
+    (3114, 231, 10, 12, 64.3),
+    (3114, 231, 10, 4, 61.5),
+    (514, 30, 1, 12, 21.0),
+    (514, 30, 1, 4, 14.4),
+    (1111, 58, 2, 4, 24.9),
+    (472, 27, 42, 12, 51.1),
+    (241, 12, 92, 12, 81.2),
+];
+
+/// ★ The forecast is never under a measured peak, by 3 GiB or more, never past
+/// one by more than 8 GiB at the default pool, and never less for the tables.
+#[test]
+fn the_forecast_covers_every_measured_peak() {
+    let gib = 1u64 << 30;
+    for (cycles, keccak_rnd, call_groups, pool, peak) in MEASURED_PEAKS {
+        let cycles = cycles * 100_000;
+        let work = Workload {
+            cycles,
+            keccak_rnd,
+            call_groups,
+        };
+        let plan =
+            |work| MemoryPlan::new(work, pool * gib, pool * gib, 0, 14 * gib, 200 * gib).hold;
+        let above = plan(work) as f64 / GIB - peak;
+        assert!(
+            above >= 3.0,
+            "{work:?} at {pool} GiB: {above:.1} above {peak}"
+        );
+        assert!(plan(work) >= plan(Workload::cycles(cycles)), "{work:?}");
+        assert!(
+            pool != 30 || above <= 8.0,
+            "{work:?}: {above:.1} above {peak}"
+        );
     }
-    crate::alloc_purge::purge_now();
-    if fits() {
-        return Ok(());
-    }
-    eprintln!(
-        "BLOCK MEMORY REFUSAL: an argue tree the card refused takes about {:.2} GiB on the host, past \
-         the target {:.2} GiB",
-        bytes as f64 / GIB,
-        target as f64 / GIB,
+}
+
+/// ★ The header's counts: a call table by its id, the most groups any one kind
+/// needs (BLAKE2B's rounds two tables a group), kinds sharing groups never
+/// summed, and an id without finish slots or unknown counting none.
+#[test]
+fn a_headers_counts_make_the_workload() {
+    use crate::call_tables::CallTable;
+    let groups = |counts: &[[u64; 2]]| Workload::of(1 << 25, 57, counts).call_groups;
+    let id = |table: CallTable| table.id();
+    let work = Workload::of(1 << 25, 57, &[[id(CallTable::Blake2bRound), 183]]);
+    assert_eq!(
+        (work.cycles, work.keccak_rnd, work.call_groups),
+        (1 << 25, 57, 92)
     );
-    Err("argue: the card refused a tree and the host's memory target has no room for it")
+    assert_eq!(groups(&[]), 0);
+    let both = [
+        [id(CallTable::Bn254Steps), 7],
+        [id(CallTable::Blake2bRound), 4],
+    ];
+    assert_eq!(groups(&both[..1]), 3);
+    assert_eq!(groups(&both), 3, "the larger kind, not the sum");
+    assert_eq!(groups(&[[id(CallTable::P256Steps), 40]]), 0);
+    assert_eq!(groups(&[[9_999, 40]]), 0);
+}
+
+/// ★ A block heavy in calls is refused by name where its cycles alone would
+/// have passed: 23 M cycles whose BLAKE2b tables took 86.9 GiB, on a target of
+/// 80 GiB.
+#[test]
+fn a_call_heavy_block_past_the_target_is_refused() {
+    let gib = 1u64 << 30;
+    let plan = |work| MemoryPlan::new(work, 30 * gib, 30 * gib, 0, 14 * gib, 80 * gib).held();
+    assert!(
+        plan(Workload::cycles(24_117_248))
+            .check_target(80 * gib)
+            .is_ok()
+    );
+    let counted = plan(Workload {
+        cycles: 24_117_248,
+        keccak_rnd: 12,
+        call_groups: 92,
+    });
+    let why = format!("{:?}", counted.check_target(80 * gib).unwrap_err());
+    assert!(why.contains("is past the host's target"), "{why}");
 }
 
 /// Refuses, before phase B, a block whose tables could not give back what its plan asked
@@ -602,64 +776,6 @@ fn a_plan_that_drops_still_refuses_what_does_not_fit() {
     );
 }
 
-/// Peaks measured on one card with every table held (GiB, the highest of the
-/// runs that built no tree on the host), with what the plan reads: cycles in
-/// units of 0.1 M, KECCAK_RND tables, call groups; then the pool and the peak.
-#[cfg(test)]
-const MEASURED_PEAKS: [(u64, u64, u64, u64, f64); 24] = [
-    (514, 30, 1, 30, 39.6),
-    (1111, 58, 2, 30, 45.2),
-    (1070, 31, 2, 30, 42.4),
-    (1887, 146, 6, 30, 59.2),
-    (2716, 190, 8, 30, 66.5),
-    (3114, 231, 10, 30, 72.6),
-    (6470, 26, 1, 30, 87.6),
-    (3293, 246, 11, 30, 75.0),
-    (472, 27, 42, 30, 56.3),
-    (682, 30, 19, 30, 49.3),
-    (304, 18, 61, 30, 67.1),
-    (377, 19, 61, 30, 67.7),
-    (283, 17, 31, 30, 50.3),
-    (241, 12, 92, 30, 86.9),
-    (398, 21, 61, 30, 67.8),
-    (755, 23, 61, 30, 69.5),
-    (3114, 231, 10, 20, 67.2),
-    (3114, 231, 10, 12, 64.3),
-    (3114, 231, 10, 4, 61.5),
-    (514, 30, 1, 12, 21.0),
-    (514, 30, 1, 4, 14.4),
-    (1111, 58, 2, 4, 24.9),
-    (472, 27, 42, 12, 51.1),
-    (241, 12, 92, 12, 81.2),
-];
-
-/// ★ The forecast is never under a measured peak: at least 3 GiB above each,
-/// and within 8 GiB of those with the default pool.
-#[test]
-fn the_forecast_covers_every_measured_peak() {
-    let gib = 1u64 << 30;
-    let mut spread = (f64::INFINITY, 0.0f64);
-    for (cycles, keccak_rnd, call_groups, pool, peak) in MEASURED_PEAKS {
-        let work = Workload {
-            cycles: cycles * 100_000,
-            keccak_rnd,
-            call_groups,
-        };
-        let plan = MemoryPlan::new(work, pool * gib, pool * gib, 0, 14 * gib, 200 * gib);
-        let above = plan.hold as f64 / GIB - peak;
-        assert!(
-            above >= 3.0,
-            "{work:?} at {pool} GiB: {above:.1} above {peak}"
-        );
-        if pool == 30 {
-            assert!(above <= 8.0, "{work:?}: {above:.1} above {peak}");
-            spread = (spread.0.min(above), spread.1.max(above));
-        }
-        assert_eq!(plan.drop_bytes, 0);
-    }
-    eprintln!("above the peaks by {:.1} to {:.1} GiB", spread.0, spread.1);
-}
-
 /// A lower bound during the walk: more tables, or more cycles, never forecast
 /// less, and a pool the driver did not lock holds nothing for the tables.
 #[test]
@@ -679,6 +795,14 @@ fn the_forecast_grows_with_every_count() {
     assert!(hold(300_000_000, 50, 5, 30) > base);
     assert!(hold(300_000_000, 50, 4, 10) > base);
     assert!(hold(300_000_000, 0, 0, 30) < base);
+}
+
+#[test]
+fn memory_plan_does_not_charge_short_blocks_for_a_full_finish() {
+    let gib = 1u64 << 30;
+    let plan = MemoryPlan::new(Workload::cycles(1 << 20), 0, 0, 0, 18 * gib, 4 * gib);
+    assert!(plan.hold < 3 * gib);
+    assert_eq!(plan.drop_bytes, 0);
 }
 
 /// ★ Where no table may be dropped, a block only regeneration would fit is refused by name with its

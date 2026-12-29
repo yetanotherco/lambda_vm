@@ -447,6 +447,9 @@ fn canon_choose(
         return Ok(());
     }
     let t0 = std::time::Instant::now();
+    // The natural layout, which no level is built under here, only sets what a tier is held to: whether
+    // it ends the chain is asked of its size alone, so a tier that opens as the last level is chosen
+    // exactly where it was before that was asked ([`opens_as_last`]).
     // (groups, polys, last) of the level's shape under `m`: arithmetic on the rows and each
     // AIR kind's width ([`super::wlfm::wlfm_shape_facts`]), no table's AIR built.
     let facts = |m: Mode| -> Result<(usize, usize, bool), String> {
@@ -459,7 +462,9 @@ fn canon_choose(
         let polys = layouts.iter().map(|l| l.num_polys()).sum();
         let is_last = match stop {
             LevelStop::Wrap { polys } => {
-                index >= WRAP_MIN_LEVEL && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+                index >= WRAP_MIN_LEVEL
+                    && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+                    && (m == Mode::Natural || opens_as_last(kind, &f.shapes, &f.counts, last.rate)?)
             }
             _ => is_last_level(stop, index, f.sizes.len()),
         };
@@ -476,7 +481,10 @@ fn canon_choose(
             let slow_polys: usize = layouts.iter().map(|l| l.num_polys()).sum();
             let slow_last = match stop {
                 LevelStop::Wrap { polys } => {
-                    index >= WRAP_MIN_LEVEL && fits_wrap(a, last.rate, polys)?
+                    index >= WRAP_MIN_LEVEL
+                        && fits_wrap(a, last.rate, polys)?
+                        && (m == Mode::Natural
+                            || opens_as_last(kind, &a.shapes(&a.airs()), &a.counts, last.rate)?)
                 }
                 _ => is_last_level(stop, index, a.sizes.len()),
             };
@@ -843,7 +851,9 @@ pub(crate) fn prepare_as_level_bound(
             // selector); kept so that a c5w3 ask derives as before.
             let wide_own = ProofCompression::WIDE.is_some_and(|w| last == w.last());
             let min = if wide_own { 4 } else { WRAP_MIN_LEVEL };
-            let fits = index >= min && fits_wrap(a, last.rate, polys)?;
+            let fits = index >= min
+                && fits_wrap(a, last.rate, polys)?
+                && opens_as_last(kind, &a.shapes(&a.airs()), &a.counts, last.rate)?;
             if fits {
                 wrap_polys = Some(polys);
             }
@@ -951,6 +961,25 @@ pub(crate) fn fits_wrap_shapes(
             .map_err(|e| format!("wrap layout: {e:?}"))?
             .num_polys()
             <= max_polys)
+}
+
+/// Whether a level of these shapes can be a chain's last under `kind`. A tier chain's last level opens
+/// its instruction columns, the first `counts` of each table, as ONE polynomial beside the rest. Their
+/// layout keeps the table order, so columns that nearly fill a power of two can spill into a second
+/// one, which the opening does not take: such a level is closed by another above it.
+fn opens_as_last(
+    kind: ChainKind,
+    shapes: &[(usize, usize)],
+    counts: &[usize],
+    rate: WlfmRate,
+) -> Result<bool, String> {
+    if kind != ChainKind::TierClosing {
+        return Ok(true);
+    }
+    let heights: Vec<u8> = shapes.iter().map(|&(_, n)| n as u8).collect();
+    let config = super::wlfm::wlfm_config(rate, shapes);
+    let (_, fixed) = super::wlfm::closing_stack_layout(counts, &heights, &config)?;
+    Ok(fixed.num_polys() == 1)
 }
 
 /// The wrap's post-condition (`LevelStop::Wrap`'s contract): the level taken as the last one is
@@ -6742,7 +6771,7 @@ pub(super) fn prove_block_levels_routed(
                 .into(),
         );
     }
-    let over = prove_levels_with_base(
+    let over = crate::alloc_purge::purge_failed_job(prove_levels_with_base(
         program,
         base_options,
         format,
@@ -6755,7 +6784,7 @@ pub(super) fn prove_block_levels_routed(
             stream_wrap,
         },
         |sinks| one_machine_base(program, input, base_options, format, options, sinks),
-    )?;
+    ))?;
     let (base_proof, base_stamps) = over.base;
     Ok(LevelsRun {
         base_proof,
@@ -8524,6 +8553,83 @@ mod canon_choice_tests {
                 .map(|b| b.width),
             greedy_lean_tail: false,
             lean_tail: tail,
+        }
+    }
+
+    /// What the choice reads of level 3 of `r` in a tier chain under `m`: its groups, whether it fits the
+    /// wrap, and whether its fixed columns open as a last level's ([`opens_as_last`]).
+    fn facts_of(r: &ProgramRows, m: ct::Mode) -> (usize, bool, bool) {
+        let (stop, last) = (ProofCompression::Four.stop(), ProofCompression::Four.last());
+        let LevelStop::Wrap { polys } = stop else {
+            panic!("compression 4 stops at the wrap");
+        };
+        let kind = ChainKind::TierClosing;
+        let _canon = ct::level_rows(*r, ROUNDS);
+        let (rate, levers) = level_format(3, last, kind, known_last(stop, 3));
+        let facts = || super::super::wlfm::wlfm_shape_facts(r, rate, &levers, ROUNDS);
+        let f = ct::trial(m, facts).expect("a shape");
+        let fits = fits_wrap_shapes(&f.shapes, last.rate, polys).expect("a size");
+        let opens = opens_as_last(kind, &f.shapes, &f.counts, last.rate).expect("a layout");
+        (f.sizes.len(), fits, opens)
+    }
+
+    /// The WHIR round form the block chains use (its default shrink).
+    const ROUNDS: Option<u8> = Some(multilinear::whir_chain::DEFAULT_SHRINK as u8);
+
+    /// ★ The tier choice asks a candidate whether it opens as the last level, and the natural layout,
+    /// which no level is built under, for its size alone.
+    /// - A tier that fits the wrap and spills its fixed columns is passed over, for one that opens.
+    /// - Where the natural layout fits and spills, a tier that does not fit the wrap is still refused:
+    ///   were the natural layout asked too, the choice would be tier 0, which needs a level more.
+    #[test]
+    fn the_tier_choice_asks_only_a_candidate_to_open_as_the_last_level() {
+        let pick = |r: ProgramRows| {
+            let c = ProofCompression::Four;
+            let kind = ChainKind::TierClosing;
+            canon_tier_for_test(r, ROUNDS, (c.stop(), 3), c.last(), kind).expect("a tier")
+        };
+        let level = |[balu, xalu, select, bitdec, lanes, hint, b3l, tail]: [usize; 8]| {
+            let real = [
+                249, balu, xalu, select, bitdec, lanes, hint, 56, b3l, tail, 0, 0, 0,
+            ];
+            rows(real, None)
+        };
+        let natural = ct::Mode::Natural;
+        for (real, tier) in [
+            ([34031, 118655, 22805, 33360, 24549, 15878, 9077, 38928], 6),
+            ([21928, 72227, 5754, 26534, 78914, 40912, 11125, 31499], 2),
+        ] {
+            let r = level(real);
+            let (groups, fits, opens) = facts_of(&r, natural);
+            assert!(
+                fits && opens,
+                "{real:?}: the natural layout is a last level"
+            );
+            let first = facts_of(&r, ct::Mode::Tier(0));
+            assert!(first.0 <= groups, "{real:?}: tier 0 keeps the groups");
+            assert_eq!((first.1, first.2), (true, false), "{real:?}: tier 0 spills");
+            assert_eq!(pick(r), tier, "{real:?}");
+            let chosen = facts_of(&r, ct::Mode::Tier(tier));
+            assert_eq!((chosen.1, chosen.2), (true, true), "{real:?}");
+        }
+        for (real, tier) in [
+            (
+                [45918, 346879, 55197, 28910, 233690, 188618, 19444, 75221],
+                1,
+            ),
+            ([56624, 113275, 13701, 12860, 69556, 41529, 36512, 21297], 4),
+        ] {
+            let r = level(real);
+            let (groups, fits, opens) = facts_of(&r, natural);
+            assert_eq!((fits, opens), (true, false), "{real:?}: natural spills");
+            let first = facts_of(&r, ct::Mode::Tier(0));
+            assert!(
+                first.0 <= groups && !first.1,
+                "{real:?}: only the wrap refuses tier 0"
+            );
+            assert_eq!(pick(r), tier, "{real:?}");
+            let chosen = facts_of(&r, ct::Mode::Tier(tier));
+            assert_eq!((chosen.1, chosen.2), (true, true), "{real:?}");
         }
     }
 
