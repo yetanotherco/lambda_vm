@@ -1748,9 +1748,12 @@ struct RegenState {
     /// for, every other table stays.
     planned: bool,
     queued: std::collections::HashSet<(usize, u64)>,
-    /// Every drop, in the order made: its class and rank, its slot, its bytes
-    /// and whether drop-back made it.
+    /// Every drop, in the order asked for, whichever thread made it: its class
+    /// and rank, its slot, its bytes and whether drop-back made it.
     dropped: Vec<((usize, u64), RegenSlot, u64, bool)>,
+    /// Each of `dropped`'s places in the queue, and the next one's.
+    dropped_at: Vec<u64>,
+    next_drop: u64,
     /// Drops that found their table no longer held on the host.
     refused_late: usize,
     /// Partial drops: the candidates were settled ([`BlockRegen::settle`]),
@@ -1776,6 +1779,8 @@ struct RegenState {
 struct DropJob {
     parked: Arc<Parked>,
     back: bool,
+    /// Its place in the queue.
+    at: u64,
 }
 
 /// The threads that drop tables. Each digests what it drops, about 10 GB a
@@ -1879,7 +1884,11 @@ impl BlockRegen {
                         match (dropped, rank) {
                             (Some(slot), Some(rank)) => {
                                 state.slots.insert(rank, slot.clone());
-                                state.dropped.push((rank, slot, job.parked.len, job.back))
+                                let place = state.dropped_at.partition_point(|&at| at < job.at);
+                                state.dropped_at.insert(place, job.at);
+                                state
+                                    .dropped
+                                    .insert(place, (rank, slot, job.parked.len, job.back))
                             }
                             (None, Some(rank)) => {
                                 state.kept.insert(rank);
@@ -2116,7 +2125,12 @@ impl BlockRegen {
     fn queue(state: &mut RegenState, parked: Arc<Parked>, back: bool) {
         if let Some(tx) = &state.tx {
             state.queued.extend(parked.rank);
-            let _ = tx.send(DropJob { parked, back });
+            let _ = tx.send(DropJob {
+                parked,
+                back,
+                at: state.next_drop,
+            });
+            state.next_drop += 1;
         }
     }
 
