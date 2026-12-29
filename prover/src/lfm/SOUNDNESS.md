@@ -293,19 +293,19 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   (`verify::check_premises`): no leaf writes address 0; the leaves' write
   extents, in program order, go upwards without overlap, so two leaves never
   write one address; every outside read starts above 0 and lies inside what the
-  leaves before it wrote. A leaf whose body the file does not hold is refused.
-  Only under the empty ROM, of a program with no libraries, does the walk take
-  the body it derived itself from its own emission of that leaf
-  (`sched2::local_bodies`), and never one that a stored group names. The rule
-  looks at the ROM alone, not at the command: under a non-empty ROM a body it
-  lacks is refused, by `verify` and by a program package alike.
+  leaves before it wrote. The walk derives the body of every leaf it emits. One
+  that a file holds is compared with it in full; one that no file holds is the
+  derived body itself (`sched2::local_bodies`), under the empty ROM and any
+  other alike. For an emitted leaf a ROM is a second copy to compare with, not
+  a source. A body that a stored group names is not emitted there and is never
+  taken from the walk.
   A package made over a ROM shared by programs has a second file, of the bodies
   the program's own runs need and that ROM lacks. The program key pins it, and
   it is read by the same rules, its pin first
-  (`verify::with_own_bodies`); a template both files hold is refused, and so is
-  a leaf whose body neither holds. A leaf the walk emits is compared in full with
-  the body held for it, from either file. A template that a macro or bundle
-  record names is not emitted, so its body is the shared ROM's or the proof is
+  (`verify::with_own_bodies`); a template both files hold is refused. A leaf the
+  walk emits is compared in full with the body held for it, from either file. A
+  template that a macro or bundle record names is not emitted, so its body is
+  the shared ROM's or the proof is
   refused (`sched2::local_bodies`); a stored template with a leaf in the
   program's own file is not loaded, and its calls run their body.
 - *Records shared by programs.* The keys of a K / C record and of a release

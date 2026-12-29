@@ -227,7 +227,7 @@ added. What a miss does:
 | Missing | Effect | What to do |
 |---|---|---|
 | A shape no tier entry covers | The prover refuses the block by name and writes no proof, about a minute after level 1's size is known. A verifier would refuse it too | Make the tier file again with that block as one more `--input`, then steps 6 to 8 with the old bundles |
-| A body the ROM lacks | The prover refuses by name after the base proof, before level 1 is proved | The generic package made with that block as an `--input` holds the body in its own file. A tuned package has no such file: a statement with that body must be added to the list and everything made again |
+| A body the ROM lacks | Nothing is refused: the verifier derives it itself, and prints how many it took (`DBV LOCAL BODIES`). The release gate fails on one | Add a statement that has it for the next release |
 | A macro record or a recorded piece | Nothing is refused: that part is derived in full, and the verify is slower | Record more blocks |
 
 ## The ROM and macro library that programs share

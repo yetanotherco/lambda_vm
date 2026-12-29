@@ -29,7 +29,7 @@ use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 
 use super::bound_files::{self, BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST};
 use super::cluster_levels;
-use super::designb_host::{Body, RomMap, held, sched2, template_difference, verify as host};
+use super::designb_host::{Body, RomMap, sched2, template_difference, verify as host};
 use super::designb_tier::TierFile;
 use super::kc_bundle::{self, KC_SOURCE_DIGEST};
 use super::last_level::ProofCompression;
@@ -1163,21 +1163,12 @@ pub struct Prover {
 }
 
 impl Prover {
-    /// Binds this process to prove the program of `package`, once. A prove in it then refuses, before
-    /// level 1 is proved, a run that needs a level-1 body the package's files do not hold where its
-    /// verifier looks for it ([`held`]): its verifier would refuse the proof.
-    ///
-    /// Run one prove at a time in the process: that answer is kept once a process, so of two proves that
-    /// overlap one could be let through on the other's, or refused for want of its own. The verifier
-    /// refuses a proof that lacks a body in any case.
+    /// Binds this process to prove the program of `package`, once. A run that needs a level-1 body
+    /// neither the package's ROM nor its file of the program's own bodies holds is proved like any
+    /// other: its verifier derives that body itself.
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, true)?;
         super::release_files::hold_program(&key)?;
-        let file = |name: &str| package.join("files").join(name);
-        let (rom, own) = (file(NAMES[ROM]), file(OWN_BODIES));
-        let pin = key.designb_rom().ok_or("the program's key pins no ROM")?;
-        let own = program.own_bodies.map(|pin| (own.as_path(), pin));
-        held::Held::read((&rom, pin), own)?.keep();
         Ok(Self { program, elf })
     }
 

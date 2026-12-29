@@ -70,8 +70,8 @@ pub enum ProgramCommand {
         #[arg(long, conflicts_with = "tier_rungs", value_hint = ValueHint::FilePath)]
         tiers: Option<PathBuf>,
         /// Take this ROM of level-1 bodies, made once for every program, in place of the VM's empty
-        /// one. The bodies the program's runs need and the ROM lacks go in a file of the package; a
-        /// proof that needs another is refused by name
+        /// one. The bodies the program's runs need and the ROM lacks go in a file of the package; one
+        /// that neither holds is derived by the verifier itself
         #[arg(long, requires = "macros", value_hint = ValueHint::FilePath)]
         rom: Option<PathBuf>,
         /// Take this macro library, made once for every program with the ROM
@@ -136,9 +136,6 @@ pub enum ProgramCommand {
     },
 
     /// Prove a package's program
-    ///
-    /// A run that needs a level-1 body in no file of the package, which the verifier would refuse, is
-    /// refused by the prove itself, before level 1 is proved: no proof is written.
     ProveProgram {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]

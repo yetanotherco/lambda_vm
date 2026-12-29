@@ -3790,8 +3790,8 @@ pub(crate) struct EntryWalk {
     /// Template ids neither the release ROM holds nor this walk may take from its own derivation
     /// ([`local_bodies`]), distinct, in id order.
     pub(crate) missing: Vec<u128>,
-    /// The templates this walk emitted and derived itself, for a program whose ROM is empty; `None`
-    /// under any other ROM, which is to hold every template.
+    /// The files' bodies with the ones this walk emitted that neither holds ([`local_bodies`]); `None`
+    /// when they hold every one.
     pub(crate) local: Option<(RomMap, FactsMap)>,
     /// The units of page order version 2: each group's leaves (the non-empty ones).
     pub(crate) units: Vec<(usize, usize)>,
@@ -3800,17 +3800,17 @@ pub(crate) struct EntryWalk {
     pub(crate) v2: Option<units::V2>,
 }
 
-/// ★ The bodies of the templates `lacking` the release ROM (`rom`, `facts`) that this walk emitted:
-/// each one the body the walk's own emitter gave and [`derive_leaf`] checked and kept under its id,
-/// which is what a ROM's copy stands for. The ROM and the facts with them, and the ids still
-/// missing. An id that a macro record or a piece template NAMES was not emitted here, so it is
-/// never taken from the walk's bodies, whatever else derived it: it stays missing, and refused.
+/// ★ The templates `lacking` in the shared ROM that this walk emitted: what neither file holds is taken
+/// from the walk. `rom` and `facts` are the shared ROM's bodies with those of the program's own file.
 ///
-/// Only the empty ROM, of a program with no libraries, lacks them by design. Any other is to hold every
-/// template its blocks need, with the pinned file of the program's own bodies where one is bound.
-/// `rom` holds those too and `lacking` counts them as lacking: such a body stands for a template the
-/// walk emitted, which was held to it in full, and stays missing where a record names it. Each
-/// template in neither file stays missing.
+/// The walk derived a body for each template it emitted ([`derive_leaf`]): one that a file holds was
+/// compared with it in full, and one that no file holds is that derived body itself, which is what a
+/// file's copy stands for. So a block whose leaves have a form no file met is verified like any other.
+/// An id that a macro record or a piece template NAMES was not emitted there: it is never taken from the
+/// walk nor from the program's own file, whatever else derived it. It stays missing, and refused.
+///
+/// The ROM and the facts with the bodies taken (`None`: none was needed), and the ids still missing.
+/// The release gate counts the bodies taken and fails on one: a release's ROM is to hold them all.
 fn local_bodies(
     held: &Rom,
     parts: &WalkParts,
@@ -3829,23 +3829,23 @@ fn local_bodies(
             named.extend(c.info.rec.runs.iter().map(|r| (r.body, ())));
         }
     }
-    if !rom.is_empty() {
-        let stays = |h: &u128| named.contains_key(h) || !rom.contains_key(h);
-        return (None, lacking.into_iter().filter(stays).collect());
-    }
     let held = held.lock().unwrap();
-    let (mut rom, mut facts) = (rom.clone(), facts.clone());
+    let mut with: Option<(RomMap, FactsMap)> = None;
     let mut missing = Vec::new();
     for h in lacking {
-        match held.get(&h) {
-            Some(Some(body)) if !named.contains_key(&h) => {
-                facts.insert(h, super::verify::Facts::of(body));
-                rom.insert(h, Arc::clone(body));
-            }
-            _ => missing.push(h),
+        if named.contains_key(&h) {
+            missing.push(h);
+        } else if !rom.contains_key(&h) {
+            let Some(Some(body)) = held.get(&h) else {
+                missing.push(h);
+                continue;
+            };
+            let (rom, facts) = with.get_or_insert_with(|| (rom.clone(), facts.clone()));
+            facts.insert(h, super::verify::Facts::of(body));
+            rom.insert(h, Arc::clone(body));
         }
     }
-    (Some((rom, facts)), missing)
+    (with, missing)
 }
 
 /// The units of page order version 2 of a walk: each group's leaves, the non-empty ones.
@@ -4013,10 +4013,10 @@ pub(crate) fn schedule_entries(
         Some((rom, facts, _)) => local_bodies(ctx.rom, &parts, missing, (rom, facts)),
         None => (None, missing),
     };
-    if let Some((rom, _)) = &local {
+    if let (Some((with, _)), Some((held, ..))) = (&local, units_with) {
         super::super::kc_bundle::gate_walk(|w| {
             w.local
-                .extend(rom.keys().filter(|h| !release.contains(h)).copied());
+                .extend(with.keys().filter(|h| !held.contains_key(h)).copied());
         });
     }
     let v2 = match units_with {
@@ -4510,7 +4510,7 @@ impl MacroFile {
     }
 
     /// The templates the file's records name.
-    #[cfg(feature = "designb-v3")]
+    #[cfg(all(test, feature = "designb-v3"))]
     pub(crate) fn named_templates(&self) -> Result<std::collections::HashSet<u128>, String> {
         let mut out = std::collections::HashSet::new();
         for key in self.keys() {
@@ -4736,9 +4736,9 @@ mod tests {
     }
     use super::*;
 
-    /// ★ A template the ROM lacks is taken from the walk's own bodies only when the ROM is the empty
-    /// one, a group the walk emitted has it and no macro record names it; else it stays missing, and
-    /// the proof is refused.
+    /// ★ A template that neither file holds is taken from the walk's own bodies when a group the walk
+    /// emitted has it and no record names it, under the empty ROM and any other alike; else it stays
+    /// missing, and the proof is refused. The program's own file serves emitted templates alone.
     #[test]
     fn only_an_emitted_template_is_taken_from_the_walk() {
         let body = |n: u64| {
@@ -4787,7 +4787,7 @@ mod tests {
         let ids = || vec![0xa, 0xb, 0xc];
         let take = |held: &Rom, p: &WalkParts| {
             let (local, missing) = local_bodies(held, p, ids(), (&rom, &facts));
-            let (r, f) = local.expect("templates were lacking");
+            let (r, f) = local.unwrap_or_default();
             assert_eq!(r.len(), f.len());
             (r.len(), missing)
         };
@@ -4804,23 +4804,41 @@ mod tests {
             none.is_none() && missing.is_empty(),
             "a full ROM is read as before"
         );
-        // A tuned ROM, holding one of them: what it lacks is refused, emitted here or not.
-        let tuned: RomMap = [(0xa, body(1).unwrap())].into_iter().collect();
-        let under = |rom: &RomMap, captured: bool, lacking: Vec<u128>| {
+        // What a walk takes under a ROM that holds bodies, and what stays missing.
+        held.lock().unwrap().insert(0xb, body(2));
+        let under = |rom: &[u128], captured: bool, lacking: Vec<u128>| {
+            let rom: RomMap = rom.iter().map(|h| (*h, body(1).unwrap())).collect();
+            let facts: FactsMap = rom
+                .iter()
+                .map(|(h, b)| (*h, super::super::verify::Facts::of(b)))
+                .collect();
             let parts = parts(vec![group(false), group(captured)]);
-            let (none, missing) = local_bodies(&held, &parts, lacking, (rom, &facts));
-            assert!(none.is_none(), "nothing of the walk's is taken");
-            missing
+            let (with, missing) = local_bodies(&held, &parts, lacking, (&rom, &facts));
+            let mut taken: Vec<u128> = with.map_or_else(Vec::new, |(r, f)| {
+                assert!(rom.keys().all(|h| r.contains_key(h) && f.contains_key(h)));
+                assert_eq!(r.len(), f.len());
+                r.keys().filter(|h| !rom.contains_key(h)).copied().collect()
+            });
+            taken.sort_unstable();
+            (taken, missing)
         };
-        assert_eq!(under(&tuned, false, vec![0xc]), [0xc]);
-        // A program's own bodies beside a shared ROM (`rom` holds them, and they count as lacking the
-        // shared one): they stand for the emitted templates, never for one a record names.
-        let with_own: RomMap = [(0xa, body(1).unwrap()), (0xc, body(3).unwrap())]
-            .into_iter()
-            .collect();
-        assert!(under(&with_own, false, vec![0xc]).is_empty());
-        assert_eq!(under(&with_own, true, vec![0xc]), [0xc]);
-        assert_eq!(under(&with_own, false, vec![0xb, 0xc]), [0xb]);
+        // A ROM of one: the emitted templates it lacks are taken; a record's are refused.
+        assert_eq!(under(&[0xa], false, vec![0xc]), (vec![0xc], vec![]));
+        assert_eq!(
+            under(&[0xa], false, vec![0xb, 0xc]),
+            (vec![0xb, 0xc], vec![])
+        );
+        assert_eq!(under(&[0xa], true, vec![0xc]), (vec![], vec![0xc]));
+        // A template the walk never derived is refused under it too.
+        assert_eq!(under(&[0xa], false, vec![0xc, 0xd]), (vec![0xc], vec![0xd]));
+        // The program's own (`rom` holds it, and it counts as lacking in the shared one): it stands for
+        // the emitted template, never for one that a record names.
+        assert_eq!(under(&[0xa, 0xc], false, vec![0xc]), (vec![], vec![]));
+        assert_eq!(under(&[0xa, 0xc], true, vec![0xc]), (vec![], vec![0xc]));
+        assert_eq!(
+            under(&[0xa, 0xc], false, vec![0xb, 0xc]),
+            (vec![0xb], vec![])
+        );
     }
 
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding
