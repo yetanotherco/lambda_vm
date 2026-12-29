@@ -59,8 +59,9 @@ impl Held {
     }
 
     /// Whether the package's verifier finds each template of `needed` where it looks for it: in the ROM,
-    /// or in the program's own file, there the same body in full and one that no record names (`named`,
-    /// asked only when an own body is needed). Says what was compared.
+    /// or in the program's own file, there the same body in full. An own body that a record of the macro
+    /// library names (`named`, asked only when an own body is needed) is refused whether or not this run's
+    /// verifier would take that record: no package is made of such a ROM and library. Says what was compared.
     fn covers(
         &self,
         needed: &BTreeMap<u128, &Body>,
@@ -92,9 +93,9 @@ impl Held {
             let named = named()?;
             if let Some((h, _, _)) = own.iter().find(|(h, _, _)| named.contains(h)) {
                 return Err(format!(
-                    "a macro record names the template {h:032x}, which only the program's own bodies \
-                     hold, so the package's verifier would refuse the proof: refused before level 1 is \
-                     proved"
+                    "a macro record names the template {h:032x}, which the package's ROM lacks and only \
+                     the program's own bodies hold: the ROM and the macro library do not go together, and \
+                     a verifier that takes the record refuses the proof: refused before level 1 is proved"
                 ));
             }
         }

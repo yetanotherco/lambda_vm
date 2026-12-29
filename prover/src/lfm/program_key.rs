@@ -1716,7 +1716,7 @@ mod tests {
         let elf = output_slot::tests::digest_guest();
         let plan = host::tests::plan_with_macro_groups(&elf);
         let mut bodies = host::derived_bodies(&plan).expect("the bodies");
-        let (macros, named) = sched2::tests::macros_of(&plan);
+        let (macros, named) = sched2::macros_of(&plan);
         SharedFiles::of(own_file(&bodies), macros.clone()).expect("a ROM of every body");
         let h = named.first().expect("a macro names a body");
         bodies.remove(h).expect("a body of the plan");

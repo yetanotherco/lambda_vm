@@ -2572,7 +2572,7 @@ pub(crate) mod tests {
         use crate::lfm::designb_host::tests::{Spec, spec_statement};
         use crate::lfm::verifier_key::{KeyMode, VerifierKey};
         use crate::lfm::whir_block::PreparedRootsFrom;
-        let spec = Spec::All { h: 0, alone: true };
+        let spec = Spec::Gov { h: 0 };
         let statement = spec_statement(elf, &spec).expect("a statement");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -2584,12 +2584,13 @@ pub(crate) mod tests {
     }
 
     /// ★ The verifier's walk takes a template that a macro record names from the shared ROM alone. The three
-    /// keys hold the same bodies, each the right one, and differ in which are the program's own: none; one
-    /// the walk emits and no record names, which is taken; one a record names, which is refused by its id.
+    /// keys hold the same bodies, each the right one, and differ in which are the program's own: none; every
+    /// one that no record names, which the walk emits and takes; every one that a record names, of which the
+    /// ones of a captured group are refused by id.
     #[cfg(feature = "designb-v3")]
     #[test]
     fn a_macro_record_takes_no_body_of_the_programs_own() {
-        use crate::lfm::designb_host::sched2::{MacroFile, tests::macros_of};
+        use crate::lfm::designb_host::sched2::{MacroFile, macros_of};
         const ROLE: &str = "RECORD_NAMES_ROLE";
         let elf = crate::lfm::output_slot::tests::digest_guest();
         let plan = plan_with_macro_groups(&elf);
@@ -2609,13 +2610,13 @@ pub(crate) mod tests {
         let file = MacroFile::open_path(&std::env::var(MACROS_ENV).unwrap()).expect("the macros");
         let named = file.named_templates().expect("the records");
         let rom = derived_bodies(&plan).expect("the bodies");
-        let own = rom.keys().find(|h| match role.as_str() {
+        let own = rom.keys().filter(|h| match role.as_str() {
             "none" => false,
             "emitted" => !named.contains(h),
             _ => named.contains(h),
         });
-        let own: std::collections::HashSet<u128> = own.copied().into_iter().collect();
-        assert_eq!(own.len(), usize::from(role != "none"));
+        let own: std::collections::HashSet<u128> = own.copied().collect();
+        assert_eq!(own.is_empty(), role == "none");
         let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         let pins =
             crate::lfm::verifier_key::VerifierKey::new(&elf).with_designb_macros(file.digest);
@@ -2637,8 +2638,7 @@ pub(crate) mod tests {
             e.contains("a macro or bundle record names the template"),
             "{e}"
         );
-        let h = own.iter().next().unwrap();
-        assert!(e.contains(&format!("{h:032x}")), "{e}");
+        assert!(own.iter().any(|h| e.contains(&format!("{h:032x}"))), "{e}");
     }
 
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.

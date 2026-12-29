@@ -4613,8 +4613,11 @@ mod testkit;
 #[cfg(test)]
 pub(crate) use testkit::*;
 
+#[cfg(all(test, feature = "designb-v3"))]
+pub(crate) use tests::macros_of;
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
 
     /// Segment census: one line's worth per distinct segment (count, instructions summed).
     #[allow(clippy::type_complexity)]
