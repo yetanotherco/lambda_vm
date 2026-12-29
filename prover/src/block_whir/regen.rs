@@ -99,11 +99,10 @@ pub(crate) const REGEN_OFF_UNDER_SLOTS: &str =
 /// prove), and holds every table without one; `always` is refused. `shadow` drops nothing.
 pub(crate) fn regen_off(mode: RegenMode, slots: bool, planned: bool) -> Result<bool, Error> {
     if slots && mode == RegenMode::Always {
-        return Err(Error::Prover(
-            "LAMBDA_VM_BLOCK_REGEN=always under route 2's slot plan, whose finish tables cannot be \
-             rebuilt: refused"
-                .into(),
-        ));
+        return Err(Error::Prover(format!(
+            "LAMBDA_VM_BLOCK_REGEN=always: {REGEN_OFF_UNDER_SLOTS}, and the finish's tables cannot be \
+             rebuilt under it: refused"
+        )));
     }
     Ok(slots && mode.live() && !planned)
 }
@@ -790,7 +789,7 @@ fn live_regeneration_under_the_slot_plan_needs_a_memory_plan() {
             "{:?}",
             regen_off(RegenMode::Always, true, planned).unwrap_err()
         );
-        assert!(why.contains("refused"), "{why}");
+        assert!(why.contains(REGEN_OFF_UNDER_SLOTS), "{why}");
     }
 }
 
