@@ -1399,8 +1399,8 @@ fn walk_schedule(
 }
 
 /// ★ Every template level 1 of `plan` is made of, by its id: the walk with no ROM, no macro and no
-/// bundle, which emits every group and derives and checks each body itself. It reads no release file
-/// and keeps nothing for a later walk.
+/// bundle, which emits every group and derives and checks each body itself. It reads no release file,
+/// asks for none, and keeps nothing for a later walk.
 #[cfg(feature = "designb-v3")]
 pub(crate) fn derived_bodies(
     plan: &super::super::whir_block::WhirBlockPlan,
@@ -1419,7 +1419,7 @@ pub(crate) fn derived_bodies(
         lean: false,
         disk: sched2::Disk::None,
         capture: false,
-        kc: sched2::KcWalk::Off,
+        kc: sched2::KcWalk::Apart,
     };
     let (none, facts, preps) = Default::default();
     let walked = sched2::schedule_entries(
@@ -1722,7 +1722,7 @@ fn walk_on(
             st.kc_shadow_equal,
             st.kc_shadow_uncovered
         ),
-        sched2::KcWalk::Off => {}
+        sched2::KcWalk::Off | sched2::KcWalk::Apart => {}
     }
     if let Some(h) = ws.missing.iter().find(|h| key.own.contains(h)) {
         return Err(format!(

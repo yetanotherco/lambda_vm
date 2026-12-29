@@ -1771,6 +1771,10 @@ mod tests {
         old[7] = 1;
         let e = ProgramKey::from_bytes(&old).unwrap_err();
         assert!(e.contains("program key of version 1"), "{e}");
+
+        // Making and checking packages over a shared ROM left this process free to bind one.
+        let verifier = Verifier::bind(&package).expect("bound in the process that made it");
+        assert_eq!(verifier.key(), made.key);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1101,6 +1101,10 @@ pub(crate) enum KcWalk {
     /// collects, its shadow pass on the process maps.
     #[default]
     Off,
+    /// As [`Self::Off`], and the walk looks up no release file at all, not even whether one is named:
+    /// it leaves the process free to be bound to a package later ([`super::super::bound_files`]).
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    Apart,
     /// The default under a version-7 key: the record's structure and its recipes' lanes over the
     /// classifier's plan values, nothing emitted; a group without a record takes capture.
     #[cfg(feature = "parallel")]
@@ -1129,7 +1133,7 @@ impl KcWalk {
     #[cfg(feature = "parallel")]
     pub(crate) fn bundle(self) -> Option<&'static super::super::kc_bundle::KcBundle> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Apart => None,
             Self::Replay(b) | Self::Shadow(b) => Some(b),
         }
     }
@@ -2584,7 +2588,7 @@ fn walk_parts(
     // Layout v3: each F / W / P group's cut is collected from its own full
     // emission under the pinned release's cut library ([`pcut::live_cut`]); such a group always
     // takes the full emission below. None: no release pinned, or order 2.
-    let v3_lib = if super::L1_ORDER_VERSION == 3 {
+    let v3_lib = if super::L1_ORDER_VERSION == 3 && !matches!(ctx.kc, KcWalk::Apart) {
         super::super::kc_bundle::release_pieces()?
     } else {
         None
