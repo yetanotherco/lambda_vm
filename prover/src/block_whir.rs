@@ -10079,7 +10079,12 @@ fn prove_streamed_on_host<'a>(
                         memory.check_target(target)?;
                         if let Some(spill) = &walk_spill {
                             planned_drops_at_walk.store(memory.drop_bytes, Relaxed);
-                            spill.plan_drops(memory.drop_bytes);
+                            // A pooled table's room serves only the tables still to come.
+                            let to_come = work.held().saturating_sub(spill.held());
+                            if memory.drop_bytes > 0 {
+                                eprintln!("BLOCK MEMORY POOLED DROPS: at most {:.2} GiB counted, the tables still to come", g(to_come));
+                            }
+                            spill.plan_drops(memory.drop_bytes, to_come);
                         }
                     }
                     Ok(())
@@ -11257,7 +11262,11 @@ fn prove_streamed_on_host<'a>(
         // did (N4c).
         let requested = planned_drops.load(std::sync::atomic::Ordering::Relaxed);
         if requested > 0 {
-            let dropped = block.regen().map_or(0, |regen| regen.report().bytes);
+            // What the drops gave: no more than the tables' bytes, nor than the plan counted.
+            let dropped = block.regen().map_or(0, |regen| {
+                let report = regen.report();
+                report.bytes.min(requested.saturating_sub(report.short))
+            });
             regen::check_drops(requested, dropped, target)?;
             // The drop worker has finished. Return free pageable extents before
             // opening groups beside the generators.

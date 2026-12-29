@@ -422,7 +422,7 @@ impl Workload {
 
     /// Bytes of committed tables held at phase A's end, all of them held, and
     /// the finish's buffers beside them.
-    fn held(self) -> u64 {
+    pub(super) fn held(self) -> u64 {
         const MIB: u64 = 1 << 20;
         (3911 * MIB)
             .min(self.cycles.saturating_mul(160))

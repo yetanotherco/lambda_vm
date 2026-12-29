@@ -1640,9 +1640,11 @@ impl BlockSpill {
         true
     }
 
-    /// Select enough pageable columns to cover the estimated excess. Start
-    /// with parked tables, then take later candidates as they commit.
-    pub fn plan_drops(&self, bytes: u64) {
+    /// Select enough tables to cover the estimated excess: the pageable parked
+    /// ones first, then up to `pooled` bytes of those in the page-locked pool,
+    /// whose room the tables still to come take instead of ordinary memory;
+    /// then later pageable candidates as they commit.
+    pub fn plan_drops(&self, bytes: u64, pooled: u64) {
         if bytes > 0
             && let Some(regen) = &self.regen
         {
@@ -1655,7 +1657,25 @@ impl BlockSpill {
             for parked in candidates {
                 regen.park_candidate(&mut state, parked, true);
             }
+            let mut pooled = pooled.min(state.remaining_drop_bytes);
+            let mut kept = Vec::new();
+            for parked in std::mem::take(&mut state.candidates) {
+                if pooled == 0 {
+                    kept.push(parked);
+                    continue;
+                }
+                let credit = pooled.min(parked.len);
+                pooled -= credit;
+                state.remaining_drop_bytes = state.remaining_drop_bytes.saturating_sub(credit);
+                BlockRegen::queue(&mut state, parked, true);
+            }
+            state.candidates = kept;
         }
+    }
+
+    /// Packed bytes of the committed tables held so far.
+    pub fn held(&self) -> u64 {
+        self.kept.load(Relaxed)
     }
 
     /// Phase A's end: joins live regeneration's drops.
@@ -1816,6 +1836,8 @@ pub struct DropReport {
     /// Of `tables` and `bytes`, those dropped as the records their rows come
     /// from (their records' bytes).
     pub records: (usize, u64),
+    /// Bytes a plan asked ([`BlockSpill::plan_drops`]) that no table gave.
+    pub short: u64,
 }
 
 /// One class's regeneration for phase B ([`BlockRegen::into_plan`]): its
@@ -2247,6 +2269,7 @@ impl BlockRegen {
             keep_below: self.keep_below.filter(|_| self.partial),
             budget: state.budget,
             records: (records.clone().count(), records.map(|d| d.2).sum()),
+            short: state.remaining_drop_bytes,
         }
     }
 
@@ -9629,7 +9652,7 @@ mod spill_tests {
             rank: Some((0, 0)),
             state: std::sync::Mutex::new(ParkedState::Resident(packed())),
         }));
-        spill.plan_drops(1);
+        spill.plan_drops(1, 0);
         regen.settle();
         assert!(matches!(regen.await_rank(0, 0).0, RankDecision::Dropped(_)));
         assert!(matches!(regen.await_rank(0, 7).0, RankDecision::Kept));
@@ -9664,7 +9687,7 @@ mod spill_tests {
         let spill = BlockSpill::new(Arc::new(|_, _, _| false)).with_regen(regen.clone());
         regen.parked(parked(0, false));
         regen.parked(parked(1, true));
-        spill.plan_drops(bytes + 1);
+        spill.plan_drops(bytes + 1, 0);
         regen.settle();
         regen.parked(parked(2, true));
         regen.parked(parked(3, true));
@@ -9674,6 +9697,48 @@ mod spill_tests {
         assert!(matches!(regen.await_rank(0, 2).0, RankDecision::Dropped(_)));
         assert!(matches!(regen.await_rank(0, 3).0, RankDecision::Kept));
         assert_eq!(regen.report().bytes, 2 * bytes);
+        assert_eq!(regen.report().short, 0);
+    }
+
+    /// Pooled tables are credited only up to the bytes the plan allows them,
+    /// after the pageable ones, and what no table gave stays short.
+    #[test]
+    fn a_planned_drop_budget_credits_pooled_tables_up_to_their_cap() {
+        use super::{BlockRegen, BlockSpill, Parked, ParkedState, RankDecision};
+        use std::sync::Arc;
+        let packed = || NarrowColumns::pack_row_major(&[1, 2, 3, 4], 2).expect("packs");
+        let bytes = packed().data().len() as u64;
+        let run = |ask: u64, pooled: u64| {
+            let regen = BlockRegen::new(Arc::new(|_| None), &[1 << 30], false).partial();
+            let _producer = regen.take_producer(0);
+            let spill = BlockSpill::new(Arc::new(|_, _, _| false)).with_regen(regen.clone());
+            for rank in 0..4 {
+                regen.parked(Arc::new(Parked {
+                    len: bytes,
+                    pageable: if rank == 3 { bytes } else { 0 },
+                    cells: 0,
+                    rank: Some((0, rank)),
+                    state: std::sync::Mutex::new(ParkedState::Resident(packed())),
+                }));
+            }
+            spill.plan_drops(ask, pooled);
+            regen.settle();
+            regen.close_drops();
+            let dropped: Vec<bool> = (0..4)
+                .map(|rank| matches!(regen.await_rank(0, rank).0, RankDecision::Dropped(_)))
+                .collect();
+            (dropped, regen.report().short)
+        };
+        assert_eq!(run(2 * bytes, 0), (vec![false, false, false, true], bytes));
+        assert_eq!(
+            run(2 * bytes, 3 * bytes),
+            (vec![true, false, false, true], 0)
+        );
+        // Part of a table's bytes in the cap: the table goes, and only that part counts.
+        assert_eq!(
+            run(3 * bytes, bytes + 1),
+            (vec![true, true, false, true], bytes - 1)
+        );
     }
 
     /// The decision feed a regenerator started before phase A's end reads
