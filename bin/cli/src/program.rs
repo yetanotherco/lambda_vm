@@ -137,8 +137,8 @@ pub enum ProgramCommand {
 
     /// Prove a package's program
     ///
-    /// With a package over a shared ROM the program is run once more first: a run that needs a level-1
-    /// body in no file of the package, which the verifier would refuse, is refused before proving.
+    /// A run that needs a level-1 body in no file of the package, which the verifier would refuse, is
+    /// refused by the prove itself, before level 1 is proved: no proof is written.
     ProveProgram {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
@@ -331,12 +331,6 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             writable(&output, output_file.as_deref())?;
             let prover = Prover::bind(&package)?;
             let input = read_private_input(input.as_ref())?;
-            let t = Instant::now();
-            prover.covers(&input)?;
-            if time {
-                let seconds = t.elapsed().as_secs_f64();
-                println!("The run's level-1 bodies checked before proving in {seconds:.3}s");
-            }
             let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
             println!("Program key: {}", hex(&prover.key()));
             println!("Program: {} (BLAKE3 of the ELF)", hex(&prover.program()));

@@ -2168,6 +2168,11 @@ mod tests {
         assert_eq!(
             callers("level1_schedule"),
             pairs(&[
+                // A test's walk, with no pin.
+                (
+                    "lfm/designb_host/verify.rs",
+                    "a_macro_record_takes_no_body_of_the_programs_own"
+                ),
                 ("lfm/lean_plan.rs", "compare_key_rows"),
                 ("lfm/levels.rs", "keyed_shape"),
                 // A test-only harness, held to no pin below.

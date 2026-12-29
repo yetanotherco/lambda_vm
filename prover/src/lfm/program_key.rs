@@ -29,7 +29,7 @@ use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 
 use super::bound_files::{self, BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST};
 use super::cluster_levels;
-use super::designb_host::{Body, RomMap, sched2, template_difference, verify as host};
+use super::designb_host::{Body, RomMap, held, sched2, template_difference, verify as host};
 use super::designb_tier::TierFile;
 use super::kc_bundle::{self, KC_SOURCE_DIGEST};
 use super::last_level::ProofCompression;
@@ -549,8 +549,9 @@ pub struct SharedFiles {
 }
 
 impl SharedFiles {
-    /// Refuses a file that does not read whole, and a ROM of no body (a package without a shared ROM
-    /// has the VM's empty one).
+    /// Refuses a file that does not read whole, a ROM of no body (a package without a shared ROM has the
+    /// VM's empty one), and a macro library with a record that names a template the ROM lacks: a proof
+    /// that used it would be refused.
     pub fn of(rom_file: Vec<u8>, macros_file: Vec<u8>) -> Result<Self, String> {
         let named = |e: String| format!("the shared ROM: {e}");
         let rom = host::index_pin(&rom_file).map_err(named)?;
@@ -561,9 +562,15 @@ impl SharedFiles {
         let named = |e: String| format!("the shared macro library: {e}");
         let top = sched2::MacroTop::of_bytes(macros_file.clone()).map_err(named)?;
         let macros = top.digest;
-        sched2::MacroFile::of_top(top)
-            .and_then(|m| m.check_records())
-            .map_err(named)?;
+        let library = sched2::MacroFile::of_top(top).map_err(named)?;
+        library.check_records().map_err(named)?;
+        // Each record as a verify uses it: a template it names is taken from the ROM alone.
+        let facts = bodies
+            .iter()
+            .map(|(h, b)| (*h, host::Facts::of(b)))
+            .collect();
+        sched2::units::check_macros(&library, &bodies, &facts)
+            .map_err(|e| named(format!("under the shared ROM: {e}: refused")))?;
         Ok(Self {
             rom_file,
             macros_file,
@@ -1003,12 +1010,16 @@ pub fn import(
                     true => read.is_range_chain(stop, last, n),
                     false => read.rule == TierFile::range_rule(stop, last, n),
                 };
-                if read.first != 2 || read.entries.is_empty() || !(2..=MOST_MACHINES).any(chain) {
-                    return Err(named(format!(
+                let leaves = (2..=MOST_MACHINES).find(|&n| chain(n));
+                let leaves = leaves.filter(|_| read.first == 2 && !read.entries.is_empty());
+                let leaves = leaves.ok_or_else(|| {
+                    named(format!(
                         "not a range join's at --compression {}, or empty: refused",
                         compression.word()
-                    )));
-                }
+                    ))
+                })?;
+                read.holds_words(cluster_levels::range_file_words(w, leaves))
+                    .map_err(named)?;
                 names_list = w.then_some(read.rule);
             }
             _ => {
@@ -1124,21 +1135,21 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
 pub struct Prover {
     program: ProgramKey,
     elf: Vec<u8>,
-    /// The package's `files`.
-    files: PathBuf,
 }
 
 impl Prover {
-    /// Binds this process to prove the program of `package`, once.
+    /// Binds this process to prove the program of `package`, once. A prove in it then refuses, before
+    /// level 1 is proved, a run that needs a level-1 body the package's files do not hold where its
+    /// verifier looks for it ([`held`]): its verifier would refuse the proof.
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, true)?;
         super::release_files::hold_program(&key)?;
-        let files = package.join("files");
-        Ok(Self {
-            program,
-            elf,
-            files,
-        })
+        let file = |name: &str| package.join("files").join(name);
+        let (rom, own) = (file(NAMES[ROM]), file(OWN_BODIES));
+        let pin = key.designb_rom().ok_or("the program's key pins no ROM")?;
+        let own = program.own_bodies.map(|pin| (own.as_path(), pin));
+        held::Held::read((&rom, pin), own)?.keep();
+        Ok(Self { program, elf })
     }
 
     pub fn elf(&self) -> &[u8] {
@@ -1169,54 +1180,6 @@ impl Prover {
     /// published.
     pub fn takes(&self, public_output: &[u8]) -> Result<(), String> {
         self.program.takes(public_output)
-    }
-
-    /// Refuses a run on `input` whose proof the package's verifier would refuse for a level-1 body that
-    /// neither the shared ROM nor the program's own file holds, or for its public output: asked before
-    /// a proof is made. The program is run once for it and level 1's bodies are derived. A package
-    /// without a shared ROM lacks no body, so nothing is run.
-    pub fn covers(&self, input: &[u8]) -> Result<(), String> {
-        let Some(own) = self.program.own_bodies else {
-            return Ok(());
-        };
-        let mut held = std::collections::HashSet::new();
-        for (name, pin) in [
-            (NAMES[ROM], self.program.key.designb_rom()),
-            (OWN_BODIES, Some(own)),
-        ] {
-            let path = self.files.join(name);
-            let named = |e: String| format!("{}: {e}", path.display());
-            let index = host::rom_index(&read(&path)?).map_err(named)?;
-            if pin != Some(index.digest) {
-                return Err(named("not the file the program key pins: refused".into()));
-            }
-            held.extend(index.bodies.into_iter().map(|b| b.0));
-        }
-        let program = Elf::load(&self.elf).map_err(|e| format!("ELF: {e}"))?;
-        let run = estimate::counted_statement(&program, input.to_vec());
-        let statement = match run.map_err(|e| e.to_string()) {
-            Ok(statement) => statement,
-            // Such a run is packed another way when it is proved, and is not counted here.
-            Err(e) if e.contains(crate::block_whir::GROUP_CAP_REFUSAL) => {
-                eprintln!("The level-1 bodies of this run were not checked before proving: {e}");
-                return Ok(());
-            }
-            Err(e) => return Err(format!("the program's run: {e}")),
-        };
-        self.takes(&statement.public_output)?;
-        let mut builder = TierBuilder::new(self.program.compression.code())?;
-        builder.anchor_on(&self.elf, statement.view(), &self.program.key)?;
-        let needed = builder.anchor_bodies()?;
-        let lacking: Vec<&u128> = needed.keys().filter(|h| !held.contains(h)).collect();
-        match lacking.iter().min() {
-            None => Ok(()),
-            Some(h) => Err(format!(
-                "this run needs {} level-1 bodies that neither the package's shared ROM nor its file of \
-                 the program's own bodies holds (the first {h:032x}), so its verifier would refuse the \
-                 proof: make the package again with this input too: refused before proving",
-                lacking.len()
-            )),
-        }
     }
 }
 
@@ -1729,8 +1692,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Every body of the run of `elf` on `input`, their ids in order, and shared files whose ROM holds
-    /// all but the first three.
+    /// Every body of the run of `elf` on `input`, three of their ids, and shared files whose ROM holds the
+    /// others, with the VM's empty macro library.
     pub(super) fn shared_but_three(elf: &[u8], input: &[u8]) -> (SharedFiles, RomMap, Vec<u128>) {
         let program = Elf::load(elf).unwrap();
         let statement = counted(&program, input.to_vec()).unwrap();
@@ -1740,9 +1703,30 @@ mod tests {
         let all = builder.anchor_bodies().unwrap();
         let mut ids: Vec<u128> = all.keys().copied().collect();
         ids.sort_unstable();
-        let rom = own_file(&part(&all, &ids[3..]));
+        let rest = ids.split_off(3);
+        let rom = own_file(&part(&all, &rest));
         let shared = SharedFiles::of(rom, vm_files().1).expect("shared files");
         (shared, all, ids)
+    }
+
+    /// ★ A macro library whose record names a body the shared ROM lacks is refused when the two are read, on
+    /// every command: no package is made over them, whose proofs its verifier would refuse.
+    #[test]
+    fn shared_macros_name_only_the_shared_roms_bodies() {
+        let elf = output_slot::tests::digest_guest();
+        let plan = host::tests::plan_with_macro_groups(&elf);
+        let mut bodies = host::derived_bodies(&plan).expect("the bodies");
+        let (macros, named) = sched2::tests::macros_of(&plan);
+        SharedFiles::of(own_file(&bodies), macros.clone()).expect("a ROM of every body");
+        let h = named.first().expect("a macro names a body");
+        bodies.remove(h).expect("a body of the plan");
+        let e = SharedFiles::of(own_file(&bodies), macros).err();
+        let e = e.expect("a record names a body the ROM lacks");
+        assert!(
+            e.contains("the shared macro library: under the shared ROM"),
+            "{e}"
+        );
+        assert!(e.contains(&format!("{h:032x}")), "{e}");
     }
 
     /// The bodies `ids` of `all`.
@@ -1763,8 +1747,7 @@ mod tests {
         let elf = output_slot::tests::digest_guest();
         // The second run is longer, so level 1 has other templates.
         let inputs = [b"an output".to_vec(), vec![7; 5000]];
-        let (shared, all, ids) = shared_but_three(&elf, &inputs[0]);
-        let own = &ids[..3];
+        let (shared, all, own) = shared_but_three(&elf, &inputs[0]);
         let part = |ids: &[u128]| part(&all, ids);
         let e = SharedFiles::of(own_file(&part(&[])), vm_files().1);
         let e = e.err().expect("an empty ROM");
@@ -1808,7 +1791,8 @@ mod tests {
         assert!(e.contains("not the one the program key pins"), "{e}");
         let e = with(&two, pin(&two));
         assert!(e.contains("in no file of the package"), "{e}");
-        let twice = own_file(&part(&ids[..4]));
+        let of_rom = shared.bodies.keys().next().expect("a body");
+        let twice = own_file(&part(&[&own[..], &[*of_rom]].concat()));
         let e = with(&twice, pin(&twice));
         assert!(e.contains("is the ROM's too"), "{e}");
         let e = with(&two, None);

@@ -45,6 +45,10 @@ use math::field::traits::IsPrimeField;
 /// The design B verifier: level 1's digested columns from the release key's ROM and a schedule.
 pub(crate) mod verify;
 
+/// The bodies of the package a prover is bound to, asked by the prove itself.
+#[cfg(feature = "designb-v3")]
+pub(crate) mod held;
+
 const NONE: u32 = u32::MAX;
 thread_local! {
     /// The last emitted plan's prepared-columns line (a report).
@@ -1427,6 +1431,14 @@ pub(crate) fn forget_v3_checks() {
     sched2::items::forget_prover_checks();
 }
 
+/// Refuses the level 1 paged last when the bound package's verifier would find a body of it missing
+/// ([`held::join`]).
+pub(crate) fn join_held_bodies() -> Result<(), String> {
+    #[cfg(feature = "designb-v3")]
+    held::join()?;
+    Ok(())
+}
+
 /// Layout v3's full checks of the levels proved so far ([`sched2::items::join_prover_checks`]).
 pub(crate) fn join_v3_checks() -> Result<(), String> {
     #[cfg(feature = "designb-v3")]
@@ -1472,7 +1484,7 @@ fn order_v3(
     let (raw, keys, by) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
     let keys = sched2::kcclose::full_keys(&keys, rel);
     // For the full check beside the proof: the release's id of each leaf body the prover names by
-    // its own digest, derived there from one leaf's instructions (copied here).
+    // its own digest, and the body, derived there from one leaf's instructions (copied here).
     let absolute: Vec<bool> =
         absolute[..absolute.iter().rposition(|&a| a).map_or(0, |i| i + 1)].to_vec();
     let body_ids = |firsts: Vec<(u128, usize)>| -> sched2::items::BodyIds {
@@ -1488,7 +1500,8 @@ fn order_v3(
             segs.iter()
                 .map(|(h, seg, b3, b2)| {
                     let (b3, b2) = (*b3 as usize, *b2 as usize);
-                    (*h, derive(seg, b3, b2, &absolute, &mask, "full check").0)
+                    let (id, _, body) = derive(seg, b3, b2, &absolute, &mask, "full check");
+                    (*h, id, body)
                 })
                 .collect()
         })

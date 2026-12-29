@@ -7485,6 +7485,9 @@ pub(crate) fn prove_levels_with_base<T>(
                     .map(|(a, b)| super::placement::usage_delta(a, b));
                 landing.placement = Some(placed);
             }
+            // The bound package's bodies, compared beside the execution: a run its verifier would
+            // refuse for one it lacks goes no further.
+            super::designb_host::join_held_bodies()?;
             // Under `LAMBDA_VM_LEVELS_VALIDATE_AFTER_FILL` the verdict is read
             // after the fill below, still before level 1 is handed on.
             let (validated, checker) = match checker {

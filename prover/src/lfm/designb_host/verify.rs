@@ -360,6 +360,16 @@ pub(crate) struct ReleaseKey {
     pub(crate) path: String,
 }
 
+#[cfg(feature = "canon-tiers")]
+impl ReleaseKey {
+    /// The templates a macro or bundle record may name: the ROM's, without the bound program's own. The
+    /// walk counts every other one as lacking ([`super::sched2`]'s `local_bodies`).
+    fn shared_ids(&self) -> std::collections::HashSet<u128> {
+        let shared = |h: &&u128| !self.own.contains(h);
+        self.rom.keys().filter(shared).copied().collect()
+    }
+}
+
 /// The ROM file [`KEY_ENV`] names, as read: its path, its index digest ([`index_pin`]: the index
 /// bytes hashed, nothing parsed; an error when the file is too short to hold the index its header
 /// counts), and the bytes themselves until [`release_key`] parses them.
@@ -418,17 +428,51 @@ fn with_own_bodies(
     own: &[u8],
     pin: &[u8; 32],
 ) -> Result<(RomMap, std::collections::HashSet<u128>), String> {
+    let own = own_bodies_of(own, pin, |h| rom.contains_key(h))?;
+    let ids = own.keys().copied().collect();
+    rom.extend(own);
+    Ok((rom, ids))
+}
+
+/// The bodies of a program's own file `own`: its index held to `pin` before anything of it is parsed, then
+/// every rule of [`parse_rom`], and no template that the ROM beside it holds (`shared`).
+pub(crate) fn own_bodies_of(
+    own: &[u8],
+    pin: &[u8; 32],
+    shared: impl Fn(&u128) -> bool,
+) -> Result<RomMap, String> {
     if index_pin(own)? != *pin {
         return Err("not the file the program key pins: refused before any body is read".into());
     }
-    let mut ids = std::collections::HashSet::new();
-    for (h, body) in parse_rom(own)? {
-        if rom.insert(h, body).is_some() {
-            return Err(format!("the template {h:032x} is the ROM's too: refused"));
-        }
-        ids.insert(h);
+    let own = parse_rom(own)?;
+    match own.keys().find(|h| shared(h)) {
+        Some(h) => Err(format!("the template {h:032x} is the ROM's too: refused")),
+        None => Ok(own),
     }
-    Ok((rom, ids))
+}
+
+/// The template ids of the ROM file at `path`, whose index is held to `pin` before an id of it is read.
+/// Reads the index alone: that each body is its digest's is not looked at.
+#[cfg(feature = "designb-v3")]
+pub(crate) fn pinned_ids(
+    path: &std::path::Path,
+    pin: &[u8; 32],
+) -> Result<std::collections::HashSet<u128>, String> {
+    use std::io::Read as _;
+    let named = |e: String| format!("{}: {e}", path.display());
+    let failed = |e: std::io::Error| named(e.to_string());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let mut top = vec![0; 48];
+    file.read_exact(&mut top).map_err(failed)?;
+    let n = u64::from_le_bytes(top[40..].try_into().expect("8 bytes"));
+    // A count past the file's end reads to its end, and is refused below.
+    let index = n.saturating_mul(ROM_ENTRY as u64);
+    file.take(index).read_to_end(&mut top).map_err(failed)?;
+    if index_pin(&top).map_err(named)? != *pin {
+        return Err(named("not the file the program key pins: refused".into()));
+    }
+    let id = |e: &[u8]| u128::from_le_bytes(e[..16].try_into().expect("16 bytes"));
+    Ok(top[48..].chunks_exact(ROM_ENTRY).map(id).collect())
 }
 
 /// Whether a ROM file is named and was read ([`KEY_ENV`]). Parses nothing.
@@ -1377,12 +1421,7 @@ fn walk_schedule(
                 memo: Default::default(),
                 mask: super::mult_mask(),
                 scratch: Default::default(),
-                release: key
-                    .rom
-                    .keys()
-                    .filter(|h| !key.own.contains(h))
-                    .copied()
-                    .collect(),
+                release: key.shared_ids(),
                 macros: release_macros()?,
                 preps: Default::default(),
             })
@@ -2469,7 +2508,7 @@ mod testkit;
 pub(crate) use testkit::*;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::body_id;
     use super::*;
 
@@ -2527,8 +2566,83 @@ mod tests {
         assert!(why.contains("was made for another ROM"), "{why}");
     }
 
+    /// The plan of a synthetic statement of `elf` that has K, C and E groups, the classes a macro takes.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn plan_with_macro_groups(elf: &[u8]) -> crate::lfm::whir_block::WhirBlockPlan {
+        use crate::lfm::designb_host::tests::{Spec, spec_statement};
+        use crate::lfm::verifier_key::{KeyMode, VerifierKey};
+        use crate::lfm::whir_block::PreparedRootsFrom;
+        let spec = Spec::All { h: 0, alone: true };
+        let statement = spec_statement(elf, &spec).expect("a statement");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let key = std::sync::Mutex::new(VerifierKey::from_elf(elf).expect("the key"));
+        let from = PreparedRootsFrom::Verifier(KeyMode::CaptureInputs(&key));
+        let (elf, view) = (elf.into(), statement.view());
+        crate::lfm::levels::level_plan_with(elf, &opts, &format, view, from, None, false)
+            .expect("a plan")
+    }
+
+    /// ★ The verifier's walk takes a template that a macro record names from the shared ROM alone. The three
+    /// keys hold the same bodies, each the right one, and differ in which are the program's own: none; one
+    /// the walk emits and no record names, which is taken; one a record names, which is refused by its id.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn a_macro_record_takes_no_body_of_the_programs_own() {
+        use crate::lfm::designb_host::sched2::{MacroFile, tests::macros_of};
+        const ROLE: &str = "RECORD_NAMES_ROLE";
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        let plan = plan_with_macro_groups(&elf);
+        let Ok(role) = std::env::var(ROLE) else {
+            let name = format!("record-names-{}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, macros_of(&plan).0).unwrap();
+            for role in ["none", "emitted", "named"] {
+                let vars = [(ROLE, role.as_ref()), (MACROS_ENV, path.as_os_str())];
+                let test = "lfm::designb_host::verify::tests::\
+                            a_macro_record_takes_no_body_of_the_programs_own";
+                assert!(!crate::lfm::bound_files::alone(test, &vars), "the parent");
+            }
+            std::fs::remove_file(&path).unwrap();
+            return;
+        };
+        let file = MacroFile::open_path(&std::env::var(MACROS_ENV).unwrap()).expect("the macros");
+        let named = file.named_templates().expect("the records");
+        let rom = derived_bodies(&plan).expect("the bodies");
+        let own = rom.keys().find(|h| match role.as_str() {
+            "none" => false,
+            "emitted" => !named.contains(h),
+            _ => named.contains(h),
+        });
+        let own: std::collections::HashSet<u128> = own.copied().into_iter().collect();
+        assert_eq!(own.len(), usize::from(role != "none"));
+        let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+        let pins =
+            crate::lfm::verifier_key::VerifierKey::new(&elf).with_designb_macros(file.digest);
+        check_macros_pin(Some(&pins)).expect("the pinned macros");
+        let key = ReleaseKey {
+            rom,
+            own: own.clone(),
+            facts,
+            file_digest: [0; 32],
+            path: "test".into(),
+        };
+        let of = crate::lfm::whir_block::PartsOf::Closed;
+        let walked = level1_schedule(&plan, of, &key, None).map(drop);
+        if role != "named" {
+            return walked.unwrap_or_else(|e| panic!("{role}: {e}"));
+        }
+        let e = walked.expect_err("a record names it");
+        assert!(
+            e.contains("a macro or bundle record names the template"),
+            "{e}"
+        );
+        let h = own.iter().next().unwrap();
+        assert!(e.contains(&format!("{h:032x}")), "{e}");
+    }
+
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.
-    fn body(cells: &[(u64, u32)], n_words: u32) -> Body {
+    pub(crate) fn body(cells: &[(u64, u32)], n_words: u32) -> Body {
         let mut rows = [0u32; NUM_CHIPS];
         let mut width = [0usize; NUM_CHIPS];
         let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();

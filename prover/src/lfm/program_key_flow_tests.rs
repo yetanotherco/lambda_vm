@@ -24,7 +24,6 @@ fn a_package_is_made_proved_and_verified() {
         return match role.as_str() {
             "make" => make(&dir),
             "make shared" => make_shared(&dir),
-            "bind to prove" => bind_to_prove(&dir),
             "prove shared" => prove(&dir),
             "verify shared" => verify(&dir, "shared.pkg"),
             "verify" => verify(&dir, "guest.pkg"),
@@ -44,7 +43,6 @@ fn a_package_is_made_proved_and_verified() {
     for role in [
         "make",
         "make shared",
-        "bind to prove",
         "prove shared",
         "verify shared",
         "verify",
@@ -145,7 +143,7 @@ fn make(dir: &Path) {
 /// A package over a ROM shared by programs, which lacks three bodies of the run, and a copy whose file
 /// of own bodies lacks one of the three, pinned again by its key.
 fn make_shared(dir: &Path) {
-    let (shared, all, ids) = tests::shared_but_three(&guest(), INPUT);
+    let (shared, all, own) = tests::shared_but_three(&guest(), INPUT);
     let new = NewProgram {
         elf: &guest(),
         app: App::Digest,
@@ -168,7 +166,7 @@ fn make_shared(dir: &Path) {
         let file = file.unwrap();
         std::fs::copy(file.path(), short.join("files").join(file.file_name())).unwrap();
     }
-    let two = own_file(&tests::part(&all, &ids[..2]));
+    let two = own_file(&tests::part(&all, &own[..2]));
     let mut key = ProgramKey::from_bytes(&read(&package.join("program.key")).unwrap()).unwrap();
     key.own_bodies = Some(host::index_pin(&two).unwrap());
     write(&short.join("files").join(OWN_BODIES), &two).unwrap();
@@ -183,12 +181,13 @@ fn verify_a_wrong_length(dir: &Path) {
     assert!(e.contains("the proof states 48 public bytes"), "{e}");
 }
 
-/// The prover refuses, before it proves, a run whose bodies the package does not hold.
+/// The prove refuses, before level 1 is proved, a run whose bodies the package does not hold.
 fn prove_short(dir: &Path) {
     let prover = Prover::bind(&dir.join("short.pkg")).expect("bound to prove");
-    let e = prover.covers(INPUT).unwrap_err();
+    let run = prove_blake3_block_compression(prover.elf(), INPUT, prover.compression(), true);
+    let e = run.err().expect("a body is missing");
     assert!(e.contains("this run needs 1 level-1 bodies"), "{e}");
-    assert!(e.contains("refused before proving"), "{e}");
+    assert!(e.contains("refused before level 1 is proved"), "{e}");
 }
 
 /// A verifier of the package that lacks a body refuses the proof the whole package takes.
@@ -199,24 +198,11 @@ fn verify_short(dir: &Path) {
     assert!(e.contains("level 1 has 1 templates"), "{e}");
 }
 
-/// A package without a shared ROM lacks no body, whatever the run.
-fn bind_to_prove(dir: &Path) {
-    let prover = Prover::bind(&dir.join("guest.pkg")).expect("bound to prove");
-    prover.covers(INPUT).expect("no shared ROM");
-    prover.covers(&[7; 5000]).expect("no shared ROM");
-}
-
 /// The one proof, made under the package over a shared ROM. The other packages of the program pin the
 /// same tier file, and their verifiers take it too.
 fn prove(dir: &Path) {
     let package = dir.join("shared.pkg");
     let prover = Prover::bind(&package).expect("bound to prove");
-    prover.covers(INPUT).expect("the package holds its bodies");
-    let e = prover.covers(&[7; 5000]).unwrap_err();
-    assert!(
-        e.contains("make the package again with this input too"),
-        "{e}"
-    );
     let e = Verifier::bind(&package).err().expect("one role a process");
     assert!(e.contains("in the other role"), "{e}");
     let elf = executor::elf::Elf::load(prover.elf()).unwrap();
