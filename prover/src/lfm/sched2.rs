@@ -4509,6 +4509,17 @@ impl MacroFile {
         self.recs.keys().map(String::as_str)
     }
 
+    /// The templates the file's records name.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn named_templates(&self) -> Result<std::collections::HashSet<u128>, String> {
+        let mut out = std::collections::HashSet::new();
+        for key in self.keys() {
+            let rec = self.get(key).ok_or("a key of the file")??;
+            out.extend(rec.runs.iter().map(|r| r.body));
+        }
+        Ok(out)
+    }
+
     /// How many records the file holds.
     pub(crate) fn len(&self) -> usize {
         self.recs.len()
@@ -4603,7 +4614,7 @@ mod testkit;
 pub(crate) use testkit::*;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     /// Segment census: one line's worth per distinct segment (count, instructions summed).
     #[allow(clippy::type_complexity)]
@@ -6476,6 +6487,63 @@ mod tests {
         );
     }
 
+    /// A release macro of a group's confirmed record: its structure alone. `None` for a record that holds a
+    /// fitted word.
+    fn macro_of(mut r: GroupRec) -> Option<GroupRec> {
+        let fitted = |x: &Rc| matches!(x, Rc::Aff(..));
+        if r.runs.iter().any(|run| run.base.iter().any(fitted)) || r.front_reads.iter().any(fitted)
+        {
+            return None;
+        }
+        r.slots.clear();
+        // The commit label of whichever group the sweep recorded, and whether it met another: no
+        // walk that captures reads them, and the file is to be one whatever the sweep's order. A
+        // walk that does not capture takes the record for no other label.
+        (r.label, r.label_fixed) = (0, true);
+        Some(r)
+    }
+
+    /// A macro library of `plan`'s own K, C and E groups, each recorded by two walks that agree, and the
+    /// templates its records name.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn macros_of(plan: &WhirBlockPlan) -> (Vec<u8>, std::collections::BTreeSet<u128>) {
+        let (rom, dmap, memo, scratch) = Default::default();
+        let mask = mult_mask();
+        let ctx = Ctx {
+            rom: &rom,
+            dmap: &dmap,
+            memo: &memo,
+            mask: &mask,
+            table: super::super::super::whir_block::lean_plan::release_table(plan.elf_bytes())
+                .expect("a shape table"),
+            scratch: &scratch,
+            learn: true,
+            lean: true,
+            disk: Disk::None,
+            capture: false,
+            kc: KcWalk::Apart,
+        };
+        for _ in 0..2 {
+            let mut st = Stats::default();
+            let of = PartsOf::Closed;
+            schedule_entries(&ctx, plan, of, &Default::default(), 4, &mut st, None)
+                .expect("a walk");
+        }
+        let mut recs: Vec<(String, GroupRec)> = Vec::new();
+        for (key, state) in memo.into_inner().unwrap() {
+            if let (Some(_), MemoState::Confirmed(rec)) = (macro_key_class(&key), state)
+                && let Some(rec) = macro_of((*rec).clone())
+            {
+                recs.push((key, rec));
+            }
+        }
+        recs.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(!recs.is_empty(), "no K, C or E group");
+        let runs = recs.iter().flat_map(|(_, r)| &r.runs);
+        let named = runs.map(|r| r.body).collect();
+        (macros_bytes(&recs), named)
+    }
+
     /// Change L: the release macros of K and C groups from a release memo (`S2_MEMO`, the release
     /// sweep's confirmed records, [`sched2_memo_release`]): every record of a key of the classes
     /// `S2_MACRO_CLASSES` (default `C`; `KC` for both), its literal lanes dropped, written to
@@ -6499,31 +6567,24 @@ mod tests {
             if !classes.contains(c) {
                 continue;
             }
-            let mut r = ix.read(k).expect("a held key").expect("a record");
-            let fitted = |x: &Rc| matches!(x, Rc::Aff(..));
-            if r.runs.iter().any(|run| run.base.iter().any(fitted))
-                || r.front_reads.iter().any(fitted)
-            {
+            let r = ix.read(k).expect("a held key").expect("a record");
+            let lanes = r.slots.len();
+            let Some(r) = macro_of(r) else {
                 println!(
                     "S2X LEFT OUT {c} (a fitted word): {}",
                     &k[..k.len().min(120)]
                 );
                 continue;
-            }
+            };
             println!(
                 "S2X MACRO {c}: {} runs, {} leaves, {} literal lanes dropped, {} addrs | {}..{}",
                 r.runs.len(),
                 r.leaves(),
-                r.slots.len(),
+                lanes,
                 r.addrs,
                 &k[..k.len().min(60)],
                 &k[k.len().saturating_sub(48)..]
             );
-            r.slots.clear();
-            // The commit label of whichever group the sweep recorded, and whether it met another: no
-            // walk that captures reads them, and the file is to be one whatever the sweep's order. A
-            // walk that does not capture takes the record for no other label.
-            (r.label, r.label_fixed) = (0, true);
             recs.push((k.clone(), r));
         }
         // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1-all` / `1-<classes>`: every record's
@@ -6926,8 +6987,9 @@ mod tests {
     /// walk's leaves are held to its full emission's. A guest uses a record only where the record
     /// captured one of its groups in a walk that equalled its full emission ([`GateGroup`]). Fails on a
     /// difference, on a group that has a record and does not fit it, and unless two guests use every
-    /// record. `S2_MACROS_OUT`: where to write a library of the records two guests use; nothing is
-    /// written when a walk failed or a group did not fit its record.
+    /// record. `S2_MACROS_OUT`: where to write the library when the gate passes; nothing is written
+    /// there on any failure. `S2_MACROS_KEEP`: where to write the records that two guests use when the
+    /// others are all that failed, for a gate of their own.
     #[test]
     #[ignore = "the shared macros' gate: needs S2_ROM, S2_MACROS and S2_ELFS; box CPU only"]
     fn a_shared_macro_library_serves_two_programs() {
@@ -7096,7 +7158,8 @@ mod tests {
                             }
                             let mut t = totals.lock().unwrap();
                             t[0] += 1;
-                            t[1] += st.groups;
+                            // Of every leaf: the walk's own count is the last leaf's.
+                            t[1] += groups.len();
                             for (at, x) in GateGroup::ALL.into_iter().enumerate() {
                                 t[2 + at] += n(x);
                             }
@@ -7153,12 +7216,18 @@ mod tests {
             println!("S2G WRONG {f}");
         }
         let short = by(0).len() + by(1).len();
-        // `S2_MACROS_OUT`: the library of the records two guests used, for a gate of its own. Dropping
-        // the others is its purpose; no library is written from walks that went wrong.
-        let out = std::env::var("S2_MACROS_OUT").ok();
-        if let (Some(out), false) = (&out, failed.is_empty()) {
-            println!("S2G NOT WRITTEN {out}: {} walks went wrong", failed.len());
-        } else if let Some(out) = out {
+        // `S2_MACROS_OUT`: the library itself, once the gate passes on it. `S2_MACROS_KEEP`: the records
+        // two guests used, for a gate of their own, of a library that failed for no other reason.
+        let pass = short == 0 && failed.is_empty();
+        let word = |k: &str| std::env::var(k).ok();
+        if let (Some(out), false) = (word("S2_MACROS_OUT"), pass) {
+            println!("S2G NOT WRITTEN {out}: the gate fails");
+        }
+        let kept = word("S2_MACROS_KEEP").filter(|_| failed.is_empty());
+        for out in kept
+            .into_iter()
+            .chain(word("S2_MACROS_OUT").filter(|_| pass))
+        {
             let mut kept: Vec<(String, GroupRec)> = (2..=guests.len())
                 .flat_map(by)
                 .map(|k| {

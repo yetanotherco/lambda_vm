@@ -465,7 +465,7 @@ impl MemoStore {
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
         let g = self.inner.lock().unwrap();
-        let mut v: Vec<u8> = b"S2MIDX04".to_vec();
+        let mut v: Vec<u8> = MEMO_INDEX.to_vec();
         v.extend_from_slice(&(g.2.len() as u64).to_le_bytes());
         for (k, at, len) in &g.2 {
             v.extend_from_slice(&(k.len() as u64).to_le_bytes());
@@ -478,6 +478,11 @@ impl MemoStore {
     }
 }
 
+/// A memo index's magic. Version 5: the keys hold a program's roots by their addresses alone
+/// ([`release_rel`]).
+#[cfg(test)]
+const MEMO_INDEX: &[u8; 8] = b"S2MIDX05";
+
 /// A release memo read lazily: its index in memory, a record read from the file the first
 /// time its key is asked for.
 pub(crate) struct MemoIndex {
@@ -489,7 +494,13 @@ impl MemoIndex {
     #[cfg(test)]
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
-        if d.len() < 16 || &d[..8] != b"S2MIDX04" {
+        if d.starts_with(b"S2MIDX04") {
+            return Err(format!(
+                "{path}.idx: a memo of version 4, whose keys hold a program's root values: no group \
+                 has such a key now: make the memo again: refused"
+            ));
+        }
+        if d.len() < 16 || &d[..8] != MEMO_INDEX {
             return Err(format!("{path}.idx: not a memo index"));
         }
         let u = |d: &[u8], at: usize| -> Result<u64, String> {
