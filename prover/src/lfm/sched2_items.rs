@@ -1907,7 +1907,13 @@ pub(crate) fn prover_v3_items(
     }
     let rel = super::super::super::kc_bundle::release_pieces()?;
     let ids = body_ids(firsts);
+    #[cfg(test)]
+    let fails = FAIL_NEXT_CHECK.swap(false, std::sync::atomic::Ordering::SeqCst);
     checks().push(std::thread::spawn(move || {
+        #[cfg(test)]
+        if fails {
+            return Err("failed by a test".into());
+        }
         prover_check(&v, &parts, &raw, rel, ids)
     }));
     Ok(out)

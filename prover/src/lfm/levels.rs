@@ -1764,6 +1764,12 @@ pub(crate) fn set_level1_program_fault_for_test(on: bool) {
     LEVEL1_PROGRAM_FAULT_FOR_TEST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Tests only: the early statement's program is made even when the final statement is already in
+/// (process wide), so a test of its fallback does not depend on which comes first.
+#[cfg(test)]
+pub(crate) static ALWAYS_EARLY_PROGRAM_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// `program`, faulted when a test asked ([`set_level1_program_fault_for_test`]).
 #[cfg(test)]
 fn level1_program_fault_for_test(mut program: LfmProgram) -> LfmProgram {
@@ -6407,6 +6413,9 @@ pub fn prove_blake3_block_compression(
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     crate::base_only::refuse_recursion()?;
+    // An earlier prove of this process that failed left its checks unjoined.
+    #[cfg(not(feature = "blake2b-320"))]
+    super::designb_host::forget_v3_checks();
     let run = prove_block_levels_routed(
         elf.into(),
         input,
@@ -7209,6 +7218,13 @@ pub(crate) fn prove_levels_with_base<T>(
                         };
                         let early_program = match (&polled, &early_plan) {
                             (None, Ok((plan, _, _))) => Some(program_step(plan)),
+                            #[cfg(test)]
+                            (_, Ok((plan, _, _)))
+                                if ALWAYS_EARLY_PROGRAM_FOR_TEST
+                                    .load(std::sync::atomic::Ordering::Relaxed) =>
+                            {
+                                Some(program_step(plan))
+                            }
                             _ => None,
                         };
                         let made_at = now();
@@ -7238,6 +7254,10 @@ pub(crate) fn prove_levels_with_base<T>(
                                 ((planned, split, programmed), None)
                             }
                             (None, Ok(_), Some(Err(e))) | (None, Err(e), _) | (Some(e), _, _) => {
+                                // The early program goes, and its check with it; the final
+                                // one's begins its own.
+                                #[cfg(not(feature = "blake2b-320"))]
+                                super::designb_host::forget_v3_checks();
                                 (from_final(&statement, &roots)?, Some(e))
                             }
                         };
