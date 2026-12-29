@@ -818,8 +818,15 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
             TierBuilder::MOST_RUNGS
         ));
     }
-    if new.tiers.is_some() && (new.rungs > 0 || (new.shared.is_none() && !new.inputs.is_empty())) {
-        return Err("a tier file made before, and runs or entries to make one: refused".into());
+    if new.tiers.is_some() && new.rungs > 0 {
+        return Err("a tier file made before, and entries to make above the runs: refused".into());
+    }
+    if new.tiers.is_some() && new.shared.is_none() && !new.inputs.is_empty() {
+        return Err(
+            "an input beside a tier file made before: with no shared ROM the program is not run, so \
+             the input would not be read: refused"
+                .into(),
+        );
     }
     let t = std::time::Instant::now();
     let key = VerifierKey::from_elf(new.elf)?;
@@ -1115,6 +1122,8 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
 pub struct Prover {
     program: ProgramKey,
     elf: Vec<u8>,
+    /// The package's `files`.
+    files: PathBuf,
 }
 
 impl Prover {
@@ -1122,7 +1131,12 @@ impl Prover {
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, true)?;
         super::release_files::hold_program(&key)?;
-        Ok(Self { program, elf })
+        let files = package.join("files");
+        Ok(Self {
+            program,
+            elf,
+            files,
+        })
     }
 
     pub fn elf(&self) -> &[u8] {
@@ -1153,6 +1167,54 @@ impl Prover {
     /// published.
     pub fn takes(&self, public_output: &[u8]) -> Result<(), String> {
         self.program.takes(public_output)
+    }
+
+    /// Refuses a run on `input` whose proof the package's verifier would refuse for a level-1 body that
+    /// neither the shared ROM nor the program's own file holds, or for its public output: asked before
+    /// a proof is made. The program is run once for it and level 1's bodies are derived. A package
+    /// without a shared ROM lacks no body, so nothing is run.
+    pub fn covers(&self, input: &[u8]) -> Result<(), String> {
+        let Some(own) = self.program.own_bodies else {
+            return Ok(());
+        };
+        let mut held = std::collections::HashSet::new();
+        for (name, pin) in [
+            (NAMES[ROM], self.program.key.designb_rom()),
+            (OWN_BODIES, Some(own)),
+        ] {
+            let path = self.files.join(name);
+            let named = |e: String| format!("{}: {e}", path.display());
+            let index = host::rom_index(&read(&path)?).map_err(named)?;
+            if pin != Some(index.digest) {
+                return Err(named("not the file the program key pins: refused".into()));
+            }
+            held.extend(index.bodies.into_iter().map(|b| b.0));
+        }
+        let program = Elf::load(&self.elf).map_err(|e| format!("ELF: {e}"))?;
+        let run = estimate::counted_statement(&program, input.to_vec());
+        let statement = match run.map_err(|e| e.to_string()) {
+            Ok(statement) => statement,
+            // Such a run is packed another way when it is proved, and is not counted here.
+            Err(e) if e.contains(crate::block_whir::GROUP_CAP_REFUSAL) => {
+                eprintln!("The level-1 bodies of this run were not checked before proving: {e}");
+                return Ok(());
+            }
+            Err(e) => return Err(format!("the program's run: {e}")),
+        };
+        self.takes(&statement.public_output)?;
+        let mut builder = TierBuilder::new(self.program.compression.code())?;
+        builder.anchor_on(&self.elf, statement.view(), &self.program.key)?;
+        let needed = builder.anchor_bodies()?;
+        let lacking: Vec<&u128> = needed.keys().filter(|h| !held.contains(h)).collect();
+        match lacking.iter().min() {
+            None => Ok(()),
+            Some(h) => Err(format!(
+                "this run needs {} level-1 bodies that neither the package's shared ROM nor its file of \
+                 the program's own bodies holds (the first {h:032x}), so its verifier would refuse the \
+                 proof: make the package again with this input too: refused before proving",
+                lacking.len()
+            )),
+        }
     }
 }
 
@@ -1665,6 +1727,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Every body of the run of `elf` on `input`, their ids in order, and shared files whose ROM holds
+    /// all but the first three.
+    pub(super) fn shared_but_three(elf: &[u8], input: &[u8]) -> (SharedFiles, RomMap, Vec<u128>) {
+        let program = Elf::load(elf).unwrap();
+        let statement = counted(&program, input.to_vec()).unwrap();
+        let mut builder = TierBuilder::new(ProofCompression::Four.code()).unwrap();
+        let key = VerifierKey::from_elf(elf).unwrap();
+        builder.anchor_on(elf, statement.view(), &key).unwrap();
+        let all = builder.anchor_bodies().unwrap();
+        let mut ids: Vec<u128> = all.keys().copied().collect();
+        ids.sort_unstable();
+        let rom = own_file(&part(&all, &ids[3..]));
+        let shared = SharedFiles::of(rom, vm_files().1).expect("shared files");
+        (shared, all, ids)
+    }
+
+    /// The bodies `ids` of `all`.
+    pub(super) fn part(all: &RomMap, ids: &[u128]) -> RomMap {
+        ids.iter().map(|h| (*h, all[h].clone())).collect()
+    }
+
     /// ★ A ROM shared by programs: the package holds the bodies the program's run needs and the ROM
     /// lacks, in a file its key pins. The check derives them again and refuses the package without the
     /// shared files, with another file of own bodies, and with one that lacks a body of the run; the
@@ -1678,24 +1761,12 @@ mod tests {
         let elf = output_slot::tests::digest_guest();
         // The second run is longer, so level 1 has other templates.
         let inputs = [b"an output".to_vec(), vec![7; 5000]];
-        let program = Elf::load(&elf).unwrap();
-        let statement = counted(&program, inputs[0].clone()).unwrap();
-        let mut builder = TierBuilder::new(ProofCompression::Four.code()).unwrap();
-        let key = VerifierKey::from_elf(&elf).unwrap();
-        let all = super::super::levels::on_own_tiers(|| {
-            builder.anchor_on(&elf, statement.view(), &key)?;
-            builder.anchor_bodies()
-        })
-        .unwrap();
-        // The shared ROM: all of the run's bodies but three.
-        let mut ids: Vec<u128> = all.keys().copied().collect();
-        ids.sort_unstable();
-        let (own, rest) = ids.split_at(3);
-        let part = |ids: &[u128]| -> RomMap { ids.iter().map(|h| (*h, all[h].clone())).collect() };
-        let shared = |rom: &[u128]| SharedFiles::of(own_file(&part(rom)), vm_files().1);
-        let e = shared(&[]).err().expect("an empty ROM");
+        let (shared, all, ids) = shared_but_three(&elf, &inputs[0]);
+        let own = &ids[..3];
+        let part = |ids: &[u128]| part(&all, ids);
+        let e = SharedFiles::of(own_file(&part(&[])), vm_files().1);
+        let e = e.err().expect("an empty ROM");
         assert!(e.contains("no body"), "{e}");
-        let shared = shared(rest).expect("shared files");
 
         let dir = std::env::temp_dir().join(format!("shared-rom-{}", std::process::id()));
         let package = dir.join("guest.pkg");

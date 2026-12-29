@@ -23,10 +23,15 @@ fn a_package_is_made_proved_and_verified() {
         let dir = PathBuf::from(std::env::var(DIR).unwrap());
         return match role.as_str() {
             "make" => make(&dir),
-            "prove" => prove(&dir),
+            "make shared" => make_shared(&dir),
+            "bind to prove" => bind_to_prove(&dir),
+            "prove shared" => prove(&dir),
+            "verify shared" => verify(&dir, "shared.pkg"),
             "verify" => verify(&dir, "guest.pkg"),
             "import" => import_it(&dir),
             "verify the import" => verify(&dir, "imported.pkg"),
+            "prove short" => prove_short(&dir),
+            "verify short" => verify_short(&dir),
             other => panic!("no role {other}"),
         };
     }
@@ -35,7 +40,18 @@ fn a_package_is_made_proved_and_verified() {
     let files = dir.join("guest.pkg/files");
     let mut named = [MACROS, BUNDLE, ROM, TIERS].map(|f| (FILES[f].1, files.join(NAMES[f])));
     named[2].1 = dir.join("rom-link");
-    for role in ["make", "prove", "verify", "import", "verify the import"] {
+    for role in [
+        "make",
+        "make shared",
+        "bind to prove",
+        "prove shared",
+        "verify shared",
+        "verify",
+        "import",
+        "verify the import",
+        "prove short",
+        "verify short",
+    ] {
         let mut vars = vec![
             (ROLE, role.as_ref()),
             (DIR, dir.as_os_str()),
@@ -95,8 +111,8 @@ fn make(dir: &Path) {
     // Asks that can't be met.
     for (rungs, tiers, word) in [
         (65, None, "at most 64"),
-        (1, Some(&file[..]), "runs or entries"),
-        (0, Some(&file[..]), "runs or entries"),
+        (1, Some(&file[..]), "entries to make above the runs"),
+        (0, Some(&file[..]), "the program is not run"),
     ] {
         let new = NewProgram {
             rungs,
@@ -124,9 +140,73 @@ fn make(dir: &Path) {
     assert_eq!(left, 2, "the package and the link alone");
 }
 
+/// A package over a ROM shared by programs, which lacks three bodies of the run, and a copy whose file
+/// of own bodies lacks one of the three, pinned again by its key.
+fn make_shared(dir: &Path) {
+    let (shared, all, ids) = tests::shared_but_three(&guest(), INPUT);
+    let new = NewProgram {
+        elf: &guest(),
+        app: App::Digest,
+        output_len: None,
+        compression: ProofCompression::Four,
+        inputs: &[INPUT.to_vec()],
+        rungs: 0,
+        tiers: None,
+        shared: Some(&shared),
+    };
+    let vm = VmKey::of_this_build(None).unwrap();
+    let package = dir.join("shared.pkg");
+    let made = create(&vm, &new, &package).expect("made");
+    assert_eq!(made.own_bodies, 3);
+
+    let short = dir.join("short.pkg");
+    std::fs::create_dir_all(short.join("files")).unwrap();
+    std::fs::copy(package.join("guest.elf"), short.join("guest.elf")).unwrap();
+    for file in std::fs::read_dir(package.join("files")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), short.join("files").join(file.file_name())).unwrap();
+    }
+    let two = own_file(&tests::part(&all, &ids[..2]));
+    let mut key = ProgramKey::from_bytes(&read(&package.join("program.key")).unwrap()).unwrap();
+    key.own_bodies = Some(host::index_pin(&two).unwrap());
+    write(&short.join("files").join(OWN_BODIES), &two).unwrap();
+    write(&short.join("program.key"), &key.to_bytes()).unwrap();
+}
+
+/// The prover refuses, before it proves, a run whose bodies the package does not hold.
+fn prove_short(dir: &Path) {
+    let prover = Prover::bind(&dir.join("short.pkg")).expect("bound to prove");
+    let e = prover.covers(INPUT).unwrap_err();
+    assert!(e.contains("this run needs 1 level-1 bodies"), "{e}");
+    assert!(e.contains("refused before proving"), "{e}");
+}
+
+/// A verifier of the package that lacks a body refuses the proof the whole package takes.
+fn verify_short(dir: &Path) {
+    let proof = read(&dir.join("proof")).unwrap();
+    let verifier = Verifier::bind(&dir.join("short.pkg")).expect("bound to verify");
+    let e = verifier.verify_output(&proof, INPUT).unwrap_err();
+    assert!(e.contains("level 1 has 1 templates"), "{e}");
+}
+
+/// A package without a shared ROM lacks no body, whatever the run.
+fn bind_to_prove(dir: &Path) {
+    let prover = Prover::bind(&dir.join("guest.pkg")).expect("bound to prove");
+    prover.covers(INPUT).expect("no shared ROM");
+    prover.covers(&[7; 5000]).expect("no shared ROM");
+}
+
+/// The one proof, made under the package over a shared ROM. The other packages of the program pin the
+/// same tier file, and their verifiers take it too.
 fn prove(dir: &Path) {
-    let package = dir.join("guest.pkg");
+    let package = dir.join("shared.pkg");
     let prover = Prover::bind(&package).expect("bound to prove");
+    prover.covers(INPUT).expect("the package holds its bodies");
+    let e = prover.covers(&[7; 5000]).unwrap_err();
+    assert!(
+        e.contains("make the package again with this input too"),
+        "{e}"
+    );
     let e = Verifier::bind(&package).err().expect("one role a process");
     assert!(e.contains("in the other role"), "{e}");
     let elf = executor::elf::Elf::load(prover.elf()).unwrap();
@@ -140,7 +220,8 @@ fn prove(dir: &Path) {
     // The tier entries are built for the statement counted from a run: it is the prove's own.
     let counted = counted_statement(&elf, INPUT.to_vec()).unwrap();
     assert_eq!(format!("{counted:?}"), format!("{:?}", file.statement));
-    write(&dir.join("proof"), &file.to_published_bytes(level).unwrap()).unwrap();
+    let proof = file.to_published_bytes(level).unwrap();
+    write(&dir.join("proof"), &proof).unwrap();
 }
 
 /// Verifies the proof under `package`, then every output and slot that is not the proof's.
