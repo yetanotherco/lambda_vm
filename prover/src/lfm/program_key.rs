@@ -180,6 +180,23 @@ impl VmKey {
         Self::same("macro library", self.macros, mine.macros)
     }
 
+    /// Whether this build may make or check a package of this key: the key is this VM's, and this build
+    /// is one of the two it names. An entry's closing roots are the upper levels' programs, so a third
+    /// build would put its own programs in a package stamped for the two.
+    fn made_here(&self) -> Result<(), String> {
+        self.of_this_vm()?;
+        if ![self.verifier, self.prover].contains(&KC_SOURCE_DIGEST) {
+            return Err(format!(
+                "a VM key for the builds {}.. (verifier) and {}.. (prover), and this build is {}..: \
+                 make or check a package with one of those two: refused",
+                &hex(&self.verifier)[..16],
+                &hex(&self.prover)[..16],
+                &hex(&KC_SOURCE_DIGEST)[..16]
+            ));
+        }
+        Ok(())
+    }
+
     fn same(what: &str, theirs: [u8; 32], own: [u8; 32]) -> Result<(), String> {
         if theirs != own {
             return Err(format!(
@@ -819,7 +836,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     };
     bound_files::none_yet()?;
     absent(dst)?;
-    vm.of_this_vm()?;
+    vm.made_here()?;
     verifiable(new.compression)?;
     if new.rungs > TierBuilder::MOST_RUNGS {
         return Err(format!(
@@ -1211,7 +1228,7 @@ pub fn check(
 ) -> Result<Checked, String> {
     bound_files::none_yet()?;
     let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)?;
-    program.vm.of_this_vm()?;
+    program.vm.made_here()?;
     let elf = read(&package.join("guest.elf"))?;
     program.key.check(&elf)?;
     let tiers = read(&package.join("files").join(NAMES[TIERS]))?;
@@ -1519,6 +1536,46 @@ mod tests {
             let e = key.held(false).unwrap_err();
             assert!(e.contains(what), "{e}");
         }
+    }
+
+    /// ★ A build that is neither of the two a VM key names makes no package of that key and checks none:
+    /// the tier entries it would derive are its own upper levels'. Each of the two may do both.
+    #[test]
+    fn a_third_build_makes_and_checks_no_package() {
+        let (me, other) = (KC_SOURCE_DIGEST, [7; 32]);
+        let vm = |verifier, prover| VmKey {
+            verifier,
+            prover,
+            ..VmKey::of_this_build(None).unwrap()
+        };
+        for (verifier, prover) in [(me, me), (me, other), (other, me)] {
+            vm(verifier, prover).made_here().expect("one of the two");
+        }
+        let third = vm(other, [8; 32]);
+        third.of_this_vm().expect("this VM's in all but the stamps");
+        let refused = |e: String| {
+            assert!(e.contains("make or check a package with one of those two"), "{e}");
+        };
+        let dir = std::env::temp_dir().join(format!("third-build-{}", std::process::id()));
+        let package = dir.join("guest.pkg");
+        let new = NewProgram {
+            elf: b"never read",
+            app: App::Digest,
+            output_len: None,
+            compression: ProofCompression::Four,
+            inputs: &[],
+            rungs: 0,
+            tiers: None,
+            shared: None,
+        };
+        refused(create(&third, &new, &package).err().expect("a third build"));
+        assert!(!package.exists());
+        std::fs::create_dir_all(&package).unwrap();
+        let mut key = program(b"elf", |k| k.with_designb_tiers([5; 32]));
+        key.vm = third;
+        write(&package.join("program.key"), &key.to_bytes()).unwrap();
+        refused(check(&package, &[], None).err().expect("a third build"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The empty bundle of each build parses under that build's stamp alone, holds nothing, and
