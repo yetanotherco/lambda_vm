@@ -6771,7 +6771,7 @@ pub(super) fn prove_block_levels_routed(
                 .into(),
         );
     }
-    let over = prove_levels_with_base(
+    let over = crate::alloc_purge::purge_failed_job(prove_levels_with_base(
         program,
         base_options,
         format,
@@ -6784,7 +6784,7 @@ pub(super) fn prove_block_levels_routed(
             stream_wrap,
         },
         |sinks| one_machine_base(program, input, base_options, format, options, sinks),
-    )?;
+    ))?;
     let (base_proof, base_stamps) = over.base;
     Ok(LevelsRun {
         base_proof,

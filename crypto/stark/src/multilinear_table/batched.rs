@@ -1983,6 +1983,25 @@ impl<E: IsField> LadderState<E> {
     }
 }
 
+/// Charges a tree the host is about to build ([`logup::admit_host_tree`]):
+/// reached whenever the card declined it, for memory or not. A build without a
+/// card (`card_budget` 0) always builds here and charges nothing.
+fn charge_host_tree(
+    card_budget: u64,
+    rows: usize,
+    factors: usize,
+    interactions: usize,
+) -> Result<(), MlError> {
+    if card_budget == 0 {
+        return Ok(());
+    }
+    logup::admit_host_tree(logup::host_tree_bytes(
+        rows,
+        factors,
+        rows * interactions.next_power_of_two(),
+    ))
+}
+
 /// Bin `b` of `plan` ([`prove_ladders`]): its trees built from `lists`,
 /// their outputs absorbed, then its lockstep ladder; each of its members'
 /// claims after it, all into `state`. A bin's transcript work depends on the
@@ -2016,6 +2035,12 @@ where
     let queue = multilinear::round_slot::argue_round_slot()
         != multilinear::round_slot::RoundSlotSetting::Off;
     let host_built = |t: usize, list: &[Interaction<E>]| -> Result<BinTree<E>, MlError> {
+        charge_host_tree(
+            multilinear::gpu::reserve_budget(),
+            1usize << tables[class[t]].trace.num_vars(),
+            tables[class[t]].num_committed_columns(),
+            list.len(),
+        )?;
         // Lean: only the factors this tree's interactions read are lifted
         // (`LAMBDA_VM_ARGUE_HOST_TREE_LEAN`); the same layer either way.
         let layer = if logup::host_tree_lean() {
@@ -2178,6 +2203,15 @@ where
                 });
             }
             if on_card.is_none() && multilinear::gpu::wait_for_batched_tree_opening(rows, slots) {
+                let (tree, refusal) = attempt(true, false);
+                on_card = tree;
+                refused = refusal.or(refused);
+            }
+            // Only a refused promise: what more room can answer.
+            if on_card.is_none()
+                && refused.is_some()
+                && multilinear::gpu::give_back_next_upload(rows, slots)
+            {
                 let (tree, refusal) = attempt(true, false);
                 on_card = tree;
                 refused = refusal.or(refused);
