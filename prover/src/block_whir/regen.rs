@@ -737,6 +737,40 @@ fn an_uncovered_run_past_its_target_is_warned_of_with_both_figures() {
     }
 }
 
+/// ★ Under the slot plan a streamed chunk may drop, by its hand-out place, and
+/// no finish table may, tagged or not; a range of a block on several machines
+/// records nothing, so nothing of it drops.
+#[test]
+fn only_streamed_tables_drop_under_the_slot_plan() {
+    let recorder = Recorder::new(false);
+    recorder.lock().by_order = vec![
+        Some((StreamTable::Cpu, 0)),
+        // A word family's chunk: in its place, never rebuilt.
+        None,
+        Some((StreamTable::Cpu, 1)),
+    ];
+    recorder.commits_out_of_order();
+    // Two streamed chunks and a LOCAL_BYTES table, then a finish group.
+    recorder.committed(&[Some(2), Some(1), None]);
+    recorder.committed(&[Some(0), None]);
+    recorder.set_rest_base(3);
+    recorder.rest_tag(0, RegenFamily::Lt, 0);
+    recorder.rest_tag(1, RegenFamily::Lt, 1);
+    let drops = |slots| -> Vec<Option<(usize, u64)>> {
+        (0..5).map(|p| recorder.droppable(p, p, slots)).collect()
+    };
+    assert_eq!(drops(true), [Some((0, 2)), None, None, Some((0, 0)), None]);
+    assert_eq!(
+        drops(false),
+        [Some((0, 2)), None, None, Some((0, 0)), Some((1, 4))]
+    );
+
+    for mode in [RegenMode::Auto, RegenMode::Always, RegenMode::Shadow] {
+        assert!(block_recorder(true, mode, true).is_none(), "{mode:?}");
+        assert!(block_recorder(false, mode, true).is_some(), "{mode:?}");
+    }
+}
+
 /// `always` is refused under the slot plan and nowhere else; `auto` holds every table there unless
 /// a memory plan prices the block.
 #[test]
@@ -1120,6 +1154,21 @@ impl Recorder {
         self.lock().by_order.get(order).copied().flatten()
     }
 
+    /// The class and rank of the table at `place` in phase A's order, block
+    /// index `t`, when phase B can build it again: a streamed chunk (class 0,
+    /// its hand-out place), or a tagged table of the rest (class 1). The slot
+    /// plan (`slots`) packs the rest out of its order, so `t` does not name its
+    /// table there, and only streamed chunks may drop.
+    pub(crate) fn droppable(&self, place: usize, t: usize, slots: bool) -> Option<(usize, u64)> {
+        self.handout_place_of(place, t)
+            .and_then(|r| self.chunk_at(r).map(|_| (0, r as u64)))
+            .or_else(|| {
+                (!slots)
+                    .then(|| self.rest_at(t).map(|_| (1, t as u64)))
+                    .flatten()
+            })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Recorded> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1219,6 +1268,16 @@ pub(crate) fn recorder(mode: RegenMode, streams: bool) -> Option<Recorder> {
             None
         }
     }
+}
+
+/// [`recorder`] of one machine's block. A range of a block proved on several
+/// machines (`replicated`) has none: no memory plan prices it, so every one of
+/// its tables is held.
+pub(crate) fn block_recorder(replicated: bool, mode: RegenMode, streams: bool) -> Option<Recorder> {
+    if replicated {
+        return None;
+    }
+    recorder(mode, streams)
 }
 
 /// This thread's CPU time so far, in seconds (Linux,

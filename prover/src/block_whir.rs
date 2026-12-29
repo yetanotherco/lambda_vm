@@ -8939,17 +8939,16 @@ fn prove_streamed_on_host<'a>(
     // records' digest; a test may keep such chunks on the host instead.
     let keep_records =
         deviations.records_keep.unwrap_or(false) || (replicated && regen_mode.live());
-    let regen_recorder = (!replicated)
-        .then(|| regen::recorder(regen_mode, stream_form == TraceForm::Narrow))
-        .flatten()
-        .map(|recorder| {
-            if keep_records {
-                recorder.keep_records()
-            } else {
-                recorder
-            }
-        })
-        .map(std::sync::Arc::new);
+    let regen_recorder =
+        regen::block_recorder(replicated, regen_mode, stream_form == TraceForm::Narrow)
+            .map(|recorder| {
+                if keep_records {
+                    recorder.keep_records()
+                } else {
+                    recorder
+                }
+            })
+            .map(std::sync::Arc::new);
     let recorder = regen_recorder.as_deref();
     // Live regeneration's recorder: the rest's tables it can build again are
     // tagged as they are laid out (N3).
@@ -8984,17 +8983,7 @@ fn prove_streamed_on_host<'a>(
                 // hand-out order (KECCAK_RND's own groups:
                 // [`Recorder::handout_place_of`], which reads phase A's places).
                 std::sync::Arc::new(move |p| {
-                    let t = local_places.block_index_of(p)?;
-                    recorder
-                        .handout_place_of(p, t)
-                        .and_then(|r| recorder.chunk_at(r).map(|_| (0, r as u64)))
-                        // The slot plan packs the rest out of its order, so
-                        // `t` does not name its table there: held.
-                        .or_else(|| {
-                            (!slots)
-                                .then(|| recorder.rest_at(t).map(|_| (1, t as u64)))
-                                .flatten()
-                        })
+                    recorder.droppable(p, local_places.block_index_of(p)?, slots)
                 }),
                 &regen_windows,
                 regen_mode == regen::RegenMode::Always,
