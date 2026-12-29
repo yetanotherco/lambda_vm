@@ -3999,6 +3999,12 @@ fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, m
 
 /// Pins that must run under the deterministic settings rerun themselves in a
 /// child of the test binary.
+///
+/// The three pins of a two-leaf range file (`two_leaf_program_ids_are_pinned`, its twin at the
+/// production posture and `calls_blocks_statements_programs_and_files_are_pinned`) hold the programs
+/// the general build derives for its two leaves and their join. They take their fixture ELF only as
+/// clang 18.1.3 assembles it, so no workflow runs them: a change that moves level 1's program or the
+/// block's statement must run them by hand with that assembler's ELFs and record the new values.
 #[cfg(test)]
 pub(crate) mod pin_process {
     const FIXED: [&str; 2] = [

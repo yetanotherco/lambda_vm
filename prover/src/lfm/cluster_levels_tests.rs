@@ -2776,8 +2776,8 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         columns,
         [
-            "f02fbffbf8a77a516e77a2d4fcfad696fccf248fcb858bc9d61757cc2ad88c92",
-            "6c8a0bf0c9e63d6af574823a7fcdbe796ddaf7b7a3588ad763a7bb1f66ad8f39",
+            "ef5d84f62b03efe8f34f3d29f5b695eaff2587e358a00aa413dd0d179a6aca69",
+            "cf4c8248916d191446ac3c5551d0e10993d9a9f6b7c3bfa1e585cc8a4ad95001",
         ]
     );
     // The shipped join: the default profile's stop and last level, as the
@@ -2805,9 +2805,9 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         ids,
         [
-            "f06046c2884cb9508d8cee9cbb5c689898294dad8e6b92841efa8517f8e52c57",
-            "75b531110c350d871e6a8e7ffe0f5c5206a8e3a4a12707064b0bd4c4f34cf5c1",
-            "8d6465c3b728b6927c5c8d6101ae1c2470a05d0936713cc40b976fa87adaa56e",
+            "59bf9b9ec639ed29e738906b3594397a33f66defe415caa8820cd9b42ecb7c1a",
+            "3879389052951b4c8a029553e2f93678e84a4329ceb2276757c16922d5222833",
+            "8cd105a18c6aef0242316191382ccd3b1f776c73ff72b00af2d623cc20e81497",
         ]
     );
     // No leaf and no join carries `LFM_HASH`: no W-LFM program has a hash row.
@@ -2888,17 +2888,17 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
         observed,
         [
             // cut 9: the archived statement
-            "611489d3255ae529b1ccfe8307ce46dacc9c07b70d861918361201166c85f434",
+            "d8421a4742f0372365d0c82c3ccd5779226ad5e7888798cdb4807450ff2b9405",
             // cut 9: leaf 0, leaf 1, the join
-            "46f151cb2ee4a04cd28959c269ac006a23725766781ffbf01f61954e2518e817",
-            "df7ae67186ed6eb79f424d5e1d91fdf1f933ca70d57696c224a0dc17a45293fb",
-            "e0b1d6ce35799b5d1ac820d8199c5a36d7bebd1f26ed518e78eda5375bf2bf4c",
+            "d8386dc9b703ad6b1bb5eb264582f6d801db3116b99def561ba2d63aa4a3a516",
+            "642df25d1da88044a0c767eb0461e47c133271e0a170053bbc19ca6381b6c765",
+            "31c9e377591dee0dda9b51dd98c355ad50de9cf0d9decb16c8d721cbf95823d6",
             // cut 18: the archived statement
-            "8b2c12213670c31cb6191cb051eabf658d1408caed469c1cde900a85033f91dd",
+            "106984457e613cdfd8bec3f7f76066315bfe542af67566ee748f9ffb765dd4ee",
             // cut 18: leaf 0, leaf 1, the join
-            "fdba54c333188560fe186f042e2825b39849a69a1886f309439ec1505ef719fc",
-            "91d6f21e07906d30e75f33c7fe5a2a7b7f4018b7898836381d305461fb2e2069",
-            "2e37cba8ba14921100fd504fe42208bd9dc7e571533426ce166c670b687d6f68",
+            "2dd613d7eaac66dc66b353ed64718b33358209024a64d518713f69fc67251a51",
+            "ca4012e8d24b5d31e39bf62a2d52d782bcf24a98bc4568b74ffa891157e8a065",
+            "9e788de518a40124e52ae2af8330f6d23b51728730dff25e38c9f2c42da29aaf",
         ]
     );
 }
