@@ -8556,6 +8556,83 @@ mod canon_choice_tests {
         }
     }
 
+    /// What the choice reads of level 3 of `r` in a tier chain under `m`: its groups, whether it fits the
+    /// wrap, and whether its fixed columns open as a last level's ([`opens_as_last`]).
+    fn facts_of(r: &ProgramRows, m: ct::Mode) -> (usize, bool, bool) {
+        let (stop, last) = (ProofCompression::Four.stop(), ProofCompression::Four.last());
+        let LevelStop::Wrap { polys } = stop else {
+            panic!("compression 4 stops at the wrap");
+        };
+        let kind = ChainKind::TierClosing;
+        let _canon = ct::level_rows(*r, ROUNDS);
+        let (rate, levers) = level_format(3, last, kind, known_last(stop, 3));
+        let facts = || super::super::wlfm::wlfm_shape_facts(r, rate, &levers, ROUNDS);
+        let f = ct::trial(m, facts).expect("a shape");
+        let fits = fits_wrap_shapes(&f.shapes, last.rate, polys).expect("a size");
+        let opens = opens_as_last(kind, &f.shapes, &f.counts, last.rate).expect("a layout");
+        (f.sizes.len(), fits, opens)
+    }
+
+    /// The WHIR round form the block chains use (its default shrink).
+    const ROUNDS: Option<u8> = Some(multilinear::whir_chain::DEFAULT_SHRINK as u8);
+
+    /// ★ The tier choice asks a candidate whether it opens as the last level, and the natural layout,
+    /// which no level is built under, for its size alone.
+    /// - A tier that fits the wrap and spills its fixed columns is passed over, for one that opens.
+    /// - Where the natural layout fits and spills, a tier that does not fit the wrap is still refused:
+    ///   were the natural layout asked too, the choice would be tier 0, which needs a level more.
+    #[test]
+    fn the_tier_choice_asks_only_a_candidate_to_open_as_the_last_level() {
+        let pick = |r: ProgramRows| {
+            let c = ProofCompression::Four;
+            let kind = ChainKind::TierClosing;
+            canon_tier_for_test(r, ROUNDS, (c.stop(), 3), c.last(), kind).expect("a tier")
+        };
+        let level = |[balu, xalu, select, bitdec, lanes, hint, b3l, tail]: [usize; 8]| {
+            let real = [
+                249, balu, xalu, select, bitdec, lanes, hint, 56, b3l, tail, 0, 0, 0,
+            ];
+            rows(real, None)
+        };
+        let natural = ct::Mode::Natural;
+        for (real, tier) in [
+            ([34031, 118655, 22805, 33360, 24549, 15878, 9077, 38928], 6),
+            ([21928, 72227, 5754, 26534, 78914, 40912, 11125, 31499], 2),
+        ] {
+            let r = level(real);
+            let (groups, fits, opens) = facts_of(&r, natural);
+            assert!(
+                fits && opens,
+                "{real:?}: the natural layout is a last level"
+            );
+            let first = facts_of(&r, ct::Mode::Tier(0));
+            assert!(first.0 <= groups, "{real:?}: tier 0 keeps the groups");
+            assert_eq!((first.1, first.2), (true, false), "{real:?}: tier 0 spills");
+            assert_eq!(pick(r), tier, "{real:?}");
+            let chosen = facts_of(&r, ct::Mode::Tier(tier));
+            assert_eq!((chosen.1, chosen.2), (true, true), "{real:?}");
+        }
+        for (real, tier) in [
+            (
+                [45918, 346879, 55197, 28910, 233690, 188618, 19444, 75221],
+                1,
+            ),
+            ([56624, 113275, 13701, 12860, 69556, 41529, 36512, 21297], 4),
+        ] {
+            let r = level(real);
+            let (groups, fits, opens) = facts_of(&r, natural);
+            assert_eq!((fits, opens), (true, false), "{real:?}: natural spills");
+            let first = facts_of(&r, ct::Mode::Tier(0));
+            assert!(
+                first.0 <= groups && !first.1,
+                "{real:?}: only the wrap refuses tier 0"
+            );
+            assert_eq!(pick(r), tier, "{real:?}");
+            let chosen = facts_of(&r, ct::Mode::Tier(tier));
+            assert_eq!((chosen.1, chosen.2), (true, true), "{real:?}");
+        }
+    }
+
     /// Compression 1 then compression 2 in one process picks, at every level and row count,
     /// the tier a fresh process picks for compression 2 (and back again).
     #[test]
