@@ -113,7 +113,8 @@ pub enum ProgramCommand {
     /// package's verifier derives all it checks a proof against, in a process of its own, from that
     /// statement in a file with no last proof. One line an input, `PLAN` and a JSON object. Fails if an
     /// input would be refused, or if the package-time count, the prove and the verifier plan it
-    /// differently. The card is not used, and no proof is made or checked.
+    /// differently. No proof is made or checked. It runs in a host build alone, which plans as a card
+    /// build packs.
     PlanCheck {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]

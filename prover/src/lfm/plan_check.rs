@@ -396,66 +396,93 @@ fn unproved_file(
     .to_published_bytes(compression)
 }
 
-/// The refusals of a package's statement by kind: words of each one's message, on one line of its
-/// source, and that source.
-const SITES: [(&str, &str, &str, &str); 10] = [
+/// The refusals of a package's statement by kind: words of each one's message, the words that open it in
+/// its source, and that source.
+const SITES: [(&str, [&str; 2], &str, &str); 10] = [
     (
         "tier",
-        "no entry covers its rows",
+        ["no entry covers its rows", "and no entry covers its rows"],
         "lfm/levels.rs",
         include_str!("levels.rs"),
     ),
     (
         "tier",
-        "LFM groups, the tier rule's",
+        [
+            "LFM groups, the tier rule's",
+            "program of {} LFM groups, the tier rule's",
+        ],
         "lfm/levels.rs",
         include_str!("levels.rs"),
     ),
     (
         "body",
-        "templates the release key",
+        [
+            "templates the release key",
+            "level 1 has {} templates the release key",
+        ],
         "lfm/designb_host/verify.rs",
         include_str!("designb_host/verify.rs"),
     ),
     (
         "body",
-        "level-1 bodies that neither the package's ROM",
+        [
+            "level-1 bodies that neither",
+            "this run needs {} level-1 bodies that neither",
+        ],
         "lfm/designb_host/held.rs",
         include_str!("designb_host/held.rs"),
     ),
     (
         "record",
-        "a macro or bundle record names the template",
+        [
+            "a macro or bundle record names",
+            "verify: a macro or bundle record names the template",
+        ],
         "lfm/designb_host/verify.rs",
         include_str!("designb_host/verify.rs"),
     ),
     (
         "prepared stack",
-        "is not in the release key: refused",
+        [
+            "is not in the release key",
+            "the prepared stack [{}] (shapes {shapes:?}) is not in the release key",
+        ],
         "lfm/whir_block.rs",
         include_str!("whir_block.rs"),
     ),
     (
         "group cap",
-        "a block takes at most",
+        [
+            "groups; this one reached",
+            "a block takes at most {} groups; this one reached",
+        ],
         "block_whir.rs",
         include_str!("../block_whir.rs"),
     ),
     (
         "output",
-        "public bytes, the program's package",
+        [
+            "public bytes, the program's package",
+            "the proof states {n} public bytes, the program's package",
+        ],
         "lfm/program_key.rs",
         include_str!("program_key.rs"),
     ),
     (
         "file with no last proof",
-        "more were wanted",
+        [
+            "more were wanted",
+            "the encoding ends at byte {} and {n} more were wanted",
+        ],
         "lfm/wire.rs",
         include_str!("wire.rs"),
     ),
     (
         "package",
-        "a package made for another build's VM key",
+        [
+            "a package made for another build's",
+            "a package made for another build's VM key (its {what}",
+        ],
         "lfm/program_key.rs",
         include_str!("program_key.rs"),
     ),
@@ -464,10 +491,8 @@ const SITES: [(&str, &str, &str, &str); 10] = [
 /// The kind of the refusal `said` and the place in this build's source that words it; `None` for one
 /// not listed.
 pub fn site(said: &str) -> Option<(&'static str, String)> {
-    let (kind, words, file, text) = SITES.iter().find(|s| said.contains(s.1))?;
-    let at = text
-        .lines()
-        .position(|line| line.contains(words) && !line.trim_start().starts_with("//"))?;
+    let (kind, [_, opens], file, text) = SITES.iter().find(|s| said.contains(s.1[0]))?;
+    let at = text.lines().position(|line| line.contains(opens))?;
     Some((kind, format!("prover/src/{file}:{}", at + 1)))
 }
 
@@ -478,12 +503,14 @@ mod tests {
     /// Each listed refusal is still worded in its source.
     #[test]
     fn every_listed_refusal_has_a_place() {
-        for (kind, words, file, _) in SITES {
+        for (kind, [words, _], file, _) in SITES {
             let (found, at) =
                 site(words).unwrap_or_else(|| panic!("{words}: in no line of {file}"));
             assert_eq!(found, kind, "{words}");
             assert!(at.starts_with(&format!("prover/src/{file}:")), "{at}");
         }
         assert_eq!(site("another"), None);
+        let (end, _) = site(&end_of_derivation()).expect("the end of a planned file");
+        assert_eq!(end, "file with no last proof");
     }
 }

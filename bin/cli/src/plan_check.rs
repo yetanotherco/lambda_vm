@@ -224,6 +224,13 @@ pub fn run(
     full: bool,
     files: Option<&Path>,
 ) -> Result<(), String> {
+    if cfg!(feature = "cuda") {
+        return Err(
+            "a card build commits the prepared stacks on its card: plan with the host build \
+                    (--verifier names the build that verifies): refused"
+                .into(),
+        );
+    }
     let verifier = match verifier {
         Some(path) => path,
         None => std::env::current_exe().map_err(|e| format!("this program's own path: {e}"))?,
