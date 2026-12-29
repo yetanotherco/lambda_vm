@@ -487,19 +487,26 @@ impl TierFile {
     /// an entry states that table's size, the power of two that holds them. The words are the same
     /// for every program and every public output.
     pub(crate) fn holds_public_words(&self) -> Result<(), String> {
-        /// The PUBLIC table's place among an LFM level's groups.
-        const PUBLIC: usize = 7;
         let words = super::block_node::BlockLayout::top(super::whir_block::STATE_WORDS).total()
             + super::wlfm_leg::DIGEST_PUBLIC_WORDS
             + ID_WORDS;
+        self.holds_words(words)
+    }
+
+    /// Refuses a file with an entry whose last stated level has another PUBLIC table than one of `words`
+    /// public words, a row each, padded to a power of two. The count is the file's kind's: a block's on
+    /// one card, a wrap's in design W's list, a join's of so many leaves in a range file.
+    pub(crate) fn holds_words(&self, words: usize) -> Result<(), String> {
+        /// The PUBLIC table's place among an LFM level's groups.
+        const PUBLIC: usize = 7;
         let want = words.next_power_of_two() as u64;
         for (i, e) in self.entries.iter().enumerate() {
             let rows = e.last.lfm_chunks.get(PUBLIC).into_iter().flatten();
             let rows: u64 = rows.map(|&n| u64::from(n)).sum();
             if rows != want {
                 return Err(format!(
-                    "tier entry {i} has {rows} rows for the public words, a block's take {want}: \
-                     refused"
+                    "tier entry {i} has {rows} rows for the public words, its {words} words take \
+                     {want}: refused"
                 ));
             }
         }
@@ -620,8 +627,10 @@ fn load_tiers(
 }
 
 /// The one-card tier file at `path`: [`load_tiers`]'s, with a block's public words in every entry
-/// ([`TierFile::holds_public_words`]), which a prover and a verifier are held to alike. The range tier
-/// file and design W's list, whose last levels publish other words, have loaders of their own.
+/// ([`TierFile::holds_public_words`]), which a prover and a verifier are held to alike. Design W's list
+/// is held to a wrap's words where it is read ([`super::cluster_levels::WList::from_bytes`]); a range
+/// file's words follow from its leaf count, so it is held to them where that count is known
+/// ([`super::cluster_levels::range_file_words`]).
 fn load_one_card_tiers(path: Option<std::path::PathBuf>) -> Result<Option<LoadedTiers>, String> {
     let loaded = load_tiers(path, TIERS_ENV, 1)?;
     if let Some(l) = &loaded {

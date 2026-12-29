@@ -1621,6 +1621,8 @@ fn prove_range_wrap(
         if tier && index == 2 && !w {
             match super::designb_tier::release_range_tiers()? {
                 Some(file) => {
+                    file.holds_words(range_file_words(false, map.num_leaves()))
+                        .map_err(|e| format!("the range tier file: {e}"))?;
                     file.lookup(&super::designb_tier::level1_tier(artifacts))
                         .map_err(|e| format!("the range join (design B change U): {e}"))?;
                 }
@@ -2186,6 +2188,8 @@ fn check_range_compression(
                 drop(artifacts);
                 lap.stamp("range check join digest");
                 let file = super::designb_tier::required_range_tiers()?;
+                file.holds_words(range_file_words(false, leaves))
+                    .map_err(|e| format!("the range tier file: {e}"))?;
                 let last_artifacts = levels::tier_upper_last(
                     &join_child,
                     levels::TierBase {
@@ -4223,6 +4227,16 @@ impl WPlanBits {
     }
 }
 
+/// The public words of the last level of a range tier file's chains over `leaves` leaves (design W's with
+/// `w`): the block's, each leaf's and the join's columns digest and identity; under W the join's.
+pub(crate) fn range_file_words(w: bool, leaves: usize) -> usize {
+    let bits = WPlanBits::of_format();
+    match w {
+        true => bits.join_words(leaves),
+        false => bits.leaf_words(leaves + 1),
+    }
+}
+
 /// The W list's catalog class tag (its leaves' domain word).
 const W_LIST_CLASS_TAG: u64 = 0x5717;
 
@@ -4292,6 +4306,8 @@ impl WList {
         if file.entries.is_empty() || file.entries.iter().any(|e| e.levels != 2) {
             return Err("a W list entry states no single wrap: refused".into());
         }
+        file.holds_words(WPlanBits::of_format().wrap_words())
+            .map_err(|e| format!("the W list: {e}"))?;
         // One wrap identity, one wrap: entries (of two leaf tiers) that share a wrap identity
         // state the same shape and closing roots.
         let mut by_id: std::collections::BTreeMap<Commitment, &super::designb_tier::TierEntry> =
@@ -5433,6 +5449,8 @@ fn check_w_range(
     {
         return Err("the range tier file is not the W chain rule's of this W list: refused".into());
     }
+    file.holds_words(range_file_words(true, leaves))
+        .map_err(|e| format!("the range tier file: {e}"))?;
     let key = list.pair_key(children)?;
     let entry = file
         .lookup(&key)
@@ -5535,8 +5553,9 @@ mod w_tests {
     #[test]
     fn a_w_list_refuses_one_wrap_identity_with_two_wraps() {
         use super::super::designb_tier::TierEntry;
+        // Eight groups, the last a wrap's public words: 9, on 16 rows.
         let shape = |x: u32| crate::lfm::l1_key::LastShape {
-            lfm_chunks: vec![vec![x]],
+            lfm_chunks: [vec![vec![x]; 7], vec![vec![16]]].concat(),
             b3l: Default::default(),
             rounds: Some(3),
         };
@@ -5561,6 +5580,49 @@ mod w_tests {
                 .err()
                 .unwrap_or_else(|| panic!("one identity, another {what}: accepted"));
             assert!(e.contains("one wrap identity"), "{e}");
+        }
+        let mut other = entry(64, 1, 8, 7);
+        other.last.lfm_chunks[7] = vec![8];
+        let e = WList::new(vec![entry(32, 2, 8, 7), other]).err();
+        let e = e.expect("a block's words, not a wrap's");
+        assert!(
+            e.contains("tier entry 1 has 8 rows for the public words"),
+            "{e}"
+        );
+    }
+
+    /// ★ The words a range file's last level publishes are the ones the range verifier derives: over two
+    /// leaves 16, and under design W 18. A file whose entries state another table is refused, a
+    /// one-card file's 8 too.
+    #[test]
+    fn a_range_files_public_words_follow_from_its_leaves() {
+        use super::super::designb_tier::{TierEntry, TierFile};
+        assert_eq!(
+            (range_file_words(false, 2), range_file_words(true, 2)),
+            (16, 18)
+        );
+        let shape = |rows: u32| crate::lfm::l1_key::LastShape {
+            lfm_chunks: vec![vec![rows]; 8],
+            b3l: Default::default(),
+            rounds: Some(3),
+        };
+        let file = |rows: u32| {
+            let entry = TierEntry {
+                l1: shape(64),
+                levels: 4,
+                upper_ids: vec![[1; 32]; 2],
+                last: shape(rows),
+                last_roots: vec![[2; 32]],
+            };
+            TierFile::new_at(2, b"rule".to_vec(), vec![entry]).unwrap()
+        };
+        for (w, rows) in [(false, 16), (true, 32)] {
+            let words = range_file_words(w, 2);
+            file(rows).holds_words(words).expect("its own table");
+            for other in [8, rows / 2, rows * 2] {
+                let e = file(other).holds_words(words).unwrap_err();
+                assert!(e.contains("rows for the public words"), "{e}");
+            }
         }
     }
 
