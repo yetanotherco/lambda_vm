@@ -37,6 +37,10 @@ struct Bound {
 pub(crate) type OwnBodies = (PathBuf, [u8; 32]);
 
 /// The bound program's file of its own bodies, for the reader of the ROM.
+#[cfg_attr(
+    not(all(feature = "parallel", not(feature = "blake2b-320"))),
+    allow(dead_code)
+)]
 pub(crate) fn own_bodies() -> Option<&'static OwnBodies> {
     match SOURCE.get()? {
         Source::Package(bound) => bound.own_bodies.as_ref(),
