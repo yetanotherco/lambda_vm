@@ -486,7 +486,6 @@ impl TierFile {
     /// (its id and state, level 1's columns digest and identity), one row of its PUBLIC table each:
     /// an entry states that table's size, the power of two that holds them. The words are the same
     /// for every program and every public output.
-    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
     pub(crate) fn holds_public_words(&self) -> Result<(), String> {
         /// The PUBLIC table's place among an LFM level's groups.
         const PUBLIC: usize = 7;
@@ -620,13 +619,25 @@ fn load_tiers(
     Ok(Some(LoadedTiers { file, digest, path }))
 }
 
-/// The tier file at `env`, keyed by level `first`, read once a process; `None` when unset.
+/// The one-card tier file at `path`: [`load_tiers`]'s, with a block's public words in every entry
+/// ([`TierFile::holds_public_words`]), which a prover and a verifier are held to alike. The range tier
+/// file and design W's list, whose last levels publish other words, have loaders of their own.
+fn load_one_card_tiers(path: Option<std::path::PathBuf>) -> Result<Option<LoadedTiers>, String> {
+    let loaded = load_tiers(path, TIERS_ENV, 1)?;
+    if let Some(l) = &loaded {
+        let named = |e| format!("the tier file {} ({TIERS_ENV}): {e}", l.path);
+        l.file.holds_public_words().map_err(named)?;
+    }
+    Ok(loaded)
+}
+
+/// The tier file `load` reads at `env`, once a process; `None` when unset.
 fn tiers_at(
     cell: &'static std::sync::OnceLock<Result<Option<LoadedTiers>, String>>,
     env: &str,
-    first: u8,
+    load: impl Fn(Option<std::path::PathBuf>) -> Result<Option<LoadedTiers>, String>,
 ) -> Result<Option<&'static LoadedTiers>, String> {
-    cell.get_or_init(|| load_tiers(super::bound_files::named(env), env, first))
+    cell.get_or_init(|| load(super::bound_files::named(env)))
         .as_ref()
         .map(Option::as_ref)
         .map_err(Clone::clone)
@@ -636,14 +647,16 @@ fn tiers_at(
 fn loaded_tiers() -> Result<Option<&'static LoadedTiers>, String> {
     static FILE: std::sync::OnceLock<Result<Option<LoadedTiers>, String>> =
         std::sync::OnceLock::new();
-    tiers_at(&FILE, TIERS_ENV, 1)
+    tiers_at(&FILE, TIERS_ENV, load_one_card_tiers)
 }
 
 /// The range tier file as parsed (`LAMBDA_DESIGNB_RANGE_TIERS`), read once a process.
 fn loaded_range_tiers() -> Result<Option<&'static LoadedTiers>, String> {
     static FILE: std::sync::OnceLock<Result<Option<LoadedTiers>, String>> =
         std::sync::OnceLock::new();
-    tiers_at(&FILE, RANGE_TIERS_ENV, 2)
+    tiers_at(&FILE, RANGE_TIERS_ENV, |path| {
+        load_tiers(path, RANGE_TIERS_ENV, 2)
+    })
 }
 
 /// The one-card tier file's digest (of the bytes parsed) in a build that reads it under U.
@@ -805,6 +818,52 @@ mod tests {
             let file = TierFile::new(b"rule".to_vec(), vec![e]).unwrap();
             assert_eq!(file.holds_public_words().is_ok(), takes, "{rows}");
         }
+    }
+
+    /// ★ The one loader of the one-card tier file, which the prover's lookups and the verifier's pin
+    /// check both ask, refuses an entry with another count of public words, also one no proof uses. A
+    /// range file has a loader of its own, which does not ask.
+    #[test]
+    fn a_loaded_one_card_tier_file_has_a_blocks_public_words() {
+        let path = |first: u8| {
+            let name = format!("tiers-public-{}-{first}", std::process::id());
+            std::env::temp_dir().join(name)
+        };
+        let written = |first: u8, last_rows: u32| {
+            let entries = [(16, 8), (64, last_rows)].map(|(l1, rows)| {
+                let mut e = entry(l1);
+                e.levels = first + 2;
+                e.last.lfm_chunks = vec![vec![rows]; 8];
+                e
+            });
+            let file = TierFile::new_at(first, b"rule".to_vec(), entries.to_vec()).unwrap();
+            std::fs::write(path(first), file.to_bytes()).unwrap();
+            Some(path(first))
+        };
+        let good = load_one_card_tiers(written(1, 8)).expect("a block's words");
+        assert_eq!(good.expect("a file").file.entries.len(), 2);
+        let e = load_one_card_tiers(written(1, 16)).err().expect("refused");
+        assert!(e.contains("16 rows for the public words"), "{e}");
+        let range = load_tiers(written(2, 16), RANGE_TIERS_ENV, 2).expect("a range file");
+        assert!(range.is_some());
+        std::fs::remove_file(path(2)).unwrap();
+
+        // The process's own reader, in a process where the environment names the file.
+        let name =
+            "lfm::designb_tier::tests::a_loaded_one_card_tier_file_has_a_blocks_public_words";
+        let env = "TIERS_PUBLIC_CHILD";
+        if std::env::var_os(env).is_none() {
+            let file = written(1, 16).unwrap();
+            let vars = [(env, "1".as_ref()), (TIERS_ENV, file.as_os_str())];
+            assert!(!crate::lfm::bound_files::alone(name, &vars), "the parent");
+            std::fs::remove_file(path(1)).unwrap();
+            return;
+        }
+        for e in [release_tiers().err(), required_tiers().err()] {
+            let e = e.expect("refused");
+            assert!(e.contains("16 rows for the public words"), "{e}");
+        }
+        std::fs::remove_file(path(1)).unwrap();
     }
 
     /// The file reads back what it wrote, and refuses a flipped byte, a wrong order and a
