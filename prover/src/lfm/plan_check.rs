@@ -1,0 +1,489 @@
+//! What a prove of a run would state and what its package holds for it, with nothing proved: the
+//! prover's half of `cli plan-check`.
+//!
+//! [`Planner::plan`] runs the program and takes the prove's own steps up to its commitments:
+//! 1. the statement as a package is sized by it ([`estimate::counted_block`]);
+//! 2. the statement the prove packs, and its prepared roots
+//!    ([`packed_statement`](crate::block_whir::packed_statement));
+//! 3. level 1's plan and program from that statement, and its plan from the package's key alone;
+//! 4. the templates of level 1 against the package's bodies ([`held`]);
+//! 5. level 1's tier in the package's file.
+//!
+//! It ends in a file for the package's own verifier ([`Plan::file`]): a published proof with that
+//! statement, points of the right shape and NO last proof. The verifier derives everything it
+//! derives for a proof and refuses the file at the first byte of the last proof
+//! ([`end_of_derivation`]); a refusal anywhere before is one a real proof of the run would meet.
+//!
+//! A refusal is collected, never passed over: each step runs under its own guard, and a later step runs
+//! on what the earlier ones gave.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
+
+use super::*;
+use crate::block_whir::{BlockFormat, PreparedRoots, packed_statement};
+use crate::lfm::compiler::NUM_CHIPS;
+use crate::lfm::designb_tier::{level1_tier, release_tiers, tier_bytes, tier_rows};
+use crate::lfm::last_level::{
+    BLOCK_WIRE_CODE, LAST_FILE_MAGIC, block_file_version, put_group_point_sets,
+};
+use crate::lfm::levels::{level_plan_with, level1_plan, level1_program, level1_shape_for_tiers};
+use crate::lfm::verifier_key::KeyMode;
+use crate::lfm::whir_block::{PartsOf, PreparedRootsFrom, WhirBlockPlan};
+use crate::lfm::wlfm::{ProgramRows, WlfmArtifacts, group_point_shape};
+use crate::tables::types::FEE;
+
+/// A package as a prover without a card plans under it. The package is read, not bound: only a
+/// binding holds it to a build's stamp, and the verifier that reads [`Plan::file`] binds it.
+pub struct Planner {
+    program: ProgramKey,
+    key: VerifierKey,
+    elf: Vec<u8>,
+    parsed: Elf,
+    held: held::Held,
+    /// The ROM is the VM's empty one: its verifier derives every body itself.
+    derives_bodies: bool,
+    macros: PathBuf,
+}
+
+/// A step that refused, and what it said.
+#[derive(Clone, Debug)]
+pub struct Refusal {
+    pub step: &'static str,
+    pub said: String,
+}
+
+/// Level 1's tier under the package.
+#[derive(Clone, Copy, Debug)]
+pub struct TierFound {
+    /// The rows of the run's own tier, and of the entry taken.
+    pub own_rows: u64,
+    pub entry_rows: u64,
+    /// The file has the run's own tier.
+    pub exact: bool,
+}
+
+/// What [`Planner::plan`] found.
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub cycles: usize,
+    pub tables: usize,
+    pub groups: usize,
+    pub runtime_pages: u64,
+    /// Level 1's rows by chip: the emitted program's, and the count pass's under the package's key.
+    pub rows: Option<[usize; NUM_CHIPS]>,
+    pub counted_rows: Option<[usize; NUM_CHIPS]>,
+    pub tier: Option<TierFound>,
+    /// Level 1's templates: needed, in the ROM, among the program's own.
+    pub bodies: Option<[usize; 3]>,
+    /// The statement ids of the count, of the prove's packing and of the plan under the package's key.
+    pub ids: [Option<String>; 3],
+    pub refusals: Vec<Refusal>,
+    /// Where two plans differ, the first place of each comparison.
+    pub differ: Vec<String>,
+    /// The published file with no last proof.
+    pub file: Option<Vec<u8>>,
+    /// Seconds by step.
+    pub seconds: Vec<(&'static str, f64)>,
+}
+
+/// How the verifier's refusal of [`Plan::file`] ends when it derived all it derives before the last
+/// proof: the decoder's words at the proof's first byte.
+pub fn end_of_derivation() -> String {
+    Reader::new(&[]).take(4).expect_err("no byte is there")
+}
+
+impl Plan {
+    /// `f`'s result, or its refusal (a panic is one) kept under `step`.
+    fn step<T>(&mut self, step: &'static str, f: impl FnOnce() -> Result<T, String>) -> Option<T> {
+        let t = Instant::now();
+        let done = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+            let said = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied());
+            Err(format!("panicked: {}", said.unwrap_or("no message")))
+        });
+        self.seconds.push((step, t.elapsed().as_secs_f64()));
+        done.map_err(|said| self.refusals.push(Refusal { step, said }))
+            .ok()
+    }
+}
+
+/// The first field two statements differ in.
+fn difference(a: &OwnedBlockStatement, b: &OwnedBlockStatement) -> Option<String> {
+    let at = |name: &str, a: String, b: String| (a != b).then(|| format!("{name}: {a} / {b}"));
+    let first = |name: &str, a: &[String], b: &[String]| {
+        if a.len() != b.len() {
+            return Some(format!("{name}: {} / {} entries", a.len(), b.len()));
+        }
+        let i = (0..a.len()).find(|&i| a[i] != b[i])?;
+        Some(format!("{name}[{i}]: {} / {}", a[i], b[i]))
+    };
+    let each = |v: &mut dyn Iterator<Item = String>| v.collect::<Vec<_>>();
+    let pages = |s: &OwnedBlockStatement| {
+        each(
+            &mut s
+                .runtime_page_ranges
+                .iter()
+                .map(|r| format!("{:#x}+{}", r.base, r.count)),
+        )
+    };
+    let heights = |s: &OwnedBlockStatement| each(&mut s.table_num_vars.iter().map(u8::to_string));
+    let groups = |s: &OwnedBlockStatement| each(&mut s.groups.iter().map(|g| format!("{g:?}")));
+    let counts = |s: &OwnedBlockStatement| format!("{:?}", s.table_counts);
+    at("table counts", counts(a), counts(b))
+        .or_else(|| {
+            let words = |s: &OwnedBlockStatement| {
+                format!(
+                    "{:?} {:?} {:?}",
+                    s.fused_memory, s.word_memory, s.call_tables
+                )
+            };
+            at("memory and call tables", words(a), words(b))
+        })
+        .or_else(|| first("table heights", &heights(a), &heights(b)))
+        .or_else(|| first("runtime pages", &pages(a), &pages(b)))
+        .or_else(|| {
+            at(
+                "private pages",
+                a.num_private_input_pages.to_string(),
+                b.num_private_input_pages.to_string(),
+            )
+        })
+        .or_else(|| at("output", hex(&a.public_output), hex(&b.public_output)))
+        .or_else(|| first("groups", &groups(a), &groups(b)))
+}
+
+impl Planner {
+    /// Reads `package`: its key, and its files under the key's pins. The process takes the package's tier
+    /// file, macro library and prover's bundle as its own, so one process plans for one package.
+    pub fn open(package: &Path) -> Result<Self, String> {
+        bound_files::none_yet()?;
+        let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)?;
+        program.vm.of_this_vm()?;
+        let elf = read(&package.join("guest.elf"))?;
+        let key = program.joined(false)?;
+        key.check(&elf)?;
+        let file = |name: &str| package.join("files").join(name);
+        let tiers = read(&file(NAMES[TIERS]))?;
+        if key.designb_tiers() != Some(TierFile::digest(&tiers)) {
+            return Err("the tier file is not the one the program key pins: refused".into());
+        }
+        one_card_tiers(&tiers, program.compression)?;
+        let pin = key.designb_rom().ok_or("the program's key pins no ROM")?;
+        let (rom, own) = (file(NAMES[ROM]), file(OWN_BODIES));
+        let own = program.own_bodies.map(|pin| (own.as_path(), pin));
+        let held = held::Held::read((&rom, pin), own)?;
+        let parsed = Elf::load(&elf).map_err(|e| format!("ELF: {e}"))?;
+        let macros = file(NAMES[MACROS]);
+        let top = sched2::MacroTop::of_bytes(read(&macros)?)?;
+        if key.designb_macros() != Some(top.digest) {
+            return Err("the macro library is not the one the program key pins: refused".into());
+        }
+        // Level 1 is paged by the prover's bundle, which only the build it was made for reads. Its rows
+        // and its templates are the same without it.
+        let bundle = file(PROVER_BUNDLE);
+        let bundled = program.vm.held(true).is_ok() && program.prover_bundle.is_some();
+        if bundled && Some(*blake3::hash(&read(&bundle)?).as_bytes()) != program.prover_bundle {
+            return Err("the prover's bundle is not the one the program key pins: refused".into());
+        }
+        if !bundled {
+            eprintln!(
+                "PLAN CHECK: the package's prover is another build: its bundle is not read, and level \
+                 1's page order is not the one it proves"
+            );
+        }
+        // SAFETY: a plan's command opens its package before it starts a thread.
+        unsafe {
+            std::env::set_var(FILES[TIERS].1, file(NAMES[TIERS]));
+            std::env::set_var(FILES[MACROS].1, &macros);
+            if bundled {
+                std::env::set_var(FILES[BUNDLE].1, &bundle);
+            }
+        }
+        release_tiers()?.ok_or("the package's tier file was not taken")?;
+        Ok(Self {
+            derives_bodies: pin == program.vm.rom,
+            macros,
+            program,
+            key,
+            elf,
+            parsed,
+            held,
+        })
+    }
+
+    /// The program key's digest ([`ProgramKey::digest`]).
+    pub fn key(&self) -> [u8; 32] {
+        self.program.digest()
+    }
+
+    /// A verifier's plan of `statement` under the package's key, which builds no prepared column.
+    fn keyed(&self, statement: &OwnedBlockStatement) -> Result<WhirBlockPlan, String> {
+        let format = BlockFormat::DEFAULT;
+        level_plan_with(
+            self.elf.as_slice().into(),
+            &crate::lfm::proof::block_base_options_under(&format.zf),
+            &format,
+            statement.view(),
+            PreparedRootsFrom::Verifier(KeyMode::Strict(&self.key)),
+            Some(crate::lfm::merkle_cap::CapMux::Packed),
+            false,
+        )
+    }
+
+    /// Plans the run on `input`.
+    pub fn plan(&self, input: &[u8]) -> Plan {
+        let mut out = Plan::default();
+        let counted = out.step("count", || {
+            estimate::counted_block(&self.parsed, input.to_vec()).map_err(|e| e.to_string())
+        });
+        let counted = counted.map(|(layout, statement)| {
+            out.cycles = layout.cycles;
+            statement
+        });
+        let packed = out.step("pack", || {
+            let (format, opts, options) = crate::lfm::levels::default_block_base()?;
+            packed_statement(self.elf.as_slice().into(), input, &opts, &format, &options)
+                .map_err(|e| e.to_string())
+        });
+        if let (Some(a), Some((b, _))) = (&counted, &packed)
+            && let Some(what) = difference(a, b)
+        {
+            out.differ.push(format!("count / prove: {what}"));
+        }
+        // The statement a proof would make; without one, what the count gives.
+        let (statement, roots) = match (packed, &counted) {
+            (Some((statement, roots)), _) => (statement, Some(roots)),
+            (None, Some(counted)) => (counted.clone(), None),
+            (None, None) => return out,
+        };
+        out.tables = statement.table_num_vars.len();
+        out.groups = statement.groups.len();
+        out.runtime_pages = statement.runtime_page_ranges.iter().map(|r| r.count).sum();
+        out.step("output", || self.program.takes(&statement.public_output));
+
+        let keyed = out.step("plan under the key", || self.keyed(&statement));
+        out.ids[2] = keyed.as_ref().map(|p| hex(p.id()));
+        let proved = roots.and_then(|roots| {
+            out.step("the prover's plan", || self.prover_plan(&statement, &roots))
+        });
+        out.ids[1] = proved.as_ref().map(|p| hex(p.id()));
+        match counted {
+            // Equal in every field: one statement, one id.
+            Some(counted) if difference(&counted, &statement).is_none() => {
+                out.ids[0] = out.ids[1].clone().or(out.ids[2].clone());
+            }
+            Some(counted) => {
+                let plan = out.step("the count under the key", || self.keyed(&counted));
+                out.ids[0] = plan.map(|p| hex(p.id()));
+            }
+            None => {}
+        }
+        if let (Some(a), Some(b)) = (&proved, &keyed) {
+            let of = |p: &WhirBlockPlan| -> Vec<_> {
+                let one = p.prepared().iter();
+                one.map(|s| (s.group, s.tables.clone(), s.roots.clone()))
+                    .collect()
+            };
+            if of(a) != of(b) {
+                out.differ.push("prove / key: the prepared stacks".into());
+            }
+        }
+        if let Some(plan) = &keyed {
+            out.counted_rows = out.step("count of level 1", || {
+                let workers = rayon::current_num_threads();
+                let counts = plan.count_parts(PartsOf::Closed, workers)?;
+                let lean = plan.closed_block_builder().b3_lean();
+                Ok(crate::lfm::pieces::plan_pieces(&counts, lean)?.totals)
+            });
+        }
+        let Some(plan) = proved.as_ref().or(keyed.as_ref()) else {
+            return out;
+        };
+        out.rows = out.step("level 1's program", || {
+            let program = level1_program(plan)?.0;
+            crate::lfm::designb_host::join_v3_checks()?;
+            Ok(ProgramRows::of(&program).real)
+        });
+        if let (Some(a), Some(b)) = (out.rows, out.counted_rows)
+            && a != b
+        {
+            out.differ
+                .push(format!("program / count: level 1's rows {a:?} / {b:?}"));
+        }
+        if let Some(needed) = out.step("level 1's bodies", || host::derived_bodies(plan)) {
+            let (shared, own) = self.held.count(&needed);
+            out.bodies = Some([needed.len(), shared, own]);
+            if !self.derives_bodies {
+                let named = || {
+                    let top = sched2::MacroTop::of_bytes(read(&self.macros)?)?;
+                    sched2::MacroFile::of_top(top)?.named_templates()
+                };
+                out.step("bodies in the package", || {
+                    let needed = needed.iter().map(|(h, b)| (*h, &**b)).collect();
+                    self.held.covers(&needed, named)
+                });
+            }
+        }
+        let Some(rows) = out.rows.or(out.counted_rows) else {
+            return out;
+        };
+        let compression = self.program.compression;
+        let own = out.step("level 1's own tier", || {
+            crate::lfm::levels::on_own_tiers(|| level1_shape_for_tiers(plan, rows, compression))
+        });
+        let found = out.step("tier", || level1_shape_for_tiers(plan, rows, compression));
+        if let (Some((_, own)), Some((_, found))) = (&own, &found) {
+            let [own, found] = [own, found].map(|b| level1_tier(&b.artifacts));
+            out.tier = Some(TierFound {
+                own_rows: tier_rows(&own),
+                entry_rows: tier_rows(&found),
+                exact: tier_bytes(&own) == tier_bytes(&found),
+            });
+        }
+        if let Some((_, build)) = found.or(own) {
+            out.file = out.step("the file", || {
+                unproved_file(&statement, &build.artifacts, compression)
+            });
+        }
+        out
+    }
+
+    /// Level 1's plan as the prove makes it, from its own prepared roots.
+    fn prover_plan(
+        &self,
+        statement: &OwnedBlockStatement,
+        roots: &[PreparedRoots],
+    ) -> Result<WhirBlockPlan, String> {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let elf = self.elf.as_slice();
+        level1_plan(elf.into(), &opts, &format, statement.view(), roots)
+    }
+}
+
+/// The published file of `statement` whose level 1 is `level1`, with a point for each of its groups and
+/// no byte of a last proof.
+fn unproved_file(
+    statement: &OwnedBlockStatement,
+    level1: &WlfmArtifacts,
+    compression: ProofCompression,
+) -> Result<Vec<u8>, String> {
+    let points: Vec<Vec<FEE>> = group_point_shape(level1)?
+        .iter()
+        .enumerate()
+        .map(|(g, heights)| {
+            let most = heights.iter().copied().max().unwrap_or_default();
+            // Any point does; no two coordinates alike.
+            (0..most)
+                .map(|i| FEE::from(((g as u64 + 1) << 32) + 7919 * (i as u64 + 1)))
+                .collect()
+        })
+        .collect();
+    let mut last = LAST_FILE_MAGIC.to_vec();
+    last.extend([
+        block_file_version(compression),
+        compression.code(),
+        BLOCK_WIRE_CODE,
+    ]);
+    put_group_point_sets(&mut last, &[points])?;
+    BlockLevelsFile {
+        statement: statement.clone(),
+        last_level: last,
+    }
+    .to_published_bytes(compression)
+}
+
+/// The refusals of a package's statement by kind: words of each one's message, on one line of its
+/// source, and that source.
+const SITES: [(&str, &str, &str, &str); 10] = [
+    (
+        "tier",
+        "no entry covers its rows",
+        "lfm/levels.rs",
+        include_str!("levels.rs"),
+    ),
+    (
+        "tier",
+        "LFM groups, the tier rule's",
+        "lfm/levels.rs",
+        include_str!("levels.rs"),
+    ),
+    (
+        "body",
+        "templates the release key",
+        "lfm/designb_host/verify.rs",
+        include_str!("designb_host/verify.rs"),
+    ),
+    (
+        "body",
+        "level-1 bodies that neither the package's ROM",
+        "lfm/designb_host/held.rs",
+        include_str!("designb_host/held.rs"),
+    ),
+    (
+        "record",
+        "a macro or bundle record names the template",
+        "lfm/designb_host/verify.rs",
+        include_str!("designb_host/verify.rs"),
+    ),
+    (
+        "prepared stack",
+        "is not in the release key: refused",
+        "lfm/whir_block.rs",
+        include_str!("whir_block.rs"),
+    ),
+    (
+        "group cap",
+        "a block takes at most",
+        "block_whir.rs",
+        include_str!("../block_whir.rs"),
+    ),
+    (
+        "output",
+        "public bytes, the program's package",
+        "lfm/program_key.rs",
+        include_str!("program_key.rs"),
+    ),
+    (
+        "file with no last proof",
+        "more were wanted",
+        "lfm/wire.rs",
+        include_str!("wire.rs"),
+    ),
+    (
+        "package",
+        "a package made for another build's VM key",
+        "lfm/program_key.rs",
+        include_str!("program_key.rs"),
+    ),
+];
+
+/// The kind of the refusal `said` and the place in this build's source that words it; `None` for one
+/// not listed.
+pub fn site(said: &str) -> Option<(&'static str, String)> {
+    let (kind, words, file, text) = SITES.iter().find(|s| said.contains(s.1))?;
+    let at = text
+        .lines()
+        .position(|line| line.contains(words) && !line.trim_start().starts_with("//"))?;
+    Some((kind, format!("prover/src/{file}:{}", at + 1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each listed refusal is still worded in its source.
+    #[test]
+    fn every_listed_refusal_has_a_place() {
+        for (kind, words, file, _) in SITES {
+            let (found, at) =
+                site(words).unwrap_or_else(|| panic!("{words}: in no line of {file}"));
+            assert_eq!(found, kind, "{words}");
+            assert!(at.starts_with(&format!("prover/src/{file}:")), "{at}");
+        }
+        assert_eq!(site("another"), None);
+    }
+}

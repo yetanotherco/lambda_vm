@@ -1377,6 +1377,9 @@ impl Verifier {
     }
 }
 
+#[path = "plan_check.rs"]
+pub mod plan_check;
+
 #[cfg(all(test, feature = "test-security"))]
 #[path = "program_key_flow_tests.rs"]
 mod flow_tests;

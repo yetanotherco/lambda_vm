@@ -107,6 +107,32 @@ pub enum ProgramCommand {
         macros: Option<PathBuf>,
     },
 
+    /// Say whether a package's proofs of some inputs would be refused, with nothing proved
+    ///
+    /// Each input is run, and planned as `prove-program` plans it up to its commitments; then the
+    /// package's verifier derives all it checks a proof against, in a process of its own, from that
+    /// statement in a file with no last proof. One line an input, `PLAN` and a JSON object. Fails if an
+    /// input would be refused, or if the package-time count, the prove and the verifier plan it
+    /// differently. The card is not used, and no proof is made or checked.
+    PlanCheck {
+        /// The program's package
+        #[arg(value_hint = ValueHint::DirPath)]
+        package: PathBuf,
+        /// An input the program is run on (repeatable)
+        #[arg(long, required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
+        input: Vec<PathBuf>,
+        /// The command line program of the build the package's verifier is (default: this one)
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        verifier: Option<PathBuf>,
+        /// The verifier also derives level 1 whole and compares it with what it took from the files
+        #[arg(long)]
+        full: bool,
+        /// Keep each input's planned file here, `<input>.plan`: a published file with no last proof, which
+        /// `verify-program` refuses. It holds the statement a proof of the input would make
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        files: Option<PathBuf>,
+    },
+
     /// Make the package of the ethrex guest from its tuned release files
     ///
     /// The files are the ones the release words name (`LAMBDA_DESIGNB_*`), each held to the
@@ -296,6 +322,13 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             }
             Ok(())
         }
+        ProgramCommand::PlanCheck {
+            package,
+            input,
+            verifier,
+            full,
+            files,
+        } => crate::plan_check::run(&package, &input, verifier, full, files.as_deref()),
         ProgramCommand::ImportRelease {
             vm,
             elf,

@@ -106,6 +106,8 @@ struct Cli {
 
 mod estimate;
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+mod plan_check;
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 mod program;
 
 #[derive(Subcommand)]

@@ -60,11 +60,20 @@ impl Held {
         }
     }
 
+    /// Of the templates `needed`: how many the package's ROM holds, and how many the program's own file.
+    pub(crate) fn count(&self, needed: &RomMap) -> (usize, usize) {
+        let of = |held: &dyn Fn(&u128) -> bool| needed.keys().filter(|h| held(h)).count();
+        (
+            of(&|h| self.shared.contains(h)),
+            of(&|h| self.own.contains_key(h)),
+        )
+    }
+
     /// Whether the package's verifier finds each template of `needed` where it looks for it: in the ROM,
     /// or in the program's own file, there the same body in full. An own body that a record of the macro
     /// library names (`named`, asked only when an own body is needed) is refused whether or not this run's
     /// verifier would take that record: no package is made of such a ROM and library. Says what was compared.
-    fn covers(
+    pub(crate) fn covers(
         &self,
         needed: &BTreeMap<u128, &Body>,
         named: impl FnOnce() -> Result<HashSet<u128>, String>,

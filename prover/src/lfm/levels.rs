@@ -6535,7 +6535,7 @@ pub(crate) fn level1_plan(
 /// setup for its pieces ([`level1_arena_pieces`]) made beside the compile's rows and join: it
 /// reads only the instructions, which the first pass leaves. The same program whichever path
 /// lands its arena.
-fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
+pub(crate) fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     use super::builder::census_hook as hook;
     // PoC (design B piece 5): the walk records its census scopes, and the program is paged.
     hook::ON.with(|o| o.set(true));
