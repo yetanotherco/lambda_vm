@@ -332,7 +332,7 @@ pub struct LfmBuilder {
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     closed_digest: [u8; 32],
     /// The body crate's pieces ([`kc_piece`]): `None` runs every piece's body as today.
-    #[cfg(any(test, feature = "canon-tiers"))]
+    #[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
     pieces: Option<Box<kc_piece::PieceLib>>,
 }
 
@@ -372,7 +372,7 @@ impl KcCodes {
     }
 }
 
-#[cfg(any(test, feature = "canon-tiers"))]
+#[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
 pub(crate) mod kc_piece;
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
@@ -1709,7 +1709,7 @@ impl LfmBuilder {
         let glue = self.pieces.as_ref().is_some_and(|l| l.glue);
         #[cfg(all(not(test), feature = "canon-tiers"))]
         let glue = false;
-        #[cfg(any(test, feature = "canon-tiers"))]
+        #[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
         if self.pieces.is_some() && self.gate.is_none() && (census_hook::strip() || glue) {
             let first = self.next_addr;
             census_hook::STREAM.with(|s| {
@@ -1727,7 +1727,7 @@ impl LfmBuilder {
             return (0..count as u64).map(|i| Ext(Addr(first + i))).collect();
         }
         // The verifier's walk under a stamping library: one row for the run.
-        #[cfg(any(test, feature = "canon-tiers"))]
+        #[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
         if self.pieces.is_some() && !census_hook::strip() {
             let first = self.next_addr;
             if self.stamp_hints(arena, *at, count) {
