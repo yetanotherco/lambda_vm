@@ -1554,7 +1554,10 @@ mod tests {
         let third = vm(other, [8; 32]);
         third.of_this_vm().expect("this VM's in all but the stamps");
         let refused = |e: String| {
-            assert!(e.contains("make or check a package with one of those two"), "{e}");
+            assert!(
+                e.contains("make or check a package with one of those two"),
+                "{e}"
+            );
         };
         let dir = std::env::temp_dir().join(format!("third-build-{}", std::process::id()));
         let package = dir.join("guest.pkg");

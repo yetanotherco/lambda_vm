@@ -443,15 +443,19 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
 }
 
-/// What a verify takes from the package without deriving it again, and what settles it. The advice to
-/// run `check-package` is left out for an ethrex package: it may be a tuned release's, whose files
+/// What a verify takes from the package without deriving it again, and what settles it: the key pins it
+/// all, `check-package` derives the roots and the entries. The advice to run it is left out for an ethrex package: it may be a tuned release's, whose files
 /// `check-package` refuses because the ELF alone does not give them.
 fn trusted(app: App) -> String {
-    let said = "The package's prepared roots and tier entries were not derived from its ELF here: \
-                compare the program key with a known-good one";
+    let said = "The package's prepared roots, its tier entries and any ROM, macro library or bundle it \
+                was made with were not derived from its ELF here: compare the program key with a \
+                known-good one";
     match app {
         App::Ethrex => said.into(),
-        App::Raw | App::Digest => format!("{said}, or derive them with `check-package`"),
+        App::Raw | App::Digest => format!(
+            "{said}, or derive the roots and the entries with `check-package`, which holds a shared \
+             ROM and macro library to your copies"
+        ),
     }
 }
 
