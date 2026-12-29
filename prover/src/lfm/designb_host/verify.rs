@@ -27,10 +27,10 @@ use super::super::wlfm::{ProgramRows, TableRows, TableSource, WlfmArtifacts};
 use super::{Body, Entry, NONE, NUM_CHIPS, Page, RomMap, compiler};
 use crate::tables::types::{FE, FEE};
 
-/// The environment variable that names the release key's level-1 ROM file (`DBROM004`).
+/// The environment variable that names the release key's level-1 ROM file (`DBROM005`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
-/// The environment variable that names the release macros of K and C groups (`DBMAC005`,
+/// The environment variable that names the release macros of K and C groups (`DBMAC006`,
 /// [`super::sched2::MacroFile`]). Unset: every group is emitted (the walk as before).
 #[cfg(feature = "canon-tiers")]
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
@@ -527,26 +527,26 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
     .map_err(Clone::clone)
 }
 
-/// A ROM file as the release build writes it (`DBROM004`, little endian): the magic, the ROM's
+/// A ROM file as the release build writes it (`DBROM005`, little endian): the magic, the ROM's
 /// index digest ([`rom_index`]: what the verifier key's ROM pin holds), the body count, the index
 /// (per body, in strictly increasing id order: its template id (u128), its byte length (u64) and
 /// the BLAKE3 of its bytes), then the bodies in index order, each its label, instruction count,
 /// word count, first value word, and per chip its rows, width and cells (a canonical u64 constant
 /// and a u32 word each). `DBROM002` (one digest over every body, recomputed in full on every load)
 /// is refused by name.
-pub(crate) const ROM_MAGIC: &[u8; 8] = b"DBROM004";
+pub(crate) const ROM_MAGIC: &[u8; 8] = b"DBROM005";
 
 /// Bytes of one index entry: id, length, digest.
 const ROM_ENTRY: usize = 16 + 8 + 32;
 
-/// A `DBROM004` file's index as read: each body's id, byte range and digest, and the index digest
+/// A `DBROM005` file's index as read: each body's id, byte range and digest, and the index digest
 /// recomputed over the index and this build's format constants.
 pub(crate) struct RomIndex {
     pub(crate) digest: [u8; 32],
     pub(crate) bodies: Vec<(u128, std::ops::Range<usize>, [u8; 32])>,
 }
 
-/// ★ The index of a `DBROM004` file and its digest, BLAKE3 over a domain string, the body count,
+/// ★ The index of a `DBROM005` file and its digest, BLAKE3 over a domain string, the body count,
 /// the index bytes, and the format constants a key carries (the canonical tier rule's digest and
 /// the release constant list, as `DBROM002`'s digest hashed them): so a ROM made under other
 /// constants has another digest. Refuses another magic (`DBROM002` by name), a truncated index, a
@@ -593,7 +593,7 @@ fn rom_index_of(d: &[u8], len: usize) -> Result<RomIndex, String> {
     Ok(RomIndex { digest, bodies })
 }
 
-/// ★ The digest a verifier key's ROM pin holds for the `DBROM004` file `d`: the index bytes hashed
+/// ★ The digest a verifier key's ROM pin holds for the `DBROM005` file `d`: the index bytes hashed
 /// ([`index_digest`]) as the header's count delimits them, with nothing else read (no id, length or
 /// body looked at), so the pin is checked before any structure of the file is parsed
 /// ([`pin_then_parse`]); [`rom_index`] then parses the index of a pinned file. Refuses another magic
@@ -603,19 +603,26 @@ pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
     if magic == b"DBROM002" {
         return Err(
             "a DBROM002 file (the ROM format before per-body digests): refused; give the release's \
-             DBROM004 ROM"
+             DBROM005 ROM"
                 .into(),
         );
     }
     if magic == b"DBROM003" {
         return Err(
             "a DBROM003 file, whose bodies publish the block's output and read one program's root \
-             among the VM's constants: refused; give the release's DBROM004 ROM"
+             among the VM's constants: refused; give the release's DBROM005 ROM"
+                .into(),
+        );
+    }
+    if magic == b"DBROM004" {
+        return Err(
+            "a DBROM004 file, whose body ids do not cover a template's width, word count and \
+             first value word: refused; give the release's DBROM005 ROM"
                 .into(),
         );
     }
     if magic != ROM_MAGIC {
-        return Err("not a DBROM004 file".into());
+        return Err("not a DBROM005 file".into());
     }
     let n = u64::from_le_bytes(
         d.get(40..48)
@@ -631,7 +638,7 @@ pub(crate) fn index_pin(d: &[u8]) -> Result<[u8; 32], String> {
     Ok(index_digest(n, index))
 }
 
-/// ★ A `DBROM004` file's bodies ([`rom_index`] first): each body's bytes held to its index digest,
+/// ★ A `DBROM005` file's bodies ([`rom_index`] first): each body's bytes held to its index digest,
 /// then parsed and checked on its own, beside the others ([`parse_body`]). Every rule `DBROM002`'s
 /// reader checked on one body holds here per body; the order and the digest over all bodies are
 /// the index's (the release tool runs the whole-ROM checks before it writes the file).
@@ -796,7 +803,7 @@ pub(crate) fn named_body_bytes(b: &Body, named: (&str, u32)) -> Vec<u8> {
     v
 }
 
-/// ★ The `DBROM004` file of bodies given as bytes ([`named_body_bytes`]), each under its id ([`parse_rom`]'s
+/// ★ The `DBROM005` file of bodies given as bytes ([`named_body_bytes`]), each under its id ([`parse_rom`]'s
 /// inverse): the index in id order, its digest in the header ([`rom_index`]'s rule).
 #[cfg(any(test, feature = "designb-v3"))]
 pub(crate) fn rom_file_of_bodies(mut all: Vec<(u128, Vec<u8>)>) -> Vec<u8> {
@@ -3054,7 +3061,7 @@ pub(crate) mod tests {
         check_premises(&k, &touch).expect("reads across two touching extents");
     }
 
-    /// A `DBROM004` file of `bodies`, each stored under the id given with these bytes, in the
+    /// A `DBROM005` file of `bodies`, each stored under the id given with these bytes, in the
     /// order given (the index entries as listed; the reader wants them in id order).
     fn rom_raw(bodies: &[(u128, Vec<u8>)]) -> Vec<u8> {
         let mut index = Vec::new();
@@ -3094,9 +3101,11 @@ pub(crate) mod tests {
         assert!(refused(&two).contains("a DBROM002 file"));
         two[..8].copy_from_slice(b"DBROM003");
         assert!(refused(&two).contains("a DBROM003 file"));
+        two[..8].copy_from_slice(b"DBROM004");
+        assert!(refused(&two).contains("a DBROM004 file"));
         let mut magic = good.clone();
         magic[7] = b'9';
-        assert!(refused(&magic).contains("not a DBROM004 file"));
+        assert!(refused(&magic).contains("not a DBROM005 file"));
         // A program's own bodies beside a shared ROM: under their pin alone, none of the ROM's.
         let of = |h: u128, b: &Body| rom_file([(h, b)].into_iter());
         let (shared, own) = (of(ia, &a), of(ib, &b));
@@ -3142,17 +3151,21 @@ pub(crate) mod tests {
         let wide = body(&[(0, 9)], 3);
         let e = refused(&rom_raw(&[(body_id(&wide), body_bytes(&wide))]));
         assert!(e.contains("word 9"), "{e}");
-        // Value words that start past the body's words (the id covers neither count).
+        // Value words that start past the body's words. The id covers both counts, so each file here
+        // states the id of the body it holds.
         let mut past = body(&[(0, 0), (1, 0)], 3);
         past.val0 = 4;
-        assert_eq!(body_id(&past), ia);
-        let e = refused(&rom_raw(&[(ia, body_bytes(&past))]));
+        assert_ne!(body_id(&past), ia);
+        let e = refused(&rom_raw(&[(body_id(&past), body_bytes(&past))]));
         assert!(e.contains("value words start at 4 of 3"), "{e}");
         // More words than the three fixed ones and one a cell: 5 of two cells read, 6 do not.
         let mut many = body(&[(0, 0), (1, 0)], 5);
-        parse_rom(&rom_file([(ia, &many)].into_iter())).expect("a word a cell");
+        let five = body_id(&many);
+        assert_ne!(five, ia, "the word count is in the id");
+        parse_rom(&rom_file([(five, &many)].into_iter())).expect("a word a cell");
+        assert!(refused(&rom_raw(&[(ia, body_bytes(&many))])).contains("not its template's id"));
         (many.n_words, many.val0) = (6, 6);
-        let e = refused(&rom_raw(&[(ia, body_bytes(&many))]));
+        let e = refused(&rom_raw(&[(body_id(&many), body_bytes(&many))]));
         assert!(e.contains("6 words for 2 cells"), "{e}");
         // A body with a byte past its end.
         let mut extra = body_bytes(&a);
@@ -3273,7 +3286,7 @@ pub(crate) mod tests {
             std::time::Duration::ZERO,
         );
         let why = pin_then_parse(&junk, Some(pin), || panic!("parsed")).unwrap_err();
-        assert!(why.contains("not a DBROM004 file: refused before"), "{why}");
+        assert!(why.contains("not a DBROM005 file: refused before"), "{why}");
     }
 
     /// ★ The release macros are taken only under a key that pins their digest: with no key, under

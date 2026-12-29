@@ -91,7 +91,7 @@ pub fn kc_bundle_of_proofs(
     }
 }
 
-/// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM004`): its index
+/// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM005`): its index
 /// digest, which covers every body through the body's own digest in the index (`lean_plan
 /// rompin`). Given only for a file the verifier's reader takes whole: the index (ids strictly
 /// increasing, bodies tiling the file), every body held to its index digest, and every body's rules
@@ -350,8 +350,8 @@ mod tests {
         let (_, file) = super::super::designb_host::verify::release_macros()
             .expect("read")
             .expect("given");
-        // The ROM and the macros the bundle is for: the ones read here, whose pins (`DBROM004`'s and
-        // `DBMAC005`'s) are not those a format-3 bundle states.
+        // The ROM and the macros the bundle is for: the ones read here, whose pins (`DBROM005`'s and
+        // `DBMAC006`'s) are not those a format-3 bundle states.
         let rom = super::super::designb_host::verify::release_key()
             .expect("read")
             .expect("given")

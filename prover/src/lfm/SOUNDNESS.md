@@ -279,7 +279,7 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   read, and a read of one of the body's own cells comes after its write. What
   a body reads by a fixed address is a release constant; everything else it
   reads from outside is a word of its leaf. The rows are the compiler's, so
-  (U′) holds inside the body by the layout above. The file (`DBROM004`)
+  (U′) holds inside the body by the layout above. The file (`DBROM005`)
   starts with an index: per body its id, length and BLAKE3. The verifier key
   pins the index digest (over a domain string, the index and the format
   constants: the canonical tier rule and the release constant list), and the

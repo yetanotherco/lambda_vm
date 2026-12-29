@@ -478,10 +478,11 @@ impl MemoStore {
     }
 }
 
-/// A memo index's magic. Version 5: the keys hold a program's roots by their addresses alone
-/// ([`release_rel`]).
+/// A memo index's magic. Version 6: the records name bodies by ids that cover the whole template
+/// ([`super::super::body_id`]); since version 5 the keys hold a program's roots by their addresses
+/// alone ([`release_rel`]).
 #[cfg(test)]
-const MEMO_INDEX: &[u8; 8] = b"S2MIDX05";
+const MEMO_INDEX: &[u8; 8] = b"S2MIDX06";
 
 /// A release memo read lazily: its index in memory, a record read from the file the first
 /// time its key is asked for.
@@ -498,6 +499,12 @@ impl MemoIndex {
             return Err(format!(
                 "{path}.idx: a memo of version 4, whose keys hold a program's root values: no group \
                  has such a key now: make the memo again: refused"
+            ));
+        }
+        if d.starts_with(b"S2MIDX05") {
+            return Err(format!(
+                "{path}.idx: a memo of version 5, whose records name bodies by ids this build does \
+                 not make: make the memo again: refused"
             ));
         }
         if d.len() < 16 || &d[..8] != MEMO_INDEX {
@@ -592,7 +599,7 @@ pub(super) fn rc4_bytes(v: &mut Vec<u8>, r: &Rc) {
     }
 }
 
-/// One record of a `DBMAC005` file (little endian, LEB128 counts and words): the record's bodies
+/// One record of a `DBMAC006` file (little endian, LEB128 counts and words): the record's bodies
 /// once each (16 bytes each, in first use), then per run its body's number, its count and width,
 /// a flag for a stride that is not all zero (then the strides, zigzag), and its recipes
 /// ([`rc4_bytes`]); then the literal lanes, the three bases, the outputs, the `unread` offsets

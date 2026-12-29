@@ -4073,7 +4073,7 @@ fn macro_key_class(key: &str) -> Option<char> {
 }
 
 /// The magic of a release macro file ([`macros_bytes`], [`MacroFile`]).
-const MACROS_MAGIC: &[u8; 8] = b"DBMAC005";
+const MACROS_MAGIC: &[u8; 8] = b"DBMAC006";
 
 /// The width in bytes of the suite's macro digests (the header's and each record's). A file
 /// states its width (the byte after the magic); a file of another width is refused by name.
@@ -4097,8 +4097,8 @@ enum MacroPart {
 /// chosen (BLAKE3 in its derive-key mode, a context per part).
 fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
     let mut h = blake3::Hasher::new_derive_key(match part {
-        MacroPart::Header => "lambda-vm DBMAC005 header",
-        MacroPart::Record => "lambda-vm DBMAC005 record",
+        MacroPart::Header => "lambda-vm DBMAC006 header",
+        MacroPart::Record => "lambda-vm DBMAC006 record",
     });
     for p in pieces {
         h.update(p);
@@ -4365,27 +4365,27 @@ impl MacroTop {
         Self::read(MacroSrc::File(f), len)
     }
 
-    /// ★ A `DBMAC005` file (little endian) starts with the magic, the width of its digests (one
+    /// ★ A `DBMAC006` file (little endian) starts with the magic, the width of its digests (one
     /// byte, the suite's [`MACRO_DIGEST`]), the header's digest ([`macro_header_digest`]) and the
     /// header's length; then the header ([`MacroFile::of_top`]) and the records. Reads the header
-    /// and checks it against the stated digest. Refuses a `DBMAC003` or `DBMAC004` file by name, a file of
+    /// and checks it against the stated digest. Refuses a `DBMAC003`, `DBMAC004` or `DBMAC005` file by name, a file of
     /// another digest width by name, a truncated top or header, a header digest that differs and
     /// a read the system refuses (its error named).
     fn read(src: MacroSrc, len: usize) -> Result<Self, String> {
         let top = src
             .read(0, MACROS_TOP.min(len))
             .map_err(|e| format!("reading its first bytes: {e}"))?;
-        for old in ["DBMAC003", "DBMAC004"] {
+        for old in ["DBMAC003", "DBMAC004", "DBMAC005"] {
             if top.starts_with(old.as_bytes()) {
-                return Err(format!("a {old} file: this verifier reads DBMAC005 only"));
+                return Err(format!("a {old} file: this verifier reads DBMAC006 only"));
             }
         }
         if top.len() < 9 || &top[..8] != MACROS_MAGIC {
-            return Err("not a DBMAC005 file".into());
+            return Err("not a DBMAC006 file".into());
         }
         if top[8] as usize != MACRO_DIGEST {
             return Err(format!(
-                "a DBMAC005 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
+                "a DBMAC006 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
                 top[8]
             ));
         }
@@ -4414,7 +4414,7 @@ impl MacroTop {
     }
 }
 
-/// A release macro file (`DBMAC005`). [`MacroTop`] reads and checks its header against the
+/// A release macro file (`DBMAC006`). [`MacroTop`] reads and checks its header against the
 /// header's digest (the digest a verifier key pins); [`Self::of_top`] parses it and indexes every
 /// key. A record is read, checked against its digest in the header, decoded and checked the first
 /// time it is asked for ([`Self::get`]), and kept: a verify reads, hashes and decodes only the few
@@ -4959,7 +4959,7 @@ mod tests {
         assert!(refused(&d).contains(differs));
         let mut d = good.clone();
         d[8] = 40;
-        assert!(refused(&d).contains("a DBMAC005 file of 40-byte digests"));
+        assert!(refused(&d).contains("a DBMAC006 file of 40-byte digests"));
         // The header's digest is of its own domain: the same bytes hashed as a record (or with
         // plain BLAKE3) are not it.
         let hl = u64::from_le_bytes(good[MACROS_TOP - 8..MACROS_TOP].try_into().unwrap()) as usize;
@@ -4970,9 +4970,9 @@ mod tests {
         assert_ne!(*blake3::hash(head).as_bytes(), header);
         let mut d = good.clone();
         d[0] = b'X';
-        assert!(refused(&d).contains("not a DBMAC005 file"));
+        assert!(refused(&d).contains("not a DBMAC006 file"));
         let mut d = good.clone();
-        for old in ["DBMAC003", "DBMAC004"] {
+        for old in ["DBMAC003", "DBMAC004", "DBMAC005"] {
             d[..8].copy_from_slice(old.as_bytes());
             assert!(refused(&d).contains(&format!("a {old} file")));
         }
@@ -5518,14 +5518,23 @@ mod tests {
         let mut rows = fresh();
         rows.rows[c] += 1;
         refused(rows, "another row count");
-        // The id hashes a chip's rows and cells but not its width.
+        // ★ The id covers what a template states beside its cells: three bodies of the same cells
+        // that differ in one such field each have three ids, none of them the honest one's.
+        let id = |change: fn(&mut Body, usize)| {
+            let mut b = fresh();
+            change(&mut b, c);
+            super::super::body_id(&b)
+        };
+        let ids = [
+            h,
+            id(|b, c| b.width[c] += 1),
+            id(|b, _| b.val0 += 1),
+            id(|b, _| b.n_words += 1),
+        ];
+        let distinct: std::collections::BTreeSet<u128> = ids.into_iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "{ids:032x?}");
         let mut wide = fresh();
         wide.width[c] += 1;
-        assert_eq!(
-            super::super::body_id(&wide),
-            h,
-            "the width is not in the id"
-        );
         refused(wide, "another width");
     }
 
@@ -6150,7 +6159,7 @@ mod tests {
                 );
                 ix
             });
-        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC005` file), the verifier's
+        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC006` file), the verifier's
         // walk with them: frozen, K and C groups captured on a hit.
         let macros = std::env::var("S2_MACROS").ok().map(|path| {
             let m = parse_macros(&std::fs::read(&path).expect("the macro file"))

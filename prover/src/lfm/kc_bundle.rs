@@ -26,7 +26,9 @@
 //! decoded at a record's first use, where the verifier holds them to the record with the same check
 //! as items it searched itself. Pinned with the rest of the file by the version-7 key's bit 4.
 //! Format version 5 has version 4's layout: its keys state the prologue's layout and no program's
-//! root, and a template says which of its fresh rows answer pooled requests.
+//! root, and a template says which of its fresh rows answer pooled requests. Version 6 has the same
+//! layout: its templates and records name bodies by ids that cover the whole template
+//! ([`super::designb_host::body_id`]).
 //!
 //! The loader ([`KcBundle::parse`]) refuses by name: another magic, version or domain, another
 //! source digest, a truncated or overlong file, a section out of order or with a repeated digest,
@@ -60,7 +62,7 @@ type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
 
 /// The bundle's magic and its format version.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
-pub(crate) const KC_BUNDLE_VERSION: u32 = 5;
+pub(crate) const KC_BUNDLE_VERSION: u32 = 6;
 
 /// The bundle file the verifier reads (pinned by the version-7 key).
 pub(crate) const KC_BUNDLE_ENV: &str = "LAMBDA_DESIGNB_KC_BUNDLE";
