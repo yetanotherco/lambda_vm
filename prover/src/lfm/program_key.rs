@@ -564,13 +564,7 @@ impl SharedFiles {
         let macros = top.digest;
         let library = sched2::MacroFile::of_top(top).map_err(named)?;
         library.check_records().map_err(named)?;
-        // Each record as a verify uses it: a template it names is taken from the ROM alone.
-        let facts = bodies
-            .iter()
-            .map(|(h, b)| (*h, host::Facts::of(b)))
-            .collect();
-        sched2::units::check_macros(&library, &bodies, &facts)
-            .map_err(|e| named(format!("under the shared ROM: {e}: refused")))?;
+        library_fits(&library, &bodies).map_err(named)?;
         Ok(Self {
             rom_file,
             macros_file,
@@ -622,6 +616,15 @@ impl SharedFiles {
         }
         Ok(own.len())
     }
+}
+
+/// Refuses a macro library with a record that is not usable under the ROM of `bodies`: each one as a verify
+/// uses it, whose templates are taken from the ROM alone.
+fn library_fits(library: &sched2::MacroFile, bodies: &RomMap) -> Result<(), String> {
+    let facts = bodies.iter().map(|(h, b)| (*h, host::Facts::of(b)));
+    sched2::units::check_macros(library, bodies, &facts.collect())
+        .map(drop)
+        .map_err(|e| format!("under the ROM beside it: {e}: refused"))
 }
 
 /// Refuses two bodies under one template id.
@@ -961,6 +964,7 @@ pub fn import(
 
     let mut files: Vec<(&str, Vec<u8>)> = Vec::new();
     let mut names_list = None;
+    let (mut library, mut bodies) = (None, RomMap::default());
     for (file, (name, env)) in FILES.iter().enumerate() {
         let path = std::env::var_os(env).map(PathBuf::from);
         let pin = pins.get(file).copied().flatten();
@@ -993,11 +997,11 @@ pub fn import(
         match file {
             MACROS => {
                 let top = sched2::MacroTop::of_bytes(bytes.clone()).map_err(named)?;
-                sched2::MacroFile::of_top(top)
-                    .and_then(|m| m.check_records())
-                    .map_err(named)?;
+                let read = sched2::MacroFile::of_top(top).map_err(named)?;
+                read.check_records().map_err(named)?;
+                library = Some(read);
             }
-            ROM => drop(host::parse_rom(&bytes).map_err(named)?),
+            ROM => bodies = host::parse_rom(&bytes).map_err(named)?,
             BUNDLE => bundle_of(&bytes, &vm.verifier, &joined, elf).map_err(named)?,
             TIERS => drop(one_card_tiers(&bytes, compression).map_err(named)?),
             RANGE_TIERS => {
@@ -1041,6 +1045,10 @@ pub fn import(
             }
         }
         files.push((NAMES[file], bytes));
+    }
+    if let Some(library) = &library {
+        let named = |e| format!("the release's {}: {e}", FILES[MACROS].0);
+        library_fits(library, &bodies).map_err(named)?;
     }
     if names_list.is_some() {
         return Err(format!(
@@ -1141,6 +1149,10 @@ impl Prover {
     /// Binds this process to prove the program of `package`, once. A prove in it then refuses, before
     /// level 1 is proved, a run that needs a level-1 body the package's files do not hold where its
     /// verifier looks for it ([`held`]): its verifier would refuse the proof.
+    ///
+    /// Run one prove at a time in the process: that answer is kept once a process, so of two proves that
+    /// overlap one could be let through on the other's, or refused for want of its own. The verifier
+    /// refuses a proof that lacks a body in any case.
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, true)?;
         super::release_files::hold_program(&key)?;
@@ -1723,7 +1735,7 @@ mod tests {
         let e = SharedFiles::of(own_file(&bodies), macros).err();
         let e = e.expect("a record names a body the ROM lacks");
         assert!(
-            e.contains("the shared macro library: under the shared ROM"),
+            e.contains("the shared macro library: under the ROM beside it"),
             "{e}"
         );
         assert!(e.contains(&format!("{h:032x}")), "{e}");

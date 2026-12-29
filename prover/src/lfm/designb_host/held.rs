@@ -24,7 +24,9 @@ static HELD: OnceLock<Held> = OnceLock::new();
 
 type Verdict = Result<String, String>;
 
-/// The verdict to come on the level 1 whose check began last.
+/// The verdict to come on the level 1 whose check began last. One a process: two proves that overlap could
+/// take each other's. No command runs two in a process bound to a package, and a library caller is told so
+/// ([`crate::lfm::program_key::Prover::bind`]).
 static VERDICT: Mutex<Option<mpsc::Receiver<Verdict>>> = Mutex::new(None);
 
 fn verdict() -> std::sync::MutexGuard<'static, Option<mpsc::Receiver<Verdict>>> {

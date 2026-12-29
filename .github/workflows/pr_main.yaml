@@ -453,6 +453,7 @@ jobs:
                 | test(a_pieces_body_names_what_its_key_and_ports_hold) | test(a_captured_name_is_seen)
                 | test(a_loaded_one_card_tier_file_has_a_blocks_public_words) | test(a_macro_gate_counts_a_guest_by_its_captures_alone)
                 | test(a_macro_record_takes_no_body_of_the_programs_own) | test(a_run_needs_only_what_its_package_holds)
+                | test(a_pinned_roms_ids_are_read_by_the_whole_readers_rules)
                 | test(a_w_list_refuses_one_wrap_identity_with_two_wraps) | test(a_range_files_public_words_follow_from_its_leaves)
                 | test(release_constants_are_checked_by_word) | test(rom_reader_refuses_malformed_keys)
                 | test(kc_replay_is_verifier_only)

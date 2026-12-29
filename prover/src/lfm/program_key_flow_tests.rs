@@ -28,6 +28,7 @@ fn a_package_is_made_proved_and_verified() {
             "verify shared" => verify(&dir, "shared.pkg"),
             "verify" => verify(&dir, "guest.pkg"),
             "import" => import_it(&dir),
+            "import a library that does not fit" => import_unfit(&dir),
             "verify the import" => verify(&dir, "imported.pkg"),
             "verify a wrong length" => verify_a_wrong_length(&dir),
             "prove short" => prove_short(&dir),
@@ -46,6 +47,7 @@ fn a_package_is_made_proved_and_verified() {
         "prove shared",
         "verify shared",
         "verify",
+        "import a library that does not fit",
         "import",
         "verify the import",
         "verify a wrong length",
@@ -59,6 +61,18 @@ fn a_package_is_made_proved_and_verified() {
         ];
         if role == "import" {
             vars.extend(named.iter().map(|(env, path)| (*env, path.as_os_str())));
+        }
+        let library = dir.join("library");
+        if role == "import a library that does not fit" {
+            let plan = host::tests::plan_with_macro_groups(&guest());
+            std::fs::write(&library, sched2::macros_of(&plan).0).unwrap();
+            // The release's ROM and tier file, and this library in place of its own.
+            vars.extend(
+                named[2..]
+                    .iter()
+                    .map(|(env, path)| (*env, path.as_os_str())),
+            );
+            vars.push((FILES[MACROS].1, library.as_os_str()));
         }
         let t = std::time::Instant::now();
         assert!(!bound_files::alone(NAME, &vars), "the parent");
@@ -267,6 +281,23 @@ fn verify(dir: &Path, package: &str) {
     assert!(e.contains("a digest's"), "{e}");
     let e = verifier.verify_ethrex(&proof, None).unwrap_err();
     assert!(e.contains("not an ethrex guest"), "{e}");
+}
+
+/// A release whose macro library names bodies that its ROM lacks, each file the one its key pins: no
+/// package is made of it.
+fn import_unfit(dir: &Path) {
+    let made = ProgramKey::from_bytes(&read(&dir.join("guest.pkg/program.key")).unwrap()).unwrap();
+    let library = sched2::MacroTop::of_bytes(read(&dir.join("library")).unwrap()).unwrap();
+    let key = VerifierKey::from_elf(&guest())
+        .unwrap()
+        .with_designb_tiers(made.key.designb_tiers().unwrap())
+        .with_designb_rom(made.vm.rom)
+        .with_designb_macros(library.digest);
+    let (vm, no) = (VmKey::of_this_build(None).unwrap(), dir.join("no.pkg"));
+    let of = (App::Digest, SLOT_BYTES as u32);
+    let e = import(&vm, &guest(), of, made.compression, (key, None), &no).unwrap_err();
+    assert!(e.contains("under the ROM beside it: macro "), "{e}");
+    assert!(!no.exists());
 }
 
 /// The made package's files as a release would name them: by the environment, under one key that pins

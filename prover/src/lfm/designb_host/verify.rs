@@ -451,8 +451,9 @@ pub(crate) fn own_bodies_of(
     }
 }
 
-/// The template ids of the ROM file at `path`, whose index is held to `pin` before an id of it is read.
-/// Reads the index alone: that each body is its digest's is not looked at.
+/// The template ids of the ROM file at `path`, whose index is held to `pin` before an id of it is read, then
+/// to every rule of [`rom_index`], the file's length included. No body is read: that each is its digest's is
+/// the verifier's to check.
 #[cfg(feature = "designb-v3")]
 pub(crate) fn pinned_ids(
     path: &std::path::Path,
@@ -462,6 +463,7 @@ pub(crate) fn pinned_ids(
     let named = |e: String| format!("{}: {e}", path.display());
     let failed = |e: std::io::Error| named(e.to_string());
     let mut file = std::fs::File::open(path).map_err(failed)?;
+    let len = file.metadata().map_err(failed)?.len();
     let mut top = vec![0; 48];
     file.read_exact(&mut top).map_err(failed)?;
     let n = u64::from_le_bytes(top[40..].try_into().expect("8 bytes"));
@@ -471,8 +473,9 @@ pub(crate) fn pinned_ids(
     if index_pin(&top).map_err(named)? != *pin {
         return Err(named("not the file the program key pins: refused".into()));
     }
-    let id = |e: &[u8]| u128::from_le_bytes(e[..16].try_into().expect("16 bytes"));
-    Ok(top[48..].chunks_exact(ROM_ENTRY).map(id).collect())
+    let len = usize::try_from(len).map_err(|e| named(e.to_string()))?;
+    let index = rom_index_of(&top, len).map_err(named)?;
+    Ok(index.bodies.into_iter().map(|b| b.0).collect())
 }
 
 /// Whether a ROM file is named and was read ([`KEY_ENV`]). Parses nothing.
@@ -550,6 +553,11 @@ pub(crate) struct RomIndex {
 /// header digest that is not the one recomputed, ids not strictly increasing, and body lengths
 /// that do not tile the rest of the file exactly. Looks at no body's bytes.
 pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
+    rom_index_of(d, d.len())
+}
+
+/// [`rom_index`] of a file of `len` bytes whose header and index `d` begins with.
+fn rom_index_of(d: &[u8], len: usize) -> Result<RomIndex, String> {
     let digest = index_pin(d)?;
     let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
     let n = u64::from_le_bytes(d[40..48].try_into().expect("8 bytes"));
@@ -570,17 +578,17 @@ pub(crate) fn rom_index(d: &[u8]) -> Result<RomIndex, String> {
                 "index entry {b} ({h:032x}): the ids are not strictly increasing"
             ));
         }
-        let len = u64::from_le_bytes(e[16..24].try_into().expect("8 bytes"));
-        let end = usize::try_from(len)
+        let size = u64::from_le_bytes(e[16..24].try_into().expect("8 bytes"));
+        let end = usize::try_from(size)
             .ok()
             .and_then(|l| at.checked_add(l))
-            .filter(|&end| end <= d.len())
-            .ok_or_else(|| format!("body {b} ({h:032x}): {len} bytes past the file's end"))?;
+            .filter(|&end| end <= len)
+            .ok_or_else(|| format!("body {b} ({h:032x}): {size} bytes past the file's end"))?;
         bodies.push((h, at..end, e[24..].try_into().expect("32 bytes")));
         at = end;
     }
-    if at != d.len() {
-        return Err(format!("{} bytes past the last body", d.len() - at));
+    if at != len {
+        return Err(format!("{} bytes past the last body", len - at));
     }
     Ok(RomIndex { digest, bodies })
 }
@@ -2581,6 +2589,43 @@ pub(crate) mod tests {
         let (elf, view) = (elf.into(), statement.view());
         crate::lfm::levels::level_plan_with(elf, &opts, &format, view, from, None, false)
             .expect("a plan")
+    }
+
+    /// ★ The prover's reader of a package's ROM takes the ids of a file under its pin, and refuses what the
+    /// whole-file reader does short of a body's bytes: another pin, a header digest that is not the index's,
+    /// a byte after the last body, a file cut short, ids out of order.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn a_pinned_roms_ids_are_read_by_the_whole_readers_rules() {
+        let (a, b) = (body(&[(1, 0)], 3), body(&[(2, 0)], 3));
+        let mut two = [(body_id(&a), &a), (body_id(&b), &b)];
+        two.sort_by_key(|x| x.0);
+        let good = rom_file(two.into_iter());
+        let pin = index_pin(&good).unwrap();
+        let name = format!("pinned-ids-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let read = |bytes: &[u8], pin: &[u8; 32]| {
+            std::fs::write(&path, bytes).unwrap();
+            pinned_ids(&path, pin)
+        };
+        assert_eq!(read(&good, &pin), Ok(two.iter().map(|x| x.0).collect()));
+        let refused = |bytes: &[u8], pin: &[u8; 32], word: &str| {
+            let e = read(bytes, pin).unwrap_err();
+            assert!(e.contains(word), "{word}: {e}");
+        };
+        refused(&good, &[0; 32], "not the file the program key pins");
+        let mut header = good.clone();
+        header[8] ^= 1;
+        refused(&header, &pin, "index digest differs");
+        refused(&[&good[..], &[0]].concat(), &pin, "past the last body");
+        refused(&good[..good.len() - 1], &pin, "past the file's end");
+        // The index's two entries the other way round, under the digest and the pin that gives.
+        let index = &good[48..48 + 2 * ROM_ENTRY];
+        let index = [&index[ROM_ENTRY..], &index[..ROM_ENTRY]].concat();
+        let swapped = rom_file_of(&index, [&good[48 + 2 * ROM_ENTRY..]].into_iter());
+        let pin = index_pin(&swapped).unwrap();
+        refused(&swapped, &pin, "not strictly increasing");
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// ★ The verifier's walk takes a template that a macro record names from the shared ROM alone. The three
