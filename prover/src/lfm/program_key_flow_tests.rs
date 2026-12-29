@@ -30,6 +30,7 @@ fn a_package_is_made_proved_and_verified() {
             "verify" => verify(&dir, "guest.pkg"),
             "import" => import_it(&dir),
             "verify the import" => verify(&dir, "imported.pkg"),
+            "verify a wrong length" => verify_a_wrong_length(&dir),
             "prove short" => prove_short(&dir),
             "verify short" => verify_short(&dir),
             other => panic!("no role {other}"),
@@ -49,6 +50,7 @@ fn a_package_is_made_proved_and_verified() {
         "verify",
         "import",
         "verify the import",
+        "verify a wrong length",
         "prove short",
         "verify short",
     ] {
@@ -171,6 +173,14 @@ fn make_shared(dir: &Path) {
     key.own_bodies = Some(host::index_pin(&two).unwrap());
     write(&short.join("files").join(OWN_BODIES), &two).unwrap();
     write(&short.join("program.key"), &key.to_bytes()).unwrap();
+}
+
+/// The program's proof under the package imported for another length of output.
+fn verify_a_wrong_length(dir: &Path) {
+    let proof = read(&dir.join("proof")).unwrap();
+    let verifier = Verifier::bind(&dir.join("wrong-length.pkg")).expect("bound to verify");
+    let e = verifier.verify(&proof).unwrap_err();
+    assert!(e.contains("the proof states 48 public bytes"), "{e}");
 }
 
 /// The prover refuses, before it proves, a run whose bodies the package does not hold.
@@ -314,7 +324,7 @@ fn import_it(dir: &Path) {
     let three = ProofCompression::Three;
     refused(slot, three, release(false), None, "another chain rule");
     // The release's files are for every output, so none of them contradicts a wrong length: the
-    // package made takes no proof of the program.
+    // package made takes no proof of the program ([`verify_a_wrong_length`]).
     let wrong = dir.join("wrong-length.pkg");
     let raw = import(
         &vm,
@@ -327,7 +337,6 @@ fn import_it(dir: &Path) {
     .expect("a package for another length");
     let e = raw.takes(&[0; SLOT_BYTES]).unwrap_err();
     assert!(e.contains("states 48 public bytes"), "{e}");
-    std::fs::remove_dir_all(&wrong).unwrap();
     let short = (App::Digest, 32);
     refused(short, level, release(false), None, "32 public bytes");
     let wrong = (release(true), made.join("files").join(NAMES[ROM]));

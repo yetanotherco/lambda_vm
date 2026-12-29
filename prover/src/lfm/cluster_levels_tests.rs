@@ -616,6 +616,48 @@ fn refused_binding(layout: &BlockLayout, words: &[Vec<LfmWord>], check: &str) {
     );
 }
 
+/// ★ Two children of statements that differ in the public output alone are refused by the join's id
+/// check, and by no other: the output is in no word of a child, only in the statement its id is the
+/// digest of, with its length (a zero byte added is another output).
+#[test]
+fn the_join_refuses_two_outputs_through_their_ids() {
+    let (elf, honest) = crate::lfm::whir_block::words_tests::route2_small_statement(1, false);
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    // A child's words as its leaf publishes them: its plan's id, one state, its share of a closed bus.
+    let words = |output: &[u8], share: i64| {
+        let mut statement = honest.clone();
+        statement.public_output = output.to_vec();
+        let plan = WhirBlockPlan::derive(elf, &opts, &format, statement.view(), None).unwrap();
+        let layout = plan.child_layout();
+        let mut words = crate::lfm::whir_block::id_words(plan.id()).to_vec();
+        words.extend(
+            (0..layout.state_words).map(|w| super::super::word::base_word(FE::from(w as u64))),
+        );
+        let share = if share < 0 {
+            -FE::from(5u64)
+        } else {
+            FE::from(5u64)
+        };
+        words.push(super::super::word::base_word(share));
+        assert_eq!(words.len(), layout.total());
+        (layout, words)
+    };
+    let output = &honest.public_output[..];
+    let (layout, first) = words(output, 1);
+    let second = words(output, -1).1;
+    bindings(&layout, &[first.clone(), second], BlockBindings::ALL).expect("one statement");
+    let mut byte = output.to_vec();
+    match byte.last_mut() {
+        Some(b) => *b ^= 1,
+        None => byte.push(1),
+    }
+    for other in [byte, [output, &[0]].concat(), [output, b"more"].concat()] {
+        let children = [first.clone(), words(&other, -1).1];
+        refused_binding(&layout, &children, "id");
+    }
+}
+
 /// A range file's header at [`PROFILE`] and `map`'s bytes as given (no
 /// check), then `rest` (its point sets and its final body).
 fn headers(map: &[u8], rest: &[u8]) -> Vec<u8> {

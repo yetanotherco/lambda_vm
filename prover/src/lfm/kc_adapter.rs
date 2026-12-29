@@ -448,6 +448,33 @@ mod tests {
         (b, addr)
     }
 
+    /// ★ Inside an admitted K / C body (its key's code rows set) a request left to the pool is an error,
+    /// in the base field and in the extension; outside one the pool answers it.
+    #[test]
+    fn an_undecided_request_in_an_admitted_body_is_an_error() {
+        let (mut b, addr) = closed();
+        let felt = |b: &mut LfmBuilder| {
+            KcBuild::felt_const_use(b, ConstUse::Pool(FE::from(11)));
+        };
+        let ext = |b: &mut LfmBuilder| {
+            assert_eq!(
+                KcBuild::ext_const_use(b, ConstUse::Pool(fee(11))).addr().0,
+                addr
+            );
+        };
+        let asks: [&dyn Fn(&mut LfmBuilder); 2] = [&felt, &ext];
+        asks.iter().for_each(|ask| ask(&mut b));
+        b.set_kc_codes(Some(&[]));
+        for ask in asks {
+            let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(&mut b)));
+            let why = asked.expect_err("an undecided request");
+            let why = why.downcast_ref::<&str>().expect("its message");
+            assert!(why.contains("no decided row"), "{why}");
+        }
+        b.set_kc_codes(None);
+        asks.iter().for_each(|ask| ask(&mut b));
+    }
+
     /// A decided pooled request lowers where the pool reads it (the release row, a fresh row);
     /// the undecided form is the pool's own request; a decision the pool contradicts is refused.
     #[test]

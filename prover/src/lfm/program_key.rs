@@ -887,7 +887,9 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
 /// key and `prover` the prover's (the same but for the bundle, `prover_bundle`), and the files are
 /// the ones the release words name. Each file is read once: what is held to its pin, parsed whole and
 /// checked against what the package claims is what the package gets, a copy that no later change of
-/// the release reaches. A release that can't do what the package claims is refused before one is made.
+/// the release reaches. A release that can't do what the package claims is refused before one is made,
+/// but for the length of a raw output: the files serve every length, so it is the caller's word, and a
+/// package of a wrong one takes no proof of the program.
 pub fn import(
     vm: &VmKey,
     elf: &[u8],
