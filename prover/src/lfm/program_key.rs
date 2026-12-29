@@ -1524,6 +1524,43 @@ mod tests {
         }
     }
 
+    /// ★ An entry above the run has more rows of what grows with a run and the run's own PUBLIC table:
+    /// level 1 publishes the same few words however long the run is. The builder still answers for the
+    /// run afterwards.
+    #[test]
+    fn a_climb_leaves_the_public_table_alone() {
+        const PUBLIC: usize = 7;
+        let elf = output_slot::tests::digest_guest();
+        let program = Elf::load(&elf).unwrap();
+        let statement = counted(&program, b"an output".to_vec()).unwrap();
+        let key = VerifierKey::from_elf(&elf).unwrap();
+        let mut builder = TierBuilder::new(ProofCompression::Four.code()).unwrap();
+        let file = super::super::levels::on_own_tiers(|| {
+            builder.add(&elf, statement.view(), &key)?;
+            builder.climb(1)?;
+            builder.anchor_bodies()?;
+            builder.finish()
+        })
+        .expect("the run's entry and one above it");
+        let entries = TierFile::from_bytes(&file).unwrap().entries;
+        assert_eq!(entries.len(), 2);
+        let total = |e: &super::super::designb_tier::TierEntry| {
+            super::super::designb_tier::tier_rows(&e.l1)
+        };
+        let (run, above) = match total(&entries[0]) < total(&entries[1]) {
+            true => (&entries[0].l1, &entries[1].l1),
+            false => (&entries[1].l1, &entries[0].l1),
+        };
+        assert_eq!(above.lfm_chunks[PUBLIC], run.lfm_chunks[PUBLIC]);
+        let rows = |c: &[u32]| c.iter().map(|&n| u64::from(n)).sum::<u64>();
+        assert!(
+            (0..run.lfm_chunks.len())
+                .filter(|&g| g != PUBLIC)
+                .any(|g| rows(&above.lfm_chunks[g]) > rows(&run.lfm_chunks[g])),
+            "{run:?} {above:?}"
+        );
+    }
+
     /// The empty bundle of each build parses under that build's stamp alone, holds nothing, and
     /// differs from the other build's in the stamp alone.
     #[test]
