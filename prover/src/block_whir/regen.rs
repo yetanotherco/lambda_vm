@@ -475,6 +475,11 @@ pub(super) fn admit_host_tree(bytes: u64) -> Result<(), &'static str> {
     )
 }
 
+/// Why a tree is refused, as the block's error says it; the line on stderr
+/// has the bytes and the target.
+const HOST_TREE_REFUSED: &str = "an argue tree the card declined would pass the host's memory \
+                                 target (LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB) if built on the host";
+
 /// [`admit_host_tree`] on readings given. A host whose resident set cannot be
 /// read admits, as the walk's check does.
 fn admit_tree(
@@ -497,7 +502,7 @@ fn admit_tree(
         bytes as f64 / GIB,
         target as f64 / GIB,
     );
-    Err("an argue tree the card declined does not fit under it")
+    Err(HOST_TREE_REFUSED)
 }
 
 /// ★ A tree is admitted while it fits, or once a purge makes room; else it is
@@ -520,7 +525,8 @@ fn a_host_tree_is_admitted_only_under_the_target() {
     };
     assert!(admit(28 * gib, 0).is_ok());
     assert_eq!(purges.get(), 0, "it fits as it is");
-    assert!(admit(28 * gib + 1, 0).is_err());
+    let why = admit(28 * gib + 1, 0).unwrap_err();
+    assert!(why.contains("the host's memory target"), "{why}");
     assert_eq!(purges.get(), 1);
     assert!(admit(30 * gib, 2 * gib).is_ok(), "the purge made room");
     assert!(admit_tree(u64::MAX, 1, || None, || panic!("no reading, no purge")).is_ok());

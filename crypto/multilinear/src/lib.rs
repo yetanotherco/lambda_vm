@@ -246,7 +246,7 @@ pub enum Error {
     DeviceFailed { stage: &'static str },
     /// The host's memory target has no room for work the card declined. The
     /// card is not at fault and stays in use.
-    #[error("the host's memory target has no room: {reason}")]
+    #[error("refused for the host's memory: {reason}")]
     HostMemory { reason: &'static str },
     /// A spilled table's packed columns did not come back whole: the bytes
     /// read are not the ones written, the read failed, or they do not have
