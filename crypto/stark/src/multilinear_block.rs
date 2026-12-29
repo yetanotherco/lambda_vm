@@ -1649,6 +1649,7 @@ impl BlockSpill {
             regen.arm_at(self.cells.load(Relaxed));
             let mut state = regen.lock();
             state.remaining_drop_bytes = bytes;
+            state.planned = true;
             let mut candidates = std::mem::take(&mut state.candidates);
             candidates.sort_by_key(|parked| parked.rank);
             for parked in candidates {
@@ -1741,7 +1742,12 @@ struct RegenState {
     /// Bytes a planned hand-off still needs from pageable columns.
     remaining_drop_bytes: u64,
     tx: Option<std::sync::mpsc::Sender<DropJob>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    /// A plan alone chooses what drops ([`BlockSpill::plan_drops`]), and the
+    /// ranks sent to the drop threads: once settled with no bytes still asked
+    /// for, every other table stays.
+    planned: bool,
+    queued: std::collections::HashSet<(usize, u64)>,
     /// Every drop, in the order made: its class and rank, its slot, its bytes
     /// and whether drop-back made it.
     dropped: Vec<((usize, u64), RegenSlot, u64, bool)>,
@@ -1771,6 +1777,10 @@ struct DropJob {
     parked: Arc<Parked>,
     back: bool,
 }
+
+/// The threads that drop tables. Each digests what it drops, about 10 GB a
+/// second, and the regenerator starts once every table's fate is known.
+const DROP_THREADS: usize = 4;
 
 /// What live regeneration dropped ([`BlockRegen::report`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1834,53 +1844,63 @@ impl BlockRegen {
             ..RegenState::default()
         }));
         let (tx, rx) = std::sync::mpsc::channel::<DropJob>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
         let decided = Arc::new(std::sync::Condvar::new());
-        let (windows_in, inner_in, decided_in) =
-            (windows.clone(), Arc::clone(&inner), Arc::clone(&decided));
-        let thread = std::thread::Builder::new()
-            .name("block-regen-drop".to_string())
-            .spawn(move || {
-                for job in rx {
-                    let rank = job.parked.rank;
-                    let (mem, delay) = {
-                        let state = inner_in.lock().unwrap_or_else(|e| e.into_inner());
-                        (state.mem.clone(), state.drop_delay)
-                    };
-                    if let (Some((class, pause)), Some((c, _))) = (delay, rank)
-                        && class == c
-                    {
-                        std::thread::sleep(pause);
-                    }
-                    let dropped = rank.and_then(|(class, rank)| {
-                        let window = windows_in.get(class)?;
-                        drop_parked(window, &job.parked, rank, mem.as_deref())
-                    });
-                    let mut state = inner_in.lock().unwrap_or_else(|e| e.into_inner());
-                    match (dropped, rank) {
-                        (Some(slot), Some(rank)) => {
-                            state.slots.insert(rank, slot.clone());
-                            state.dropped.push((rank, slot, job.parked.len, job.back))
+        let drops = |_| {
+            let (windows_in, inner_in, decided_in, rx) = (
+                windows.clone(),
+                Arc::clone(&inner),
+                Arc::clone(&decided),
+                Arc::clone(&rx),
+            );
+            std::thread::Builder::new()
+                .name("block-regen-drop".to_string())
+                .spawn(move || {
+                    loop {
+                        let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(job) = next else {
+                            break;
+                        };
+                        let rank = job.parked.rank;
+                        let (mem, delay) = {
+                            let state = inner_in.lock().unwrap_or_else(|e| e.into_inner());
+                            (state.mem.clone(), state.drop_delay)
+                        };
+                        if let (Some((class, pause)), Some((c, _))) = (delay, rank)
+                            && class == c
+                        {
+                            std::thread::sleep(pause);
                         }
-                        (None, Some(rank)) => {
-                            state.kept.insert(rank);
-                            state.refused_late += 1
+                        let dropped = rank.and_then(|(class, rank)| {
+                            let window = windows_in.get(class)?;
+                            drop_parked(window, &job.parked, rank, mem.as_deref())
+                        });
+                        let mut state = inner_in.lock().unwrap_or_else(|e| e.into_inner());
+                        match (dropped, rank) {
+                            (Some(slot), Some(rank)) => {
+                                state.slots.insert(rank, slot.clone());
+                                state.dropped.push((rank, slot, job.parked.len, job.back))
+                            }
+                            (None, Some(rank)) => {
+                                state.kept.insert(rank);
+                                state.refused_late += 1
+                            }
+                            _ => state.refused_late += 1,
                         }
-                        _ => state.refused_late += 1,
+                        decided_in.notify_all();
                     }
-                    decided_in.notify_all();
-                }
-            });
-        {
+                })
+        };
+        let threads: Vec<_> = (0..DROP_THREADS)
+            .map(drops)
+            .filter_map(Result::ok)
+            .collect();
+        // No drop thread: nothing drops, and every table stays as the policy
+        // leaves it.
+        if !threads.is_empty() {
             let mut state = inner.lock().unwrap_or_else(|e| e.into_inner());
-            match thread {
-                Ok(thread) => {
-                    state.tx = Some(tx);
-                    state.thread = Some(thread);
-                }
-                // No drop thread: nothing drops, and every table stays as the
-                // policy leaves it.
-                Err(_) => drop(tx),
-            }
+            state.tx = Some(tx);
+            state.threads = threads;
         }
         Self {
             droppable,
@@ -2002,7 +2022,7 @@ impl BlockRegen {
                 state.keep_back = (past.len(), past.iter().map(|p| p.len).sum());
                 state.candidates = within;
                 for parked in past {
-                    Self::queue(&state, parked, true);
+                    Self::queue(&mut state, parked, true);
                 }
             }
             return true;
@@ -2010,7 +2030,7 @@ impl BlockRegen {
         let mut candidates = std::mem::take(&mut state.candidates);
         candidates.sort_by_key(|p| p.rank);
         for parked in candidates {
-            Self::queue(&state, parked, true);
+            Self::queue(&mut state, parked, true);
         }
         true
     }
@@ -2025,7 +2045,7 @@ impl BlockRegen {
     fn parked(&self, parked: Arc<Parked>) {
         let mut state = self.lock();
         if self.always || (state.armed.is_some() && !self.partial) {
-            Self::queue(&state, parked, false);
+            Self::queue(&mut state, parked, false);
         } else {
             self.park_candidate(&mut state, parked, false);
         }
@@ -2069,7 +2089,7 @@ impl BlockRegen {
 
     /// A parked droppable table the policy wants out: dropped now.
     fn drop_one(&self, parked: Arc<Parked>) {
-        Self::queue(&self.lock(), parked, false);
+        Self::queue(&mut self.lock(), parked, false);
     }
 
     /// Partial drops: the parked candidates dropped back, in rank order, until
@@ -2084,7 +2104,7 @@ impl BlockRegen {
         for parked in candidates {
             if sent < need {
                 sent = sent.saturating_add(parked.len);
-                Self::queue(&state, parked, true);
+                Self::queue(&mut state, parked, true);
             } else {
                 rest.push(parked);
             }
@@ -2093,8 +2113,9 @@ impl BlockRegen {
         sent
     }
 
-    fn queue(state: &RegenState, parked: Arc<Parked>, back: bool) {
+    fn queue(state: &mut RegenState, parked: Arc<Parked>, back: bool) {
         if let Some(tx) = &state.tx {
+            state.queued.extend(parked.rank);
             let _ = tx.send(DropJob { parked, back });
         }
     }
@@ -2102,12 +2123,12 @@ impl BlockRegen {
     /// No more drops: the drop thread finishes what is queued and ends, and
     /// every table not dropped by then stays ([`RankDecision::Kept`]).
     fn close_drops(&self) {
-        let thread = {
+        let threads = {
             let mut state = self.lock();
             state.tx = None;
-            state.thread.take()
+            std::mem::take(&mut state.threads)
         };
-        if let Some(thread) = thread {
+        for thread in threads {
             let _ = thread.join();
         }
         self.lock().decisions_closed = true;
@@ -2153,7 +2174,11 @@ impl BlockRegen {
             if let Some(slot) = state.slots.get(&(class, rank)) {
                 return (RankDecision::Dropped(slot.clone()), started.elapsed());
             }
-            if state.kept.contains(&(class, rank)) || state.decisions_closed {
+            let settled = state.planned
+                && state.settled
+                && state.remaining_drop_bytes == 0
+                && !state.queued.contains(&(class, rank));
+            if settled || state.kept.contains(&(class, rank)) || state.decisions_closed {
                 return (RankDecision::Kept, started.elapsed());
             }
             if window.as_ref().is_none_or(|w| w.is_closed()) {
@@ -9570,6 +9595,39 @@ mod spill_tests {
         assert_eq!(one_class([None, None]), Some(None));
         assert_eq!(one_class([]), Some(None));
         assert_eq!(one_class([Some(0), None, Some(1)]), None);
+    }
+
+    /// ★ A table no plan asked for is known to stay as soon as the plan is
+    /// met and settled, not at phase A's end; without a plan it waits.
+    #[test]
+    fn a_met_plan_settles_every_other_table() {
+        use super::{BlockRegen, BlockSpill, Parked, ParkedState, RankDecision};
+        use std::sync::Arc;
+        let packed = || NarrowColumns::pack_row_major(&[1, 2, 3, 4], 2).expect("packs");
+        let bytes = packed().data().len() as u64;
+        let regen = BlockRegen::new(Arc::new(|_| None), &[1 << 30], false).partial();
+        let _producer = regen.take_producer(0);
+        let spill = BlockSpill::new(Arc::new(|_, _, _| false)).with_regen(regen.clone());
+        regen.parked(Arc::new(Parked {
+            len: bytes,
+            pageable: bytes,
+            cells: 0,
+            rank: Some((0, 0)),
+            state: std::sync::Mutex::new(ParkedState::Resident(packed())),
+        }));
+        spill.plan_drops(1);
+        regen.settle();
+        assert!(matches!(regen.await_rank(0, 0).0, RankDecision::Dropped(_)));
+        assert!(matches!(regen.await_rank(0, 7).0, RankDecision::Kept));
+
+        let unplanned = BlockRegen::new(Arc::new(|_| None), &[1 << 30], false).partial();
+        unplanned.settle();
+        let waiting = unplanned.clone();
+        let asked = std::thread::spawn(move || waiting.await_rank(0, 7).0);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!asked.is_finished(), "its fate is not known yet");
+        unplanned.close_drops();
+        assert!(matches!(asked.join().expect("joins"), RankDecision::Kept));
     }
 
     #[test]
