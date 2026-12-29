@@ -4153,6 +4153,9 @@ fn serve_attempt(
     incoming: Incoming<'_>,
     input_dir: Option<&Path>,
 ) -> Result<(), Error> {
+    // An earlier attempt of this process that failed left its checks unjoined.
+    #[cfg(not(feature = "blake2b-320"))]
+    crate::lfm::designb_host::forget_v3_checks();
     let mut reader = socket.reader();
     let (attempt, bytes, guest) = match incoming {
         Incoming::OneShot(deadline) => {
@@ -6427,6 +6430,30 @@ mod repeat_tests {
             &ReleaseFiles::loaded().unwrap(),
             true,
         )
+    }
+
+    /// A worker's attempt forgets the failed check an earlier one left, which its own leaf would
+    /// join. The attempt is refused at its Start; nothing is proved. Run with `LAMBDA_VM_CARDS=0`.
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+    #[test]
+    #[ignore = "GPU tier: a process of its own (the checks are process wide)"]
+    fn an_attempt_forgets_the_checks_an_earlier_one_left() {
+        use crate::lfm::designb_host::{join_v3_checks, sched2::items::leave_a_failed_check};
+        leave_a_failed_check();
+        assert!(join_v3_checks().is_err(), "a check left is joined");
+        leave_a_failed_check();
+        let topology = topology("windows 2");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| serve(&topology, 0, &opts, &format));
+            let deadline = Instant::now() + topology.startup;
+            let stream = connect(topology.endpoints[0].address, deadline, deadline).unwrap();
+            let socket = authenticate_worker(stream, deadline, &topology, &opts, &format).unwrap();
+            socket.send(deadline, [1; 16], Kind::Start, &0u8).unwrap();
+            worker.join().unwrap().expect_err("not a Start");
+        });
+        join_v3_checks().expect("the check left is forgotten");
     }
 
     #[test]

@@ -1909,12 +1909,18 @@ pub(crate) fn prover_v3_items(
     let ids = body_ids(firsts);
     #[cfg(feature = "designb-v3")]
     let asked = super::super::held::begin();
+    #[cfg(test)]
+    let fails = FAIL_NEXT_CHECK.swap(false, std::sync::atomic::Ordering::SeqCst);
     checks().push(std::thread::spawn(move || {
         // First what level 1 waits for: whether the bound package holds these bodies.
         let bodies = ids();
         #[cfg(feature = "designb-v3")]
         if let Some(asked) = asked {
             asked.answer(bodies.iter().map(|(_, id, body)| (*id, body)));
+        }
+        #[cfg(test)]
+        if fails {
+            return Err("failed by a test".into());
         }
         let ids = bodies.iter().map(|(h, id, _)| (*h, *id)).collect();
         prover_check(&v, &parts, &raw, rel, &ids)

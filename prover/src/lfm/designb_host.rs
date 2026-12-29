@@ -1441,7 +1441,8 @@ pub(crate) fn with_v3_cuts<R>(
         r
     })
 }
-/// Forgets the full checks of a cluster attempt that was given up.
+/// Forgets the full checks of a prove that was given up. A prove calls it before it starts its own:
+/// one that failed leaves its checks unjoined, and the next prove would take them for its own.
 pub(crate) fn forget_v3_checks() {
     #[cfg(feature = "designb-v3")]
     sched2::items::forget_prover_checks();
