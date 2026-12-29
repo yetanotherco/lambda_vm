@@ -1154,8 +1154,19 @@ fn jemalloc_purge_all() -> bool {
     rc == 0
 }
 
-/// This process's resident bytes (`VmRSS`), on Linux.
+/// This process's resident bytes, the page-locked pool's unused part taken
+/// off ([`raw_resident_bytes`]).
 pub fn resident_bytes() -> Option<u64> {
+    // The page-locked pool's unused part is resident from its lock on, but it
+    // is the room the block's later allocations take: counted once, as they
+    // are taken.
+    Some(raw_resident_bytes()?.saturating_sub(multilinear::pinned::unused_pool_bytes()))
+}
+
+/// This process's resident bytes (`VmRSS`), on Linux, the page-locked pool
+/// whole: what the host really holds, for a decision on memory the pool will
+/// not serve.
+pub(crate) fn raw_resident_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let kib: u64 = status
         .lines()
@@ -1164,10 +1175,7 @@ pub fn resident_bytes() -> Option<u64> {
         .nth(1)?
         .parse()
         .ok()?;
-    // The page-locked pool's unused part is resident from its lock on, but it
-    // is the room the block's later allocations take: counted once, as they
-    // are taken.
-    Some((kib << 10).saturating_sub(multilinear::pinned::unused_pool_bytes()))
+    Some(kib << 10)
 }
 
 #[cfg(test)]

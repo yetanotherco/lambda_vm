@@ -69,6 +69,8 @@ pub use cluster::tcp as cluster_tcp;
 mod block_statement;
 mod format;
 mod memlog;
+#[cfg(all(test, feature = "cuda"))]
+mod memory_plan_card_tests;
 pub mod regen;
 pub(crate) mod slot_plan;
 mod verifier;
@@ -4769,7 +4771,8 @@ fn prove_block_whir_inner(
         }
     }
     lock_block_pool();
-    multilinear::logup::set_host_tree_admission(regen::admit_host_tree);
+    // Set again where the memory plan covers this prove; it stays for its levels.
+    multilinear::logup::set_host_tree_admission(None);
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
     // another prove, keeps this one's only until it ends, and the line below
     // counts this one's uploads alone.
@@ -8920,6 +8923,9 @@ fn prove_streamed_on_host<'a>(
         && regen_mode == regen::RegenMode::Auto
         && deviations.memory_target.is_none()
         && !deviations.hand_off_all;
+    // A tree the card declines is charged only where a plan prices the block:
+    // two cards and ranges have none, and build every tree.
+    multilinear::logup::set_host_tree_admission(planned_auto.then_some(regen::admit_host_tree));
     let regen_ahead = match deviations.regen_windows {
         Some((streamed, _)) => regen::AheadPolicy::Fixed(streamed),
         None => match (planned_auto, regen::ahead_policy()) {
@@ -10059,6 +10065,8 @@ fn prove_streamed_on_host<'a>(
                     // needs room even when its trace is shorter than a window.
                     let cycles = cycles.saturating_add(window as u64);
                     let work = regen::Workload::of(cycles, keccak_rnd, call_counts);
+                    #[cfg(all(test, feature = "cuda"))]
+                    memory_plan_card_tests::note(work);
                     let reading = HostReading::now();
                     let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
                     let memory = regen::MemoryPlan::new(

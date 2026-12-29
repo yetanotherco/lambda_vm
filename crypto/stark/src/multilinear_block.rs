@@ -6359,6 +6359,13 @@ where
 /// answer when the other card's own failure is there.
 const OTHER_CARD_FAILED: &str = "the other card's phase B failed";
 
+/// Whether a card's phase-B error is the card's own failure, which takes it out
+/// of use for the process: not the other card's, and not a refusal for the
+/// host's memory.
+fn blames_card(error: &MlError) -> bool {
+    matches!(error, MlError::DeviceFailed { stage } if *stage != OTHER_CARD_FAILED)
+}
+
 struct PhaseBDriverError {
     error: MlError,
     backend: Option<usize>,
@@ -8209,7 +8216,7 @@ where
             Ok(out) => outs.push(out),
             Err(PhaseBDriverError { error, backend }) => {
                 let cancelled = matches!(&error, MlError::DeviceFailed { stage } if *stage == OTHER_CARD_FAILED);
-                if !cancelled && !split_on_host && matches!(&error, MlError::DeviceFailed { .. }) {
+                if !split_on_host && blames_card(&error) {
                     if indexed {
                         multilinear::gpu::mark_indexed_card_failed(
                             backend.unwrap_or(cards[lane]),
@@ -10294,5 +10301,21 @@ mod early_upload_tests {
             gone.take().is_none(),
             "given back: up again at its own turn"
         );
+    }
+}
+
+#[cfg(test)]
+mod card_blame_tests {
+    use super::{MlError, OTHER_CARD_FAILED, blames_card};
+
+    /// ★ Only a card's own failure takes it out of use: a tree refused for the
+    /// host's memory leaves both cards proving the next block.
+    #[test]
+    fn a_host_memory_refusal_never_blames_the_card() {
+        assert!(blames_card(&MlError::DeviceFailed { stage: "encode" }));
+        assert!(!blames_card(&MlError::DeviceFailed {
+            stage: OTHER_CARD_FAILED
+        }));
+        assert!(!blames_card(&MlError::HostMemory { reason: "a tree" }));
     }
 }

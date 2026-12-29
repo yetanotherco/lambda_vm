@@ -379,8 +379,9 @@ pub(super) struct Workload {
     /// KECCAK_RND tables, streamed and built at the finish.
     pub(super) keccak_rnd: u64,
     /// The finish groups its call tables fill at least
-    /// ([`super::slot_plan::finish_groups_floor`]): with BLAKE2B's rounds they
-    /// can outweigh the cycles.
+    /// ([`super::slot_plan::finish_groups_floor`]): the most any one kind
+    /// needs, since kinds share groups. With BLAKE2B's rounds they can
+    /// outweigh the cycles. Kinds without slots there (P-256's) count none.
     pub(super) call_groups: u64,
 }
 
@@ -415,15 +416,19 @@ impl Workload {
     /// is five KECCAK_RND tables.
     ///
     /// Fitted to blocks of 23 to 647 M cycles on one card (the tests' `MEASURED_PEAKS`):
-    /// with [`FORECAST_MARGIN`] the forecast is 3.3 to 7.7 GiB above every peak
-    /// at a 30 GiB pool, and more with a smaller one. A tree an argue builds on the
+    /// with [`FORECAST_MARGIN`] the forecast is 3.3 to 7.4 GiB above every peak
+    /// at a 30 GiB pool, and more with a smaller one. The runs had a target
+    /// well above their peak: under a tight one the allocator returns more
+    /// pages and a block can peak lower, so the forecast then reads high. A tree an argue builds on the
     /// host is not in it: [`admit_host_tree`] charges that.
     fn outside_pool(self) -> u64 {
         const MIB: u64 = 1 << 20;
-        self.cycles.saturating_mul(240).min(5468 * MIB)
-            + self.cycles.saturating_mul(49)
-            + self.keccak_rnd.div_ceil(5) * 400 * MIB
-            + self.call_groups * 460 * MIB
+        self.cycles
+            .saturating_mul(240)
+            .min(5468 * MIB)
+            .saturating_add(self.cycles.saturating_mul(49))
+            .saturating_add(self.keccak_rnd.div_ceil(5).saturating_mul(400 * MIB))
+            .saturating_add(self.call_groups.saturating_mul(460 * MIB))
     }
 
     /// Bytes of committed tables held at phase A's end, all of them held, and
@@ -433,7 +438,7 @@ impl Workload {
         (3911 * MIB)
             .min(self.cycles.saturating_mul(160))
             .saturating_add(self.cycles.saturating_mul(79))
-            .saturating_add(self.call_groups * 390 * MIB)
+            .saturating_add(self.call_groups.saturating_mul(390 * MIB))
     }
 }
 
@@ -453,28 +458,72 @@ fn counted_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
         .saturating_add(work.held().saturating_sub(locked_pool))
 }
 
-/// Whether the host has room for an argue tree the card refused, of `bytes`
+/// Whether the host has room for an argue tree the card declined, of `bytes`
 /// at its peak: the resident set and the tree stay under the memory target,
-/// after a purge if they do not at first. Called before the tree allocates.
+/// after a purge if they do not at first. Called before the tree allocates,
+/// in a prove the memory plan covers and in its levels.
 pub(super) fn admit_host_tree(bytes: u64) -> Result<(), &'static str> {
-    let target = super::memory_target_bytes();
-    let fits = || {
-        crate::alloc_purge::resident_bytes().is_none_or(|now| now.saturating_add(bytes) <= target)
-    };
+    // The tree is ordinary memory, which the pool never serves: the pool's
+    // unused part is as resident as the rest.
+    admit_tree(
+        bytes,
+        super::memory_target_bytes(),
+        crate::alloc_purge::raw_resident_bytes,
+        || {
+            crate::alloc_purge::purge_now();
+        },
+    )
+}
+
+/// [`admit_host_tree`] on readings given. A host whose resident set cannot be
+/// read admits, as the walk's check does.
+fn admit_tree(
+    bytes: u64,
+    target: u64,
+    resident: impl Fn() -> Option<u64>,
+    purge: impl FnOnce(),
+) -> Result<(), &'static str> {
+    let fits = || resident().is_none_or(|now| now.saturating_add(bytes) <= target);
     if fits() {
         return Ok(());
     }
-    crate::alloc_purge::purge_now();
+    purge();
     if fits() {
         return Ok(());
     }
     eprintln!(
-        "BLOCK MEMORY REFUSAL: an argue tree the card refused takes about {:.2} GiB on the host, past \
+        "BLOCK MEMORY REFUSAL: an argue tree the card declined takes about {:.2} GiB on the host, past \
          the target {:.2} GiB",
         bytes as f64 / GIB,
         target as f64 / GIB,
     );
-    Err("argue: the card refused a tree and the host's memory target has no room for it")
+    Err("an argue tree the card declined does not fit under it")
+}
+
+/// ★ A tree is admitted while it fits, or once a purge makes room; else it is
+/// refused, on the raw resident set and the exact byte.
+#[test]
+fn a_host_tree_is_admitted_only_under_the_target() {
+    let gib = 1u64 << 30;
+    let now = std::cell::Cell::new(82 * gib);
+    let purges = std::cell::Cell::new(0);
+    let admit = |bytes, freed: u64| {
+        admit_tree(
+            bytes,
+            110 * gib,
+            || Some(now.get()),
+            || {
+                purges.set(purges.get() + 1);
+                now.set(now.get() - freed);
+            },
+        )
+    };
+    assert!(admit(28 * gib, 0).is_ok());
+    assert_eq!(purges.get(), 0, "it fits as it is");
+    assert!(admit(28 * gib + 1, 0).is_err());
+    assert_eq!(purges.get(), 1);
+    assert!(admit(30 * gib, 2 * gib).is_ok(), "the purge made room");
+    assert!(admit_tree(u64::MAX, 1, || None, || panic!("no reading, no purge")).is_ok());
 }
 
 /// Peak RSS for the one-card streamed production block and its levels. The
@@ -601,7 +650,8 @@ impl MemoryPlan {
 }
 
 /// Peaks measured on one card with every table held (GiB, the highest of the
-/// runs that built no tree on the host), with what the plan reads: cycles in
+/// runs that built no tree on the host, most of them on builds that also give
+/// the next group's early upload back to a refused tree), with what the plan reads: cycles in
 /// units of 0.1 M, KECCAK_RND tables, call groups; then the pool and the peak.
 #[cfg(test)]
 const MEASURED_PEAKS: [(u64, u64, u64, u64, f64); 24] = [
@@ -652,6 +702,30 @@ fn the_forecast_covers_every_measured_peak() {
         );
         assert!(plan(work) >= plan(Workload::cycles(cycles)), "{work:?}");
     }
+}
+
+/// ★ The header's counts: a call table by its id, the most groups any one kind
+/// needs (BLAKE2B's rounds two tables a group), kinds sharing groups never
+/// summed, and an id without finish slots or unknown counting none.
+#[test]
+fn a_headers_counts_make_the_workload() {
+    use crate::call_tables::CallTable;
+    let groups = |counts: &[[u64; 2]]| Workload::of(1 << 25, 57, counts).call_groups;
+    let id = |table: CallTable| table.id();
+    let work = Workload::of(1 << 25, 57, &[[id(CallTable::Blake2bRound), 183]]);
+    assert_eq!(
+        (work.cycles, work.keccak_rnd, work.call_groups),
+        (1 << 25, 57, 92)
+    );
+    assert_eq!(groups(&[]), 0);
+    let both = [
+        [id(CallTable::Bn254Steps), 7],
+        [id(CallTable::Blake2bRound), 4],
+    ];
+    assert_eq!(groups(&both[..1]), 3);
+    assert_eq!(groups(&both), 3, "the larger kind, not the sum");
+    assert_eq!(groups(&[[id(CallTable::P256Steps), 40]]), 0);
+    assert_eq!(groups(&[[9_999, 40]]), 0);
 }
 
 /// ★ A block heavy in calls is refused by name where its cycles alone would
