@@ -266,7 +266,7 @@ in one and which digest to compare.
 cli vm-key -o <VM.key> [--prover-stamp <HEX>]          # the VM's key: names no program
 cli build-stamp                                        # a build's stamp, for --prover-stamp
 cli program-key <VM.key> <guest.elf> --digest|--output-len 0|32|192|--ethrex -o <PACKAGE>
-                [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>]
+                [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>] [--compression 1|2|3|4]
                 [--rom <FILE> --macros <FILE>]         # shared by programs; --tiers and --input may go with them
 cli check-package <PACKAGE> [--input <FILE>]...        # derive its roots, tier entries and own bodies again
                 [--rom <FILE> --macros <FILE>]         # your copies of the shared files it was made with
@@ -277,8 +277,9 @@ cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only
                 [--chain-config-hash <HEX>] [--time]
 ```
 
-A package is written whole or not at all, and never over another one or over a file (an empty
-directory that another process makes at its place in the last moment is replaced).
+Nobody opens part of a package: it is made beside its place and renamed (after a power loss, make it
+again). It is never written over another one or over a file (an empty directory that another process
+makes at its place in the last moment is replaced).
 
 `prove-program` takes new files only. Before proving it refuses a proof or an output that exists, a path
 that does not end in a file name, a name in `.tmp` or `.link` (its temporary files have such names) and
