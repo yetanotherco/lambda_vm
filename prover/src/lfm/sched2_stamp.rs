@@ -562,6 +562,10 @@ pub(super) fn hint_info(body: u128) -> Option<&'static StampInfo> {
         .entry(body)
         .or_insert_with(|| {
             let key = super::super::verify::release_key().ok()??;
+            // A template of the program's own file is no record's to name, as in [`load`].
+            if key.own.contains(&body) {
+                return None;
+            }
             let i = hint_info_of(body, &key.rom, &key.facts)?;
             Some(Box::leak(Box::new(i)))
         })

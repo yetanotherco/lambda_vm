@@ -52,10 +52,11 @@ impl Held {
         Ok(Self { shared, own })
     }
 
-    /// Keeps this package's templates for the process's proofs. A package with the VM's empty ROM is not
-    /// kept: its verifier derives every body itself, so a proof under it can lack none.
+    /// Keeps this package's templates for the process's proofs. A package with the VM's empty ROM and no
+    /// file of own bodies is not kept: its verifier derives every body itself, so a proof under it can
+    /// lack none.
     pub(crate) fn keep(self) {
-        if !self.shared.is_empty() {
+        if !self.shared.is_empty() || !self.own.is_empty() {
             let _ = HELD.set(self);
         }
     }
