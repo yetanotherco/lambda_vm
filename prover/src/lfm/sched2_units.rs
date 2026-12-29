@@ -1224,7 +1224,7 @@ pub(crate) mod tests {
         let pieces = crate::lfm::kc_bundle::release_pieces()
             .unwrap()
             .expect("LAMBDA_DESIGNB_KC_BUNDLE");
-        super::super::stamp::load(&key.rom, &key.facts).expect("the templates load");
+        super::super::stamp::load(&key.rom, &key.own, &key.facts).expect("the templates load");
         let infos = super::super::stamp::infos().expect("templates");
         let (mut n, mut loaded, mut consts, mut sum) = (0, 0, 0, (0, 0, 0));
         for ((d, _, reads, _), info) in pieces.stamps().zip(infos) {
@@ -1592,6 +1592,7 @@ pub(crate) mod tests {
         let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         super::super::super::verify::ReleaseKey {
             rom,
+            own: Default::default(),
             facts,
             file_digest: [0; 32],
             path: "test".into(),

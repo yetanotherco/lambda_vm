@@ -434,7 +434,7 @@ impl ProgramKey {
         &self,
         elf: &[u8],
         (tiers, own): (&[u8], Option<&[u8]>),
-        input: Vec<u8>,
+        inputs: &[Vec<u8>],
         shared: Option<&SharedFiles>,
     ) -> Result<(usize, usize, usize), String> {
         let ids = shared.map_or((self.vm.rom, self.vm.macros), |s| (s.rom, s.macros));
@@ -476,31 +476,44 @@ impl ProgramKey {
             return Err("the tier file is not the one the program key pins: refused".into());
         }
         let file = one_card_tiers(tiers, self.compression)?;
+        let own = match (shared, own, self.own_bodies) {
+            (None, None, None) => None,
+            (Some(shared), Some(own), Some(pin)) if host::index_pin(own)? == pin => {
+                Some((shared, own))
+            }
+            (Some(_), Some(_), Some(_)) => {
+                return Err(
+                    "the file of the program's own bodies is not the one the program key pins: \
+                     refused"
+                        .into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "a file of the program's own bodies goes with a shared ROM: refused".into(),
+                );
+            }
+        };
         let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
-        let statement = counted(&program, input).map_err(|e| format!("the program's run: {e}"))?;
-        self.takes(&statement.public_output)?;
         let mut builder = TierBuilder::new(self.compression.code())?;
-        let own = super::levels::on_own_tiers(|| {
-            builder.anchor_on(elf, statement.view(), &fresh)?;
-            let own = match (shared, own, self.own_bodies) {
-                (None, None, None) => 0,
-                (Some(shared), Some(own), Some(pin)) => {
-                    if host::index_pin(own)? != pin {
-                        return Err("the file of the program's own bodies is not the one the \
-                                    program key pins: refused"
-                            .into());
-                    }
-                    shared.holds_own(&builder.anchor_bodies()?, own)?
+        let mut derived = RomMap::default();
+        for (i, input) in runs_of(inputs).iter().enumerate() {
+            let named = |e: String| format!("run {i} of the program: {e}");
+            let statement = counted(&program, input.clone()).map_err(named)?;
+            self.takes(&statement.public_output).map_err(named)?;
+            super::levels::on_own_tiers(|| {
+                builder.anchor_on(elf, statement.view(), &fresh)?;
+                match own {
+                    Some((shared, _)) => shared.lacks(builder.anchor_bodies()?, &mut derived),
+                    None => Ok(()),
                 }
-                _ => {
-                    return Err(
-                        "a file of the program's own bodies goes with a shared ROM: refused".into(),
-                    );
-                }
-            };
-            builder.holds_entries(&file)?;
-            Ok::<_, String>(own)
-        })?;
+            })?;
+        }
+        let own = match own {
+            Some((shared, own)) => shared.holds_own(&derived, own)?,
+            None => 0,
+        };
+        super::levels::on_own_tiers(|| builder.holds_entries(&file))?;
         Ok((fresh.stack_count(), file.entries.len(), own))
     }
 
@@ -573,24 +586,32 @@ impl SharedFiles {
         Ok(())
     }
 
-    /// Holds the file `own` of a program's own bodies to the ones a run gives, `derived`: each one the
-    /// ROM lacks is in it, the same, and it holds none of the ROM's. Its bodies this run does not use
-    /// (another run's) are named. Returns how many it holds.
-    fn holds_own(&self, derived: &RomMap, own: &[u8]) -> Result<usize, String> {
-        let own = host::parse_rom(own)?;
+    /// Holds the file `file` of a program's own bodies to the ones its runs give and the ROM lacks,
+    /// `derived` ([`Self::lacks`]): those bodies, the same, and no other. Returns how many.
+    fn holds_own(&self, derived: &RomMap, file: &[u8]) -> Result<usize, String> {
+        let own = host::parse_rom(file)?;
         if let Some(h) = own.keys().find(|h| self.bodies.contains_key(h)) {
             return Err(format!("the template {h:032x} is the ROM's too: refused"));
         }
         for (h, body) in derived {
-            let held = self.bodies.get(h).or_else(|| own.get(h));
-            let held = held.ok_or_else(|| {
-                format!("the template {h:032x} of this run is in no file of the package: refused")
+            let held = own.get(h).ok_or_else(|| {
+                format!("the template {h:032x} of these runs is in no file of the package: refused")
             })?;
             same_body(*h, held, body)?;
         }
-        let idle = own.keys().filter(|h| !derived.contains_key(h)).count();
-        if idle > 0 {
-            eprintln!("OWN BODIES: {idle} of {} are not this run's", own.len());
+        let other: Vec<&u128> = own.keys().filter(|h| !derived.contains_key(h)).collect();
+        if let Some(h) = other.iter().min() {
+            return Err(format!(
+                "{} of the {} bodies in the file of the program's own (the first {h:032x}) come from \
+                 none of the runs checked: give every --input the package was made with: refused",
+                other.len(),
+                own.len()
+            ));
+        }
+        if file != own_file(derived) {
+            return Err(
+                "the file of the program's own bodies is not in its one encoding: refused".into(),
+            );
         }
         Ok(own.len())
     }
@@ -604,6 +625,12 @@ fn same_body(h: u128, a: &Body, b: &Body) -> Result<(), String> {
             "two bodies of the template {h:032x} ({what}): refused"
         )),
     }
+}
+
+/// The inputs a program is run on: `inputs`, or the empty one where none is given.
+fn runs_of(inputs: &[Vec<u8>]) -> &[Vec<u8>] {
+    const EMPTY: &[Vec<u8>] = &[Vec::new()];
+    if inputs.is_empty() { EMPTY } else { inputs }
 }
 
 /// The file of a program's own bodies.
@@ -715,13 +742,7 @@ fn tiers_of_runs(
     let program = Elf::load(new.elf).map_err(|e| format!("ELF: {e}"))?;
     let mut builder = TierBuilder::new(new.compression.code())?;
     let (mut run_s, mut tier_s) = (0.0, 0.0);
-    let empty = [Vec::new()];
-    let inputs = if new.inputs.is_empty() {
-        &empty[..]
-    } else {
-        new.inputs
-    };
-    for (i, input) in inputs.iter().enumerate() {
+    for (i, input) in runs_of(new.inputs).iter().enumerate() {
         let t = std::time::Instant::now();
         let statement = counted(&program, input.clone()).map_err(|e| format!("run {i}: {e}"))?;
         run_s += t.elapsed().as_secs_f64();
@@ -1136,16 +1157,17 @@ impl Prover {
 }
 
 /// Derives again from the package's ELF what its key and its tier file only state, and compares:
-/// the prepared roots, the pins of the empty files, and each tier entry, under the statement of a
-/// run on `input`. A proof's verify trusts them. `Ok` names the program key held: a package checked
+/// the prepared roots, the pins of the empty files, and each tier entry, under the statements of the
+/// runs on `inputs` (none: the empty input). A proof's verify trusts them. `Ok` names the program key held: a package checked
 /// here is the one a verifier is bound to later only if that key's digest is the same. The files of a
 /// tuned release are not made from the ELF alone, so its package is refused here by name.
 ///
 /// A package made with a ROM and a macro library shared by programs is held to `shared`, the caller's
-/// own copy of them, and its file of the program's own bodies to the ones the run gives.
+/// own copy of them, and its file of the program's own bodies to exactly the ones the runs give: a
+/// package made from several inputs passes with the same inputs.
 pub fn check(
     package: &Path,
-    input: Vec<u8>,
+    inputs: &[Vec<u8>],
     shared: Option<&SharedFiles>,
 ) -> Result<Checked, String> {
     bound_files::none_yet()?;
@@ -1157,13 +1179,14 @@ pub fn check(
     let own = package.join("files").join(OWN_BODIES);
     let own = program.own_bodies.map(|_| read(&own)).transpose()?;
     let files = (&tiers[..], own.as_deref());
-    let (stacks, tiers, own_bodies) = program.check(&elf, files, input, shared)?;
+    let (stacks, tiers, own_bodies) = program.check(&elf, files, inputs, shared)?;
     Ok(Checked {
         key: program.digest(),
         program: program.program(),
         stacks,
         tiers,
         own_bodies,
+        runs: runs_of(inputs).len(),
     })
 }
 
@@ -1175,7 +1198,10 @@ pub struct Checked {
     pub program: [u8; 32],
     pub stacks: usize,
     pub tiers: usize,
+    /// The bodies of the program's own file, each derived again from the runs.
     pub own_bodies: usize,
+    /// The runs of the program they were derived from.
+    pub runs: usize,
 }
 
 /// A proof that verified: the program it is of, and what the program wrote.
@@ -1584,7 +1610,7 @@ mod tests {
         let vm = VmKey::of_this_build(None).unwrap();
         let made = create(&vm, &new, &package).expect("made");
         assert_eq!(made.tiers, 1);
-        let held = check(&package, input.clone(), None).expect("held");
+        let held = check(&package, new.inputs, None).expect("held");
         assert_eq!((held.stacks, held.tiers), (made.stacks, 1));
         assert_eq!((held.key, held.program), (made.key, made.program));
 
@@ -1597,7 +1623,7 @@ mod tests {
         assert_eq!(root.program(), made.program);
         assert_ne!(root.digest(), made.key);
         let e = root
-            .check(&elf, (&tiers, None), input.clone(), None)
+            .check(&elf, (&tiers, None), new.inputs, None)
             .unwrap_err();
         assert!(e.contains("prepared stacks are not the ELF's"), "{e}");
         // A file with no entry, pinned again.
@@ -1606,7 +1632,7 @@ mod tests {
         let mut empty = key();
         empty.key = empty.key.with_designb_tiers(TierFile::digest(&none));
         let e = empty
-            .check(&elf, (&none, None), input.clone(), None)
+            .check(&elf, (&none, None), new.inputs, None)
             .unwrap_err();
         assert!(e.contains("no entry"), "{e}");
         // An entry with another closing root and the identity it gives, as a verifier would take it.
@@ -1619,7 +1645,9 @@ mod tests {
         let tiers = file.to_bytes();
         let mut pinned = key();
         pinned.key = pinned.key.with_designb_tiers(TierFile::digest(&tiers));
-        let e = pinned.check(&elf, (&tiers, None), input, None).unwrap_err();
+        let e = pinned
+            .check(&elf, (&tiers, None), new.inputs, None)
+            .unwrap_err();
         assert!(e.contains("tier entry 0"), "{e}");
 
         let verifier = Verifier::bind(&package).expect("bound in the process that made it");
@@ -1648,9 +1676,10 @@ mod tests {
             return;
         }
         let elf = output_slot::tests::digest_guest();
-        let input = b"an output".to_vec();
+        // The second run is longer, so level 1 has other templates.
+        let inputs = [b"an output".to_vec(), vec![7; 5000]];
         let program = Elf::load(&elf).unwrap();
-        let statement = counted(&program, input.clone()).unwrap();
+        let statement = counted(&program, inputs[0].clone()).unwrap();
         let mut builder = TierBuilder::new(ProofCompression::Four.code()).unwrap();
         let key = VerifierKey::from_elf(&elf).unwrap();
         let all = super::super::levels::on_own_tiers(|| {
@@ -1675,7 +1704,7 @@ mod tests {
             app: App::Digest,
             output_len: None,
             compression: ProofCompression::Four,
-            inputs: std::slice::from_ref(&input),
+            inputs: &inputs[..1],
             rungs: 0,
             tiers: None,
             shared: Some(&shared),
@@ -1683,9 +1712,9 @@ mod tests {
         let vm = VmKey::of_this_build(None).unwrap();
         let made = create(&vm, &new, &package).expect("made");
         assert_eq!(made.own_bodies, 3);
-        let held = check(&package, input.clone(), Some(&shared)).expect("held");
-        assert_eq!((held.key, held.own_bodies), (made.key, 3));
-        let e = check(&package, input.clone(), None)
+        let held = check(&package, new.inputs, Some(&shared)).expect("held");
+        assert_eq!((held.key, held.own_bodies, held.runs), (made.key, 3, 1));
+        let e = check(&package, new.inputs, None)
             .err()
             .expect("no shared files");
         assert!(e.contains("pins a ROM"), "{e}");
@@ -1697,7 +1726,7 @@ mod tests {
             let mut key = key();
             key.own_bodies = pin;
             let files = (&tiers[..], Some(own));
-            key.check(&elf, files, input.clone(), Some(&shared))
+            key.check(&elf, files, new.inputs, Some(&shared))
                 .unwrap_err()
         };
         let pin = |file: &[u8]| Some(host::index_pin(file).unwrap());
@@ -1711,6 +1740,23 @@ mod tests {
         assert!(e.contains("is the ROM's too"), "{e}");
         let e = with(&two, None);
         assert!(e.contains("goes with a shared ROM"), "{e}");
+        // Made from two runs, it is checked with the same two and not with one of them.
+        let both = NewProgram {
+            inputs: &inputs,
+            ..new
+        };
+        let from_both = dir.join("both.pkg");
+        let two_runs = create(&vm, &both, &from_both).expect("made from two runs");
+        assert!(two_runs.own_bodies > 3, "{}", two_runs.own_bodies);
+        let held = check(&from_both, &inputs, Some(&shared)).expect("held to both runs");
+        assert_eq!(
+            (held.own_bodies, held.runs),
+            (two_runs.own_bodies, inputs.len())
+        );
+        let e = check(&from_both, &inputs[..1], Some(&shared)).err();
+        let e = e.expect("a run is missing");
+        assert!(e.contains("come from none of the runs checked"), "{e}");
+        assert!(e.contains("give every --input"), "{e}");
 
         // The key's encoding: a pin of own bodies stands only beside a pinned ROM.
         assert_eq!(

@@ -264,7 +264,9 @@ cli vm-key -o <VM.key> [--prover-stamp <HEX>]          # the VM's key: names no 
 cli build-stamp                                        # a build's stamp, for --prover-stamp
 cli program-key <VM.key> <guest.elf> --digest|--output-len 0|32|192|--ethrex -o <PACKAGE>
                 [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>]
-cli check-package <PACKAGE> [--input <FILE>]           # derive its roots and tier entries again
+                [--rom <FILE> --macros <FILE>]         # shared by programs; --tiers and --input may go with them
+cli check-package <PACKAGE> [--input <FILE>]...        # derive its roots, tier entries and own bodies again
+                [--rom <FILE> --macros <FILE>]         # your copies of the shared files it was made with
 cli import-release <VM.key> <guest.elf> --verifier-key <KEY> --compression 1|2|3|4 -o <PACKAGE>
                 [--prover-key <KEY> --prover-bundle <FILE>]
 cli prove-program <PACKAGE> [--input <FILE>] -o <PROOF> [--output-file <FILE>] [--time]

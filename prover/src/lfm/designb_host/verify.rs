@@ -346,6 +346,10 @@ pub(crate) struct KcPin(());
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
     pub(crate) rom: RomMap,
+    /// The ids of `rom` that come from the bound program's own file, not from the ROM its key shares
+    /// with other programs. A leaf the walk emits is held to such a body like to any other; a macro or
+    /// bundle record that names one is refused ([`super::sched2`]'s `local_bodies`).
+    pub(crate) own: std::collections::HashSet<u128>,
     /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
     pub(crate) facts: FactsMap,
     /// The file's index digest ([`rom_index`]; every body is held to it through its index
@@ -407,17 +411,23 @@ fn rom_as_read() -> Result<Option<&'static RomRead>, String> {
 /// ★ The bodies of a ROM shared by programs with the ones of the bound program's own file, `own`: a
 /// ROM file like it, held to the index digest `pin` of the program key before anything of it is
 /// parsed, then to every rule of [`parse_rom`]. Refuses a template both hold. A template neither holds
-/// is refused by the walk, as under a ROM alone.
-fn with_own_bodies(mut rom: RomMap, own: &[u8], pin: &[u8; 32]) -> Result<RomMap, String> {
+/// is refused by the walk, as under a ROM alone. Returns the ids of the program's own too.
+fn with_own_bodies(
+    mut rom: RomMap,
+    own: &[u8],
+    pin: &[u8; 32],
+) -> Result<(RomMap, std::collections::HashSet<u128>), String> {
     if index_pin(own)? != *pin {
         return Err("not the file the program key pins: refused before any body is read".into());
     }
+    let mut ids = std::collections::HashSet::new();
     for (h, body) in parse_rom(own)? {
         if rom.insert(h, body).is_some() {
             return Err(format!("the template {h:032x} is the ROM's too: refused"));
         }
+        ids.insert(h);
     }
-    Ok(rom)
+    Ok((rom, ids))
 }
 
 /// Whether a ROM file is named and was read ([`KEY_ENV`]). Parses nothing.
@@ -441,8 +451,8 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
             format!("the design B release key {path}: its bytes were parsed already")
         })?;
         let rom = parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
-        let rom = match super::super::bound_files::own_bodies() {
-            None => rom,
+        let (rom, own) = match super::super::bound_files::own_bodies() {
+            None => (rom, Default::default()),
             Some((own, pin)) => {
                 let named = |e: String| format!("the program's own bodies {}: {e}", own.display());
                 let bytes = std::fs::read(own).map_err(|e| named(e.to_string()))?;
@@ -458,6 +468,7 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
         );
         Ok(Some(ReleaseKey {
             rom,
+            own,
             facts,
             file_digest: file.digest.clone()?,
             path: path.clone(),
@@ -1359,13 +1370,18 @@ fn walk_schedule(
     let state = STATE
         .get_or_init(|| {
             // Layout v3: the pinned piece library's templates the walk stamps.
-            sched2::stamp::load(&key.rom, &key.facts)?;
+            sched2::stamp::load(&key.rom, &key.own, &key.facts)?;
             Ok(WalkState {
                 kept: std::sync::Mutex::new(Kept::of(&key.rom)),
                 memo: Default::default(),
                 mask: super::mult_mask(),
                 scratch: Default::default(),
-                release: key.rom.keys().copied().collect(),
+                release: key
+                    .rom
+                    .keys()
+                    .filter(|h| !key.own.contains(h))
+                    .copied()
+                    .collect(),
                 macros: release_macros()?,
                 preps: Default::default(),
             })
@@ -1604,6 +1620,7 @@ fn walk_on(
         );
         Box::new(ReleaseKey {
             rom,
+            own: key.own.clone(),
             facts,
             file_digest: key.file_digest,
             path: key.path.clone(),
@@ -1706,6 +1723,14 @@ fn walk_on(
             st.kc_shadow_uncovered
         ),
         sched2::KcWalk::Off => {}
+    }
+    if let Some(h) = ws.missing.iter().find(|h| key.own.contains(h)) {
+        return Err(format!(
+            "design B verify: a macro or bundle record names the template {h:032x}, which only the \
+             program's own bodies hold: a record's templates are taken from the shared ROM {} \
+             alone: refused",
+            key.path
+        ));
     }
     if let Some(h) = ws.missing.first() {
         return Err(format!(
@@ -2670,6 +2695,7 @@ mod tests {
         let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         ReleaseKey {
             rom,
+            own: Default::default(),
             facts,
             file_digest: [0; 32],
             path: "test".into(),
@@ -2916,7 +2942,7 @@ mod tests {
         let (shared, own) = (of(ia, &a), of(ib, &b));
         let pin = index_pin(&own).unwrap();
         let both = with_own_bodies(parse_rom(&shared).unwrap(), &own, &pin).expect("both");
-        assert_eq!(both.len(), 2);
+        assert_eq!((both.0.len(), both.1), (2, [ib].into()));
         let with = |own: &[u8], pin: &[u8; 32]| {
             let e = with_own_bodies(parse_rom(&shared).unwrap(), own, pin);
             e.map(drop).unwrap_err()

@@ -3802,15 +3802,18 @@ pub(crate) struct EntryWalk {
 /// missing. An id that a macro record or a piece template NAMES was not emitted here, so it is
 /// never taken from the walk's bodies, whatever else derived it: it stays missing, and refused.
 ///
-/// Only the empty ROM, of a program with no libraries, lacks them by design. A tuned release's is to
-/// hold every template its blocks need: under a ROM that holds any, each one it lacks stays missing.
+/// Only the empty ROM, of a program with no libraries, lacks them by design. Any other is to hold every
+/// template its blocks need, with the pinned file of the program's own bodies where one is bound.
+/// `rom` holds those too and `lacking` counts them as lacking: such a body stands for a template the
+/// walk emitted, which was held to it in full, and stays missing where a record names it. Each
+/// template in neither file stays missing.
 fn local_bodies(
     held: &Rom,
     parts: &WalkParts,
     lacking: Vec<u128>,
     (rom, facts): (&RomMap, &FactsMap),
 ) -> (Option<(RomMap, FactsMap)>, Vec<u128>) {
-    if lacking.is_empty() || !rom.is_empty() {
+    if lacking.is_empty() {
         return (None, lacking);
     }
     let mut named: IdMap<u128, ()> = IdMap::default();
@@ -3821,6 +3824,10 @@ fn local_bodies(
         for c in &g.calls {
             named.extend(c.info.rec.runs.iter().map(|r| (r.body, ())));
         }
+    }
+    if !rom.is_empty() {
+        let stays = |h: &u128| named.contains_key(h) || !rom.contains_key(h);
+        return (None, lacking.into_iter().filter(stays).collect());
     }
     let held = held.lock().unwrap();
     let (mut rom, mut facts) = (rom.clone(), facts.clone());
@@ -4781,13 +4788,21 @@ mod tests {
         );
         // A tuned ROM, holding one of them: what it lacks is refused, emitted here or not.
         let tuned: RomMap = [(0xa, body(1).unwrap())].into_iter().collect();
-        let (none, missing) = local_bodies(
-            &held,
-            &parts(vec![group(false)]),
-            vec![0xc],
-            (&tuned, &facts),
-        );
-        assert!(none.is_none() && missing == [0xc]);
+        let under = |rom: &RomMap, captured: bool, lacking: Vec<u128>| {
+            let parts = parts(vec![group(false), group(captured)]);
+            let (none, missing) = local_bodies(&held, &parts, lacking, (rom, &facts));
+            assert!(none.is_none(), "nothing of the walk's is taken");
+            missing
+        };
+        assert_eq!(under(&tuned, false, vec![0xc]), [0xc]);
+        // A program's own bodies beside a shared ROM (`rom` holds them, and they count as lacking the
+        // shared one): they stand for the emitted templates, never for one a record names.
+        let with_own: RomMap = [(0xa, body(1).unwrap()), (0xc, body(3).unwrap())]
+            .into_iter()
+            .collect();
+        assert!(under(&with_own, false, vec![0xc]).is_empty());
+        assert_eq!(under(&with_own, true, vec![0xc]), [0xc]);
+        assert_eq!(under(&with_own, false, vec![0xb, 0xc]), [0xb]);
     }
 
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding

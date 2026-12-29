@@ -633,19 +633,25 @@ static INFOS: std::sync::OnceLock<Infos> = std::sync::OnceLock::new();
 
 /// Makes [`infos`] from the pinned bundle's piece library under the key's ROM (once a process). A
 /// template whose own memory premises fail, or whose layout v3 template does not give its leaves,
-/// refuses the bundle.
-pub(crate) fn load(rom: &RomMap, facts: &FactsMap) -> Result<(), String> {
+/// refuses the bundle. A template with a leaf among the bound program's own bodies (`own`, which `rom`
+/// holds too) is not made: its calls run their body, which derives each leaf.
+pub(crate) fn load(
+    rom: &RomMap,
+    own: &std::collections::HashSet<u128>,
+    facts: &FactsMap,
+) -> Result<(), String> {
     INFOS
         .get_or_init(|| {
             let Some(rel) = super::super::super::kc_bundle::release_pieces()? else {
                 return Ok(None);
             };
             let t = Instant::now();
+            let shared = |h: &u128| rom.contains_key(h) && !own.contains(h);
             let all: Vec<_> = rel.stamps().collect();
             let made = all
                 .par_iter()
                 .map(|&(d, n, reads, s)| match s {
-                    Some(s) if s.runs.iter().all(|r| rom.contains_key(&r.body)) => {
+                    Some(s) if s.runs.iter().all(|r| shared(&r.body)) => {
                         StampInfo::of((*d, n, reads), s, rom, facts).map(Some).map_err(|e| {
                             format!(
                                 "design B verify: the piece library's template {}: {e}: refused",

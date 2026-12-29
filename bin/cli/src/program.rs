@@ -63,7 +63,8 @@ pub enum ProgramCommand {
         /// rows. With several inputs the shapes that hold the smaller ones together get entries too
         #[arg(long, default_value = "0")]
         tier_rungs: u32,
-        /// Take this tier file, made before for any program and output, and do not run the program.
+        /// Take this tier file, made before for any program and output, and do not run the program
+        /// (with `--rom` it is still run, for its own bodies).
         /// Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
         /// Take only a file you made, or build its entries again with `check-package`
         #[arg(long, conflicts_with = "tier_rungs", value_hint = ValueHint::FilePath)]
@@ -84,18 +85,20 @@ pub enum ProgramCommand {
         output: PathBuf,
     },
 
-    /// Derive a package's prepared roots and tier entries again from its ELF, and compare
+    /// Derive a package's prepared roots, tier entries and own level-1 bodies again, and compare
     ///
-    /// A verify trusts both. Run it on a package someone else made, or on one made with someone
-    /// else's `--tiers` file: a difference is refused by name. Nothing is proved; an entry takes
-    /// some seconds. The package of a tuned release is refused: its files are not made from the ELF.
+    /// A verify trusts them. Run it on a package someone else made, or on one made with someone
+    /// else's `--tiers` file: a difference is refused by name. A package over a shared ROM needs every
+    /// input it was made with: a body that no run given here derives is refused. Nothing is proved; an
+    /// entry takes some seconds. The package of a tuned release is refused: its files are not made
+    /// from the ELF.
     CheckPackage {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
         package: PathBuf,
-        /// The input the program is run on, once (default: the empty one)
+        /// An input the program is run on (repeatable; default: the empty one)
         #[arg(long, value_hint = ValueHint::FilePath)]
-        input: Option<PathBuf>,
+        input: Vec<PathBuf>,
         /// Your own copy of the shared ROM the package was made with
         #[arg(long, requires = "macros", value_hint = ValueHint::FilePath)]
         rom: Option<PathBuf>,
@@ -176,6 +179,12 @@ pub enum ProgramCommand {
     },
 }
 
+/// The inputs a program is run on, in the order given.
+fn read_inputs(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
+    let read = |path| read_private_input(Some(path));
+    paths.iter().map(read).collect()
+}
+
 pub fn run(command: ProgramCommand) -> Result<(), String> {
     match command {
         ProgramCommand::VmKey {
@@ -209,10 +218,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             let t = Instant::now();
             let vm = VmKey::from_bytes(&read(&vm)?)?;
             let elf = read(&elf)?;
-            let inputs = input
-                .iter()
-                .map(|path| read_private_input(Some(path)))
-                .collect::<Result<Vec<_>, _>>()?;
+            let inputs = read_inputs(&input)?;
             let given = tiers;
             let tiers = given.as_deref().map(read).transpose()?;
             let shared = shared(rom.zip(macros))?;
@@ -264,19 +270,27 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             macros,
         } => {
             let t = Instant::now();
-            let input = read_private_input(input.as_ref())?;
-            let held = program_key::check(&package, input, shared(rom.zip(macros))?.as_ref())?;
+            let inputs = read_inputs(&input)?;
+            let shared = shared(rom.zip(macros))?;
+            let held = program_key::check(&package, &inputs, shared.as_ref())?;
             println!("Program key: {}", hex(&held.key));
             println!("Program: {} (BLAKE3 of the ELF)", hex(&held.program));
             println!(
-                "Package {}: {} prepared stacks, {} tier entries and {} own bodies are the ones its \
-                 ELF gives, in {:.3}s",
+                "Package {}: its {} prepared stacks and {} tier entries were derived again from its \
+                 ELF and are equal, in {:.3}s",
                 package.display(),
                 held.stacks,
                 held.tiers,
-                held.own_bodies,
                 t.elapsed().as_secs_f64()
             );
+            if shared.is_some() {
+                println!(
+                    "Its {} level-1 bodies of its own were derived again from {} run(s) of the ELF and \
+                     are equal, and the file holds no other. The shared ROM and macro library it pins \
+                     are the ones given here, which were not derived",
+                    held.own_bodies, held.runs
+                );
+            }
             Ok(())
         }
         ProgramCommand::ImportRelease {
