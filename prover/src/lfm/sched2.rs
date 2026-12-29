@@ -6876,13 +6876,96 @@ mod tests {
         assert!(same, "the memo file does not read back");
     }
 
+    /// What a gate of shared macros counts a walked group as.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GateGroup {
+        /// Its record captured it.
+        Captured,
+        /// Of a class that takes records, and the library holds none for it.
+        NoRecord,
+        /// Its record stands beside a K or C group that the admission leaves to the full emission.
+        NotAdmitted,
+        /// Its record was tried and does not fit it.
+        Misfit,
+        /// Its record was not tried, and nothing says why.
+        Emitted,
+        /// Of a class that takes no record, whether the library holds one or not.
+        OtherClass,
+    }
+
+    impl GateGroup {
+        const ALL: [Self; 6] = [
+            Self::Captured,
+            Self::NoRecord,
+            Self::NotAdmitted,
+            Self::Misfit,
+            Self::Emitted,
+            Self::OtherClass,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Captured => "captured",
+                Self::NoRecord => "without a record",
+                Self::NotAdmitted => "not admitted",
+                Self::Misfit => "misfits",
+                Self::Emitted => "emitted beside their record",
+                Self::OtherClass => "of a class that takes none",
+            }
+        }
+
+        /// The group of key `key` and class `class`, by what its own walk did with it
+        /// ([`Stats::group_how`]). A group takes records when it is of a macro's class, or holds a kind
+        /// whose values are the table's own (the walk's rule for an instance group; the gate has no
+        /// piece library, which would take the F, W and P groups).
+        fn of(key: &str, class: char, has_record: bool, how: u8) -> Self {
+            let own_values = || {
+                let kinds = key.split('|').next().unwrap_or("").split(';');
+                kinds
+                    .map(|t| t.split('/').next())
+                    .any(|k| matches!(k, Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")))
+            };
+            match (has_record, how) {
+                (true, 2) => Self::Captured,
+                (true, 3) => Self::Misfit,
+                _ if !(matches!(class, 'K' | 'C' | 'E') || own_values()) => Self::OtherClass,
+                (false, _) => Self::NoRecord,
+                (true, _) if matches!(class, 'K' | 'C') => Self::NotAdmitted,
+                (true, _) => Self::Emitted,
+            }
+        }
+    }
+
+    /// ★ A guest is counted as a user of a record only where the record captured one of its groups: not
+    /// for a group the admission leaves out, nor for one that does not fit.
+    #[test]
+    fn a_macro_gate_counts_a_guest_by_its_captures_alone() {
+        use GateGroup::*;
+        for (key, class, has_record, how, want) in [
+            ("KECCAK_RND/1|x", 'K', true, 2, Captured),
+            ("KECCAK_RND/1|x", 'K', true, 0, NotAdmitted),
+            ("KECCAK_RND/1|x", 'K', true, 3, Misfit),
+            ("KECCAK_RND/1|x", 'K', false, 0, NoRecord),
+            ("ECDAS/1|x", 'E', true, 0, Emitted),
+            ("LT/1;CPU/2|x", 'F', true, 0, Emitted),
+            ("LT/1;CPU/2|x", 'F', true, 2, Captured),
+            ("LT/1|CPU/2", 'F', true, 0, OtherClass),
+            ("LT/1|x", 'W', false, 0, OtherClass),
+        ] {
+            let got = GateGroup::of(key, class, has_record, how);
+            assert_eq!(got, want, "{key} {class} {has_record} {how}");
+        }
+    }
+
     /// ★ The gate of a macro library shared by programs. The synthetic statements of the release sweep
     /// (`DBH_HEIGHTS`, `DBH_BLOCKS`, `DBH_TWO`, as [`sched2_memo_release`]) under each guest of
     /// `S2_ELFS` (paths, `:` between them; two at least, which must differ) are walked as a verify
     /// walks them, the groups captured by the macros `S2_MACROS` over the ROM `S2_ROM`, and every
-    /// walk's leaves are held to its full emission's. Fails on a difference, on a group that has a
-    /// record and does not fit it, and unless every record is used by a statement of two guests.
-    /// `S2_MACROS_OUT`: where to write a library of the records that were.
+    /// walk's leaves are held to its full emission's. A guest uses a record only where the record
+    /// captured one of its groups in a walk that equalled its full emission ([`GateGroup`]). Fails on a
+    /// difference, on a group that has a record and does not fit it, and unless two guests use every
+    /// record. `S2_MACROS_OUT`: where to write a library of the records two guests use; nothing is
+    /// written when a walk failed or a group did not fit its record.
     #[test]
     #[ignore = "the shared macros' gate: needs S2_ROM, S2_MACROS and S2_ELFS; box CPU only"]
     fn a_shared_macro_library_serves_two_programs() {
@@ -6910,8 +6993,8 @@ mod tests {
             "two guests"
         );
         super::super::FULL_CHECK.store(true, Ordering::SeqCst);
-        // Each record's guests, and per guest its walks and captured groups.
-        let met: Mutex<BTreeMap<String, BTreeSet<usize>>> = Default::default();
+        // Each record's guests, with the groups of each that it captured.
+        let met: Mutex<BTreeMap<String, BTreeMap<usize, usize>>> = Default::default();
         let mut failed: Vec<String> = Vec::new();
         let specs = release_specs(&heights, &release_blocks());
         for (g, elf) in guests.iter().enumerate() {
@@ -6924,7 +7007,7 @@ mod tests {
             let (dmap, memo, scratch) = Default::default();
             let mask = mult_mask();
             let next = AtomicUsize::new(0);
-            let totals = Mutex::new([0usize; 5]);
+            let totals = Mutex::new([0usize; 8]);
             let wrong = Mutex::new(Vec::new());
             // The layouts of level 1's constants met: each one's groups and its first statement.
             let layouts: Mutex<BTreeMap<String, (usize, String)>> = Default::default();
@@ -7009,38 +7092,38 @@ mod tests {
                                     continue;
                                 }
                             };
-                            // The groups with a record that the walk may capture: of a macro's class,
-                            // or holding a kind whose values are the table's own (the walk's rule for
-                            // an instance group; here no piece library takes the F, W and P groups).
-                            let own_values = |key: &str| {
-                                let kinds = key.split('|').next().unwrap_or("").split(';');
-                                kinds.map(|t| t.split('/').next()).any(|k| {
-                                    matches!(
-                                        k,
-                                        Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")
-                                    )
-                                })
-                            };
-                            let (with_record, other): (Vec<_>, Vec<_>) = st
+                            assert_eq!(st.keys.len(), classes.len());
+                            assert_eq!(st.keys.len(), st.group_how.len());
+                            let groups: Vec<(&String, GateGroup)> = st
                                 .keys
                                 .iter()
                                 .zip(&classes)
-                                .filter(|(k, _)| file.recs.contains_key(*k))
-                                .partition(|(k, c)| matches!(c, 'K' | 'C' | 'E') || own_values(k));
-                            // Each was captured by its record, or is one the admission leaves to the
-                            // full emission.
-                            let left = with_record.len().checked_sub(st.captured);
-                            if left != Some(st.kc_ineligible) || st.capture_mismatch > 0 {
+                                .zip(&st.group_how)
+                                .map(|((k, &c), &how)| {
+                                    (k, GateGroup::of(k, c, file.recs.contains_key(k), how))
+                                })
+                                .collect();
+                            let n = |x| groups.iter().filter(|g| g.1 == x).count();
+                            // The walk's own counters say the same.
+                            let captured = n(GateGroup::Captured) == st.captured;
+                            let admitted = n(GateGroup::NotAdmitted) <= st.kc_ineligible;
+                            if !captured
+                                || !admitted
+                                || n(GateGroup::Misfit) + st.capture_mismatch > 0
+                                || n(GateGroup::Emitted) > 0
+                            {
                                 wrong.lock().unwrap().push(format!(
-                                    "{spec:?}: {} groups have a record, {} captured, {} not \
-                                     admitted, {} misfits; {} of another class {:?}",
-                                    with_record.len(),
+                                    "{spec:?}: {} groups captured (the walk's count {}), {} not \
+                                     admitted (of {}), {} misfits ({}), {} emitted beside their record",
+                                    n(GateGroup::Captured),
                                     st.captured,
+                                    n(GateGroup::NotAdmitted),
                                     st.kc_ineligible,
+                                    n(GateGroup::Misfit),
                                     st.capture_mismatch,
-                                    other.len(),
-                                    other.iter().map(|o| o.1).collect::<BTreeSet<_>>()
+                                    n(GateGroup::Emitted),
                                 ));
+                                continue;
                             }
                             for k in &st.keys {
                                 let layout = k.rsplit('|').next().unwrap_or("").to_string();
@@ -7052,22 +7135,25 @@ mod tests {
                             let mut t = totals.lock().unwrap();
                             t[0] += 1;
                             t[1] += st.groups;
-                            t[2] += st.captured;
-                            t[3] += st.kc_ineligible;
-                            t[4] += other.len();
+                            for (at, x) in GateGroup::ALL.into_iter().enumerate() {
+                                t[2 + at] += n(x);
+                            }
                             let mut met = met.lock().unwrap();
-                            for (k, _) in with_record {
-                                met.entry(k.clone()).or_default().insert(g);
+                            for (k, _) in groups.iter().filter(|g| g.1 == GateGroup::Captured) {
+                                let guests = met.entry((*k).clone()).or_default();
+                                *guests.entry(g).or_default() += 1;
                             }
                         }
                     });
                 }
             });
-            let [walks, groups, captured, not_admitted, other] = totals.into_inner().unwrap();
+            let [walks, groups, rest @ ..] = totals.into_inner().unwrap();
             println!(
-                "S2G guest {g}: {walks} statements equal to their full emission, {groups} groups, \
-                 {captured} captured, {not_admitted} not admitted, {other} with a record no walk \
-                 of their class takes"
+                "S2G guest {g}: {walks} statements equal to their full emission, {groups} groups: {}",
+                (GateGroup::ALL.iter().zip(rest))
+                    .map(|(x, n)| format!("{n} {}", x.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
             for (layout, (n, first)) in layouts.into_inner().unwrap() {
                 println!("S2G guest {g}: layout {layout}: {n} groups, first in {first}");
@@ -7083,24 +7169,34 @@ mod tests {
         let met = met.into_inner().unwrap();
         let by = |n: usize| {
             file.keys()
-                .filter(|k| met.get(*k).map_or(0, BTreeSet::len) == n)
+                .filter(|k| met.get(*k).map_or(0, BTreeMap::len) == n)
                 .collect::<Vec<_>>()
         };
         for n in 0..2 {
             for k in by(n) {
                 println!(
-                    "S2G used by {n} guests: {}..{}",
+                    "S2G used by {n} guests (guest: groups {:?}): {}..{}",
+                    met.get(k).unwrap_or(&BTreeMap::new()),
                     &k[..40],
                     &k[k.len() - 40..]
                 );
             }
         }
+        for g in 0..guests.len() {
+            let alone = |m: &&BTreeMap<usize, usize>| m.len() == 1;
+            let lost: usize = met.values().filter(alone).filter_map(|m| m.get(&g)).sum();
+            println!("S2G guest {g}: {lost} groups captured by a record no other guest uses");
+        }
         for f in &failed {
             println!("S2G WRONG {f}");
         }
         let short = by(0).len() + by(1).len();
-        // `S2_MACROS_OUT`: the library of the records two guests used, for a gate of its own.
-        if let Ok(out) = std::env::var("S2_MACROS_OUT") {
+        // `S2_MACROS_OUT`: the library of the records two guests used, for a gate of its own. Dropping
+        // the others is its purpose; no library is written from walks that went wrong.
+        let out = std::env::var("S2_MACROS_OUT").ok();
+        if let (Some(out), false) = (&out, failed.is_empty()) {
+            println!("S2G NOT WRITTEN {out}: {} walks went wrong", failed.len());
+        } else if let Some(out) = out {
             let mut kept: Vec<(String, GroupRec)> = (2..=guests.len())
                 .flat_map(by)
                 .map(|k| {
