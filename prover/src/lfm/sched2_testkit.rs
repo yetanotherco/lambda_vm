@@ -669,42 +669,6 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
     macros_file_of(&bodies)
 }
 
-/// The records of a `DBMAC003` file (the format before [`MacroFile`]'s), in its order, each
-/// decoded with the record codec of that format ([`record_of`]); its digest is checked. The
-/// release tool's converter and the decode-equal check use it; no verifier reads that format.
-pub(crate) fn macros_v3_records(d: &[u8]) -> Result<Vec<(String, GroupRec)>, String> {
-    if d.len() < 48 || &d[..8] != b"DBMAC003" {
-        return Err("not a DBMAC003 file".into());
-    }
-    if d[8..40] != *blake3::hash(&d[40..]).as_bytes() {
-        return Err("the DBMAC003 digest differs from its header".into());
-    }
-    let mut at = 40usize;
-    let mut take = |n: usize| -> Result<&[u8], String> {
-        let end = at
-            .checked_add(n)
-            .filter(|&e| e <= d.len())
-            .ok_or_else(|| format!("truncated at byte {at}"))?;
-        Ok(&d[std::mem::replace(&mut at, end)..end])
-    };
-    let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes")) as usize;
-    let n = u64_(take(8)?);
-    let mut out = Vec::with_capacity(n.min(1 << 16));
-    for no in 0..n {
-        let kl = u64_(take(8)?);
-        let key = std::str::from_utf8(take(kl)?)
-            .map_err(|_| format!("macro {no}: a key that is not UTF-8"))?
-            .to_string();
-        let rl = u64_(take(8)?);
-        let rec = record_of(take(rl)?).map_err(|e| format!("macro {no}: {e}"))?;
-        out.push((key, rec));
-    }
-    if at != d.len() {
-        return Err(format!("{} bytes past the last macro", d.len() - at));
-    }
-    Ok(out)
-}
-
 /// Every record of a macro file at once ([`MacroFile`]), for the tests that walk them all.
 pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
     let f = MacroFile::open(d.to_vec())?;

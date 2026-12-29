@@ -2156,7 +2156,7 @@ impl TierBuilder {
     }
 
     /// Refuses one-card tier file `file` unless every entry is, whole, the one this build makes for
-    /// its key on the anchor's program and output length.
+    /// its key.
     #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
     pub(crate) fn holds_entries(
         &self,
@@ -2177,8 +2177,7 @@ impl TierBuilder {
                 .map_err(named)?;
             if made != *entry {
                 return Err(named(
-                    "not the entry this build makes for its shape and this output length: refused"
-                        .into(),
+                    "not the entry this build makes for its shape: refused".into(),
                 ));
             }
             eprintln!("TIER ENTRY {i} of {rows} rows: built again, equal");

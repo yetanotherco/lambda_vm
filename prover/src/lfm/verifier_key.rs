@@ -94,10 +94,10 @@ pub struct VerifierKey {
     /// The digest of the design B release macros this key pins (a `DBMAC005` file's header digest,
     /// `designb_host::sched2::MacroFile`); `None`: no macro file is accepted with it.
     designb_macros: Option<[u8; 32]>,
-    /// The digest of the design B change-U tier file this key pins (a `DBTIER01` file's,
+    /// The digest of the design B change-U tier file this key pins (a `DBTIER02` file's,
     /// [`super::designb_tier::TierFile::digest`]); `None`: no tier file is accepted with it.
     designb_tiers: Option<[u8; 32]>,
-    /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR1` file's:
+    /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR2` file's:
     /// the chain above a two-card range join); `None`: no range tier file is accepted with it.
     designb_range_tiers: Option<[u8; 32]>,
     /// The index digest of the design B level-1 ROM file (`DBROM004`, `LAMBDA_DESIGNB_KEY`) this key

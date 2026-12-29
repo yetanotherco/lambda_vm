@@ -22,7 +22,7 @@
 //!    answers carried — the front's cells again ([`emit_group_walk_chains`]),
 //!    each prepared table's opening — #1010's epoch legs, on the fork.
 //! 3. Publishes the block layout ([`BlockLayout::child`]): the block's id, the
-//!    state, the public output's halves, and `Σ p/q` over its tables — minus the
+//!    state, and `Σ p/q` over its tables — minus the
 //!    COMMIT-bus target on the leaf that carries it ([`CARRIER`]).
 //!
 //! The cluster join checks the child claims and closes the bus. In a
@@ -6821,7 +6821,7 @@ mod d10_tests {
                     .unwrap_or_else(|e| panic!("{shape}: the honest statement is admitted: {e:?}"));
             r2_statement_checks(&frame, &format)
                 .unwrap_or_else(|e| panic!("{shape}: the honest statement passes the rules: {e}"));
-            let honest = governance_reason(elf, &st, &frame, &format, &opts);
+            let honest = governance_reason(&frame, &format);
             assert!(
                 honest.as_ref().is_none_or(|r| !r.contains(NAME)),
                 "{shape}: the honest statement is not refused by the rule: {honest:?}"
@@ -6860,7 +6860,7 @@ mod d10_tests {
             let plan = WhirBlockPlan::derive(elf, &opts, &format, m.view(), None)
                 .unwrap_or_else(|e| panic!("{shape}: the plan derives: {e}"));
             assert!(plan.ladder_caps.is_empty(), "{shape}: straight ladders");
-            let reason = governance_reason(elf, &m, &frame, &format, &opts).expect("not governed");
+            let reason = governance_reason(&frame, &format).expect("not governed");
             assert!(
                 reason.starts_with(R2_GOV_RULES[3]) && reason.contains(NAME),
                 "{shape}: not governed, by name: {reason}"
@@ -6909,7 +6909,7 @@ mod d10_tests {
             );
             let schedule = slot_schedule(&frame).expect("the schedule takes it");
             check_f_degrees(&frame, &schedule.classes).expect("the F degrees take it");
-            let reason = governance_reason(elf, &st, &frame, &format, &opts);
+            let reason = governance_reason(&frame, &format);
             let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None)
                 .unwrap_or_else(|e| panic!("shifted {shifted}: the plan derives: {e}"));
             if shifted {
@@ -6931,13 +6931,7 @@ mod d10_tests {
     }
 
     /// Governance (D14) over `frame`: its refusal reason, or `None` when it governs.
-    fn governance_reason(
-        _elf: &[u8],
-        _st: &crate::block_whir::OwnedBlockStatement,
-        frame: &BlockFrame,
-        format: &BlockFormat,
-        _opts: &crate::ProofOptions,
-    ) -> Option<String> {
+    fn governance_reason(frame: &BlockFrame, format: &BlockFormat) -> Option<String> {
         r2_governs_in(frame, format).err()
     }
 
@@ -6977,7 +6971,7 @@ mod d10_tests {
             assert!(e.contains(name), "{base:#x}: refused by name: {e}");
             // D14: route-2 admission refuses nothing; governance does not govern it, by name.
             l1_admit(&frame, &format).expect("admitted");
-            let reason = governance_reason(elf, &st, &frame, &format, &opts).expect("not governed");
+            let reason = governance_reason(&frame, &format).expect("not governed");
             assert!(
                 reason.starts_with(R2_GOV_RULES[3]) && reason.contains(name),
                 "{base:#x}: not governed, by name: {reason}"
@@ -7052,12 +7046,7 @@ mod r2_gov_tests {
 
     /// Governance over `st` under DEFAULT with rule `skip` left out (the mutant), on this thread; the
     /// thread-local restored.
-    fn gov(
-        _elf: &[u8],
-        _st: &OwnedBlockStatement,
-        frame: &BlockFrame,
-        skip: Option<usize>,
-    ) -> Result<R2Governed, String> {
+    fn gov(frame: &BlockFrame, skip: Option<usize>) -> Result<R2Governed, String> {
         let format = BlockFormat::DEFAULT;
         R2_GOV_SKIP_FOR_TEST.with(|c| c.set(skip.map_or(0, |r| 1 << r)));
         let r = r2_governs_in(frame, &format);
@@ -7093,7 +7082,7 @@ mod r2_gov_tests {
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let (elf, st) = words_tests::route2_small_statement(2, false);
         let frame = frame_of(elf, &st);
-        let honest = gov(elf, &st, &frame, None);
+        let honest = gov(&frame, None);
         assert_ne!(st.public_output.len(), 192);
         println!(
             "R2GOV honest small statement: {}",
@@ -7108,7 +7097,7 @@ mod r2_gov_tests {
         let mut moved = st.clone();
         moved.groups.rotate_right(1);
         let moved_frame = frame_of(elf, &moved);
-        let r = gov(elf, &moved, &moved_frame, None);
+        let r = gov(&moved_frame, None);
         assert_eq!(rule_of(&r), Some(3), "{:?}", r.as_ref().err());
         assert!(
             r.as_ref()
@@ -7174,7 +7163,7 @@ mod r2_gov_tests {
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let (elf, st) = words_tests::route2_small_statement(2, false);
         let frame = frame_of(elf, &st);
-        let before = gov(elf, &st, &frame, None).err();
+        let before = gov(&frame, None).err();
         let _ = std::thread::spawn(|| {
             let _guard = KIND_AIRS
                 .lock()
@@ -7183,7 +7172,7 @@ mod r2_gov_tests {
         })
         .join();
         assert!(KIND_AIRS.is_poisoned(), "the lock is poisoned");
-        let after = gov(elf, &st, &frame, None).err();
+        let after = gov(&frame, None).err();
         assert_eq!(after, before, "governance is the same after the poison");
         WhirBlockPlan::derive(elf, &opts, &format, st.view(), None)
             .unwrap_or_else(|e| panic!("the plan derives after the poison: {e}"));
@@ -7299,12 +7288,7 @@ mod r2_gov_tests {
     }
 
     /// Governance with the rules of `mask` (bits of [`R2_GOV_RULES`]) left out.
-    fn gov_mask(
-        _elf: &[u8],
-        _st: &OwnedBlockStatement,
-        frame: &BlockFrame,
-        mask: u32,
-    ) -> Result<R2Governed, String> {
+    fn gov_mask(frame: &BlockFrame, mask: u32) -> Result<R2Governed, String> {
         let format = BlockFormat::DEFAULT;
         R2_GOV_SKIP_FOR_TEST.with(|c| c.set(mask));
         let r = r2_governs_in(frame, &format);
@@ -7362,7 +7346,7 @@ mod r2_gov_tests {
                 .1
                 .statement;
             let mut frame = frame_of(&elf, &st);
-            if gov_mask(&elf, &st, &frame, 0).is_err() {
+            if gov_mask(&frame, 0).is_err() {
                 continue;
             }
             done += 1;
@@ -7441,9 +7425,9 @@ mod r2_gov_tests {
                     }
                     let consistent = restack(&mut frame);
                     let verdicts = consistent.then(|| {
-                        let mutant = gov_mask(&elf, &st, &frame, LATE & !keep);
-                        let refused = gov_mask(&elf, &st, &frame, LATE & !(1 << rule) & !keep);
-                        let all_on = gov_mask(&elf, &st, &frame, 0);
+                        let mutant = gov_mask(&frame, LATE & !keep);
+                        let refused = gov_mask(&frame, LATE & !(1 << rule) & !keep);
+                        let all_on = gov_mask(&frame, 0);
                         (mutant, refused, all_on)
                     });
                     R2_KIND_MUTANT.with(|c| c.set(R2KindMutant::Honest));

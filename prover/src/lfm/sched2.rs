@@ -1960,7 +1960,7 @@ fn expand_runs(
 /// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]): the
 /// LAYOUT of the prologue. Every constant's address, and the value of each word of the VM's list
 /// ([`super::super::l1_release::is_release_word`]); a program's prepared root is stated as a root at
-/// its address, without its value. No admitted body reads a root (`kc_shape::admit`), so programs
+/// its address, without its value. No admitted body reads a root (`kc_shape::kc_admit`), so programs
 /// whose prologues are laid out alike share a key.
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> [u8; 32] {
@@ -5119,44 +5119,6 @@ mod tests {
         assert_eq!(*f.get(K_KEY).expect("held").expect("sound"), other);
         assert_eq!(*f.get(C_KEY).expect("held").expect("sound"), rec);
         std::fs::remove_file(&path).unwrap();
-    }
-
-    /// ★ The release converter and its decode-equal check: every record of the `DBMAC003` file at
-    /// `MACROS3` decodes to the same record from the `DBMAC005` file at `MACROS4` (written here
-    /// from the first when it does not exist), the same keys and no other. Prints both sizes, the
-    /// header's size and its digest (the key's pin).
-    #[test]
-    #[ignore = "needs a DBMAC003 release file (MACROS3)"]
-    fn dbmac003_converts_to_dbmac004_decode_equal() {
-        let p3 = std::env::var("MACROS3").expect("MACROS3");
-        let p4 = std::env::var("MACROS4").expect("MACROS4");
-        let d3 = std::fs::read(&p3).expect("MACROS3");
-        let old = macros_v3_records(&d3).expect("a DBMAC003 file");
-        if !std::path::Path::new(&p4).exists() {
-            std::fs::write(&p4, macros_bytes(&old)).expect("MACROS4");
-        }
-        let f = MacroFile::open_path(&p4).expect("a DBMAC005 file");
-        assert_eq!(f.len(), old.len(), "record count");
-        for (k, r) in &old {
-            let got = f
-                .get(k)
-                .expect("the key is held")
-                .expect("the record is sound");
-            assert!(*got == *r, "macro {k:.80}: decodes differently");
-        }
-        let n4 = std::fs::metadata(&p4).unwrap().len();
-        let top = std::fs::read(&p4).unwrap()[..MACROS_TOP].to_vec();
-        let hl = u64::from_le_bytes(top[MACROS_TOP - 8..].try_into().unwrap());
-        println!(
-            "DBMAC005 DECODE-EQUAL {} records: DBMAC003 {} B -> DBMAC005 {n4} B (header {hl} B, \
-             digest {})",
-            old.len(),
-            d3.len(),
-            f.digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
     }
 
     /// ★ The full-emission walk is refused when any one of its counters says it took something of the

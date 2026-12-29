@@ -279,7 +279,7 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   read, and a read of one of the body's own cells comes after its write. What
   a body reads by a fixed address is a release constant; everything else it
   reads from outside is a word of its leaf. The rows are the compiler's, so
-  (U′) holds inside the body by the layout above. The file (`DBROM003`)
+  (U′) holds inside the body by the layout above. The file (`DBROM004`)
   starts with an index: per body its id, length and BLAKE3. The verifier key
   pins the index digest (over a domain string, the index and the format
   constants: the canonical tier rule and the release constant list), and the
@@ -303,12 +303,16 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   the program's own runs need and that ROM lacks. The program key pins it, and
   it is read by the same rules, its pin first
   (`verify::with_own_bodies`); a template both files hold is refused, and so is
-  a leaf whose body neither holds.
+  a leaf whose body neither holds. A leaf the walk emits is compared in full with
+  the body held for it, from either file. A template that a macro or bundle
+  record names is not emitted, so its body is the shared ROM's or the proof is
+  refused (`sched2::local_bodies`); a stored template with a leaf in the
+  program's own file is not loaded, and its calls run their body.
 - *Records shared by programs.* The keys of a K / C record and of a release
   macro state the layout of level 1's constants: every address, the value of
   each of the VM's own words, and a program's prepared root by its address
   alone (`sched2::prologue_digest_of`, `sched2::release_rel`). No admitted K / C
-  body reads a root (`kc_shape::admit`), a request with no decided row inside
+  body reads a root (`kc_shape::kc_admit`), a request with no decided row inside
   one is an error, and a macro is used only where its structural digest is that
   of the group's own run. A bundle, whose records are replayed with nothing
   emitted, is still refused under another program than the one it was made for.

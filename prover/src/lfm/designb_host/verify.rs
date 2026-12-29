@@ -349,6 +349,7 @@ pub(crate) struct ReleaseKey {
     /// The ids of `rom` that come from the bound program's own file, not from the ROM its key shares
     /// with other programs. A leaf the walk emits is held to such a body like to any other; a macro or
     /// bundle record that names one is refused ([`super::sched2`]'s `local_bodies`).
+    #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
     pub(crate) own: std::collections::HashSet<u128>,
     /// Each body's address facts ([`Facts`]), for the schedule's memory premises.
     pub(crate) facts: FactsMap,
