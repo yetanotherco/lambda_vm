@@ -4769,6 +4769,7 @@ fn prove_block_whir_inner(
         }
     }
     lock_block_pool();
+    multilinear::logup::set_host_tree_admission(regen::admit_host_tree);
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
     // another prove, keeps this one's only until it ends, and the line below
     // counts this one's uploads alone.
@@ -9621,8 +9622,10 @@ fn prove_streamed_on_host<'a>(
                     if planned_auto && own.windows.is_multiple_of(16) {
                         let rss = crate::alloc_purge::resident_bytes().unwrap_or(0);
                         let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
+                        // The tables are not counted yet: a lower bound.
+                        let work = regen::Workload::cycles(cycles);
                         let memory = regen::MemoryPlan::new(
-                            cycles, mapped_pool, locked_pool, rss, workspace, target,
+                            work, mapped_pool, locked_pool, rss, workspace, target,
                         );
                         let memory = if regen_off { memory.held() } else { memory };
                         if let Err(error) = memory.check_target(target) {
@@ -10043,17 +10046,23 @@ fn prove_streamed_on_host<'a>(
                     ledger.parts("builder", builder.heap_parts());
                     ledger.largest("builder", builder.largest_parts());
                 }
-                // The input's workload becomes known from the initial walk.
-                // Decide before laying out the finish or starting a replay.
+                // The block's peak is forecast from what the finish states before it
+                // builds a table (its header): the run's cycles, KECCAK_RND's tables and
+                // the call tables. A block past the target
+                // is refused here.
                 let cycles = (window_stamps.windows as u64).saturating_mul(window as u64);
-                if calibrated {
+                let plan_memory = |keccak_rnd: usize, call_counts: &[[u64; 2]]| -> Result<(), Error> {
+                    if !calibrated {
+                        return Ok(());
+                    }
                     // The finish still owns the last window, whose allocation
                     // needs room even when its trace is shorter than a window.
                     let cycles = cycles.saturating_add(window as u64);
+                    let work = regen::Workload::of(cycles, keccak_rnd, call_counts);
                     let reading = HostReading::now();
                     let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
                     let memory = regen::MemoryPlan::new(
-                        cycles, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
+                        work, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
                     );
                     let memory = if regen_off { memory.held() } else { memory };
                     let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
@@ -10066,10 +10075,11 @@ fn prove_streamed_on_host<'a>(
                     eprintln!(
                         "BLOCK MEMORY PLAN: target {:.2} GiB · pool {:.2} GiB ({:.2} locked) · walked peak {:.2} GiB · \
                          hold {:.2} GiB · full regeneration {:.2} GiB · floor {:.2} GiB · \
-                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles",
+                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles · {} KECCAK_RND tables · {} call groups",
                         g(target), g(mapped_pool), g(locked_pool), g(reading.raw_hwm), g(memory.hold), g(memory.full_regen),
                         g(floor), g(memory.regen_workspace), g(selected),
                         g(if planned_auto { memory.drop_bytes } else { 0 }),
+                        work.keccak_rnd, work.call_groups,
                     );
                     if planned_auto {
                         memory.check_target(target)?;
@@ -10078,7 +10088,8 @@ fn prove_streamed_on_host<'a>(
                             spill.plan_drops(memory.drop_bytes);
                         }
                     }
-                }
+                    Ok(())
+                };
                 if regen_off && !planned_auto {
                     // The memory plan does not run here and no table may leave the host: the block
                     // goes on, and the log says what it may take.
@@ -10129,11 +10140,20 @@ fn prove_streamed_on_host<'a>(
                         );
                     }
                 }
-                // Partial drops: the last drop-back is past, so every table's
-                // fate is known as phase A commits it from here, and the early
-                // regenerator may start.
-                if let Some(regen) = walk_spill.as_ref().and_then(|spill| spill.regen.as_ref()) {
-                    regen.settle();
+                // Partial drops: once the last drop-back is past, every table's
+                // fate is known as phase A commits it, and the early regenerator
+                // may start. The memory plan is that last drop-back.
+                let settle = || {
+                    if let Some(regen) = walk_spill.as_ref().and_then(|spill| spill.regen.as_ref()) {
+                        regen.settle();
+                    }
+                };
+                let streams = options.rest_streams() && !deviations.omit_first_keccak_rnd;
+                if !(calibrated && streams) {
+                    // Without a streamed finish no header states the tables: the
+                    // plan is then the walk's lower bound, as during the walk.
+                    plan_memory(0, &[])?;
+                    settle();
                 }
                 // The table phase's marks, for `finish` alone.
                 crate::tables::trace_builder::build_stamps::start();
@@ -10146,7 +10166,6 @@ fn prove_streamed_on_host<'a>(
                 }
                 // The rest streamed: the header to the layout thread first,
                 // then each table as its wave is built, under the byte gate.
-                let streams = options.rest_streams() && !deviations.omit_first_keccak_rnd;
                 if streams {
                     let keep = live_recorder.is_some();
                     // The streamed chunks' regenerator: its thread waits
@@ -10182,6 +10201,10 @@ fn prove_streamed_on_host<'a>(
                     // window holds only its frontier.
                     start_early();
                     let emitted = builder.finish_streamed_keeping(&last, rest_gate, keep, bitwise_slot, terminal, |mut header| {
+                        if calibrated {
+                            plan_memory(header.table_counts.keccak_rnd, &header.call_counts)?;
+                            settle();
+                        }
                         if let Some(range) = range {
                             header.public_output_bytes = range.output();
                         }
