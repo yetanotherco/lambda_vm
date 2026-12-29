@@ -115,7 +115,7 @@ pub(crate) struct KcBundle {
     pub(crate) records: HashMap<[u8; 32], KcRecord>,
     /// Section (d): the piece library (`None`: the release has none; every piece runs its body).
     /// Decoded only by a build that takes pieces; another build keeps its length.
-    #[cfg(any(test, feature = "canon-tiers"))]
+    #[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
     pub(crate) pieces: Option<super::builder::kc_piece::PieceRelease>,
     pub(crate) pieces_len: usize,
     /// Section (e): each release macro's closed items, shipped form, by the key's digest.
@@ -516,13 +516,13 @@ impl KcBundle {
             })?;
             records.insert(digest, rec);
         }
-        #[cfg(any(test, feature = "canon-tiers"))]
+        #[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
         let pieces = if pieces_bytes.is_empty() {
             None
         } else {
             Some(super::builder::kc_piece::PieceRelease::parse(pieces_bytes)?)
         };
-        #[cfg(not(any(test, feature = "canon-tiers")))]
+        #[cfg(not(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320"))))]
         let _ = pieces_bytes;
         Ok(Self {
             ids,
@@ -530,7 +530,7 @@ impl KcBundle {
             buses,
             rows,
             records,
-            #[cfg(any(test, feature = "canon-tiers"))]
+            #[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
             pieces,
             pieces_len,
             closed,
@@ -624,7 +624,7 @@ pub(crate) fn hex(d: &[u8; 32]) -> String {
 
 /// The pinned bundle's piece library (section (d)): `None` when [`KC_BUNDLE_ENV`] is unset or the
 /// bundle carries none (every piece runs its body).
-#[cfg(any(test, feature = "canon-tiers"))]
+#[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
 pub(crate) fn release_pieces()
 -> Result<Option<&'static super::builder::kc_piece::PieceRelease>, String> {
     Ok(release_bundle()?.and_then(|(_, b)| b.pieces.as_ref()))

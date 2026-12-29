@@ -981,6 +981,27 @@ pub fn wait_for_batched_tree_opening(rows: usize, interactions: usize) -> bool {
     false
 }
 
+/// Before a refused batched tree is built on the host: the next group's
+/// columns, up beside this argue, leave the card, and the caller tries the
+/// card once more. The host tree takes seconds and tens of GiB; the columns go
+/// up again at their own group's turn. `false` when nothing was given back.
+pub fn give_back_next_upload(rows: usize, interactions: usize) -> bool {
+    let started = std::time::Instant::now();
+    let before = ledger_reserved();
+    if !crate::gpu_fused::take_back_next_upload() {
+        return false;
+    }
+    eprintln!(
+        "BATCHED ARGUE TREE ROOM: the next group's columns left the card in {:.3}s and go up at \
+         their own turn · {rows} rows · {interactions} interactions · ledger {before} -> {} of {} B \
+         promised",
+        started.elapsed().as_secs_f64(),
+        ledger_reserved(),
+        reserve_budget(),
+    );
+    true
+}
+
 #[cfg(feature = "cuda")]
 fn math_cuda_backend_absent() -> bool {
     math_cuda::device::backend().is_err()

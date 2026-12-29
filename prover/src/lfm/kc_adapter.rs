@@ -406,7 +406,7 @@ impl KcBuild for LfmBuilder {
         ports: &kc_body::piece::Ports<Self>,
         body: impl FnOnce(&mut Self, &kc_body::piece::Ports<Self>) -> O,
     ) -> O {
-        #[cfg(any(test, feature = "canon-tiers"))]
+        #[cfg(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320")))]
         {
             use super::builder::kc_piece::BOUNDARY_LABEL;
             let mark = self.piece_boundary(key.label);
@@ -419,7 +419,7 @@ impl KcBuild for LfmBuilder {
             }
             out
         }
-        #[cfg(not(any(test, feature = "canon-tiers")))]
+        #[cfg(not(all(any(test, feature = "canon-tiers"), not(feature = "blake2b-320"))))]
         {
             let _ = key;
             body(self, ports)

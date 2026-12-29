@@ -991,10 +991,22 @@ lint:
 	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
 	# The release's own subcommand (`kc-release-gate`), in no other pass.
 	cargo clippy -p cli --features release-tools -- -D warnings -A clippy::op_ref
+	$(MAKE) check-160
 	# The EthProofs client is a detached workspace (its own lock file and
 	# target), so no pass above reaches it.
 	cargo fmt --check --manifest-path $(ETHPROOFS_CLIENT)
 	cargo clippy --locked --manifest-path $(ETHPROOFS_CLIENT) --all-targets -- -D warnings
+
+# The builds with 40-byte digests (`blake2b-320`), which leave whole modules out
+# (`lfm::designb_host` first of all) and are in no pass above: a use of such a
+# module without its guard breaks them alone. Compiled, not linted: these
+# builds have unused code that `-D warnings` would refuse.
+.PHONY: check-160
+check-160:
+	cargo check -p lambda-vm-prover --features blake2b-320
+	cargo check -p lambda-vm-prover --features blake2b-320,security-160,route2-160
+	cargo check -p lambda-vm-prover --features canon-tiers,blake2b-320
+	cargo check -p cli --no-default-features --features blake2b-320
 
 # The EthProofs client against a local mock API and fake tools: no card, no
 # network, about ten seconds once built.
