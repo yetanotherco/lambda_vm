@@ -319,4 +319,7 @@ the second is for.
 - The program's decoded code and dense pages must fit one proof group; the README gives the bound. The
   Ethereum guest is far below it.
 - One card only in this version. The range tier file and design W's list for two cards: **not run**.
+- The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof,
+  and that sum grows with the size of the tier entry used. It was evaluated for the proof sizes produced so far, and
+  not at the largest entries of the tier file, which no proof has reached.
 - A bundle for another program: **not run**. The 160-bit build: **not run**.
