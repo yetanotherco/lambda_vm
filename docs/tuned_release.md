@@ -110,6 +110,9 @@ DBH_TWO=0 DBH_HEIGHTS=$HEIGHTS DBH_JOBS=jobs.tsv DBH_WORKERS=5 DBH_ROM_OUT=rom.b
   ut ... lfm::designb_host::tests::designb_rom_release
 ```
 
+It ends with `DBH RELEASE SUMMARY ... PASS`. If the ROM lacks a body that the job file's proof needs, the
+summary says `FAIL` and the tool fails; the file is written all the same, so do not use it.
+
 **4. The macro library,** from the same statements walked against that ROM: a record of a group is kept
 when a second statement gives the same one. A group whose statements
 disagree gets none. 31 records (5 of Keccak groups, 25 of CPU groups, 1 of elliptic-curve groups), 33.5 MB,
@@ -173,10 +176,32 @@ It ends with `PASS`: here 7 of 7 records visited by 51 proofs, 523 groups equal,
 1,740 piece templates stamped (the other 5 hold no leaf and cannot be). About 7 minutes to prove and
 1.5 to check.
 
+**10. The check of each build that will verify.** The verifier derives the body of every leaf it emits, and
+uses its own where the ROM holds none. So a build that derives wrong bodies is not stopped by the ROM. Run
+this once for every build, on the kind of machine it will run on:
+
+```sh
+DBH_TWO=0 DBH_HEIGHTS=$HEIGHTS DBH_JOBS=jobs.tsv DBH_WORKERS=5 DBH_ROM_IS=rom.bin \
+  ut ... lfm::designb_host::tests::designb_rom_release
+```
+
+It makes the ROM's bodies again from the statements, reads the file named, and prints
+`DBH ROM CHECK: rom.bin is pinned <the file's>, this build's sweep gives <its own>`; it fails unless the two
+are equal. About 7 minutes. It runs the test build of the same source and features, not the `cli` that
+ships. What runs in the shipped code's own library is the gate of step 9, which fails on any body the ROM
+lacks, for the blocks it is given.
+
+In service, `cli verify` and `cli verify-program` print for each proof how many bodies they derived in no
+file, and a program that links the library reads the same count from `prover::bodies_derived()`. A few on a
+rare block mean that the statement list missed a form. Some on every block mean that the build does not
+match the release.
+
 ## What comes out, and what two people can compare
 
 The release made this way from commit `6b468a6e2` (every digest is BLAKE3). Its tier file and recordings were
-made by builds a few commits older, of the same proof format:
+made by builds a few commits older, of the same proof format. Commit `84e4c62e6` changed how the ROM's digest
+is made: from there on the ROM's bodies, the macro library and the tier file are the same bytes, and the ROM's
+pin, the bundles, the keys and the package are others:
 
 | Output | Bytes | What the key pins, or the file's digest | The same for a second person? |
 |---|---:|---|---|
@@ -196,7 +221,7 @@ file, the toolchain file and the features, so another person's builds of the sam
 
 | File | What checks it | What stays trusted |
 |---|---|---|
-| ROM | Step 3 again with `DBH_ROM_IS=rom.bin`: the build's own sweep must give the file's pin, or the tool fails. Run it with every build that will verify: it also shows that the build derives the bodies the release was made with. A verify compares every body it derives with the ROM's in full | A body that only a record names is held to its id and to the key's pin |
+| ROM | Step 10 with `DBH_ROM_IS` naming their file, which it reads: your build's own sweep must give its pin. A verify compares every body it derives with the ROM's in full | A body that only a record names is held to its id and to the key's pin |
 | Macro library, bundle | `kc-release-gate`: every macro record's structure, and every bundle record and piece that some given proof uses, against the full derivation | Records no given proof uses. The gate says which records it visited |
 | Prepared roots | `cli-v verifier-key $G` derives them again from the ELF | |
 | Tier file | `check-package` derives every entry again, on a package made by `program-key` with this file as `--tiers` | |
@@ -220,7 +245,8 @@ months away were not tried.
 | A shape no entry of this 35-entry tier file covers | 4 of 170, all among those 12 |
 | Exact tier entry / a larger one, of the 158 | 83 / 75, with 6.6 % more rows on average and 33 % at most |
 
-So size the tier file from more blocks than these 51, with the largest you expect among them: `program-key`
+So a release sizes its tier file from many more blocks than these 51, with the largest among them (a ladder
+that reaches a stated bound without any block is being worked on): `program-key`
 runs a block to size its entry and proves nothing, and it did so for all 12 on that machine.
 
 The list of statements is not proved complete: that every body a block can need is in the ROM is measured,
@@ -263,5 +289,7 @@ the second is for.
 ## Limits
 
 - Ethereum only: `import-release` takes a guest whose output is the Ethereum guest's 192 bytes.
+- The program's decoded code and dense pages must fit one proof group; the README gives the bound. The
+  Ethereum guest is far below it.
 - One card only in this version. The range tier file and design W's list for two cards: **not run**.
 - A bundle for another program: **not run**. The 160-bit build: **not run**.
