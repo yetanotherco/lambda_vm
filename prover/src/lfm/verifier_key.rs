@@ -174,10 +174,11 @@ fn canonical_stacks(
         .collect()
 }
 
-/// One prepared stack: DECODE and the dense pages in the page group's order
-/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in AIR order, DECODE
-/// before the pages, the pages in base order), the order the verifier lists the statement's
-/// prepared group in (N1, the key miss). Only the shapes and columns enter its column digest.
+/// One prepared stack: the dense pages and DECODE in the page group's order
+/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in the order the prover hands
+/// them out, the pages in base order and then DECODE), the order the verifier lists the statement's
+/// prepared group in (N1, the key miss). DECODE ties with a page in a program of 2^14 to 2^15 - 1
+/// instructions. Only the shapes and columns enter its column digest.
 fn prepared_stack(
     elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
@@ -185,14 +186,14 @@ fn prepared_stack(
     dense: &[&PageConfig],
     instructions: &decode::Instructions,
 ) -> Result<(blake3::Hash, blake3::Hash, GroupStack), String> {
-    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> =
-        std::iter::once((None, decode::preprocessed_columns(instructions)))
-            .chain(
-                dense
-                    .iter()
-                    .map(|&page| (Some(page), page_w::preprocessed_columns(page))),
-            )
-            .collect();
+    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> = dense
+        .iter()
+        .map(|&page| (Some(page), page_w::preprocessed_columns(page)))
+        .chain(std::iter::once((
+            None,
+            decode::preprocessed_columns(instructions),
+        )))
+        .collect();
     crate::block_whir::slot_plan::page_group_order(&mut tables, |(_, cols)| {
         cols.first()
             .map_or(0, |c| c.len().trailing_zeros() as usize)
