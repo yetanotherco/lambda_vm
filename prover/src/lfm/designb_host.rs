@@ -4207,6 +4207,48 @@ pub(crate) mod tests {
         verify::rom_file_of_bodies(bytes.collect())
     }
 
+    /// Whether the ROM file `given` is `mine`, this build's own: read whole first, as a verifier reads it
+    /// (its number, its header's digest against its index, each body against its digest and its id), so an
+    /// old or damaged file is refused and not compared; then pin against pin. The pin, or why not.
+    fn same_rom(given: &[u8], mine: &[u8]) -> Result<String, String> {
+        verify::parse_rom(given).map_err(|e| format!("not a ROM this build reads: {e}"))?;
+        let pin = |rom: &[u8]| verify::rom_index(rom).map(|index| hex(&index.digest));
+        match (pin(given)?, pin(mine)?) {
+            (given, mine) if given == mine => Ok(format!("pinned {given}, as this build's sweep")),
+            (given, mine) => Err(format!("pinned {given}, this build's sweep gives {mine}")),
+        }
+    }
+
+    /// ★ The check that a build reproduces a ROM takes the file that is the build's own and no other: not
+    /// one of the same bodies under an older header, number or digest, not a damaged one, not another ROM.
+    #[test]
+    fn a_build_reproduces_only_the_rom_it_reads_whole() {
+        let file = |ns: &[u64]| {
+            let bodies = ns.iter().map(|&n| verify::tests::body(&[(n, 0)], 3));
+            rom_file_unnamed(&bodies.map(|b| (body_id(&b), Some(Arc::new(b)))).collect())
+        };
+        let mine = file(&[1, 2]);
+        same_rom(&mine, &mine).expect("its own");
+        let refused = |given: &[u8], why: &str| {
+            let e = same_rom(given, &mine).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        // The same index and bodies, so the same recomputed pin, under an older header.
+        let mut old = mine.clone();
+        old[8..40].copy_from_slice(&[7; 32]);
+        assert_eq!(verify::index_pin(&old), verify::index_pin(&mine));
+        refused(&old, "the ROM index digest differs from its header");
+        let mut number = mine.clone();
+        number[..8].copy_from_slice(b"DBROM004");
+        refused(&number, "a DBROM004 file");
+        // A body's byte changed under an honest index.
+        let mut damaged = mine.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(verify::index_pin(&damaged), verify::index_pin(&mine));
+        refused(&damaged, "not its index digest's");
+        refused(&file(&[1, 3]), "this build's sweep gives");
+    }
+
     /// Writes `rom` to `path` as the release ROM file ([`rom_file_unnamed`]), after the
     /// whole-ROM checks a verifier no longer runs: `order` must be the positional order of
     /// [`rom_digest`] (the release build's), and every body is stored under its own id.
@@ -4500,13 +4542,10 @@ pub(crate) mod tests {
         // `DBH_ROM_IS`: a ROM file whose pin this build's own sweep must give. The check of a verifier
         // build: a build that derives another body for some statement of the list fails it.
         if let Ok(path) = std::env::var("DBH_ROM_IS") {
-            let pin = |bytes: &[u8]| hex(&verify::index_pin(bytes).expect("a ROM file"));
-            let (file, mine) = (
-                pin(&std::fs::read(&path).expect("DBH_ROM_IS")),
-                pin(&rom_file_unnamed(&frozen)),
-            );
-            println!("DBH ROM CHECK: {path} is pinned {file}, this build's sweep gives {mine}");
-            assert_eq!(file, mine, "this build does not reproduce the ROM");
+            let given = std::fs::read(&path).expect("DBH_ROM_IS");
+            let said = same_rom(&given, &rom_file_unnamed(&frozen));
+            println!("DBH ROM CHECK: {path}: {said:?}");
+            said.expect("this build reproduces the ROM");
         }
         let t1 = Instant::now();
         let table = super::super::whir_block::lean_plan::ShapeTable::from_release(&elf)

@@ -64,9 +64,14 @@ pub fn chains_verified() -> usize {
     multilinear::whir_chain::CHAINS_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// The level-1 bodies that verifies of this process derived themselves because no release file holds
-/// them (a count over all verifies: one's is the difference across it). Under a ROM that holds any it
-/// is 0 for a block of the forms the ROM was made for. One above 0 on every block means that this
-/// build derives other bodies than the release's, or that the ROM is not this program's.
+/// them: a count over all verifies since the process began, so one verify's is the difference across it,
+/// with no other verify running. A body that an earlier verify derived and the process kept is counted
+/// again by each proof that needs it. A refused proof counts too if level 1 was derived; the `cli` prints
+/// the count of a proof that verifies, and for a refused one only the log line `DBV LOCAL BODIES` tells.
+///
+/// Under a ROM that holds any body it is 0 for a block of the forms the ROM was made for. One above 0 on
+/// every block means that this build derives other bodies than the release's, or that the ROM is not
+/// this program's.
 pub fn bodies_derived() -> usize {
     BODIES_DERIVED.load(std::sync::atomic::Ordering::Relaxed)
 }

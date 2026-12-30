@@ -178,8 +178,10 @@ fn canonical_stacks(
 
 /// Refuses a program whose prepared tables, DECODE of 2^`decode_vars` rows and `dense` pages, pass one
 /// group of a proof: 6 x 2^`decode_vars` + 8 x 2^15 x `dense` cells against 4 x 2^27. They are opened as
-/// one stack, so a proof has no place for them. DECODE has a row an instruction: with up to 2^25 - 1
-/// instructions (128 MiB of code) every program fits, since an ELF loads 256 MiB, 1,024 pages, at most.
+/// one stack, so a proof has no place for them. DECODE has a row an instruction, and one more. Every
+/// program of fewer than 2^24 instructions fits: there is room for 1,664 dense pages, and the 256 MiB that
+/// an ELF loads touch fewer, in 256 segments that straddle pages too. One of 2^24 to 2^25 - 1 instructions
+/// fits with at most 1,280 dense pages.
 fn prepared_fit(decode_vars: usize, dense: usize, config: &ChainConfig) -> Result<(), String> {
     let budget = BlockFormat::DEFAULT.group_polys;
     let mut shapes = vec![(decode::cols::NUM_COLUMNS, decode_vars)];

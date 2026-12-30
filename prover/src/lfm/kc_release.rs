@@ -327,56 +327,6 @@ pub fn kc_release_gate(
 mod tests {
     use super::*;
 
-    /// Test release files only (`--ignored`; never a release): a format-3 K / C bundle
-    /// (`KCROM_BUNDLE_IN`) made format 4 by appending section (e), every release macro's closed
-    /// items searched and checked here (`check_every_release_macro`, under LAMBDA_DESIGNB_KEY and
-    /// LAMBDA_DESIGNB_MACROS), written to `KCROM_BUNDLE_OUT` with the ids of that ROM and those
-    /// macros. The stamp is the caller's to set; the release gate then checks section (e) against
-    /// its own search.
-    #[cfg(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    ))]
-    #[test]
-    #[ignore = "makes a test bundle from the release files the environment names"]
-    fn kcrom_test_bundle_with_closed_items() {
-        let get = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
-        let mut b = std::fs::read(get("KCROM_BUNDLE_IN")).expect("the bundle reads");
-        assert_eq!(&b[..8], super::super::kc_bundle::KC_BUNDLE_MAGIC);
-        assert_eq!(b[8..12], 3u32.to_le_bytes(), "a format-3 bundle");
-        b[8..12].copy_from_slice(&4u32.to_le_bytes());
-        let n = super::super::designb_host::verify::check_every_release_macro().expect("checked");
-        let (_, file) = super::super::designb_host::verify::release_macros()
-            .expect("read")
-            .expect("given");
-        // The ROM and the macros the bundle is for: the ones read here, whose pins (`DBROM005`'s and
-        // `DBMAC006`'s) are not those a format-3 bundle states.
-        let rom = super::super::designb_host::verify::release_key()
-            .expect("read")
-            .expect("given")
-            .file_digest;
-        super::super::kc_bundle::set_release_files(&mut b, &rom, &file.digest);
-        let sec = super::super::designb_host::sched2::kcclose::closed_lib()
-            .expect("a library")
-            .expect("given")
-            .shipped_section(file.keys())
-            .expect("closed");
-        b.extend_from_slice(&(sec.len() as u32).to_le_bytes());
-        for (d, v) in &sec {
-            b.extend_from_slice(d);
-            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            b.extend_from_slice(v);
-        }
-        std::fs::write(get("KCROM_BUNDLE_OUT"), &b).expect("the bundle writes");
-        println!(
-            "KCROM BUNDLE: {n} macros checked, section (e) {} entries {} bytes, bundle {} bytes",
-            sec.len(),
-            sec.values().map(Vec::len).sum::<usize>(),
-            b.len()
-        );
-    }
-
     /// A build without design B makes no K / C bundle: a key that pins design B release files is
     /// refused by name, one that pins none for the walk the build lacks.
     #[cfg(not(feature = "canon-tiers"))]

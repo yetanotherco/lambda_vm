@@ -185,16 +185,19 @@ DBH_TWO=0 DBH_HEIGHTS=$HEIGHTS DBH_JOBS=jobs.tsv DBH_WORKERS=5 DBH_ROM_IS=rom.bi
   ut ... lfm::designb_host::tests::designb_rom_release
 ```
 
-It makes the ROM's bodies again from the statements, reads the file named, and prints
-`DBH ROM CHECK: rom.bin is pinned <the file's>, this build's sweep gives <its own>`; it fails unless the two
-are equal. About 7 minutes. It runs the test build of the same source and features, not the `cli` that
+It makes the ROM's bodies again from the statements and reads the file named whole, as a verifier does, so an
+older or damaged file is refused. Then it compares the two pins, prints
+`DBH ROM CHECK: rom.bin: Ok("pinned <pin>, as this build's sweep")`, or an `Err` with both pins, and fails
+unless they are equal. About 7 minutes. It runs the test build of the same source and features, not the `cli` that
 ships. What runs in the shipped code's own library is the gate of step 9, which fails on any body the ROM
 lacks, for the blocks it is given.
 
-In service, `cli verify` and `cli verify-program` print for each proof how many bodies they derived in no
-file, and a program that links the library reads the same count from `prover::bodies_derived()`. A few on a
-rare block mean that the statement list missed a form. Some on every block mean that the build does not
-match the release.
+In service, `cli verify` and `cli verify-program` print for each proof how many bodies they derived in
+no file, and a program that links the library reads the count from `prover::bodies_derived()`. That one
+is cumulative: it counts every verify of the process, and a body kept from an earlier proof again for
+each proof that needs it. The commands print it for a proof that verifies; for a refused one, read the
+log line `DBV LOCAL BODIES`. A few on a rare block mean that the statement list missed a form. Some on
+every block mean that the build does not match the release.
 
 ## What comes out, and what two people can compare
 
