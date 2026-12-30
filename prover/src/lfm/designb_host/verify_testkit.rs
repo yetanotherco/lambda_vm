@@ -218,7 +218,6 @@ impl EntrySchedule {
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
             local: None,
-            by_key: 0,
         })
     }
 }

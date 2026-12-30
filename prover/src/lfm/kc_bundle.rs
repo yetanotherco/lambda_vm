@@ -2163,7 +2163,7 @@ mod tests {
         // rows diagnostic walks without one, so it never replays, whatever a verify earlier in
         // the same process pinned.
         let made = sites(
-            concat!("KcPin", "(Pass::First)"),
+            concat!("KcPin", "(Pass::First, "),
             concat!("struct ", "KcPin"),
         );
         assert_eq!(
@@ -2174,7 +2174,7 @@ mod tests {
         // made from the first pass's mode, and there alone.
         for (needle, at) in [
             (
-                concat!("Self", "(Pass::Second)"),
+                concat!("Self", "(Pass::Second, "),
                 ("lfm/designb_host/verify.rs", "second_pass"),
             ),
             (

@@ -1635,26 +1635,35 @@ fn cmd_verify_block_levels(
     Ok(())
 }
 
-/// The process's counts before one verify, for what its second pass finds
-/// ([`prover::replay_misfits`]).
-struct SecondPass(usize, usize);
+/// The process's counts before one verify, for what it says of the records it took by key alone: its second
+/// passes, the groups they found not to fit, its refusals after such records ([`prover::second_passes`],
+/// [`prover::replay_misfits`], [`prover::refused_after_records`]).
+struct SecondPass([usize; 3]);
 
 impl SecondPass {
     fn before() -> Self {
-        Self(prover::second_passes(), prover::replay_misfits())
+        Self([
+            prover::second_passes(),
+            prover::replay_misfits(),
+            prover::refused_after_records(),
+        ])
     }
 
-    /// Names the file on the error output when its verify made a second pass, accepted or not. Returns
-    /// the summary's line for one that verifies.
+    /// Names the file on the error output when its verify made a second pass, accepted or not, or was
+    /// refused without one after records were taken by key alone. Returns the summary's line for one that
+    /// verifies.
     fn found(self, file: &Path) -> String {
-        let (passes, misfits) = (
-            prover::second_passes() - self.0,
-            prover::replay_misfits() - self.1,
-        );
+        let Self(now) = Self::before();
+        let [passes, misfits, refused] = std::array::from_fn(|i| now[i] - self.0[i]);
+        let file = file.display();
         if passes > 0 {
             eprintln!(
-                "SECOND PASS on {}: {misfits} recorded groups did not fit (see DBV REPLAY MISFIT above)",
-                file.display()
+                "SECOND PASS on {file}: {misfits} recorded groups did not fit (see DBV REPLAY MISFIT above)"
+            );
+        } else if refused > 0 {
+            eprintln!(
+                "REFUSED AFTER RECORDS on {file}: a wrong file, or a recorded group that does not fit \
+                 (see DBV BY KEY above)"
             );
         }
         format!("Recorded groups that did not fit, derived here by a second pass: {misfits}")

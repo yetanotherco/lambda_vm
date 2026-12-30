@@ -3811,8 +3811,11 @@ pub(super) fn verify_blake3_block_compression_using(
         // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
         // Its pin travels down to the walk (`level1_schedule`): review R-KCREPLAY-RO C2.
         #[cfg(not(feature = "blake2b-320"))]
+        let took = super::designb_host::verify::ByKey::default();
+        #[cfg(not(feature = "blake2b-320"))]
         let kc = Some(super::designb_host::verify::check_kc_pin(
             key.verifier_key(),
+            &took,
         )?);
         #[cfg(feature = "blake2b-320")]
         let kc = None;
@@ -4307,19 +4310,61 @@ enum LastProof<'a> {
     Tight(&'a [u8]),
 }
 
-/// A levels check's refusal.
-struct Refused {
+/// Where a pass refuses a file, for what follows the refusal ([`with_second_pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum At {
+    /// Before the last proof is read: level 1 (its walk, shape, tier, points, items, premises, digest) and
+    /// the levels above it. Also a panic.
+    Levels,
+    /// The last proof's layer relation ([`super::release_files::reads_another_program`]), the first check
+    /// that reads level 1's digest.
+    Relation,
+    /// Any other check of the last proof, its decoding among them, or its claim of the block.
+    LastProof,
+}
+
+impl At {
+    /// ★ The one rule of which refusals a second pass decides, given that the first pass took something by
+    /// key alone: the layer relation's. A record that does not fit its group and leaves level 1's shape and
+    /// premises whole gives another digest, so it is refused there. One that moves level 1's rows is refused
+    /// earlier ([`Self::Levels`]) and gets no second pass.
+    fn decided_by_a_second_pass(self) -> bool {
+        matches!(self, Self::Relation)
+    }
+}
+
+/// A pass's refusal. One in words alone is of the levels ([`At::Levels`]).
+pub(super) struct Refused {
     why: String,
-    /// Not 0 for one refusal alone, the last proof's layer relation
-    /// ([`super::release_files::reads_another_program`]): what the walk took by key alone
-    /// ([`super::designb_host::verify::EntrySchedule::by_key`]). A record that does not fit its group
-    /// gives level 1 another digest, which that relation is the first check to read.
-    by_key: usize,
+    at: At,
+}
+
+impl Refused {
+    /// The last proof's check refused by `why`, told as `told`.
+    pub(super) fn by_check(why: &str, told: String) -> Self {
+        let at = if super::release_files::reads_another_program(why) {
+            At::Relation
+        } else {
+            At::LastProof
+        };
+        Self { why: told, at }
+    }
+
+    /// The last proof's bytes or claim refused.
+    pub(super) fn at_last_proof(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            at: At::LastProof,
+        }
+    }
 }
 
 impl From<String> for Refused {
     fn from(why: String) -> Self {
-        Self { why, by_key: 0 }
+        Self {
+            why,
+            at: At::Levels,
+        }
     }
 }
 
@@ -4330,38 +4375,56 @@ impl From<&str> for Refused {
 }
 
 /// ★ `pass`, the whole check of a file against its plan, under the entry's pin; and once more, with every
-/// group of level 1 emitted, when it refuses as a record that does not fit its group would. The first pass
+/// group of level 1 emitted, when it refuses where [`At::decided_by_a_second_pass`] says. The first pass
 /// takes the pinned bundle's K / C records and piece templates by their keys alone, so a record that did
-/// not fit would have a valid proof refused there, with nothing named.
+/// not fit would have a valid proof refused, with nothing named.
 ///
 /// The verdict is then the second pass's own: it runs every check again, on nothing the first one derived
 /// but the kept bodies, each derived and checked by a walk. Its level 1 holds no record in place of an
 /// emission, so it accepts what a walk without records accepts. It names the groups that did not fit. A
-/// second pass has none after it, and any other refusal has none.
-fn with_second_pass(
+/// second pass has none after it.
+///
+/// Every refusal of a first pass that took something by key is printed and counted
+/// ([`crate::refused_after_records`]), wherever it comes from.
+pub(super) fn with_second_pass(
     kc: Option<KcPin>,
     statement: &[u8],
-    pass: impl Fn(Option<KcPin>) -> Result<(), Refused>,
+    mut pass: impl FnMut(Option<KcPin>) -> Result<(), Refused>,
 ) -> Result<(), String> {
+    // A panic of a pass is its refusal.
+    let mut pass =
+        |kc: Option<KcPin>| refuse_a_panic(|| Ok(pass(kc))).unwrap_or_else(|why| Err(why.into()));
     let refused = match pass(kc) {
         Ok(()) => return Ok(()),
         Err(refused) => refused,
     };
     #[cfg(not(feature = "blake2b-320"))]
-    let second = kc
-        .filter(|_| refused.by_key > 0)
-        .and_then(KcPin::second_pass);
+    let (taken, second) = (
+        kc.and_then(|kc| kc.took().taken()),
+        kc.and_then(KcPin::second_pass),
+    );
     #[cfg(feature = "blake2b-320")]
-    let second: Option<KcPin> = None;
+    let (taken, second): (Option<(usize, usize)>, Option<KcPin>) = (None, None);
+    let Some((groups, leaves)) = taken else {
+        return Err(refused.why);
+    };
+    let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let second = second.filter(|_| refused.at.decided_by_a_second_pass());
+    crate::REFUSED_AFTER_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {leaves} leaves of \
+         pieces were taken by key alone: {}",
+        refused.at,
+        if second.is_some() {
+            "a second pass decides, with every group emitted"
+        } else {
+            "a wrong file, or a record that does not fit its group; the same command with DBV_CROSS=1 \
+             holds each record to its group and tells which"
+        }
+    );
     if second.is_none() {
         return Err(refused.why);
     }
-    let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
-    eprintln!(
-        "DBV SECOND PASS: statement {name}: the last proof is refused after a walk that took {} K / C \
-         groups and piece leaves by key alone: once more with every group emitted ({})",
-        refused.by_key, refused.why
-    );
     crate::SECOND_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The first pass's freed pages go back first: another thread's arena would not reuse them, and the
     // second, larger walk's would come on top.
@@ -4382,71 +4445,92 @@ fn with_second_pass(
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
 mod second_pass_tests {
-    use super::{KcPin, Refused, with_second_pass};
-    use std::cell::RefCell;
+    use super::{At, KcPin, Refused, with_second_pass};
+    use crate::lfm::designb_host::verify::ByKey;
 
-    /// The passes made of a file whose first is refused by `why` after `by_key` leaves taken by key alone,
-    /// and whose second gives `then`; and the verdict.
-    fn passes(why: &str, by_key: usize, then: Result<(), &str>) -> (usize, Result<(), String>) {
-        let pin = KcPin::for_test();
-        let seen = RefCell::new(Vec::new());
-        let verdict = with_second_pass(Some(pin), &[7; 32], |kc| {
+    /// The passes made of a file whose first is refused at `at` after a walk that took `taken` (groups,
+    /// leaves) by key alone, and whose second gives `then`; the verdict.
+    fn passes(at: At, taken: (usize, usize), then: Result<(), At>) -> (usize, Result<(), String>) {
+        let took = ByKey::default();
+        let mut made = 0;
+        let refused = |at: At, why: &str| Refused {
+            why: why.into(),
+            at,
+        };
+        let verdict = with_second_pass(Some(KcPin::for_test(&took)), &[7; 32], |kc| {
             let kc = kc.expect("a pin");
-            seen.borrow_mut().push(kc);
-            let first = seen.borrow().len() == 1;
+            made += 1;
             assert_eq!(
-                first,
+                made == 1,
                 kc.second_pass().is_some(),
                 "only the first has another"
             );
-            let refused = |why: &str| Refused {
-                by_key: if crate::lfm::release_files::reads_another_program(why) {
-                    by_key
-                } else {
-                    0
-                },
-                why: why.into(),
-            };
-            if first {
-                Err(refused(why))
+            if made == 1 {
+                kc.took().add(taken.0, taken.1);
+                Err(refused(at, "first"))
             } else {
-                then.map_err(refused)
+                then.map_err(|at| refused(at, "second"))
             }
         });
-        (seen.into_inner().len(), verdict)
+        (made, verdict)
     }
 
-    /// Only the last proof's layer relation after a walk that took something by key alone is checked
-    /// again; the verdict is then the second pass's, and there is never a third.
+    /// Which refusals a second pass decides, and that it is asked for only when something was taken by key
+    /// alone. A wider rule is a change of [`At::decided_by_a_second_pass`] and of this list.
     #[test]
-    fn a_second_pass_follows_one_refusal_and_is_the_last() {
-        let relation = "the last level does not verify: LayerRelationMismatch { layer: 1 }";
-        assert_eq!(passes(relation, 9, Ok(())), (2, Ok(())));
-        let again = "again: LayerRelationMismatch { layer: 1 }";
-        assert_eq!(passes(relation, 9, Err(again)), (2, Err(again.into())));
-        // Nothing taken by key alone: the walk was already the groups' own.
-        assert_eq!(passes(relation, 0, Ok(())), (1, Err(relation.into())));
-        // Every other refusal, whatever the walk took.
-        for other in [
-            "the last level does not claim this block",
-            "the encoding ends at byte 0 and 4 more were wanted",
-            "the last level does not verify: MerkleMismatch",
-            "no tier entry covers level 1's shape",
+    fn a_second_pass_decides_the_layer_relation_alone() {
+        let first = || Err("first".to_string());
+        for (at, decided) in [
+            (At::Levels, false),
+            (At::Relation, true),
+            (At::LastProof, false),
         ] {
-            assert_eq!(passes(other, 9, Ok(())), (1, Err(other.into())), "{other}");
+            let after = |taken| passes(at, taken, Ok(()));
+            let want = if decided { (2, Ok(())) } else { (1, first()) };
+            assert_eq!(after((3, 0)), want, "{at:?}, groups");
+            assert_eq!(after((0, 5)), want, "{at:?}, pieces");
+            assert_eq!(after((0, 0)), (1, first()), "{at:?}, nothing by key");
         }
-        // No pin: a walk of no verify entry.
-        let none = |_: Option<KcPin>| {
-            Err(Refused {
-                why: relation.into(),
-                by_key: 9,
-            })
-        };
-        assert_eq!(with_second_pass(None, &[7; 32], none), Err(relation.into()));
-        // A refusal in words alone has none.
+    }
+
+    /// The second pass's verdict stands, whatever refuses it, and there is never a third. Without a pin
+    /// there is no second either.
+    #[test]
+    fn a_second_pass_is_the_last() {
+        for at in [At::Levels, At::Relation, At::LastProof] {
+            assert_eq!(
+                passes(At::Relation, (3, 5), Err(at)),
+                (2, Err("second".to_string()))
+            );
+        }
+        let none = |_: Option<KcPin>| Err(Refused::by_check("LayerRelationMismatch", "it".into()));
         assert_eq!(
-            Refused::from(relation).by_key + Refused::from(relation.to_string()).by_key,
-            0
+            with_second_pass(None, &[7; 32], none),
+            Err("it".to_string())
+        );
+    }
+
+    /// Where a refusal is from: only the last proof's layer relation is [`At::Relation`]; words alone are of
+    /// the levels, and so is a panic, which is refused and counted like any other.
+    #[test]
+    fn a_refusal_says_where_it_is_from() {
+        let of = |why: &str| Refused::by_check(why, String::new()).at;
+        assert_eq!(of("LayerRelationMismatch { layer: 1 }"), At::Relation);
+        assert_eq!(of("FrontierRejected { depth: 18 }"), At::LastProof);
+        assert_eq!(Refused::at_last_proof("claims").at, At::LastProof);
+        assert_eq!(Refused::from("no tier entry").at, At::Levels);
+        assert_eq!(Refused::from("no tier entry".to_string()).at, At::Levels);
+        let took = ByKey::default();
+        let mut made = 0;
+        let verdict = with_second_pass(Some(KcPin::for_test(&took)), &[7; 32], |kc| {
+            made += 1;
+            kc.expect("a pin").took().add(1, 0);
+            panic!("a test's panic")
+        });
+        let why = verdict.expect_err("a panic is a refusal");
+        assert!(
+            made == 1 && why.contains("panicked") && why.contains("a test's panic"),
+            "{why}"
         );
     }
 }
@@ -4556,7 +4640,6 @@ fn verify_levels_with_points(
         (folded, (upper, Vec::new(), Vec::new()))
     };
     let ((level1, tables, values), level1_points, keyed) = folded?;
-    let by_key = keyed.as_ref().map_or(0, |k| k.1);
     let (upper, stamps, census) = upper;
     match last {
         #[cfg(test)]
@@ -4576,7 +4659,7 @@ fn verify_levels_with_points(
             // the pieces fold above); else from the whole paged program.
             let _ = (&tables, &values);
             match keyed {
-                Some((words, _)) => digests.extend(words),
+                Some(words) => digests.extend(words),
                 None => {
                     // PoC (design B piece 5): level 1's digest from the whole PAGED program; the
                     // pieces fold above still runs (its values are in emission order) and is
@@ -4607,25 +4690,24 @@ fn verify_levels_with_points(
             super::last_level::check_block_form(&final_artifacts)?;
             let shape = super::wire::TightShape::of(&final_artifacts)?;
             let (words, state) = super::whir_block::tight_public_words(plan, &digests);
-            decoded = super::wire::decode_tight(body, &shape, words, state)?;
+            decoded = super::wire::decode_tight(body, &shape, words, state)
+                .map_err(Refused::at_last_proof)?;
             lap.stamp("decode final proof");
             &decoded
         }
     };
-    verify_wlfm(&final_artifacts, last, &last.public_words).map_err(|e| Refused {
-        by_key: if super::release_files::reads_another_program(&e) {
-            by_key
-        } else {
-            0
-        },
-        why: format!(
+    verify_wlfm(&final_artifacts, last, &last.public_words).map_err(|e| {
+        let told = format!(
             "the last level does not verify (this verifier checks the last level's format: \
              {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
-        ),
+        );
+        Refused::by_check(&e, told)
     })?;
     lap.stamp("last proof");
     if !top_claims(plan, &last.public_words[..top]) {
-        return Err("the last level does not claim this block".into());
+        return Err(Refused::at_last_proof(
+            "the last level does not claim this block",
+        ));
     }
     lap.stamp("claims");
     drop(final_artifacts);
@@ -4888,12 +4970,11 @@ fn level1_from_key(
 }
 
 /// What level 1's check hands on: the pieces (its shape's build, its digested tables, the
-/// fold's values: none on the key path), its points, and its digest when the key made it, with what its
-/// walk took by key alone ([`super::designb_host::verify::EntrySchedule::by_key`]).
+/// fold's values: none on the key path), its points, and its digest when the key made it.
 type Level1Checked<'a> = (
     Level1Pieces,
     PointsForTables<'a>,
-    Option<(Vec<super::LfmWord>, usize)>,
+    Option<Vec<super::LfmWord>>,
 );
 
 /// The design B release key a Tight proof's level 1 is checked from, if one is given.
@@ -4940,11 +5021,9 @@ fn level1_check<'a>(
                 build,
                 points,
                 tables,
-                sched,
                 ..
             } = *keyed;
-            let keyed = Some((words, sched.by_key));
-            Ok(((build, tables, Vec::new()), points, keyed))
+            Ok(((build, tables, Vec::new()), points, Some(words)))
         }
         (None, Level1Shape::Pieces(shape)) => {
             #[cfg(feature = "blake2b-320")]

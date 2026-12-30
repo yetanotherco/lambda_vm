@@ -94,6 +94,15 @@ pub(crate) static REPLAY_MISFITS: std::sync::atomic::AtomicUsize =
 pub fn second_passes() -> usize {
     SECOND_PASSES.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// The files this process's verifies refused in a first pass that had taken recorded groups by key alone,
+/// wherever the refusal came from. Most are wrong files. A recorded group that does not fit its record gives
+/// such a refusal too, and only the last proof's has a second pass that tells the two apart; for the others
+/// the log line `DBV BY KEY` says how to.
+pub fn refused_after_records() -> usize {
+    REFUSED_AFTER_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) static REFUSED_AFTER_RECORDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 pub(crate) static SECOND_PASSES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 pub mod multilinear_prove;

@@ -302,9 +302,10 @@ pub(crate) fn kc_pin_holds(
 /// ROM or macros ids against the key's own pins) is refused by name. Accepted, the walk runs its
 /// K / C replay ([`super::sched2::KcWalk`]). Without the walk (no `canon-tiers`) nothing is read.
 /// Returns the [`KcPin`] the entry passes down to its walk ([`level1_schedule`]).
-pub(crate) fn check_kc_pin(
+pub(crate) fn check_kc_pin<'a>(
     key: Option<&super::super::verifier_key::VerifierKey>,
-) -> Result<KcPin, String> {
+    took: &'a ByKey,
+) -> Result<KcPin<'a>, String> {
     #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
     {
         use super::super::kc_bundle::{KC_BUNDLE_ENV, KC_PINNED, hex, release_bundle};
@@ -333,7 +334,7 @@ pub(crate) fn check_kc_pin(
     }
     #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     let _ = key;
-    Ok(KcPin(Pass::First))
+    Ok(KcPin(Pass::First, took))
 }
 
 /// ★ A verify entry checked its key's K / C pin ([`check_kc_pin`], called by the two verify
@@ -342,7 +343,33 @@ pub(crate) fn check_kc_pin(
 /// ([`level1_schedule`]). A walk without it (a diagnostic: the lean_plan example's key rows) runs
 /// with no bundle, whatever a verify earlier in the same process pinned.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct KcPin(Pass);
+pub(crate) struct KcPin<'a>(Pass, &'a ByKey);
+
+/// What a verify's walks took by key alone, with nothing of the group's own to hold it to: the K / C groups
+/// replayed from the pinned bundle's records, and the leaves of the stamped pieces. Written as each walk
+/// ends, so that every refusal after it can say so.
+#[derive(Debug, Default)]
+pub(crate) struct ByKey {
+    groups: std::sync::atomic::AtomicUsize,
+    leaves: std::sync::atomic::AtomicUsize,
+}
+
+impl ByKey {
+    #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
+    pub(crate) fn add(&self, groups: usize, leaves: usize) {
+        self.groups
+            .fetch_add(groups, std::sync::atomic::Ordering::SeqCst);
+        self.leaves
+            .fetch_add(leaves, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The groups and the leaves; `None`: nothing was taken.
+    pub(crate) fn taken(&self) -> Option<(usize, usize)> {
+        let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
+        let (groups, leaves) = (of(&self.groups), of(&self.leaves));
+        (groups + leaves > 0).then_some((groups, leaves))
+    }
+}
 
 /// Which pass of a verify a walk is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,11 +381,16 @@ enum Pass {
     Second,
 }
 
-impl KcPin {
+impl<'a> KcPin<'a> {
     /// A first pass's pin with no key checked (tests).
     #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self(Pass::First)
+    pub(crate) fn for_test(took: &'a ByKey) -> Self {
+        Self(Pass::First, took)
+    }
+
+    /// What this verify's walks took by key alone.
+    pub(crate) fn took(self) -> &'a ByKey {
+        self.1
     }
 
     /// The second pass's pin, once: a second pass has none after it. None either under the full check
@@ -369,7 +401,8 @@ impl KcPin {
         let arm = super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
         let arm = false;
-        (self.0 == Pass::First && !arm && !super::full_check()).then_some(Self(Pass::Second))
+        (self.0 == Pass::First && !arm && !super::full_check())
+            .then_some(Self(Pass::Second, self.1))
     }
 }
 
@@ -1187,9 +1220,6 @@ pub(crate) struct EntrySchedule {
     /// The release key with the templates neither file holds that this schedule's walk derived itself
     /// ([`super::sched2::EntryWalk::local`]); `None` when none was needed.
     pub(crate) local: Option<Box<ReleaseKey>>,
-    /// What this schedule's walk took by key alone, with nothing of the group's own to hold it to: the
-    /// K / C groups replayed from the pinned bundle's records, and the leaves of the stamped pieces.
-    pub(crate) by_key: usize,
 }
 
 impl EntrySchedule {
@@ -1654,7 +1684,7 @@ fn walk_on(
     // compares it with capture instead. No pin (a diagnostic walk): no bundle.
     #[cfg(feature = "parallel")]
     let kc = match pin {
-        Some(KcPin(pass)) => {
+        Some(KcPin(pass, _)) => {
             let first = sched2::KcWalk::of(
                 super::super::kc_bundle::pinned_bundle(),
                 super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
@@ -1862,6 +1892,9 @@ fn walk_on(
     let shipped = kc.bundle();
     #[cfg(not(feature = "parallel"))]
     let shipped = None;
+    if let Some(pin) = pin {
+        pin.took().add(st.kc_replayed, st.stamped_leaves);
+    }
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,
@@ -1871,7 +1904,6 @@ fn walk_on(
         shipped,
         lazy: OnceLock::new(),
         local,
-        by_key: st.kc_replayed + st.stamped.max(st.stamped_leaves),
     })
 }
 
@@ -2926,7 +2958,6 @@ pub(crate) mod tests {
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
             local: None,
-            by_key: 0,
         }
     }
 
