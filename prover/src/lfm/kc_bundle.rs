@@ -2125,12 +2125,22 @@ mod tests {
             ]
         );
         let replay = sites(concat!("kc_replay", "("), concat!("fn ", "kc_replay"));
-        assert!(!replay.is_empty());
+        // The second is a second pass's comparison: it gives back words alone, never a record.
         assert!(
-            replay
+            ["walk_parts", "replay_misfit"].iter().all(|by| replay
                 .iter()
-                .all(|(f, func)| f == "lfm/sched2.rs" && func == "walk_parts"),
+                .any(|(f, func)| f == "lfm/sched2.rs" && func == by))
+                && replay.iter().all(|(f, func)| f == "lfm/sched2.rs"
+                    && ["walk_parts", "replay_misfit"].contains(&func.as_str())),
             "{replay:?}"
+        );
+        let compares = sites(
+            concat!("replay_misfit", "("),
+            concat!("fn ", "replay_misfit"),
+        );
+        assert_eq!(
+            compares,
+            vec![("lfm/sched2.rs".to_string(), "walk_parts".to_string())]
         );
         // Review R-KCREPLAY-RO C2: the replay's bundle travels in the walk's context
         // (`sched2::Ctx::kc`), which only the verifier's walk fills: the mode is made in one place,
