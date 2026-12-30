@@ -2991,6 +2991,71 @@ fn w_rows_leaves(
     Ok((census, out))
 }
 
+/// Measurement only: the wrap shape of every size of the VM's own tier list, in leaf form. Prints a
+/// `SIZE` line a size (its leaf) and a `WRAP` line a distinct leaf of rows in `from..to`, the
+/// smallest first, as it is done, on `workers` threads; `check` of them (evenly spaced) are built
+/// whole and compared.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn wrap_shape_census(
+    (from, to): (u64, u64),
+    workers: usize,
+    check: usize,
+) -> Result<(), String> {
+    use crate::lfm::cluster_levels as cl;
+    use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
+    use crate::lfm::l1_key::LastShape;
+    w_release_reads_no_list()?;
+    cl::set_w_release();
+    let text = |t: &LastShape| {
+        let l = |l: &Vec<u32>| l.iter().map(u32::to_string).collect::<Vec<_>>().join("+");
+        t.lfm_chunks
+            .iter()
+            .chain(t.b3l.iter())
+            .map(l)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut leaves = Vec::new();
+    for (i, rows) in crate::lfm::ladder::sizes().into_iter().enumerate() {
+        let leaf = cl::census_leaf(rows)?;
+        let t = level1_tier(&leaf.artifacts);
+        let key = blake3::hash(&tier_bytes(&t)).to_hex()[..12].to_string();
+        println!("SIZE {i} {key} {} {rows:?} {}", tier_rows(&t), text(&t));
+        if seen.insert(key.clone()) && (from..to).contains(&tier_rows(&t)) {
+            leaves.push((tier_rows(&t), key, leaf));
+        }
+    }
+    leaves.sort_by_key(|l| l.0);
+    println!("LEAVES {} in range", leaves.len());
+    let every = leaves.len().checked_div(check).unwrap_or(usize::MAX).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((rows, key, leaf)) = leaves.get(k) else {
+                        break;
+                    };
+                    let t = std::time::Instant::now();
+                    match cl::census_wrap(leaf, check > 0 && k % every == 0) {
+                        Ok((real, shape, built)) => println!(
+                            "WRAP {key} {rows} {} {} {real:?} {} secs {:.2} built {built:.2}",
+                            &blake3::hash(&tier_bytes(&shape)).to_hex()[..12],
+                            tier_rows(&shape),
+                            text(&shape),
+                            t.elapsed().as_secs_f64() - built,
+                        ),
+                        Err(e) => println!("ERROR {key} {rows} {e}"),
+                    }
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 /// Design W's leaf tiers of rows (the coverage census's ceilings, nothing built above them): each
 /// rows line of `lines` ([`WRows`]' format) on the anchor's plan, its tier hex or its error.
 #[cfg(not(feature = "blake2b-320"))]

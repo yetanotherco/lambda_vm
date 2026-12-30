@@ -5254,6 +5254,73 @@ pub(crate) fn w_release_leaf_of_rows(
     Ok(leaf_child(plan, &build))
 }
 
+/// Measurement only: the leaf of rows by chip `rows` (its public words the leaf's own count), under
+/// the format's plan bits and a fixed bound (no upper level's shape reads either).
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn census_leaf(
+    mut rows: [usize; super::compiler::NUM_CHIPS],
+) -> Result<WlfmChild, String> {
+    let bits = WPlanBits::of_format();
+    rows[super::compiler::chip::PUBLIC] = bits.child_layout.total();
+    let leaf_rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: bits.greedy_lean_tail,
+        lean_tail: levels::level_lean_tail(1),
+        real: rows,
+        width: super::compiler::emit_rows(&[], 0, 0)
+            .into_array()
+            .map(|b| b.width),
+    };
+    let build = levels::build_level_shape(
+        &leaf_rows,
+        bits.rounds,
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some([0u8; 32]),
+    )?;
+    Ok(WlfmChild {
+        artifacts: build.artifacts.without_columns(),
+        num_public_words: bits.child_layout.total(),
+        cap_mux: bits.cap_mux,
+    })
+}
+
+/// Measurement only: the rows by chip and the shape of the wrap over `leaf`; with `check`, held to
+/// the shape of the wrap the release tool builds.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn census_wrap(
+    leaf: &WlfmChild,
+    check: bool,
+) -> Result<
+    (
+        [usize; super::compiler::NUM_CHIPS],
+        super::l1_key::LastShape,
+        f64,
+    ),
+    String,
+> {
+    let bits = WPlanBits::of_format();
+    let (program, _) = levels::next_program(leaf, 2, bits.greedy_lean_tail)?;
+    let rows = super::wlfm::ProgramRows::of(&program);
+    drop(program);
+    let shape = levels::census_shape(
+        &rows,
+        bits.rounds,
+        (LevelStop::Levels(3), 2),
+        W_WRAP_PROFILE.last(),
+        levels::ChainKind::after(&leaf.artifacts),
+    )?;
+    let mut secs = 0.0;
+    if check {
+        let t = std::time::Instant::now();
+        let (entry, _) = w_release_wrap(&bits, leaf)?;
+        secs = t.elapsed().as_secs_f64();
+        if entry.last != shape {
+            return Err("the census shape is not the built wrap's".into());
+        }
+    }
+    Ok((rows.real, shape, secs))
+}
+
 /// Design W's release from rows: the plan of block `input` (two or more ranges under
 /// `topology`), its leaf count, and its W plan bits (the release holds them equal to its range
 /// files').

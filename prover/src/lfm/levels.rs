@@ -3180,6 +3180,42 @@ pub(crate) fn build_level_shape(
     .commit(StackPlace::Host)
 }
 
+/// Measurement only: the tables of a level that is not the last, from its program's rows alone. The
+/// same choice of tier and the same cuts as [`build_level_admitting`]'s, with no column built and
+/// nothing committed.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn census_shape(
+    rows: &super::wlfm::ProgramRows,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    kind: ChainKind,
+) -> Result<super::l1_key::LastShape, String> {
+    use super::wlfm::canon_tiers as ct;
+    let _canon = ct::level_rows(*rows, rounds);
+    let (rate, levers) = level_format(at.1, last, kind, known_last(at.0, at.1));
+    canon_choose(at.0, at.1, last, kind, rate, levers)?;
+    let shape = super::wlfm::wlfm_shape(rows, rate, &levers, rounds, super::wlfm::chunk_log())?;
+    if is_last_level(at.0, at.1, shape.sizes.len()) || ct::has_recut() {
+        return Err("a census shape is of a level below the last".into());
+    }
+    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+    let b = &shape.b3l;
+    Ok(super::l1_key::LastShape {
+        lfm_chunks: shape.lfm_chunks.iter().map(|c| v(c)).collect(),
+        b3l: [
+            v(&b.rounds),
+            v(&b.heads),
+            v(&b.muxes),
+            v(&b.caps),
+            v(&b.cap_reads),
+            v(b.b2l_rounds()),
+            v(b.b2l_heads()),
+        ],
+        rounds: levers.shrink.or(rounds),
+    })
+}
+
 /// A level's prebuild by its program, bound to `bound` when it names a
 /// statement ([`prepare_as_level_bound`]): the range cluster's leaves.
 pub(super) fn prepare_level_program(

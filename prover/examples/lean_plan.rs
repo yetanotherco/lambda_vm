@@ -1021,6 +1021,13 @@ fn main() {
                 t.elapsed().as_secs_f64()
             );
         }
+        #[cfg(feature = "designb-v3")]
+        Some("wrapcensus") => {
+            // `lean_plan wrapcensus <from rows> <to rows> <workers> <built whole>`: measurement only.
+            let n = |i: usize| args[i].parse::<u64>().expect("a number");
+            lean_plan::wrap_shape_census((n(2), n(3)), n(4) as usize, n(5) as usize)
+                .expect("the census");
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <old file|new> <in>...`: one tier file of shards' files. Of
             // a rebuild (`tierrebuild`): the old file, whose keys the merged one must have, every
