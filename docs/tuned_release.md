@@ -45,7 +45,7 @@ prover's source.
 | Synthetic statements | 424 (one card), listed in the source: `release_specs` and `release_blocks` in `prover/src/lfm/designb_host.rs` | people: the list's heights, table counts and mixes |
 | Release constants | the words in `prover/src/lfm/l1_release.rs`, taken from the three blocks above when the list was made | a recorded list |
 | Recorded blocks | 151 mainnet blocks: 25475471, 25481021, 26427147, 26605583 to 26605630, and 100 of 26609735 to 26610068 | people: any blocks do, but see the tier file's coverage below |
-| Tier file | 161 entries, a ladder of sizes that no block was run for. **The program that made it is not in this commit** (step 2) | people: the ladder's steps and its top |
+| Tier file | 161 entries, a ladder made from the most rows of each chip (step 2). **It was made by a tool that follows in a separate PR, and cannot be made from this commit alone** | people: the ladder's steps, and the 224 blocks its proportions are from |
 
 No file is written or edited by hand: every file is a program's output from these inputs. The numbers people
 chose that are part of the format, not of a release, are in the source: above all the ladder of table sizes
@@ -57,9 +57,9 @@ block-like: 7 page layouts, 15 at one height each, 16 with many pages, 114 with 
 heights, 50 mixes of CPU, Keccak and elliptic-curve tables, 48 that end in a partial Keccak group, 96 with
 a short Keccak group, and 12 whole blocks.
 
-**Blocks to record from.** The recordings give the bundle its pieces and the tier file its sizes. More and
-more varied blocks give the verifier fewer pieces to derive, the prover less padding, and fewer blocks that
-are refused for their size. They cannot make a wrong proof pass.
+**Blocks to record from.** The recordings give the bundle its pieces. More and more varied blocks give the
+verifier fewer pieces to derive. They give a tier file its sizes only when it is made by the command of step 2;
+this release's is a ladder made another way. None of them can make a wrong proof pass.
 
 ## The steps
 
@@ -98,12 +98,19 @@ cp tiers.pkg/files/one-card.tiers .
 ```
 
 The release below does not use that file. Its tier file is a ladder of 161 entries, up to 1,216 million rows,
-made by a separate program from a chosen list of sizes, so that blocks larger than the recorded ones are
-covered too. Any build of this version reads such a file as data. Entries of it can be made again here, one at a
-time, with `lean_plan tierrebuild k0.key $G <proof> 4 one-card.tiers <dir> <index>/<any count above 161>` (the key
-of step 6, the ROM and the macro library named in the environment as in step 7): five were, from the smallest to
-one of 723 million rows (50 GiB of memory), and each has the file's bytes. The ten larger ones, the top
-included, were **not** made again: the first of them already needs more memory than that machine has.
+made by a tool that follows in a separate PR: it cannot be made from this commit alone. 152 entries are two
+mixes of rows by chip, each chip's largest and middle share over 224 mainnet blocks (all the blocks named on
+this page are among them), at sizes about 9 % apart, up to 968 million rows. The other 9 are made from the most
+rows each chip can need, a bound that is partly fitted and not proved; the last of them is the top. Any build
+of this version reads such a file as data.
+
+What was checked of it here, with builds of this commit: **7 of the 161 entries were made again and have the
+file's bytes**, indices 0, 80, 104, 105, 106, 118 and 154, from the smallest to one of 723 million rows. The
+command makes one entry (50 GiB of memory for the largest of these):
+`lean_plan tierrebuild k0.key $G <proof> 4 one-card.tiers <dir> <index>/<any count above 161>`, with the key of
+step 6, and the ROM and the macro library named in the environment as in step 7. **The other 154 were not made
+again here.** The ten largest, from 747 million rows to the top, need more memory than that machine has; the
+remaining 144 were not tried. For all of those the only evidence is the build that made the file.
 
 A tier file of an older version is refused by name, and `lean_plan tierrebuild` refuses it too: it cannot
 be converted.
@@ -216,7 +223,7 @@ the tier file (step 2):
 |---|---:|---|---|
 | ROM | 85,790,552 | index digest `da49a633aa19fa3ebdad46533b2cc1bce991b3c6593e12329f9bf530d2709a56` | Yes: the same bytes with 4 workers as with 5 (shown on an earlier commit) |
 | Macro library | 33,484,611 | header digest `b52d83591482b7cadb6342ae581c89ec3442fc0559acefc48409387f57f5b30b` | Yes: the same bytes with 1, 4 and 6 statements at once (shown on an earlier commit) |
-| Tier file | 164,850 | `a0b9e13c97aa03de52cbe4b4ad9d552b0e45f7c833f5abc7f9761cc4689a0976` | Not from this commit alone. Entry by entry, yes: five were made again and are equal (step 2) |
+| Tier file | 164,850 | `a0b9e13c97aa03de52cbe4b4ad9d552b0e45f7c833f5abc7f9761cc4689a0976` | Not from this commit alone. An entry can be made again from it: 7 of the 161 were, and are equal (step 2) |
 | Recordings | about 264,000 each | not pinned | No: a proof's bytes vary from run to run |
 | Bundles | 46,560,481 each | verifier `6f5293841b431f9e19749cc28da701b20c54b48a8e7fd14bbd57a02b9e32b496`, prover `d1821764c5a768461b2703fa1ae506cc614edd7ffed623e5d7d6079dff9383f7` | Yes, but for the 32 bytes of the stamp: on an earlier commit two recordings of the same 51 blocks, made by two builds, gave the same bundle |
 | Keys | 337 each | they hold the pins above and the guest's prepared roots | As the files they pin |
@@ -233,7 +240,7 @@ file, the toolchain file and the features, so another person's builds of the sam
 | ROM | Step 10 with `DBH_ROM_IS` naming their file, which it reads: your build's own sweep must give its pin. A verify compares every body it derives with the ROM's in full | A body that only a record names is held to its id and to the key's pin |
 | Macro library, bundle | `kc-release-gate`: every macro record's structure, and every bundle record and piece that some given proof uses, against the full derivation | Records no given proof uses. The gate says which records it visited |
 | Prepared roots | `cli-v verifier-key $G` derives them again from the ELF | |
-| Tier file | `check-package` derives every entry again, on a package made by `program-key` with this file as `--tiers` | |
+| Tier file | `check-package` derives every entry again, on a package made by `program-key` with this file as `--tiers`. **It was not run on this 161-entry file:** that takes an estimated hour or more, and about 77 GB of memory for the top entry. Instead 7 entries were made again, one at a time (step 2) | For this file, the other 154 entries: a wrong one could let a false proof pass. Nothing, once `check-package` has passed |
 | Package | Each file is held to the pin in the program key; compare that key's digest with the publisher's | The key itself, as the ELF is |
 
 `check-package` refuses the package of a tuned release by name, because its files are not made from the ELF
@@ -247,11 +254,15 @@ not tried.
 
 | | Blocks |
 |---|---:|
-| Level-1 bodies the ROM lacks | 0 of 70 (and 0 of the 100 recorded ones the statements never saw) |
+| Level-1 bodies the ROM lacks | 0 of the 57 that proved, counted by their verifies. 0 of the other 13, which were not proved here: `program-key` ran them and derived their bodies |
 | Proved and verified | 57 of 70 |
 | Not proved: their memory forecast, 49 to 52 GiB, is past what a 60 GiB machine allows | 13 |
-| A shape no entry of the tier file covers | 0 of 70, those 13 included (sized without proving them) |
+| A shape no entry of the tier file covers | 0 of 70, the 13 sized without proving them. **Not an independent test:** these blocks are among the 224 the ladder's mixes are from |
 | Exact tier entry / a larger one, of the 57 | 15 / 42, with 5.6 % more rows on average and 22.5 % at most |
+
+The test of the ladder on blocks it was not made from is of its own tool, on a nearby commit: 2,000 mainnet
+blocks of five other days were run, sized and derived, not proved. None was without an entry, and none needed a
+body the ROM lacks. The rows added were 3.7 % on average and 20.5 % at most.
 
 A tier file made from the blocks alone covers less: the 35 entries of 51 blocks missed 4 of the 13. A ladder that
 reaches past every block tried costs some padding instead: with it, two of the three blocks timed above commit
