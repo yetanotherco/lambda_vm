@@ -3976,6 +3976,7 @@ pub(crate) mod tests {
     /// Planned runs, of the 1,647 counted when the parts of [`super::super::ladder`] were measured the
     /// ones nearest their bound in each chip, and the largest in each: groups, polynomials, tables, and
     /// level 1's rows by chip.
+    #[cfg(all(feature = "designb-v3", not(feature = "test-security")))]
     #[rustfmt::skip]
     const PLANNED: &[(usize, usize, usize, [usize; 10])] = &[
         (2, 4, 97, [10_183, 130_808, 477_032, 27_558, 79_338, 129_187, 128_077, 4, 39_846, 256_569]),
@@ -3993,6 +3994,7 @@ pub(crate) mod tests {
 
     /// Statements at the format's caps, or many tables of a kind, and level 1's rows by chip as counted
     /// when the parts were measured.
+    #[cfg(all(feature = "designb-v3", not(feature = "test-security")))]
     #[rustfmt::skip]
     const LISTED: &[(&str, [usize; 10])] = &[
         ("KECCAK_RND:16:512", [837_612, 7_641_899, 28_419_455, 1_022_584, 6_515_340, 9_853_006, 8_771_033, 4, 2_497_608, 9_280_957]),
