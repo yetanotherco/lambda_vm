@@ -1642,9 +1642,10 @@ fn walk_on(
         sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
     // The templates the walk emitted that neither file holds, as it derived them.
     let local = ws.local.take().map(|(rom, facts)| {
+        let taken = rom.len() - key.rom.len();
+        crate::BODIES_DERIVED.fetch_add(taken, std::sync::atomic::Ordering::Relaxed);
         eprintln!(
-            "DBV LOCAL BODIES: {} templates the release key does not hold, derived by this walk",
-            rom.len() - key.rom.len()
+            "DBV LOCAL BODIES: {taken} templates the release key does not hold, derived by this walk"
         );
         Box::new(ReleaseKey {
             rom,
@@ -2571,10 +2572,11 @@ pub(crate) mod tests {
             .expect("a plan")
     }
 
-    /// ★ The verifier's walk takes a template that a macro record names from the shared ROM alone. The three
+    /// ★ The verifier's walk takes a template that a macro record names from the shared ROM alone. Three
     /// keys hold the same bodies, each the right one, and differ in which are the program's own: none; every
     /// one that no record names, which the walk emits and takes; every one that a record names, of which the
-    /// ones of a captured group are refused by id.
+    /// ones of a captured group are refused by id. Two lack bodies: every one that no record names, which
+    /// the walk derives and takes beside the captured groups; every one that a record names, refused.
     #[cfg(feature = "designb-v3")]
     #[test]
     fn a_macro_record_takes_no_body_of_the_programs_own() {
@@ -2586,7 +2588,7 @@ pub(crate) mod tests {
             let name = format!("record-names-{}", std::process::id());
             let path = std::env::temp_dir().join(name);
             std::fs::write(&path, macros_of(&plan).0).unwrap();
-            for role in ["none", "emitted", "named"] {
+            for role in ["none", "emitted", "named", "emitted absent", "named absent"] {
                 let vars = [(ROLE, role.as_ref()), (MACROS_ENV, path.as_os_str())];
                 let test = "lfm::designb_host::verify::tests::\
                             a_macro_record_takes_no_body_of_the_programs_own";
@@ -2598,35 +2600,49 @@ pub(crate) mod tests {
         let file = MacroFile::open_path(&std::env::var(MACROS_ENV).unwrap()).expect("the macros");
         let named = file.named_templates().expect("the records");
         let rom = derived_bodies(&plan).expect("the bodies");
-        let own = rom.keys().filter(|h| match role.as_str() {
+        let picked = |h: &u128| match role.split(' ').next().unwrap() {
             "none" => false,
             "emitted" => !named.contains(h),
             _ => named.contains(h),
-        });
-        let own: std::collections::HashSet<u128> = own.copied().collect();
-        assert_eq!(own.is_empty(), role == "none");
+        };
+        let apart: std::collections::HashSet<u128> =
+            rom.keys().filter(|h| picked(h)).copied().collect();
+        assert_eq!(apart.is_empty(), role == "none");
+        let absent = role.ends_with("absent");
+        let (mut rom, mut own) = (rom, apart.clone());
+        if absent {
+            rom.retain(|h, _| !apart.contains(h));
+            own.clear();
+        }
         let facts = rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         let pins =
             crate::lfm::verifier_key::VerifierKey::new(&elf).with_designb_macros(file.digest);
         check_macros_pin(Some(&pins)).expect("the pinned macros");
         let key = ReleaseKey {
             rom,
-            own: own.clone(),
+            own,
             facts,
             file_digest: [0; 32],
             path: "test".into(),
         };
         let of = crate::lfm::whir_block::PartsOf::Closed;
         let walked = level1_schedule(&plan, of, &key, None).map(drop);
-        if role != "named" {
-            return walked.unwrap_or_else(|e| panic!("{role}: {e}"));
+        if role.starts_with("named") {
+            let e = walked.expect_err("a record names it");
+            let why = match absent {
+                true => "templates the release key test does not hold",
+                false => "a macro or bundle record names the template",
+            };
+            assert!(e.contains(why), "{e}");
+            assert!(
+                apart.iter().any(|h| e.contains(&format!("{h:032x}"))),
+                "{e}"
+            );
+            return;
         }
-        let e = walked.expect_err("a record names it");
-        assert!(
-            e.contains("a macro or bundle record names the template"),
-            "{e}"
-        );
-        assert!(own.iter().any(|h| e.contains(&format!("{h:032x}"))), "{e}");
+        walked.unwrap_or_else(|e| panic!("{role}: {e}"));
+        let derived = if absent { apart.len() } else { 0 };
+        assert_eq!(crate::bodies_derived(), derived, "{role}");
     }
 
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.

@@ -543,6 +543,7 @@ fn verify(
                 (v.key, v.program, said)
             }),
         };
+        let bodies_before = prover::bodies_derived();
         let verdict = if time {
             let (verdict, stamps, census) = verify_stamps::record_with_census(check);
             print_verify_steps(read, &stamps);
@@ -562,6 +563,10 @@ fn verify(
             hex(&program)
         );
         println!("{said}");
+        println!(
+            "Level-1 bodies in no file of the package, derived here: {}",
+            prover::bodies_derived() - bodies_before
+        );
     }
     Ok(())
 }
