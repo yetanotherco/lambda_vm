@@ -408,8 +408,9 @@ pub(super) struct TableCost {
 /// instruction family, of 2.5 to 647 M cycles. Each column is fitted to its own
 /// reading (the held columns, level 1's instructions, the resident set at phase
 /// A's end), never under a run's, with a floor for a kind few runs hold.
-/// The two P-256 kinds, which the block guest does not call, have no run and are
-/// priced above every other.
+/// The two P-256 kinds, which the block guest does not call, have no run: they
+/// take [`UNPRICED`]'s guess. BLAKE2B's finish holds what its few runs took
+/// beyond the other kinds, whose share of it is not known.
 const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
     ("ARITH256", 121, 163, 31),
     ("ARITH256_DIV", 66, 160, 31),
@@ -456,7 +457,8 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
 /// A page table's part of the finish, MiB.
 const PAGE_FINISH: u64 = 2;
 
-/// The cost of a kind without a line in [`TABLE_COSTS`]; the tests refuse one.
+/// A guess for a kind no run measured, above the held columns of every kind that
+/// was. A kind without a line in [`TABLE_COSTS`] takes it; the tests refuse one.
 const UNPRICED: (u64, u64, u64) = (256, 400, 512);
 
 impl TableCost {
