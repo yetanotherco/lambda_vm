@@ -2167,13 +2167,15 @@ impl WhirBlockPlan {
             .collect()
     }
 
-    /// The chains level 1 opens (one a group and one a prepared stack), the groups' polynomials and the
-    /// block's tables.
+    /// The chains level 1 opens, the groups' polynomials and the block's tables. A group opens a chain, or
+    /// more if it is one table of more polynomials than a chain takes ([`Self::trees`]); each prepared
+    /// stack opens one.
     #[cfg(any(test, feature = "designb-v3"))]
     pub(crate) fn size(&self) -> (usize, usize, usize) {
         let groups = self.groups.len();
         let polynomials = (0..groups).map(|g| self.answer_slots(g)).sum();
-        let chains = groups + self.prepared.len();
+        let stacks = self.frame.stack_layouts.iter();
+        let chains = stacks.map(|l| self.trees(l).len()).sum::<usize>() + self.prepared.len();
         (chains, polynomials, self.group_start(groups))
     }
 

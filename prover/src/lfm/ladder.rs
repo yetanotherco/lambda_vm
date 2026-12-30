@@ -96,17 +96,29 @@ const fn at_most(groups: usize, polynomials: usize, tables: usize) -> Rows {
 
 /// The most rows by chip level 1 has over any statement the prover makes of a run: an upper bound of each
 /// chip on its own, which no one statement reaches in all of them. It holds on every statement counted;
-/// that no statement passes it is not proved. A statement no prover of ours makes can pass it: tables cut
-/// shorter than the prover cuts them, or a table of up to 2^27 rows. It is the production posture's:
-/// another query count has other rows.
+/// that no statement passes it is not proved. It is the production posture's: another query count has other
+/// rows.
+///
+/// It is taken at [`BLOCK_MAX_GROUPS`] chains, and a run at that cap opens one more, its prepared stack's:
+/// 0.093 % of SELECT, less in every other chip, inside the 5 % allowed. With the allowance on top as well, a
+/// run of 1,025 chains would be bounded 111,421 hash rounds above the largest entry; without it the parts
+/// reach 95.3 % of that entry, and the most counted at the caps is 66 %. So the constant stays: it is one of
+/// the sizes the files are made for.
+///
+/// What can pass it:
+/// * Statements no prover of ours makes: tables cut shorter than the prover cuts them, or a table of up to
+///   2^27 rows of a kind it cuts.
+/// * One kind is not cut by our prover, ECREC_W, a row a signature recovery. Above 262,144 of them in a run
+///   its table is more than 4 polynomials and opens more than one chain. The largest entry still holds such
+///   a run up to 2^24 rows, over 8 million recoveries; past that the table alone takes hundreds of GB.
 pub(crate) const MOST_ROWS: Rows = at_most(
     BLOCK_MAX_GROUPS,
     BLOCK_MAX_GROUPS * B3_BASE_GROUP_POLYS,
     usize::MAX,
 );
 
-/// What to say of level-1 rows `rows` above what the parts allow for a statement of so many groups (each
-/// prepared stack counted as one), polynomials and tables; `None` if they are not. Such a run is provable
+/// What to say of level-1 rows `rows` above what the parts allow for a statement of so many chains
+/// ([`super::whir_block::WhirBlockPlan::size`]), polynomials and tables; `None` if they are not. Such a run is provable
 /// like any other that an entry covers. It says that the parts no longer describe level 1, so
 /// [`MOST_ROWS`], made of them, may be too small for some run.
 pub(crate) fn excess(
@@ -120,7 +132,7 @@ pub(crate) fn excess(
     let most = at_most(groups, polynomials, tables);
     let c = (0..NUM_CHIPS).find(|&c| rows[c] > most[c])?;
     Some(format!(
-        "level 1 has {} rows of {}, {} more than expected of a run of {groups} groups, {polynomials} \
+        "level 1 has {} rows of {}, {} more than expected of a run of {groups} chains, {polynomials} \
          polynomials and {tables} tables: the bound the largest tier entry is made from does not \
          describe this run. Please report it",
         rows[c],
