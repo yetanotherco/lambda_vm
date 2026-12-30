@@ -650,7 +650,7 @@ fn tables_margin(cycles: u64) -> u64 {
 /// What [`tables_hold`] keeps above its parts. On the smallest host each of the
 /// calibration's programs is admitted to, in a process of its own, the peak stayed
 /// 3.3 GiB or more under the forecast. A process that has proved a long block takes
-/// no more: the pool takes back the room the block's arenas had. Of 17 programs
+/// no more: the pool takes back the room the block's arenas had. Of 18 programs
 /// proved right after one, none passed its forecast; the closest stayed 2.6 GiB
 /// under it.
 const TABLES_MARGIN: u64 = 3 << 30;
