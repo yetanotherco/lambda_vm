@@ -418,7 +418,7 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
     ("ARITH256_DIV", 71, 128, 18),
     ("ARITH256_WIDE", 31, 127, 18),
     ("BLAKE2B", 31, 127, 5832),
-    ("BLAKE2B_ROUND", 189, 216, 160),
+    ("BLAKE2B_ROUND", 189, 217, 160),
     ("BN254", 31, 120, 20),
     ("BRANCH", 121, 32, 18),
     ("BSWAP64", 31, 127, 18),
@@ -459,6 +459,11 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
 /// A page table's part of the finish, MiB.
 const PAGE_FINISH: u64 = 2;
 
+/// The kinds whose first table is in the other kinds' costs: every block of the fit
+/// has one of each, and the fit charged what it takes to them. Only a kind's further
+/// tables are charged.
+const FIRST_HELD: [&str; 4] = ["BN254", "ECREC_W", "JUMPDEST", "KECCAK_W"];
+
 /// The cost of a kind no run measured, or without a line in [`TABLE_COSTS`]
 /// (the tests refuse one): the most a measured call kind takes of each.
 const UNPRICED: (u64, u64, u64) = (189, 357, 195);
@@ -480,8 +485,9 @@ impl TableCost {
         self.held > 0 && self.level1 > 0 && self.finish > 0
     }
 
-    /// The cost of `tables` tables of `kind`.
+    /// The cost of the `tables` tables of `kind`, all it has.
     fn add(&mut self, kind: &str, tables: u64) {
+        let tables = tables.saturating_sub(u64::from(FIRST_HELD.contains(&kind)));
         let (held, level1, finish) = TABLE_COSTS
             .iter()
             .find(|cost| cost.0 == kind)
@@ -623,9 +629,9 @@ fn tables_hold(tables: TableCost, mapped_pool: u64, locked_pool: u64) -> u64 {
 
 /// What [`tables_hold`] keeps above its parts. On the smallest host each of the
 /// calibration's programs is admitted to, in a process of its own, the peak stayed
-/// 3.7 GiB or more under the forecast. In a process that has proved a long block
+/// 3.3 GiB or more under the forecast. In a process that has proved a long block
 /// the pool's arenas keep the room they took, and a block's columns find some
-/// 6 GiB less of it: 4 of 15 programs passed the forecast there, by 3.5 GiB at
+/// 6 GiB less of it: 4 of 15 programs passed the forecast there, by 3.9 GiB at
 /// most, which the reserve between the target and the host's limit takes.
 const TABLES_MARGIN: u64 = 3 << 30;
 
@@ -1251,7 +1257,7 @@ fn a_resident_process_passes_the_forecast_by_little() {
     let gib = 1u64 << 30;
     for (name, limit, peak) in [
         ("blspair, 60 M gas", 96, 87.1),
-        ("keccak4k + ecrecover + mcopy, 45 M gas", 59, 52.3),
+        ("keccak4k + ecrecover + mcopy, 45 M gas", 59, 52.5),
         ("ecrecover, 60 M gas", 59, 50.2),
         ("mcopy, 60 M gas", 57, 45.3),
         ("mainnet 26617688", 94, 86.2),
@@ -1308,7 +1314,7 @@ fn more_tables_never_forecast_less() {
     for cycles in [1 << 20, 100_000_000, 600_000_000] {
         for kind in TABLE_COSTS.iter().map(|cost| cost.0) {
             let mut last = (16 * gib).saturating_add(cycles * 74);
-            for tables in [1, 40, 400] {
+            for tables in [2, 40, 400] {
                 let mut work = Workload::cycles(cycles);
                 work.tables.add(kind, tables);
                 assert!(plan(work, 0) >= last, "{kind} {tables}");
