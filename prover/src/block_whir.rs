@@ -5489,7 +5489,7 @@ fn past_budget(
     over_group_budget(&[open, &[next]].concat(), cap, max_polys)
 }
 
-fn over_group_budget(
+pub(crate) fn over_group_budget(
     shapes: &[(usize, usize)],
     cap: multilinear::whir_chain::StackVars,
     max_polys: usize,
