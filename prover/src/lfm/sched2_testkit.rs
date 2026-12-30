@@ -107,9 +107,8 @@ thread_local! {
     pub(super) static SEG_CLASS: std::cell::Cell<char> = const { std::cell::Cell::new('?') };
 }
 
-/// The release prologue's digest: BLAKE3 over a domain tag, the constant count, then each
-/// release constant's address and canonical lanes, in program order (the K / C key's pin of the
-/// prologue every pooled request resolves against).
+/// The release prologue's digest ([`prologue_digest_of`]) from its instructions, in program order
+/// (the K / C key's pin of the prologue every pooled request resolves against).
 pub(crate) fn prologue_digest(instrs: &[Instr]) -> [u8; 32] {
     let consts: Vec<(u64, [u64; 4])> = instrs
         .iter()
@@ -404,12 +403,13 @@ pub(super) fn record_of(d: &[u8]) -> Result<GroupRec, String> {
 pub(crate) struct MemoStore {
     pub(super) path: String,
     pub(super) inner: Mutex<(std::fs::File, u64, Vec<(String, u64, u64)>)>,
-    /// When set, only these keys' records are written; the others are counted
-    /// ([`MemoStore::counted`]: records, bytes).
+    /// When set, only these keys' records are written ([`MemoStore::writes`]); the others are
+    /// counted ([`MemoStore::counted`]).
     pub(super) only: Option<std::collections::HashSet<String>>,
     /// When set, only the keys of these macro classes ([`macro_key_class`]: `K`, `C`) are written.
     pub(super) classes: Option<String>,
-    pub(super) counted: Mutex<(usize, u64)>,
+    /// Every confirmed record's key and its bytes, written or not.
+    pub(super) counted: Mutex<HashMap<String, u64>>,
 }
 
 impl MemoStore {
@@ -423,7 +423,7 @@ impl MemoStore {
             inner: Mutex::new((std::fs::File::create(path)?, 0, Vec::new())),
             only,
             classes: None,
-            counted: Mutex::new((0, 0)),
+            counted: Default::default(),
         })
     }
     #[cfg(test)]
@@ -435,24 +435,30 @@ impl MemoStore {
     #[cfg(test)]
     /// Every confirmed record, written or not: (records, bytes).
     pub(crate) fn counted(&self) -> (usize, u64) {
-        *self.counted.lock().unwrap()
+        let c = self.counted.lock().unwrap();
+        (c.len(), c.values().sum())
+    }
+    /// Whether a record of `key` is written, not counted alone.
+    pub(super) fn writes(&self, key: &str) -> bool {
+        self.only.as_ref().is_none_or(|o| o.contains(key))
+            && self
+                .classes
+                .as_ref()
+                .is_none_or(|c| macro_key_class(key).is_some_and(|k| c.contains(k)))
+    }
+    #[cfg(test)]
+    /// `key`'s record is no longer confirmed: it leaves the index and the count (its bytes stay in the
+    /// file, which nothing then names).
+    pub(super) fn forget(&self, key: &str) {
+        self.counted.lock().unwrap().remove(key);
+        self.inner.lock().unwrap().2.retain(|x| x.0 != key);
     }
     pub(super) fn append(&self, key: &str, rec: &GroupRec) -> std::io::Result<()> {
         use std::io::Write as _;
         let b = record_bytes(rec);
-        {
-            let mut c = self.counted.lock().unwrap();
-            c.0 += 1;
-            c.1 += (key.len() + b.len()) as u64;
-        }
-        if self.only.as_ref().is_some_and(|o| !o.contains(key)) {
-            return Ok(());
-        }
-        if self
-            .classes
-            .as_ref()
-            .is_some_and(|c| !macro_key_class(key).is_some_and(|k| c.contains(k)))
-        {
+        let bytes = (key.len() + b.len()) as u64;
+        self.counted.lock().unwrap().insert(key.to_string(), bytes);
+        if !self.writes(key) {
             return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
@@ -466,7 +472,7 @@ impl MemoStore {
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
         let g = self.inner.lock().unwrap();
-        let mut v: Vec<u8> = b"S2MIDX04".to_vec();
+        let mut v: Vec<u8> = MEMO_INDEX.to_vec();
         v.extend_from_slice(&(g.2.len() as u64).to_le_bytes());
         for (k, at, len) in &g.2 {
             v.extend_from_slice(&(k.len() as u64).to_le_bytes());
@@ -479,6 +485,12 @@ impl MemoStore {
     }
 }
 
+/// A memo index's magic. Version 6: the records name bodies by ids that cover the whole template
+/// ([`super::super::body_id`]); since version 5 the keys hold a program's roots by their addresses
+/// alone ([`release_rel`]).
+#[cfg(test)]
+const MEMO_INDEX: &[u8; 8] = b"S2MIDX06";
+
 /// A release memo read lazily: its index in memory, a record read from the file the first
 /// time its key is asked for.
 pub(crate) struct MemoIndex {
@@ -490,7 +502,19 @@ impl MemoIndex {
     #[cfg(test)]
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
-        if d.len() < 16 || &d[..8] != b"S2MIDX04" {
+        if d.starts_with(b"S2MIDX04") {
+            return Err(format!(
+                "{path}.idx: a memo of version 4, whose keys hold a program's root values: no group \
+                 has such a key now: make the memo again: refused"
+            ));
+        }
+        if d.starts_with(b"S2MIDX05") {
+            return Err(format!(
+                "{path}.idx: a memo of version 5, whose records name bodies by ids this build does \
+                 not make: make the memo again: refused"
+            ));
+        }
+        if d.len() < 16 || &d[..8] != MEMO_INDEX {
             return Err(format!("{path}.idx: not a memo index"));
         }
         let u = |d: &[u8], at: usize| -> Result<u64, String> {
@@ -582,7 +606,7 @@ pub(super) fn rc4_bytes(v: &mut Vec<u8>, r: &Rc) {
     }
 }
 
-/// One record of a `DBMAC004` file (little endian, LEB128 counts and words): the record's bodies
+/// One record of a `DBMAC006` file (little endian, LEB128 counts and words): the record's bodies
 /// once each (16 bytes each, in first use), then per run its body's number, its count and width,
 /// a flag for a stride that is not all zero (then the strides, zigzag), and its recipes
 /// ([`rc4_bytes`]); then the literal lanes, the three bases, the outputs, the `unread` offsets
@@ -668,66 +692,6 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
         .map(|(k, r)| (k.as_str(), record4_bytes(r)))
         .collect();
     macros_file_of(&bodies)
-}
-
-/// A macro file of records already encoded ([`record4_bytes`]), in the order given.
-pub(super) fn macros_file_of(recs: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut head = Vec::new();
-    head.extend_from_slice(&(recs.len() as u64).to_le_bytes());
-    for (k, b) in recs {
-        head.extend_from_slice(&(k.len() as u64).to_le_bytes());
-        head.extend_from_slice(k.as_bytes());
-        head.extend_from_slice(&(b.len() as u64).to_le_bytes());
-        head.extend_from_slice(&macro_hash(MacroPart::Record, &[b]));
-    }
-    macros_file(&head, recs.iter().map(|(_, b)| b.as_slice()))
-}
-
-/// A macro file of a header and its records, the header's digest computed here.
-pub(super) fn macros_file<'a>(head: &[u8], recs: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
-    let mut v = MACROS_MAGIC.to_vec();
-    v.push(MACRO_DIGEST as u8);
-    v.extend_from_slice(&macro_header_digest(head));
-    v.extend_from_slice(&(head.len() as u64).to_le_bytes());
-    v.extend_from_slice(head);
-    recs.for_each(|b| v.extend_from_slice(b));
-    v
-}
-
-/// The records of a `DBMAC003` file (the format before [`MacroFile`]'s), in its order, each
-/// decoded with the record codec of that format ([`record_of`]); its digest is checked. The
-/// release tool's converter and the decode-equal check use it; no verifier reads that format.
-pub(crate) fn macros_v3_records(d: &[u8]) -> Result<Vec<(String, GroupRec)>, String> {
-    if d.len() < 48 || &d[..8] != b"DBMAC003" {
-        return Err("not a DBMAC003 file".into());
-    }
-    if d[8..40] != *blake3::hash(&d[40..]).as_bytes() {
-        return Err("the DBMAC003 digest differs from its header".into());
-    }
-    let mut at = 40usize;
-    let mut take = |n: usize| -> Result<&[u8], String> {
-        let end = at
-            .checked_add(n)
-            .filter(|&e| e <= d.len())
-            .ok_or_else(|| format!("truncated at byte {at}"))?;
-        Ok(&d[std::mem::replace(&mut at, end)..end])
-    };
-    let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes")) as usize;
-    let n = u64_(take(8)?);
-    let mut out = Vec::with_capacity(n.min(1 << 16));
-    for no in 0..n {
-        let kl = u64_(take(8)?);
-        let key = std::str::from_utf8(take(kl)?)
-            .map_err(|_| format!("macro {no}: a key that is not UTF-8"))?
-            .to_string();
-        let rl = u64_(take(8)?);
-        let rec = record_of(take(rl)?).map_err(|e| format!("macro {no}: {e}"))?;
-        out.push((key, rec));
-    }
-    if at != d.len() {
-        return Err(format!("{} bytes past the last macro", d.len() - at));
-    }
-    Ok(out)
 }
 
 /// Every record of a macro file at once ([`MacroFile`]), for the tests that walk them all.
@@ -998,14 +962,6 @@ impl Flat {
     }
 }
 
-impl MacroTop {
-    /// The top of a macro file held in memory ([`Self::read`]).
-    pub(crate) fn of_bytes(bytes: Vec<u8>) -> Result<Self, String> {
-        let len = bytes.len();
-        Self::read(MacroSrc::Bytes(bytes), len)
-    }
-}
-
 impl MacroFile {
     /// ★ Opens a release macro file held in memory: [`MacroTop::of_bytes`], then [`Self::of_top`].
     pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, String> {
@@ -1016,6 +972,6 @@ impl MacroFile {
     /// then [`Self::of_top`]. A verifier with a key compares the top's digest with the key's pin
     /// first (`designb_host::verify::check_macros_pin`); a release tool opens here.
     pub(crate) fn open_path(path: &str) -> Result<Self, String> {
-        Self::of_top(MacroTop::of_path(path)?)
+        Self::of_top(MacroTop::of_path(path.as_ref())?)
     }
 }

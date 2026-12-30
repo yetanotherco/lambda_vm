@@ -721,15 +721,32 @@ pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 /// (paged) layout (the format cutover from [`LAST_FILE_VERSION_COMPRESSION_ORDER_V1`]);
 /// 15 in a build with the canonical tier rule (`canon-tiers`): the tier rule
 /// is a rule of the version, so each build refuses the other's file by name
-/// ([`earlier_format_refusal`]). The release's ([`super::designb_tier::TIER_KEY`]):
+/// ([`earlier_format_refusal`]). 58 and 59 since the public words hold the block's id and not its
+/// output too ([`VERSIONS_WITH_OUTPUT_WORDS`]). The release's ([`super::designb_tier::TIER_KEY`]):
 /// [`LAST_FILE_VERSION_DESIGNB_V3`].
 pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::designb_tier::TIER_KEY {
     LAST_FILE_VERSION_DESIGNB_V3
 } else if super::wlfm::canon_tiers::CANON_TIERS {
-    15
+    59
 } else {
-    14
+    58
 };
+
+/// The retired versions of the files whose every level published the block's public output, a word
+/// for each 4 bytes, beside the id that holds it: one card's (14 and 15 by the tier rule, 44 in
+/// layout v3, 45 design W's) and, with the cluster bit, two cards' (0x88, 0x89, 0xac, 0xad). No
+/// reader reads them; they are refused at the header by name ([`earlier_format_refusal`]) and named
+/// so no new file takes their numbers.
+pub const VERSIONS_WITH_OUTPUT_WORDS: [u8; 8] = [
+    14,
+    15,
+    44,
+    45,
+    CLUSTER_FILE_VERSIONS | 8,
+    CLUSTER_FILE_VERSIONS | 9,
+    CLUSTER_FILE_VERSIONS | 44,
+    CLUSTER_FILE_VERSIONS | 45,
+];
 
 /// The retired one-card file of design B change U in page order version 2 (the retired `tier-key`
 /// build; [`super::designb_tier`]): level 1's identity a published word, levels 2 on closing levels
@@ -743,12 +760,12 @@ pub const LAST_FILE_VERSION_TIER_KEY: u8 = 32;
 /// [`LAST_FILE_VERSION_TIER_KEY`] under design B layout v3 (feature `designb-v3`): level 1 in
 /// page order version 3 (its items: a group's piece calls by template, a K / C group's release
 /// macro's closed items, [`super::designb_host::sched2::kcclose`]). A build with and a build
-/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 44 since the
-/// straight ladder's steps and the chain's rounds are piece calls, which moves their rows' pages
+/// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]). 56 since the
+/// public words hold no output ([`VERSIONS_WITH_OUTPUT_WORDS`]: 44, since the straight ladder's steps and the chain's rounds are piece calls, which moves their rows' pages
 /// ([`LAST_FILE_VERSIONS_BEFORE_STEP_PIECES`]: 33; 28: the recut last level with paths; 23: before
 /// the recut; 22: every K / C leaf glue, before the K / C groups' closed items changed the page
 /// order).
-pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 44;
+pub const LAST_FILE_VERSION_DESIGNB_V3: u8 = 56;
 
 /// The retired versions of layout v3's files whose straight ladder steps and chain rounds were paged
 /// as glue, outside any piece call: one card (33) and the range file (0xa1), design W's one-card
@@ -791,10 +808,10 @@ pub const LAST_FILE_VERSIONS_BEFORE_RECUT: [u8; 6] = [
 ];
 
 /// Design W's one-card file (compression 3 under change U) in page order version 2 (40) and in
-/// layout v3 (45; 41 before the step and round pieces): its last level grinds [`W_LAST_GRIND`] bits
+/// layout v3 (57; 45 with the output in the public words, 41 before the step and round pieces): its last level grinds [`W_LAST_GRIND`] bits
 /// before each round's positions. It had compression 4's numbers (32, 33) before, and is refused
 /// under them by name ([`before_w_grind_refusal`]).
-const LAST_FILE_VERSION_W_ORDERS: [u8; 2] = [40, 45];
+const LAST_FILE_VERSION_W_ORDERS: [u8; 2] = [40, 57];
 
 /// The version of this build's one-card file under `compression`: [`LAST_FILE_VERSION_COMPRESSION`],
 /// or design W's own where its last level has its own query grind. A version names one format.
@@ -899,16 +916,16 @@ const LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE: u8 = 22;
 /// The canonical-tier version a change-U build refuses, and the change-U version a canonical-tier
 /// build refuses, by name.
 const LAST_FILE_VERSION_OTHER_U: u8 = if super::designb_tier::TIER_KEY {
-    15
+    59
 } else {
     LAST_FILE_VERSION_TIER_KEY
 };
 
 /// [`LAST_FILE_VERSION_COMPRESSION`] of the build with the other tier rule.
 const LAST_FILE_VERSION_COMPRESSION_OTHER_TIERS: u8 = if super::wlfm::canon_tiers::CANON_TIERS {
-    14
+    58
 } else {
-    15
+    59
 };
 
 /// The retired versions of [`LAST_FILE_VERSION_COMPRESSION`] (10 without the
@@ -995,24 +1012,26 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// among that leaf's groups), which every leaf derives from the map.
 /// 0x88 since level 1's page order version 2 changed level 1's committed
 /// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1`]);
-/// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
+/// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`]; 0xba and
+/// 0xbb since the public words hold no output ([`VERSIONS_WITH_OUTPUT_WORDS`]).
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
     | if super::designb_tier::TIER_KEY {
         CLUSTER_DESIGNB_V3
     } else if super::wlfm::canon_tiers::CANON_TIERS {
-        9
+        59
     } else {
-        8
+        58
     };
 
-/// [`CLUSTER_COMPRESSION_FILE_VERSION`] under design B layout v3 (0xac; 0xa1 before the step and
-/// round pieces, 0x9e before the Merkle frontiers, 0x99 before the last level's recut): every range
+/// [`CLUSTER_COMPRESSION_FILE_VERSION`] under design B layout v3 (0xb8; 0xac with the output in
+/// the public words, 0xa1 before the step and round pieces, 0x9e before the Merkle frontiers, 0x99 before the last level's recut): every range
 /// leaf in page order version 3, as [`LAST_FILE_VERSION_DESIGNB_V3`]'s level 1. Builds with and
 /// without layout v3 refuse each other's file by name ([`earlier_format_refusal`]).
-const CLUSTER_DESIGNB_V3: u8 = 44;
+const CLUSTER_DESIGNB_V3: u8 = 56;
 
-/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0xa8) and in version 3 (0xad;
-/// 0xa9 before the step and round pieces); 0xa2 and 0xa3 before the last level's own query grind,
+/// [`CLUSTER_COMPRESSION_FILE_VERSION_W`] in page order version 2 (0xa8) and in version 3 (0xb9;
+/// 0xad with the output in the public words, 0xa9 before the step and round pieces); 0xa2 and 0xa3
+/// before the last level's own query grind,
 /// 0x9d and 0x9f before the Merkle frontiers, 0x98 and 0x9a before the last level's recut.
 const CLUSTER_W_ORDERS: [u8; 2] = [
     CLUSTER_FILE_VERSIONS | LAST_FILE_VERSION_W_ORDERS[0],
@@ -1028,7 +1047,7 @@ const CLUSTER_FILE_VERSIONS_ORDER_V2: [u8; 2] = [
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build on the other side of design B change U.
 const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_U: u8 = CLUSTER_FILE_VERSIONS
     | if super::designb_tier::TIER_KEY {
-        9
+        59
     } else {
         LAST_FILE_VERSION_TIER_KEY
     };
@@ -1036,9 +1055,9 @@ const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_U: u8 = CLUSTER_FILE_VERSIONS
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build with the other tier rule.
 const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_TIERS: u8 = CLUSTER_FILE_VERSIONS
     | if super::wlfm::canon_tiers::CANON_TIERS {
-        8
+        58
     } else {
-        9
+        59
     };
 
 /// The retired versions of [`CLUSTER_COMPRESSION_FILE_VERSION`] (0x86, 0x87,
@@ -1144,6 +1163,12 @@ pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
             } else {
                 ""
             }
+        ));
+    }
+    if VERSIONS_WITH_OUTPUT_WORDS.contains(&version) {
+        return Some(format!(
+            "block proof version {version:#x}: its levels publish the block's output beside the \
+             block's id, which holds it (an earlier format); verify it with the release that made it"
         ));
     }
     if LAST_FILE_VERSIONS_BEFORE_STEP_PIECES.contains(&version)
@@ -1708,9 +1733,9 @@ mod order_version_tests {
             refusal.contains(&format!("page order version {other_order}")),
             "{refusal}"
         );
-        // Two cards: change U's file (0xac; 0xa0 in page order 2) and design W's (0xad; 0xa8), the
-        // same way; then design W's one-card file (45; 40).
-        let (own, other) = ([0xac, 0xad, 45], [0xa0, 0xa8, 40]);
+        // Two cards: change U's file (0xb8; 0xa0 in page order 2) and design W's (0xb9; 0xa8), the
+        // same way; then design W's one-card file (57; 40).
+        let (own, other) = ([0xb8, 0xb9, 57], [0xa0, 0xa8, 40]);
         assert_eq!(
             own,
             [
@@ -1731,7 +1756,7 @@ mod order_version_tests {
             );
         }
         // Layout v3's file with every K / C leaf glue (22) is refused by name.
-        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 44);
+        assert_eq!(LAST_FILE_VERSION_DESIGNB_V3, 56);
         let refusal = earlier_format_refusal(LAST_FILE_VERSION_DESIGNB_V3_KC_GLUE)
             .expect("the glue K / C file is refused");
         assert!(refusal.contains("every K / C leaf glue"), "{refusal}");
@@ -1825,7 +1850,7 @@ mod w_grind_tests {
         }
         let mut file = LAST_FILE_MAGIC.to_vec();
         // Compression 3's number before the grind: compression 4's of that day, which has moved
-        // since in layout v3 (33, now 44).
+        // since in layout v3 (33, now 56).
         let before = if W_LAST_GRIND.is_some() {
             33
         } else {

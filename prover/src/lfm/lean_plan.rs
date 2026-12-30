@@ -136,7 +136,7 @@ pub fn profile_today(
         }
         admit.push(t.elapsed().as_secs_f64());
         let t = Instant::now();
-        let g = r2_governs_in(&frame, &st, &format);
+        let g = r2_governs_in(&frame, &format);
         gov.push(t.elapsed().as_secs_f64());
         if let Err(e) = &g
             && !flaps.contains_key("gov_reason")
@@ -931,7 +931,7 @@ pub(crate) fn lean_governs(
 ) -> Result<R2Governed, String> {
     let rules = || -> Result<R2Governed, String> {
         let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
-        r2_rules_0_to_2(format, statement.public_output, true, true)?;
+        r2_rules_0_and_1(format, true)?;
         let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
         let (_, desc) = super::super::l1_admit::Desc::of_statement_keyed(
             *statement,
@@ -1015,7 +1015,7 @@ pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<Le
     lap(1);
     // Governance in the ladders mode: rules 0-2, then the admission core's caps; a statement it
     // does not govern takes straight ladders.
-    let ladder_caps = r2_rules_0_to_2(&format, statement.public_output, true, true)
+    let ladder_caps = r2_rules_0_and_1(&format, true)
         .ok()
         .and_then(|()| {
             super::super::l1_admit::admit(
@@ -1933,18 +1933,8 @@ impl TierBuilder {
             .anchor
             .take()
             .ok_or("no statement added: no plan for the ceilings")?;
-        let mut order = self.totals.clone();
-        order.sort_by_key(|t| t.iter().sum::<usize>());
-        let mut candidates: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
-        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
-        for t in &order {
-            for (a, &b) in m.iter_mut().zip(t) {
-                *a = (*a).max(b);
-            }
-            if candidates.last() != Some(&m) {
-                candidates.push(m);
-            }
-        }
+        let mut candidates = self.prefix_maxima();
+        let m = candidates.last().copied().unwrap_or_default();
         for k in 1..=rungs {
             let f = 2f64.powf(f64::from(k) / 4.0);
             candidates.push(m.map(|x| (x as f64 * f).ceil() as usize));
@@ -1963,6 +1953,81 @@ impl TierBuilder {
         }
         self.anchor = Some(plan);
         Ok((candidates.len(), new))
+    }
+
+    /// The statements' rows by chip ordered by total rows: each prefix's componentwise maximum.
+    fn prefix_maxima(&self) -> Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> {
+        let mut order = self.totals.clone();
+        order.sort_by_key(|t| t.iter().sum::<usize>());
+        let mut out: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]> = Vec::new();
+        let mut m = [0usize; crate::lfm::compiler::NUM_CHIPS];
+        for t in &order {
+            for (a, &b) in m.iter_mut().zip(t) {
+                *a = (*a).max(b);
+            }
+            if out.last() != Some(&m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// The most steps [`Self::climb`] takes, so the most entries it can add: 2^16 times the largest
+    /// statement's rows.
+    pub(crate) const MOST_RUNGS: u32 = 64;
+
+    /// `rungs` new tiers above the largest of the statements added, or an error: the shape that holds
+    /// each of the statements first, then steps of 2^(1/4) more rows on every chip but PUBLIC, whose
+    /// rows are the words level 1 publishes, the same in every run; a step whose tier is built already
+    /// is passed over.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn climb(&mut self, rungs: u32) -> Result<(), String> {
+        let plan = self
+            .anchor
+            .take()
+            .ok_or("no statement added: no plan for the ceilings")?;
+        let climbed = self.climb_over(&plan, rungs);
+        self.anchor = Some(plan);
+        climbed
+    }
+
+    /// [`Self::climb`] over the plan `plan`.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    fn climb_over(&mut self, plan: &WhirBlockPlan, rungs: u32) -> Result<(), String> {
+        use crate::lfm::compiler::chip;
+        let maxima = self.prefix_maxima();
+        for &m in &maxima {
+            self.add_totals(plan, m)?;
+        }
+        let m = maxima.last().copied().unwrap_or_default();
+        let mut made = 0;
+        for k in 1..=Self::MOST_RUNGS {
+            if made == rungs {
+                break;
+            }
+            let f = 2f64.powf(f64::from(k) / 4.0);
+            let mut rows = m.map(|x| (x as f64 * f).ceil() as usize);
+            rows[chip::PUBLIC] = m[chip::PUBLIC];
+            let (new, _) = self
+                .add_totals(plan, rows)
+                .map_err(|e| format!("tier entry {} above the runs: {e}", made + 1))?;
+            made += u32::from(new);
+        }
+        if made < rungs {
+            return Err(format!(
+                "{rungs} tier entries above the runs were asked for, and 2^(1/4) steps to 2^16 times \
+                 the largest give {made}: refused"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every template of the last statement's level 1, derived
+    /// ([`derived_bodies`](crate::lfm::designb_host::verify::derived_bodies)).
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn anchor_bodies(&self) -> Result<crate::lfm::designb_host::RomMap, String> {
+        let plan = self.anchor.as_ref().ok_or("no statement added: no plan")?;
+        crate::lfm::designb_host::verify::derived_bodies(plan)
     }
 
     /// The builder anchored on `statement`'s plan for tiers built from rows alone (the plan gives
@@ -2098,6 +2163,36 @@ impl TierBuilder {
             .map_err(|e| format!("entry {index}: {e}"))?;
         let file = TierFile::new_at(file.first, rule, vec![new])?;
         Ok((line, file.to_bytes()))
+    }
+
+    /// Refuses one-card tier file `file` unless every entry is, whole, the one this build makes for
+    /// its key.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn holds_entries(
+        &self,
+        file: &crate::lfm::designb_tier::TierFile,
+    ) -> Result<(), String> {
+        let plan = self
+            .anchor
+            .as_ref()
+            .ok_or("no anchor: no plan for the tier")?;
+        for (i, entry) in file.entries.iter().enumerate() {
+            let held = crate::lfm::designb_tier::OldEntry {
+                entry,
+                last: self.compression.last(),
+            };
+            let rows = crate::lfm::designb_tier::tier_rows(&entry.l1);
+            let named = |e: String| format!("tier entry {i} ({rows} rows): {e}");
+            let made = super::super::levels::tier_entry_of_shape(plan, held, self.compression)
+                .map_err(named)?;
+            if made != *entry {
+                return Err(named(
+                    "not the entry this build makes for its shape: refused".into(),
+                ));
+            }
+            eprintln!("TIER ENTRY {i} of {rows} rows: built again, equal");
+        }
+        Ok(())
     }
 
     /// The rule a rebuild of `file` writes, its leaf count (1: one card) and the last level of the
@@ -2664,7 +2759,7 @@ pub struct WRows<'a> {
 /// A W release build makes its list: a W list set in the environment would pad its leaves to that
 /// list's tiers (the levels' least-cover rule), so it is refused by name.
 fn w_release_reads_no_list() -> Result<(), String> {
-    if std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_some() {
+    if crate::lfm::bound_files::given("LAMBDA_DESIGNB_W_LIST") {
         return Err(
             "a W release builds its own list, its leaves on their own tiers: unset \
              LAMBDA_DESIGNB_W_LIST (refused)"
@@ -3201,12 +3296,24 @@ mod tests {
         assert_eq!(key_rows_have_the_walk().is_ok(), walk);
         #[cfg(not(any(feature = "canon-tiers", feature = "blake2b-320")))]
         {
-            let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
+            let bytes = include_bytes!("testdata/basic-program-levels-v58.wproof");
             let statement = statement_of_published(bytes).expect("the fixture's statement");
             let key = crate::lfm::verifier_key::VerifierKey::new(b"no guest");
             let e = compare_key_rows(b"no guest", statement.view(), &key).unwrap_err();
             assert!(e.contains("LP_ROWS=1") && e.contains("designb-v3"), "{e}");
         }
+    }
+
+    /// ★ The release shape table is the VM's: every program's has one digest, though it is built from
+    /// an ELF. A bundle states it, so a bundle made with one program's table is held to the same
+    /// table under another's.
+    #[test]
+    fn every_programs_shape_table_is_one() {
+        let of = |elf: &[u8]| ShapeTable::from_release(elf).expect("a table").digest();
+        let other = include_bytes!("testdata/range-levels-vba.elf");
+        assert_ne!(ELF, other);
+        assert_eq!(of(ELF), of(other));
+        assert_eq!(of(ELF), of(include_bytes!("testdata/basic-program.elf")));
     }
 
     /// ★ The release shape table, which builds a kind once and shares it across the heights, holds
@@ -3276,7 +3383,6 @@ mod tests {
     use crate::block_whir::slot_plan;
     use crate::lfm::cluster_levels::{LeafMap, cluster_plan_from, range_leaf_source};
     use crate::lfm::designb_host::tests::{Spec, spec_statement, two_card_map};
-    use crate::lfm::whir_block::FRONT_OUTPUT_LEN;
 
     const ELF: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
 
@@ -3309,7 +3415,7 @@ mod tests {
         ];
         specs.map(|(spec, byte)| {
             let mut st = spec_statement(ELF, &spec).expect("a block-like statement");
-            st.public_output = vec![byte; FRONT_OUTPUT_LEN];
+            st.public_output = vec![byte; 32];
             in_the_provers_order(st)
         })
     }
@@ -3587,7 +3693,7 @@ mod tests {
         // `Ok`: the caps; `Err`: the rule that refused (both sides').
         let both = |name: &str, st: &OwnedBlockStatement, frame: &BlockFrame| {
             let s = st.view();
-            let full = r2_governs_in(frame, &s, &format);
+            let full = r2_governs_in(frame, &format);
             let lean = lean_governs(table, &s, &format);
             match (full, lean) {
                 (Ok(f), Ok(l)) => {
@@ -3607,7 +3713,7 @@ mod tests {
         let (mut honest, mut governed, mut refused, mut edges) = (0, 0, 0, 0);
         let gov = [8, 10].map(|h| {
             let mut st = spec_statement(ELF, &Spec::Gov { h }).expect("a statement");
-            st.public_output = vec![0; FRONT_OUTPUT_LEN];
+            st.public_output = Vec::new();
             in_the_provers_order(st)
         });
         for st in two_statements().into_iter().chain(gov) {

@@ -1,5 +1,5 @@
 //! The block statement and the last-level proof. Published files (version
-//! [`super::last_level::block_file_version`] of the profile: 44 / 45 one card, 0xac two cards in
+//! [`super::last_level::block_file_version`] of the profile: 56 / 57 one card, 0xb8 two cards in
 //! the design B build)
 //! use a flat statement encoding and extend the tight inner proof to EOF.
 
@@ -461,14 +461,19 @@ mod tests {
         let paths = "before each tree's canonical frontier";
         let pieces = "before the ladder's steps and the chain's rounds were piece calls";
         let grind = "before its last level's own query grind";
+        let output = "publish the block's output beside the block's id";
         let (own, others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             let glue = "before the K / C groups' closed items";
             (
-                44,
+                56,
                 &[
-                    (14, tiers),
-                    (15, change_u),
+                    (14, output),
+                    (15, output),
+                    (44, output),
+                    (45, output),
+                    (58, tiers),
+                    (59, change_u),
                     (21, recut),
                     (22, glue),
                     (23, recut),
@@ -481,17 +486,31 @@ mod tests {
                 ],
             )
         } else if cfg!(feature = "canon-tiers") {
-            (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
+            (
+                59,
+                &[
+                    (14, output),
+                    (15, output),
+                    (21, recut),
+                    (28, paths),
+                    (32, change_u),
+                    (58, tiers),
+                ],
+            )
         } else {
-            (14, &[(15, tiers)])
+            (58, &[(14, output), (15, output), (59, tiers)])
         };
         let (range_own, range_others): (_, &[(u8, &str)]) = if cfg!(feature = "designb-v3") {
             let order = "paged in page order version 2";
             (
-                0xac,
+                0xb8,
                 &[
-                    (0x88, tiers),
-                    (0x89, change_u),
+                    (0x88, output),
+                    (0x89, output),
+                    (0xac, output),
+                    (0xad, output),
+                    (0xba, tiers),
+                    (0xbb, change_u),
                     (0x95, recut),
                     (0x98, recut),
                     (0x99, recut),
@@ -512,16 +531,18 @@ mod tests {
             )
         } else if cfg!(feature = "canon-tiers") {
             (
-                0x89,
+                0xbb,
                 &[
-                    (0x88, tiers),
+                    (0x88, output),
+                    (0x89, output),
+                    (0xba, tiers),
                     (0x95, recut),
                     (0x9e, paths),
                     (0xa0, change_u),
                 ],
             )
         } else {
-            (0x88, &[(0x89, tiers)])
+            (0xba, &[(0x88, output), (0x89, output), (0xbb, tiers)])
         };
         assert_eq!(LAST_FILE_VERSION_COMPRESSION, own);
         assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_own);
@@ -729,6 +750,14 @@ mod tests {
             (
                 &include_bytes!("testdata/range-levels-v85.wproof")[..],
                 "level 1 paged before the Pack-lane relocation rule",
+            ),
+            (
+                &include_bytes!("testdata/basic-program-levels-v14.wproof")[..],
+                "publish the block's output beside the block's id",
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v88.wproof")[..],
+                "publish the block's output beside the block's id",
             ),
         ];
         for (bytes, why) in files {

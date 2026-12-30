@@ -113,6 +113,32 @@ fn dedup_tables<T: Clone>(
 /// as the prover. Keep only one window of the walk's records at a time,
 /// except for the compact ALU lists whose chunking precedes deduplication.
 pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, Error> {
+    Ok(count_layout(program, input, false)?.0)
+}
+
+/// The statement a prove of `program` on `input` makes, by [`estimate_layout`]'s count: the program
+/// is run and its tables counted and grouped by the prover's slot plan, nothing is committed.
+#[cfg_attr(
+    not(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn counted_statement(
+    program: &Elf,
+    input: Vec<u8>,
+) -> Result<crate::block_whir::OwnedBlockStatement, Error> {
+    Ok(count_layout(program, input, crate::block_whir::ROUTE2_SLOT_GROUPS)?.1)
+}
+
+/// [`estimate_layout`]'s count with the tables grouped by the slot plan (`slots`) or in order.
+fn count_layout(
+    program: &Elf,
+    input: Vec<u8>,
+    slots: bool,
+) -> Result<(EstimateLayout, crate::block_whir::OwnedBlockStatement), Error> {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let options = BlockOptions::production();
     let max = &options.max_rows;
@@ -148,7 +174,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
 
     // Execution and counting are independent once a batch of execution logs
     // exists. Bound the queue so even large guests keep only a few batches.
-    let committed_len = std::thread::scope(|scope| {
+    let public_output = std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let (recycled, reuse) = std::sync::mpsc::sync_channel(1);
         let vm_input = input.clone();
@@ -167,7 +193,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
                     break;
                 }
             }
-            Ok::<_, Error>(vm.memory().public_output_bytes().len())
+            Ok::<_, Error>(vm.memory().public_output_bytes().to_vec())
         });
         for (logs, halted) in receive {
             cpu.clear();
@@ -434,7 +460,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let proof_options = crate::lfm::proof::block_base_options_under(&format.zf);
     let cpu_heights = cpu::table_heights(cycles, max.cpu);
     cpu::validate_heights(&cpu_heights)?;
-    let committed_bytes = u32::try_from(committed_len)
+    let committed_bytes = u32::try_from(public_output.len())
         .map_err(|_| Error::InvalidTableCounts("the public output exceeds u32 range".into()))?;
     let inputs = crate::BlockAirInputs {
         cpu_heights,
@@ -473,14 +499,36 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             group: 0,
         });
     }
-    let groups =
-        crate::block_whir::estimate_groups(&format, &proof_options, &mut tables, streamed, &pages)?;
-    Ok(EstimateLayout {
+    let groups = crate::block_whir::estimate_groups(
+        &format,
+        &proof_options,
+        &mut tables,
+        streamed,
+        &pages,
+        slots,
+    )?;
+    let statement = crate::block_whir::OwnedBlockStatement {
+        table_num_vars: tables
+            .iter()
+            .map(|t| t.padded_rows.trailing_zeros() as u8)
+            .collect(),
+        runtime_page_ranges: runtime_page_ranges_of(&pages),
+        table_counts,
+        public_output,
+        num_private_input_pages: pages.iter().filter(|p| p.is_private_input).count(),
+        groups,
+        fused_memory: [0, 0],
+        word_memory: words.map(|n| n as u64),
+        call_tables: crate::call_tables::stated_pairs(&call_counts),
+        split: None,
+    };
+    let layout = EstimateLayout {
         cycles,
         tables,
         calls,
-        groups,
-    })
+        groups: statement.groups.len(),
+    };
+    Ok((layout, statement))
 }
 
 /// Marginal rows priced in CPU instructions, away from padding boundaries.

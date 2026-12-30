@@ -1621,6 +1621,8 @@ fn prove_range_wrap(
         if tier && index == 2 && !w {
             match super::designb_tier::release_range_tiers()? {
                 Some(file) => {
+                    file.holds_words(range_file_words(false, map.num_leaves()))
+                        .map_err(|e| format!("the range tier file: {e}"))?;
                     file.lookup(&super::designb_tier::level1_tier(artifacts))
                         .map_err(|e| format!("the range join (design B change U): {e}"))?;
                 }
@@ -2186,6 +2188,8 @@ fn check_range_compression(
                 drop(artifacts);
                 lap.stamp("range check join digest");
                 let file = super::designb_tier::required_range_tiers()?;
+                file.holds_words(range_file_words(false, leaves))
+                    .map_err(|e| format!("the range tier file: {e}"))?;
                 let last_artifacts = levels::tier_upper_last(
                     &join_child,
                     levels::TierBase {
@@ -3999,6 +4003,12 @@ fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, m
 
 /// Pins that must run under the deterministic settings rerun themselves in a
 /// child of the test binary.
+///
+/// The three pins of a two-leaf range file (`two_leaf_program_ids_are_pinned`, its twin at the
+/// production posture and `calls_blocks_statements_programs_and_files_are_pinned`) hold the programs
+/// the general build derives for its two leaves and their join. They take their fixture ELF only as
+/// clang 18.1.3 assembles it, so no workflow runs them: a change that moves level 1's program or the
+/// block's statement must run them by hand with that assembler's ELFs and record the new values.
 #[cfg(test)]
 pub(crate) mod pin_process {
     const FIXED: [&str; 2] = [
@@ -4166,23 +4176,35 @@ impl WPlanBits {
         }
     }
 
+    /// [`Self::of`] of every plan a verifier of this build derives: all of it is the format's.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn of_format() -> Self {
+        let state_words = super::whir_block::STATE_WORDS;
+        // As `levels::level_rounds` reads it from a plan's chains: the round form is the format's, at
+        // every stack height.
+        let format = crate::block_whir::BlockFormat::DEFAULT.chain_config(&[]);
+        let form = super::whir_chain::ChainShape::for_hash(&format, 27, Default::default());
+        Self {
+            top: BlockLayout::top(state_words).total(),
+            child_layout: BlockLayout::child(state_words),
+            cap_mux: Some(CapMux::Packed),
+            greedy_lean_tail: false,
+            rounds: match form.form {
+                multilinear::whir_chain::RoundForm::Unset => None,
+                multilinear::whir_chain::RoundForm::Whir(w) => u8::try_from(w.shrink()).ok(),
+            },
+        }
+    }
+
     /// The plan bits as the W rule states them: a release built under other bits is refused by
     /// the rule's comparison, by name, before any lookup.
     fn rule_words(&self) -> String {
-        // The layout written as the release's W tier files state it: `BlockLayout`'s debug form of
-        // the day, its descriptor words (removed since, always 0) included. The rule's text is a
-        // pinned format: it must not move with the struct.
+        // The rule's text is a pinned format: it must not move with the struct.
         let l = &self.child_layout;
         format!(
-            "plan bits: top {} child layout BlockLayout {{ state_words: {}, out_halves: {}, \
-             desc_words: 0, has_sum: {} }} cap mux {:?} greedy lean tail {} rounds {:?}",
-            self.top,
-            l.state_words,
-            l.out_halves,
-            l.has_sum,
-            self.cap_mux,
-            self.greedy_lean_tail,
-            self.rounds
+            "plan bits: top {} child layout BlockLayout {{ state_words: {}, \
+             has_sum: {} }} cap mux {:?} greedy lean tail {} rounds {:?}",
+            self.top, l.state_words, l.has_sum, self.cap_mux, self.greedy_lean_tail, self.rounds
         )
     }
 
@@ -4202,6 +4224,16 @@ impl WPlanBits {
     /// the ones the leaf points are computed from.
     fn leaf_words(&self, leaves: usize) -> usize {
         self.top + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * leaves
+    }
+}
+
+/// The public words of the last level of a range tier file's chains over `leaves` leaves (design W's with
+/// `w`): the block's, each leaf's and the join's columns digest and identity; under W the join's.
+pub(crate) fn range_file_words(w: bool, leaves: usize) -> usize {
+    let bits = WPlanBits::of_format();
+    match w {
+        true => bits.join_words(leaves),
+        false => bits.leaf_words(leaves + 1),
     }
 }
 
@@ -4274,6 +4306,8 @@ impl WList {
         if file.entries.is_empty() || file.entries.iter().any(|e| e.levels != 2) {
             return Err("a W list entry states no single wrap: refused".into());
         }
+        file.holds_words(WPlanBits::of_format().wrap_words())
+            .map_err(|e| format!("the W list: {e}"))?;
         // One wrap identity, one wrap: entries (of two leaf tiers) that share a wrap identity
         // state the same shape and closing roots.
         let mut by_id: std::collections::BTreeMap<Commitment, &super::designb_tier::TierEntry> =
@@ -4421,10 +4455,10 @@ impl WList {
 pub(crate) fn w_list() -> Result<&'static WList, String> {
     static LIST: std::sync::OnceLock<Result<WList, String>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
-        let path = std::env::var("LAMBDA_DESIGNB_W_LIST")
-            .map_err(|_| "design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("the W list {path} does not read: {e}"))?;
+        let path = super::bound_files::named("LAMBDA_DESIGNB_W_LIST")
+            .ok_or("design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("the W list {} does not read: {e}", path.display()))?;
         WList::from_bytes(&bytes)
     })
     .as_ref()
@@ -4434,7 +4468,7 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
 /// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
 #[cfg(feature = "canon-tiers")]
 pub(crate) fn w_list_digest() -> Result<Option<[u8; 32]>, String> {
-    if !super::designb_tier::TIER_KEY || std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() {
+    if !super::designb_tier::TIER_KEY || !super::bound_files::given("LAMBDA_DESIGNB_W_LIST") {
         return Ok(None);
     }
     Ok(Some(w_list()?.digest()))
@@ -4452,7 +4486,7 @@ pub(crate) fn w_list_file() -> Result<Option<&'static super::designb_tier::TierF
         Ok(list) => Ok(Some(&list.file)),
         Err(_)
             if W_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
-                && std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() =>
+                && !super::bound_files::given("LAMBDA_DESIGNB_W_LIST") =>
         {
             Ok(None)
         }
@@ -5415,6 +5449,8 @@ fn check_w_range(
     {
         return Err("the range tier file is not the W chain rule's of this W list: refused".into());
     }
+    file.holds_words(range_file_words(true, leaves))
+        .map_err(|e| format!("the range tier file: {e}"))?;
     let key = list.pair_key(children)?;
     let entry = file
         .lookup(&key)
@@ -5517,8 +5553,9 @@ mod w_tests {
     #[test]
     fn a_w_list_refuses_one_wrap_identity_with_two_wraps() {
         use super::super::designb_tier::TierEntry;
+        // Eight groups, the last a wrap's public words: 9, on 16 rows.
         let shape = |x: u32| crate::lfm::l1_key::LastShape {
-            lfm_chunks: vec![vec![x]],
+            lfm_chunks: [vec![vec![x]; 7], vec![vec![16]]].concat(),
             b3l: Default::default(),
             rounds: Some(3),
         };
@@ -5543,6 +5580,49 @@ mod w_tests {
                 .err()
                 .unwrap_or_else(|| panic!("one identity, another {what}: accepted"));
             assert!(e.contains("one wrap identity"), "{e}");
+        }
+        let mut other = entry(64, 1, 8, 7);
+        other.last.lfm_chunks[7] = vec![8];
+        let e = WList::new(vec![entry(32, 2, 8, 7), other]).err();
+        let e = e.expect("a block's words, not a wrap's");
+        assert!(
+            e.contains("tier entry 1 has 8 rows for the public words"),
+            "{e}"
+        );
+    }
+
+    /// ★ The words a range file's last level publishes are the ones the range verifier derives: over two
+    /// leaves 16, and under design W 18. A file whose entries state another table is refused, a
+    /// one-card file's 8 too.
+    #[test]
+    fn a_range_files_public_words_follow_from_its_leaves() {
+        use super::super::designb_tier::{TierEntry, TierFile};
+        assert_eq!(
+            (range_file_words(false, 2), range_file_words(true, 2)),
+            (16, 18)
+        );
+        let shape = |rows: u32| crate::lfm::l1_key::LastShape {
+            lfm_chunks: vec![vec![rows]; 8],
+            b3l: Default::default(),
+            rounds: Some(3),
+        };
+        let file = |rows: u32| {
+            let entry = TierEntry {
+                l1: shape(64),
+                levels: 4,
+                upper_ids: vec![[1; 32]; 2],
+                last: shape(rows),
+                last_roots: vec![[2; 32]],
+            };
+            TierFile::new_at(2, b"rule".to_vec(), vec![entry]).unwrap()
+        };
+        for (w, rows) in [(false, 16), (true, 32)] {
+            let words = range_file_words(w, 2);
+            file(rows).holds_words(words).expect("its own table");
+            for other in [8, rows / 2, rows * 2] {
+                let e = file(other).holds_words(words).unwrap_err();
+                assert!(e.contains("rows for the public words"), "{e}");
+            }
         }
     }
 
@@ -5629,6 +5709,34 @@ mod w_tests {
         );
     }
 
+    /// The rule an import holds a two-card release to is the format's alone, the same for every program
+    /// and output, and its text is pinned: a change of it is a change of the files' format.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn the_w_rule_is_the_formats_text() {
+        const TEXT: &str = "design B tier chain v2 | stop Wrap { polys: 2 } | last LastLevel { evaluated: \
+            true, first_fold: Some(4), final_poly: Vars(9), rate: Eight, shrink: Some(2), \
+            argue_bin: Some(30), grind: Some(27) } | levers WlfmLevers { prep: Evaluated, \
+            final_poly: Vars(9), fold: None, first_fold: Some(4), shrink: Some(2), argue_bin: \
+            Some(30), grind: Some(27), cuts: ChipCuts {}, witness_mult: false } | canon \
+            2616e2d4d421177451b0165c56f8862a975203a41b97a84f32e6e44e6548b151 | lean tail \
+            Some(16) / None | last level recut v1: heads and selects one table each, rounds in \
+            2^18 chunks and one rounded remainder, where its body is bounded at 300000 bytes \
+            or more | range join level 2 | leaves 2 | design W: a closing wrap a leaf at level \
+            2 (never last), the join of the wraps by catalog legs at level 3, keyed by the \
+            wraps' shapes (every wrap's round form) | plan bits: top 4 child layout \
+            BlockLayout { state_words: 2, has_sum: true } cap \
+            mux Some(Packed) greedy lean tail false rounds Some(3) | W list \
+            82251ccb74df6f1b0a2fc33f79ec0f06c83d199383f116542a7d454054c2b15d";
+        let three = ProofCompression::Three;
+        let hex = TEXT.rsplit(' ').next().unwrap();
+        let list: [u8; 32] =
+            std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+        let bits = WPlanBits::of_format();
+        let rule = w_rule(three.stop(), three.last(), 2, &list, &bits);
+        assert_eq!(String::from_utf8(rule).unwrap(), TEXT);
+    }
+
     /// Design W: the range tier file's key holds every wrap's whole shape, its round form included
     /// (two wrap pairs that differ only in wrap 1's round form have two keys), and the W rule states
     /// the plan bits every W level is built under (other bits, another rule).
@@ -5654,7 +5762,6 @@ mod w_tests {
             top: 12,
             child_layout: BlockLayout {
                 state_words: 2,
-                out_halves: 4,
                 has_sum: true,
             },
             cap_mux: None,
@@ -5665,12 +5772,11 @@ mod w_tests {
         let rule =
             |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
         assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
-        // The plan bits' words are the release W tier files': the layout as its debug form stated
-        // it when they were made (descriptor words 0 included).
+        // The plan bits' words are the release W tier files'.
         assert_eq!(
             bits.rule_words(),
-            "plan bits: top 12 child layout BlockLayout { state_words: 2, out_halves: 4, \
-             desc_words: 0, has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
+            "plan bits: top 12 child layout BlockLayout { state_words: 2, \
+             has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
         );
         for other in [
             WPlanBits {
@@ -5707,7 +5813,6 @@ mod w_tests {
             top: 12,
             child_layout: BlockLayout {
                 state_words: 2,
-                out_halves: 4,
                 has_sum: true,
             },
             cap_mux: None,

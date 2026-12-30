@@ -60,13 +60,6 @@ thread_local! {
 }
 
 thread_local! {
-    /// The pin's mutant: every output length governed (a non-192 output then reaches descriptor
-    /// v5's plan-time refusal).
-    pub(crate) static R2_OUTPUT_PIN_OFF_FOR_TEST: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-thread_local! {
     /// Test only (kcsound stage 2): the K / C path's ported pieces that dispatch take their
     /// pre-port form on this thread (the port tests' oracle).
     pub(crate) static KC_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

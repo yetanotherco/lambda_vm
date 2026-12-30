@@ -91,16 +91,16 @@ pub struct VerifierKey {
     /// each to its entry's stack digest. A verifier that finds its stack here
     /// takes the entry's roots without building the stack's columns.
     inputs: BTreeMap<[u8; 32], [u8; 32]>,
-    /// The digest of the design B release macros this key pins (a `DBMAC004` file's header digest,
+    /// The digest of the design B release macros this key pins (a `DBMAC006` file's header digest,
     /// `designb_host::sched2::MacroFile`); `None`: no macro file is accepted with it.
     designb_macros: Option<[u8; 32]>,
-    /// The digest of the design B change-U tier file this key pins (a `DBTIER01` file's,
+    /// The digest of the design B change-U tier file this key pins (a `DBTIER02` file's,
     /// [`super::designb_tier::TierFile::digest`]); `None`: no tier file is accepted with it.
     designb_tiers: Option<[u8; 32]>,
-    /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR1` file's:
+    /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR2` file's:
     /// the chain above a two-card range join); `None`: no range tier file is accepted with it.
     designb_range_tiers: Option<[u8; 32]>,
-    /// The index digest of the design B level-1 ROM file (`DBROM003`, `LAMBDA_DESIGNB_KEY`) this key
+    /// The index digest of the design B level-1 ROM file (`DBROM005`, `LAMBDA_DESIGNB_KEY`) this key
     /// pins: the index the verifier reads is held to it, and each body to its index digest
     /// ([`super::designb_host::verify::check_rom_pin`]); `None`: no ROM is accepted with it.
     designb_rom: Option<[u8; 32]>,
@@ -126,6 +126,12 @@ fn verifier_format() -> blake3::Hash {
     hash.finalize()
 }
 
+/// [`verifier_format`]'s bytes, which a VM key states ([`super::program_key::VmKey`]).
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn format_digest() -> [u8; 32] {
+    *verifier_format().as_bytes()
+}
+
 /// The ELF's canonical prepared stacks under `tag` and `config`: each one's
 /// inputs digest, column digest and columns.
 fn canonical_stacks(
@@ -144,6 +150,7 @@ fn canonical_stacks(
     // from 512 to 513 public pages that excludes six-byte candidates.
     // The shared chain cost also decides whether any candidates are used.
     let mut variants = Vec::new();
+    let decode_vars = decode::decode_rows(instructions.len()).trailing_zeros() as usize;
     let mut count = pages.len();
     let max_count = count + BLOCK_MAX_RUNTIME_PAGES as usize;
     while count <= max_count {
@@ -153,6 +160,7 @@ fn canonical_stacks(
             .into_iter()
             .filter_map(|route| route.dense.then_some(route.table))
             .collect();
+        prepared_fit(decode_vars, dense.len(), config)?;
         if variants.last() != Some(&dense) {
             variants.push(dense);
         }
@@ -168,10 +176,32 @@ fn canonical_stacks(
         .collect()
 }
 
-/// One prepared stack: DECODE and the dense pages in the page group's order
-/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in AIR order, DECODE
-/// before the pages, the pages in base order), the order the verifier lists the statement's
-/// prepared group in (N1, the key miss). Only the shapes and columns enter its column digest.
+/// Refuses a program whose prepared tables, DECODE of 2^`decode_vars` rows and `dense` pages, pass one
+/// group of a proof: 6 x 2^`decode_vars` + 8 x 2^15 x `dense` cells against 4 x 2^27. They are opened as
+/// one stack, so a proof has no place for them. DECODE has a row an instruction, and one more. Every
+/// program of fewer than 2^24 instructions fits: there is room for 1,664 dense pages, and the 256 MiB that
+/// an ELF loads touch fewer, in 256 segments that straddle pages too. One of 2^24 to 2^25 - 1 instructions
+/// fits with at most 1,280 dense pages.
+fn prepared_fit(decode_vars: usize, dense: usize, config: &ChainConfig) -> Result<(), String> {
+    let budget = BlockFormat::DEFAULT.group_polys;
+    let mut shapes = vec![(decode::cols::NUM_COLUMNS, decode_vars)];
+    shapes.resize(1 + dense, (page_w::cols::NUM_COLUMNS, page_w::NUM_VARS));
+    shapes.sort_by_key(|s| std::cmp::Reverse(s.1));
+    match crate::block_whir::over_group_budget(&shapes, config.format.stack, budget) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "the program is too large for one proof group: its decoded code (2^{decode_vars} rows) and \
+             its {dense} dense pages pass the format's {budget} polynomials: refused"
+        )),
+        Err(e) => Err(format!("the prepared tables: {e:?}")),
+    }
+}
+
+/// One prepared stack: the dense pages and DECODE in the page group's order
+/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in the order the prover hands
+/// them out, the pages in base order and then DECODE), the order the verifier lists the statement's
+/// prepared group in (N1, the key miss). DECODE ties with a page in a program of 2^14 to 2^15 - 1
+/// instructions. Only the shapes and columns enter its column digest.
 fn prepared_stack(
     elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
@@ -179,14 +209,14 @@ fn prepared_stack(
     dense: &[&PageConfig],
     instructions: &decode::Instructions,
 ) -> Result<(blake3::Hash, blake3::Hash, GroupStack), String> {
-    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> =
-        std::iter::once((None, decode::preprocessed_columns(instructions)))
-            .chain(
-                dense
-                    .iter()
-                    .map(|&page| (Some(page), page_w::preprocessed_columns(page))),
-            )
-            .collect();
+    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> = dense
+        .iter()
+        .map(|&page| (Some(page), page_w::preprocessed_columns(page)))
+        .chain(std::iter::once((
+            None,
+            decode::preprocessed_columns(instructions),
+        )))
+        .collect();
     crate::block_whir::slot_plan::page_group_order(&mut tables, |(_, cols)| {
         cols.first()
             .map_or(0, |c| c.len().trailing_zeros() as usize)
@@ -310,6 +340,23 @@ impl VerifierKey {
     /// The number of distinct prepared stacks in this key.
     pub fn stack_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Refuses `given` unless it holds exactly this key's prepared stacks: the same inputs, each to
+    /// the same stack and the same roots ([`super::program_key::check`]: this one from the ELF).
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn same_stacks(&self, given: &Self) -> Result<(), String> {
+        if self.inputs == given.inputs && self.entries == given.entries {
+            return Ok(());
+        }
+        let of_elf = |id: &[u8; 32]| self.entries.contains_key(id);
+        Err(format!(
+            "the key's prepared stacks are not the ELF's ({} stacks, {} of the ELF's {}; their roots \
+             or inputs differ): refused",
+            given.entries.len(),
+            given.entries.keys().filter(|id| of_elf(id)).count(),
+            self.entries.len()
+        ))
     }
 
     /// Read a trusted key. The header is followed by the format and ELF
@@ -762,6 +809,37 @@ pub(super) fn check_default_proof(
 mod tests {
     use super::*;
 
+    /// ★ A program whose prepared tables pass one proof group is refused by its size when its key is
+    /// made, exactly where the packer could no longer keep them together.
+    #[test]
+    fn a_program_past_one_groups_cells_is_refused_by_its_size() {
+        use crate::block_whir::slot_plan::SlotStream;
+        let format = BlockFormat::DEFAULT;
+        let config = format.chain_config(&[]);
+        let groups = |decode_vars: usize, dense: usize| {
+            let mut s = SlotStream::new(config.format.stack.get(), format.group_polys);
+            let pages = (0..dense).map(|_| ("PAGE_W", page_w::cols::NUM_COLUMNS, page_w::NUM_VARS));
+            let decode = ("DECODE", decode::cols::NUM_COLUMNS, decode_vars);
+            for (id, (kind, width, vars)) in pages.chain([decode]).enumerate() {
+                s.prepare(id);
+                s.place(id, kind, (width, vars), false);
+            }
+            s.finish().len()
+        };
+        // 2^26 rows leave room for 512 pages. 1,024 is all that an ELF loads.
+        for (decode_vars, dense) in [(15, 1), (21, 52), (25, 1_024), (26, 512)] {
+            prepared_fit(decode_vars, dense, &config).expect("fits");
+            assert_eq!(groups(decode_vars, dense), 1, "{decode_vars} {dense}");
+        }
+        for (decode_vars, dense) in [(26, 513), (27, 0)] {
+            let e = prepared_fit(decode_vars, dense, &config).unwrap_err();
+            assert!(e.contains("too large for one proof group"), "{e}");
+            assert!(e.contains(&format!("2^{decode_vars} rows")), "{e}");
+        }
+        assert_eq!(groups(26, 513), 2);
+        assert_eq!(decode::decode_rows((1 << 25) - 1), 1 << 25);
+    }
+
     /// A build without design B refuses a key that pins any design B release file, by name, from both
     /// verify entries and before it reads the proof; a key that pins none is not refused for it.
     #[cfg(all(
@@ -772,7 +850,7 @@ mod tests {
     #[test]
     fn a_build_without_design_b_refuses_a_design_b_key_by_name() {
         let elf = include_bytes!("testdata/basic-program.elf");
-        let bytes = include_bytes!("testdata/basic-program-levels-v14.wproof");
+        let bytes = include_bytes!("testdata/basic-program-levels-v58.wproof");
         let (level, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
         let key = || VerifierKey::new(elf);
         assert_eq!(key().check_build(), Ok(()));

@@ -67,8 +67,8 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         columns,
         [
-            "bf3bc8a336bb2ef62cab5b9acdb3b66ad492fda0f22276bee0d8d72298f7243a",
-            "b14e0f79f11d5d5f7afe6ffec36b954314f50607fe28daccdf8693673c8acab3",
+            "9665c38100bab127a9879001f2e0f561506ae8d22c496c85d5f008b15a416d3c",
+            "a7261fa34ae2c423a3a02cbb08cda951cad5db0546105fb844dee87841d7192b",
         ]
     );
     // The shipped join: the default profile's stop and last level, as the
@@ -96,9 +96,9 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         ids,
         [
-            "c0c4181cd42c95d5a0cf5c2cf5d0540f2965cc0e4542992a69918399d73d39df",
-            "11ee1b45e01d54cb556b0a69f85e42eeae77fcccbc29dcee78b4eb53ab9d5b90",
-            "fa1441d44b52943222ce8aaa56ec09296c3a0a2b1a2c0d9d2157878e5a7a9624",
+            "7c930a31a753284418ea990347a6f0a753ee9ebb6a997fc345fed197ce0e67af",
+            "db3a51b2b4e92c95363ce7c72ff03ea5472f688884c1c2a4fead6a101d52dbe5",
+            "d039d404e4e9c2326a128fb454019417c77851312f80c7ed42b9c697a49f46fe",
         ]
     );
 }
