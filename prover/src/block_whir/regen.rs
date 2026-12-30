@@ -652,7 +652,7 @@ fn tables_hold(tables: TableCost, mapped_pool: u64, locked_pool: u64) -> u64 {
 /// calibration's programs is admitted to, in a process of its own, the peak stayed
 /// 3.7 GiB or more under the forecast. In a process that has proved a long block
 /// the pool's arenas keep the room they took, and a block's columns find some
-/// 6 GiB less of it: 3 of 15 programs passed the forecast there, by 3.5 GiB at
+/// 6 GiB less of it: 4 of 15 programs passed the forecast there, by 3.5 GiB at
 /// most, which the reserve between the target and the host's limit takes.
 const TABLES_MARGIN: u64 = 3 << 30;
 
