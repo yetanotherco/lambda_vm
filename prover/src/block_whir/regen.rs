@@ -406,10 +406,16 @@ pub(super) struct TableCost {
 /// allocator gives freed pages back ([`super::PRESSURE_SHARE`]): with a target
 /// far above it, a block keeps them and can peak several GiB higher.
 /// The BLAKE2B kinds' finish was read on the eight mainnet blocks with BLAKE2b calls,
-/// of 38 to 183 round tables, each alone and right after a long block in the same
-/// process: it holds all sixteen readings, with [`BLAKE2B_ONCE`]. A further BLAKE2B
-/// table is at the dearest cost of the other call kinds; a block of about 100 thousand
-/// short calls, two such tables, took 49.5 GiB with a 23 GiB pool, forecast at 80.4.
+/// of 38 to 183 round tables, each alone and right after a long block, and at 227 round
+/// tables: it holds every reading, with [`BLAKE2B_ONCE`]. A further BLAKE2B table is at
+/// the dearest cost of the other call kinds, and no reading shows it needs that much:
+/// with two and with four such tables the finish took less than the other kinds alone
+/// are charged. A round table's held columns are as wide as its words: 189 MiB on those
+/// blocks, 212 on blocks of nothing but BLAKE2b. The cost is between the two: 1.6 GiB
+/// short at 227 such tables, which the margin holds, as it would up to 400.
+/// These costs are the one-card forecast's alone. Pairs and two cards have no forecast:
+/// there the check before the round tables are built refuses what does not fit
+/// (`blake2b::admit`), and here it still comes first.
 /// A KECCAK_RND table's cost holds its share of its group's LOCAL_BYTES table.
 ///
 /// Priced by analogy, not measured: the two P-256 kinds ([`UNPRICED`]), which the
@@ -420,7 +426,7 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
     ("ARITH256_DIV", 71, 128, 18),
     ("ARITH256_WIDE", 31, 127, 18),
     ("BLAKE2B", 31, 127, 195),
-    ("BLAKE2B_ROUND", 189, 217, 115),
+    ("BLAKE2B_ROUND", 205, 217, 127),
     ("BN254", 31, 120, 20),
     ("BRANCH", 121, 32, 18),
     ("BSWAP64", 31, 127, 18),
@@ -462,8 +468,10 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
 const PAGE_FINISH: u64 = 2;
 
 /// What the finish of a block with any BLAKE2b call takes beyond its tables' costs,
-/// MiB: once a block, however many tables the calls fill.
-const BLAKE2B_ONCE: u64 = 2805;
+/// MiB. Once a block is ASSUMED: every block that shows it has one BLAKE2B table. The
+/// two with two and four tables show no more of it, and a further table takes 65,536
+/// more calls, over 60 M cycles of the guest.
+const BLAKE2B_ONCE: u64 = 2505;
 
 /// The kinds whose first table costs nothing. The fit had no cost of their own for
 /// them, and it covers every prove that has one such table all the same: all 45
@@ -619,40 +627,68 @@ fn cycles_hold(cycles: u64, mapped_pool: u64, locked_pool: u64) -> u64 {
 /// what the finish has touched, or level 1 does beside phase B, following its
 /// program's size: the pages the first frees are given back before the second.
 fn tables_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
-    let Workload { cycles, tables } = work;
-    if tables == TableCost::default() {
+    if work.tables == TableCost::default() {
         return 0;
     }
-    const MIB: u64 = 1 << 20;
-    // An almost empty program does not fill the buffers a block does, in the pool
-    // or beside it: both reach a block's by 8.4 M cycles.
-    let grown = cycles.saturating_mul(384);
-    let buffers = 768 + grown / MIB;
-    let finish = tables.finish.saturating_add(buffers.min(3629));
     // 0.69 GiB a million instructions, over 3.3 GiB.
-    let level1 = (tables.level1.saturating_mul(707) / 1000).saturating_add(buffers.min(3380));
-    // Uploads and small buffers leave the held columns all but 4 GiB of the pool.
-    let past_pool = tables
-        .held
-        .saturating_mul(MIB)
-        .saturating_sub(locked_pool.saturating_sub((4 << 30).min((1 << 30) + grown)));
+    let level1 = (work.tables.level1.saturating_mul(707) / 1000)
+        .saturating_add(buffers(work).min(3380))
+        .saturating_mul(1 << 20);
+    let phase_b = mapped_pool
+        .saturating_add(past_pool(work, locked_pool))
+        .saturating_add(level1);
+    phase_a_end(work, mapped_pool, locked_pool)
+        .max(phase_b)
+        .saturating_add(TABLES_MARGIN.min(grown(work)))
+}
+
+/// What phase A leaves resident at its end, no margin: the pool, the held columns it
+/// could not take and what the finish has touched.
+fn phase_a_end(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
+    let finish = work.tables.finish.saturating_add(buffers(work).min(3629));
     mapped_pool
-        .saturating_add(past_pool)
-        .saturating_add(finish.max(level1).saturating_mul(MIB))
-        .saturating_add(tables_margin(cycles))
+        .saturating_add(past_pool(work, locked_pool))
+        .saturating_add(finish.saturating_mul(1 << 20))
 }
 
-/// [`TABLES_MARGIN`], or what a short program can reach of it.
-fn tables_margin(cycles: u64) -> u64 {
-    TABLES_MARGIN.min(cycles.saturating_mul(384))
+/// The held columns past the locked pool. Uploads and small buffers leave them all but
+/// 4 GiB of it.
+fn past_pool(work: Workload, locked_pool: u64) -> u64 {
+    let others = (4 << 30).min((1 << 30) + grown(work));
+    let held = work.tables.held.saturating_mul(1 << 20);
+    held.saturating_sub(locked_pool.saturating_sub(others))
 }
 
-/// What [`tables_hold`] keeps above its parts. On the smallest host each of the
-/// calibration's programs is admitted to, in a process of its own, the peak stayed
-/// 3.3 GiB or more under the forecast. A process that has proved a long block takes
-/// no more: the pool takes back the room the block's arenas had. Of 18 programs
-/// proved right after one, none passed its forecast; the closest stayed 2.6 GiB
-/// under it.
+/// MiB a program takes beside its columns whatever its tables ([`grown`]).
+fn buffers(work: Workload) -> u64 {
+    768 + (grown(work) >> 20)
+}
+
+/// How far a program fills what a block does whatever its tables, in bytes: the
+/// buffers in the pool and beside it, and with them the margin, are a block's from
+/// 3 GiB on. An almost empty program fills little of them. They grow with its cycles,
+/// to a block's at 8.4 M, or with what its tables cost, since a precompile fills tables
+/// in few cycles: to a block's where the largest part of that cost is 6 GiB. Read on a
+/// block of 1 M cycles and 171 BLAKE2b round tables as on the almost empty ones.
+fn grown(work: Workload) -> u64 {
+    let TableCost {
+        held,
+        level1,
+        finish,
+    } = work.tables;
+    let largest = held.max(finish).max(level1.saturating_mul(707) / 1000);
+    let by_tables = largest.saturating_sub(3072).saturating_mul(1 << 20);
+    by_tables.max(work.cycles.saturating_mul(384))
+}
+
+/// What [`tables_hold`] keeps above its parts. With the host's target near what the
+/// program needs, 62 of the calibration's proves, read again alone, stayed 3.7 GiB or
+/// more under the forecast, and of the mixes and short blocks outside it the closest
+/// stayed 1.7. A process that has proved a long block takes no more: the pool takes back
+/// the room the block's arenas had. Of 22 programs proved right after one, none passed
+/// its forecast: the closest block stayed 2.6 GiB under it, an almost empty one 1.0. With
+/// a target far above the need a block keeps freed pages, and can take what is forecast
+/// and a little more.
 const TABLES_MARGIN: u64 = 3 << 30;
 
 /// Whether the host has room for an argue tree the card declined, of `bytes`
@@ -792,7 +828,7 @@ impl MemoryPlan {
             0
         } else {
             // Almost empty programs took 1 GiB at most past the peak read here.
-            TABLES_MARGIN.min(gib + cycles.saturating_mul(384))
+            TABLES_MARGIN.min(gib + grown(work))
         };
         let hold = modeled_hold.max(observed.saturating_add(to_come));
         // Give at most 42 bytes/cycle of credit for dropping pageable packed
@@ -867,12 +903,12 @@ impl MemoryPlan {
 /// Proves on one card, each on the smallest host its forecast admitted it to and in
 /// a process of its own: what was proved, whether the costs were fitted to it, cycles in
 /// units of 0.1 M, the tables the header stated, its page tables, the pool in GiB, and the
-/// readings: the peak and the held columns in GiB, level 1's program in M instructions,
+/// readings: the process's high-water mark and the held columns in GiB, level 1's program in M instructions,
 /// and the resident set at phase A's end in GiB. Read with the pool's room given back
 /// between arenas.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
+const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 40] = [
     (
         "mainnet 26676352",
         true,
@@ -916,7 +952,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 84, BN254 1, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 2, CPU 23, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, ECREC_W 1, EQ 2, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 27, KECCAK_W 1, LT 2, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 5, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         128,
         15,
-        42.6,
+        43.3,
         20.29,
         27.34,
         43.3,
@@ -928,7 +964,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 38, BRANCH 3, BSWAP64 1, BYTEWISE 3, COPY_W 2, CPU 33, CPU32 1, DVRM 1, ECDAS 2, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 30, KECCAK_W 1, LT 3, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 7, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 5, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 3",
         134,
         13,
-        33.6,
+        33.7,
         13.14,
         18.2,
         29.6,
@@ -944,6 +980,54 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         36.71,
         46.16,
         69.5,
+    ),
+    (
+        "mainnet 26617685",
+        true,
+        304,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 122, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 2, CPU 15, CPU32 1, DVRM 1, ECDAS 2, ECREC_W 1, EQ 2, JUMPDEST 1, KECCAK_RND 18, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 2, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
+        108,
+        18,
+        50.8,
+        25.94,
+        33.53,
+        50.8,
+    ),
+    (
+        "mainnet 26617687",
+        true,
+        283,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 61, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 1, CPU 14, CPU32 1, DVRM 1, ECDAS 2, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 17, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 2, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
+        107,
+        14,
+        37.2,
+        14.33,
+        19.32,
+        33.4,
+    ),
+    (
+        "mainnet 26617689",
+        true,
+        398,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 122, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 2, CPU 19, CPU32 1, DVRM 1, ECDAS 2, ECREC_W 1, EQ 2, JUMPDEST 1, KECCAK_RND 21, KECCAK_W 1, LT 2, MEMW_R 1, MEMW_W 2, MEM_LOAD2W 1, MEM_LOAD8 4, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
+        116,
+        18,
+        52.6,
+        26.8,
+        34.32,
+        52.6,
+    ),
+    (
+        "mainnet 26617690",
+        true,
+        754,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 122, BN254 1, BRANCH 3, BSWAP64 1, BYTEWISE 3, COPY_W 2, CPU 36, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, ECREC_W 1, EQ 3, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 23, KECCAK_W 1, LT 3, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 8, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 6, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 3",
+        123,
+        19,
+        55.0,
+        29.47,
+        36.95,
+        55.0,
     ),
     (
         "blspair, 60 M gas",
@@ -988,7 +1072,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 14, CPU32 1, DVRM 1, ECDAS 121, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 1, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         65,
         14,
-        42.0,
+        42.1,
         11.72,
         12.94,
         42.1,
@@ -1012,7 +1096,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "BRANCH 4, BSWAP64 1, BYTEWISE 1, COPY_W 74, CPU 22, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 4, MEMW_W 74, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         66,
         13,
-        36.8,
+        36.9,
         14.60,
         16.63,
         36.9,
@@ -1036,7 +1120,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "BRANCH 3, BSWAP64 1, BYTEWISE 4, COPY_W 2, CPU 40, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 2, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 8, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 7, MEM_STOREW 1, MUL 1, SHA256 2, SHA256_ROUND 68, SHA256_SCHEDULE 51, SHIFT 3",
         65,
         14,
-        34.1,
+        34.2,
         8.44,
         36.80,
         24.3,
@@ -1096,7 +1180,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 122, BN254 1, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 2, CPU 18, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, EQ 2, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 19, LT 2, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 4, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         111,
         18,
-        52.4,
+        52.5,
         26.79,
         34.53,
         52.3,
@@ -1105,7 +1189,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "mainnet 26692015",
         false,
         3272,
-        "ARITH256 1, BRANCH 11, BSWAP64 11, BYTEWISE 8, COPY_W 1, CPU 156, CPU32 1, DVRM 1, ECDAS 1, EQ 10, JUMPDEST 1, KECCAK_RND 244, LT 8, MEMW_R 4, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 34, MEM_LOADW 7, MEM_STORE2W 1, MEM_STORE8 29, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
+        "ARITH256 1, ARITH256_DIV 1, BRANCH 11, BSWAP64 11, BYTEWISE 8, COPY_W 1, CPU 156, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 10, JUMPDEST 1, KECCAK_RND 244, KECCAK_W 6, LT 8, MEMW_R 4, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 34, MEM_LOADW 7, MEM_STORE2W 1, MEM_STORE8 29, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
         67,
         22,
         64.3,
@@ -1144,7 +1228,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "BRANCH 5, BYTEWISE 5, COPY_W 1, CPU 72, CPU32 13, DVRM 9, EQ 5, LT 13, MEMW_R 38, MEMW_W 1, MEM_LOADW 5, MEM_STORE8 5, MEM_STOREW 5, MUL 26, SHIFT 5",
         2,
         15,
-        35.0,
+        35.1,
         14.30,
         30.80,
         32.6,
@@ -1180,7 +1264,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         "BRANCH 11, COPY_W 1, CPU 98, CPU32 34, EQ 9, LT 9, MEMW_R 101, MEMW_W 1, MEM_LOAD8 9, MEM_STORE8 1, MUL 9, SHIFT 9",
         2,
         19,
-        52.9,
+        53.0,
         23.24,
         49.44,
         44.4,
@@ -1257,6 +1341,54 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
         14.63,
         24.4,
     ),
+    (
+        "keccak4k, 15 M gas",
+        true,
+        41,
+        "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 2, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 211, KECCAK_W 5, LT 1, MEMW_R 1, MEMW_W 5, MEM_LOAD2W 1, MEM_LOAD8 1, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 1, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
+        65,
+        13,
+        37.7,
+        1.68,
+        34.92,
+        17.9,
+    ),
+    (
+        "blake2f of 65,535 rounds, 45 M gas",
+        false,
+        10,
+        "BLAKE2B 1, BLAKE2B_ROUND 171, BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 1, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 1, MEM_LOAD2W 1, MEM_LOAD8 1, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 1, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
+        65,
+        22,
+        71.6,
+        36.22,
+        39.92,
+        61.6,
+    ),
+    (
+        "blake2f of 12 rounds, 15 M gas",
+        false,
+        1163,
+        "BLAKE2B 2, BLAKE2B_ROUND 5, BRANCH 4, BSWAP64 1, BYTEWISE 4, COPY_W 4, CPU 56, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 4, MEMW_R 1, MEMW_W 6, MEM_LOAD2W 2, MEM_LOAD8 12, MEM_LOADW 2, MEM_STORE2W 2, MEM_STORE8 10, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 3",
+        64,
+        20,
+        28.0,
+        10.78,
+        9.74,
+        26.9,
+    ),
+    (
+        "blake2f of 12 rounds, 30 M gas",
+        false,
+        2317,
+        "BLAKE2B 4, BLAKE2B_ROUND 10, BRANCH 8, BSWAP64 2, BYTEWISE 8, COPY_W 8, CPU 111, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 7, MEMW_R 2, MEMW_W 11, MEM_LOAD2W 3, MEM_LOAD8 24, MEM_LOADW 4, MEM_STORE2W 3, MEM_STORE8 20, MEM_STOREW 2, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 6",
+        65,
+        23,
+        37.5,
+        21.11,
+        18.77,
+        34.2,
+    ),
 ];
 
 /// [`PROVES`]' tables as their cost.
@@ -1283,19 +1415,16 @@ fn the_costs_match_every_measured_prove() {
     let (mut outside, mut finishes) = (0, 0.0);
     for (name, fitted, cycles, tables, pages, pool, peak, held, level1, phase_a) in PROVES {
         let cost = cost_of(tables, pages);
-        let hold = |tables| {
-            let cycles = cycles * 100_000;
-            tables_hold(Workload { cycles, tables }, pool * gib, pool * gib)
+        let work = Workload {
+            cycles: cycles * 100_000,
+            tables: cost,
         };
-        let over = hold(cost) as f64 / GIB - peak;
+        let over = tables_hold(work, pool * gib, pool * gib) as f64 / GIB - peak;
         assert!(
             (1.5..17.5).contains(&over),
             "{name}: {over:.1} over the peak"
         );
-        // Phase A's end alone: no level 1, and no margin.
-        let finish = TableCost { level1: 0, ..cost };
-        let over = (hold(finish) - TABLES_MARGIN) as f64 / GIB;
-        let over = over - phase_a;
+        let over = phase_a_end(work, pool * gib, pool * gib) as f64 / GIB - phase_a;
         finishes += over;
         assert!((-0.2..15.5).contains(&over), "{name}: the finish {over:.1}");
         // The fit never reads under a prove it was fitted to.
@@ -1308,7 +1437,7 @@ fn the_costs_match_every_measured_prove() {
     }
     let mean = finishes / PROVES.len() as f64;
     assert!(
-        (4.97..5.07).contains(&mean),
+        (5.12..5.23).contains(&mean),
         "the finish {mean:.3} on average"
     );
     assert!(
@@ -1360,22 +1489,32 @@ fn a_host_admits_the_blocks_that_fit_it() {
 
 /// ★ Proves right after a long mainnet block in the same process stay under their
 /// forecast, as in a process of their own: the pool has its room back. The host's
-/// limit and the peak in GiB, each at or near the smallest host that admits it.
+/// limit and the process's high-water mark in GiB, each at or near the smallest host that
+/// admits it.
 #[test]
 fn a_resident_process_stays_under_its_forecast() {
     let gib = 1u64 << 30;
     for (name, limit, peak) in [
-        ("mainnet 26676352", 48, 27.6),
+        ("mainnet 26676352", 48, 27.7),
         ("mainnet 26682213", 63, 41.9),
-        ("mainnet 26691670", 80, 56.3),
+        ("mainnet 26691670", 80, 56.4),
         ("mainnet 26692015", 90, 64.6),
-        ("mainnet 26617688", 89, 71.3),
+        ("mainnet 26617683", 63, 43.2),
+        ("mainnet 26617684", 52, 30.5),
+        ("mainnet 26617685", 73, 51.2),
+        ("mainnet 26617686", 74, 52.8),
+        ("mainnet 26617687", 58, 37.2),
+        ("mainnet 26617688", 92, 71.3),
+        ("mainnet 26617689", 74, 53.2),
+        ("mainnet 26617690", 79, 55.5),
         ("blspair, 60 M gas", 94, 75.3),
         ("blsg2msm, 60 M gas", 94, 73.9),
         ("bnpair, 30 M gas", 64, 44.7),
         ("ecrecover, 60 M gas", 58, 41.1),
         ("mcopy, 60 M gas", 55, 36.8),
         ("keccak4k + ecrecover + mcopy, 45 M gas", 59, 46.0),
+        ("keccak4k, 15 M gas", 54, 38.7),
+        ("blake2f of 65,535 rounds, 45 M gas", 85, 63.2),
     ] {
         let prove = PROVES.iter().find(|prove| prove.0 == name).expect(name);
         let pool = limit / 4 * gib;
@@ -1386,7 +1525,7 @@ fn a_resident_process_stays_under_its_forecast() {
         let forecast = tables_hold(work, pool, pool);
         assert!(forecast <= (limit - 10) * gib, "{name}: admitted");
         let under = forecast as f64 / GIB - peak;
-        assert!(under > 2.0, "{name}: {under:.1} under the forecast");
+        assert!(under > 2.4, "{name}: {under:.1} under the forecast");
     }
 }
 
@@ -1404,7 +1543,8 @@ fn an_almost_empty_program_is_admitted_on_a_small_host() {
     // Their headers' tables, as the plan's line gives them.
     let block = cost(1192, 3597, 1688);
     for (cycles, tables, limit, peak) in [
-        (1 << 20, block, 18, 6.0),
+        // The third in one process; 6.0 alone.
+        (1 << 20, block, 18, 6.3),
         (2 << 20, cost(581, 982, 394), 17, 5.2),
         (10 << 20, cost(1349, 1876, 630), 23, 7.1),
     ] {
@@ -1422,6 +1562,12 @@ fn an_almost_empty_program_is_admitted_on_a_small_host() {
     };
     assert_eq!(hold(8_400_000), hold(600_000_000));
     assert!(hold(4_000_000) < hold(8_400_000));
+    // Not so a short program whose tables are a block's: 1 M cycles, 171 round tables.
+    let name = "blake2f of 65,535 rounds, 45 M gas";
+    let prove = PROVES.iter().find(|prove| prove.0 == name).expect("proved");
+    let tables = cost_of(prove.3, prove.4);
+    let hold = |cycles| tables_hold(Workload { cycles, tables }, 22 * gib, 22 * gib);
+    assert_eq!(hold(prove.2 * 100_000), hold(600_000_000));
 }
 
 /// ★ SHA-256 over long inputs, 8 and 12 M gas of 4 KB hashes with a 30 GiB pool:

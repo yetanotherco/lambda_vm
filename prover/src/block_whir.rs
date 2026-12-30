@@ -10212,7 +10212,7 @@ fn prove_streamed_on_host<'a>(
                 let streams = options.rest_streams() && !deviations.omit_first_keccak_rnd;
                 if !(calibrated && streams) {
                     // Without a streamed finish no header states the tables: the
-                    // plan is then the walk's lower bound, as during the walk.
+                    // plan is then its cycles' forecast, as during the walk.
                     plan_memory(None)?;
                     settle();
                 }
