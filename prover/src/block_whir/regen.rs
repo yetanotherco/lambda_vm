@@ -617,23 +617,33 @@ fn cycles_hold(cycles: u64, mapped_pool: u64, locked_pool: u64) -> u64 {
 /// a host it nearly fills; 0 before the header. Phase A's end sets the peak, with
 /// what the finish has touched, or level 1 does beside phase B, following its
 /// program's size: the pages the first frees are given back before the second.
-fn tables_hold(tables: TableCost, mapped_pool: u64, locked_pool: u64) -> u64 {
+fn tables_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
+    let Workload { cycles, tables } = work;
     if tables == TableCost::default() {
         return 0;
     }
     const MIB: u64 = 1 << 20;
-    let finish = tables.finish.saturating_add(3629);
+    // An almost empty program does not fill the buffers a block does, in the pool
+    // or beside it: both reach a block's by 8.4 M cycles.
+    let grown = cycles.saturating_mul(384);
+    let buffers = 768 + grown / MIB;
+    let finish = tables.finish.saturating_add(buffers.min(3629));
     // 0.69 GiB a million instructions, over 3.3 GiB.
-    let level1 = (tables.level1.saturating_mul(707) / 1000).saturating_add(3380);
+    let level1 = (tables.level1.saturating_mul(707) / 1000).saturating_add(buffers.min(3380));
     // Uploads and small buffers leave the held columns all but 4 GiB of the pool.
     let past_pool = tables
         .held
         .saturating_mul(MIB)
-        .saturating_sub(locked_pool.saturating_sub(4 << 30));
+        .saturating_sub(locked_pool.saturating_sub((4 << 30).min((1 << 30) + grown)));
     mapped_pool
         .saturating_add(past_pool)
         .saturating_add(finish.max(level1).saturating_mul(MIB))
-        .saturating_add(TABLES_MARGIN)
+        .saturating_add(tables_margin(cycles))
+}
+
+/// [`TABLES_MARGIN`], or what a short program can reach of it.
+fn tables_margin(cycles: u64) -> u64 {
+    TABLES_MARGIN.min(cycles.saturating_mul(384))
 }
 
 /// What [`tables_hold`] keeps above its parts. On the smallest host each of the
@@ -772,7 +782,7 @@ impl MemoryPlan {
             if work.tables == TableCost::default() {
                 cycles_hold(cycles, mapped_pool, locked_pool)
             } else {
-                tables_hold(work.tables, mapped_pool, locked_pool)
+                tables_hold(work, mapped_pool, locked_pool)
             },
         );
         // With its tables still to build, a block passes the peak it has: the
@@ -780,7 +790,8 @@ impl MemoryPlan {
         let to_come = if work.tables == TableCost::default() {
             0
         } else {
-            TABLES_MARGIN
+            // Almost empty programs took 1 GiB at most past the peak read here.
+            TABLES_MARGIN.min(gib + cycles.saturating_mul(384))
         };
         let hold = modeled_hold.max(observed.saturating_add(to_come));
         // Give at most 42 bytes/cycle of credit for dropping pageable packed
@@ -1269,16 +1280,20 @@ fn cost_of(tables: &str, pages: u64) -> TableCost {
 fn the_costs_match_every_measured_prove() {
     let gib = 1u64 << 30;
     let (mut outside, mut finishes) = (0, 0.0);
-    for (name, fitted, _, tables, pages, pool, peak, held, level1, phase_a) in PROVES {
+    for (name, fitted, cycles, tables, pages, pool, peak, held, level1, phase_a) in PROVES {
         let cost = cost_of(tables, pages);
-        let over = tables_hold(cost, pool * gib, pool * gib) as f64 / GIB - peak;
+        let hold = |tables| {
+            let cycles = cycles * 100_000;
+            tables_hold(Workload { cycles, tables }, pool * gib, pool * gib)
+        };
+        let over = hold(cost) as f64 / GIB - peak;
         assert!(
             (1.5..17.5).contains(&over),
             "{name}: {over:.1} over the peak"
         );
         // Phase A's end alone: no level 1, and no margin.
         let finish = TableCost { level1: 0, ..cost };
-        let over = (tables_hold(finish, pool * gib, pool * gib) - TABLES_MARGIN) as f64 / GIB;
+        let over = (hold(finish) - TABLES_MARGIN) as f64 / GIB;
         let over = over - phase_a;
         finishes += over;
         assert!((-0.2..15.5).contains(&over), "{name}: the finish {over:.1}");
@@ -1363,11 +1378,49 @@ fn a_resident_process_stays_under_its_forecast() {
     ] {
         let prove = PROVES.iter().find(|prove| prove.0 == name).expect(name);
         let pool = limit / 4 * gib;
-        let forecast = tables_hold(cost_of(prove.3, prove.4), pool, pool);
+        let work = Workload {
+            cycles: prove.2 * 100_000,
+            tables: cost_of(prove.3, prove.4),
+        };
+        let forecast = tables_hold(work, pool, pool);
         assert!(forecast <= (limit - 10) * gib, "{name}: admitted");
         let under = forecast as f64 / GIB - peak;
         assert!(under > 2.0, "{name}: {under:.1} under the forecast");
     }
+}
+
+/// ★ An almost empty program is admitted on a small host and stays under its forecast
+/// there: a mainnet block of 0.3 M cycles, and loops of 2 and 10 M. From 8.4 M cycles
+/// on a program is charged the whole of the fixed part.
+#[test]
+fn an_almost_empty_program_is_admitted_on_a_small_host() {
+    let gib = 1u64 << 30;
+    let cost = |held, level1, finish| TableCost {
+        held,
+        level1,
+        finish,
+    };
+    // Their headers' tables, as the plan's line gives them.
+    let block = cost(1192, 3597, 1688);
+    for (cycles, tables, limit, peak) in [
+        (1 << 20, block, 18, 6.0),
+        (2 << 20, cost(581, 982, 394), 17, 5.2),
+        (10 << 20, cost(1349, 1876, 630), 23, 7.1),
+    ] {
+        let (pool, target) = (limit / 4 * gib, (limit - 10) * gib);
+        let work = Workload { cycles, tables };
+        let plan = MemoryPlan::new(work, pool, pool, 0, 0, target).held();
+        plan.check_target(target)
+            .unwrap_or_else(|why| panic!("{cycles} cycles at {limit}: {why:?}"));
+        let over = plan.hold as f64 / GIB - peak;
+        assert!(over > 1.0, "{cycles} cycles: {over:.1} over the peak");
+    }
+    let hold = |cycles| {
+        let tables = block;
+        tables_hold(Workload { cycles, tables }, 16 * gib, 16 * gib)
+    };
+    assert_eq!(hold(8_400_000), hold(600_000_000));
+    assert!(hold(4_000_000) < hold(8_400_000));
 }
 
 /// ★ SHA-256 over long inputs, 8 and 12 M gas of 4 KB hashes with a 30 GiB pool:
@@ -1392,7 +1445,11 @@ fn long_sha256_is_priced_above_its_peak() {
         ),
     ] {
         let cost = cost_of(&format!("{ones}, {tables}"), 66);
-        let over = tables_hold(cost, 30 * gib, 30 * gib) as f64 / GIB - peak;
+        let work = Workload {
+            cycles: 10_000_000,
+            tables: cost,
+        };
+        let over = tables_hold(work, 30 * gib, 30 * gib) as f64 / GIB - peak;
         assert!(
             (0.0..26.0).contains(&over),
             "{tables}: {over:.1} over the peak"
@@ -1436,7 +1493,7 @@ fn blake2b_is_charged_once_beyond_its_tables() {
 
 /// ★ More tables never forecast less, no table takes a forecast under the cycles'
 /// fit, and a block whose tables are known keeps the margin above what it has
-/// already taken.
+/// already taken, or 1 GiB of it for an almost empty program.
 #[test]
 fn more_tables_never_forecast_less() {
     let gib = 1u64 << 30;
@@ -1448,7 +1505,8 @@ fn more_tables_never_forecast_less() {
                 let mut work = Workload::cycles(cycles);
                 work.tables.add(kind, tables);
                 assert!(plan(work, 0) >= last, "{kind} {tables}");
-                assert!(plan(work, 500 * gib) >= 503 * gib, "{kind} {tables}");
+                let kept = if cycles == 1 << 20 { 501 } else { 503 };
+                assert!(plan(work, 500 * gib) >= kept * gib, "{kind} {tables}");
                 last = plan(work, 0);
             }
         }
