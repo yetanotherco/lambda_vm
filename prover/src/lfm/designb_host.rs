@@ -3841,6 +3841,200 @@ pub(crate) mod tests {
         }
     }
 
+    /// Level 1's rows by chip of statement `st` on `elf`, by the count pass.
+    fn rows_of(
+        elf: &[u8],
+        st: &crate::block_whir::OwnedBlockStatement,
+    ) -> Result<[usize; NUM_CHIPS], String> {
+        use super::super::whir_block::PartsOf;
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = super::super::proof::block_base_options_under(&format.zf);
+        let plan = super::super::levels::level_plan_with(
+            elf.into(),
+            &opts,
+            &format,
+            st.view(),
+            None.into(),
+            Some(super::super::merkle_cap::CapMux::Packed),
+            false,
+        )?;
+        let counts = plan.count_parts(PartsOf::Closed, 1)?;
+        let lean = plan.closed_block_builder().b3_lean();
+        Ok(super::super::pieces::plan_pieces(&counts, lean)?.totals)
+    }
+
+    /// A plan's stacked polynomials, over every group.
+    fn polys_of(plan: &super::super::whir_block::lean_plan::LeanPlan) -> usize {
+        let stacks = &plan.frame.stacks.stack_layouts;
+        stacks.iter().map(|l| l.num_polys()).sum()
+    }
+
+    /// Box tool, no assertion: level 1's rows for the statements of `LRT_SPECS`, one a `;`, each a list of
+    /// `kind:height:count` beside the base mix (`PAGE1:0:n`, `n` single zero pages). A line a statement:
+    /// `SPEC groups polys [rows by chip] seconds list`.
+    #[test]
+    #[ignore = "box tool: prints a table"]
+    fn level1_rows_of_specs() {
+        use super::super::whir_block::{PartsOf, lean_plan};
+        let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+        for spec in std::env::var("LRT_SPECS").expect("LRT_SPECS").split(';') {
+            let t = Instant::now();
+            let mut rows: Vec<(String, usize, usize)> =
+                BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
+            let mut runtime = Vec::new();
+            for item in spec.split(',') {
+                let f: Vec<&str> = item.trim().split(':').collect();
+                let (h, n) = (
+                    f[1].parse().expect("a height"),
+                    f[2].parse().expect("a count"),
+                );
+                if f[0] == "PAGE1" {
+                    runtime = vec![1; n];
+                } else {
+                    rows.retain(|r| r.0 != f[0]);
+                    rows.push((f[0].to_string(), h, n));
+                }
+            }
+            add_partners(&mut rows, 16);
+            let made = synth_full(elf, &rows, &[], &runtime, 0, 0).and_then(|st| {
+                let table = lean_plan::release_table(elf)?;
+                let lean = lean_plan::lean_plan(table, st.view())?;
+                let format = crate::block_whir::BlockFormat::DEFAULT;
+                let opts = super::super::proof::block_base_options_under(&format.zf);
+                let plan = super::super::levels::level_plan_with(
+                    elf.into(),
+                    &opts,
+                    &format,
+                    st.view(),
+                    None.into(),
+                    Some(super::super::merkle_cap::CapMux::Packed),
+                    false,
+                )?;
+                let counts = plan.count_parts(PartsOf::Closed, rayon::current_num_threads())?;
+                let b3 = plan.closed_block_builder().b3_lean();
+                let rows = super::super::pieces::plan_pieces(&counts, b3)?.totals;
+                Ok((st.groups.len(), polys_of(&lean), rows))
+            });
+            let s = t.elapsed().as_secs_f64();
+            match made {
+                Ok((g, p, r)) => println!("SPEC {g} {p} {r:?} {s:.1} {spec}"),
+                Err(e) => println!("NOSPEC {s:.1} {spec} {}", &e[..e.len().min(300)]),
+            }
+        }
+    }
+
+    /// Box tool, no assertion: the tables of each planned file in `LRT_PLANS` under the ELF `LRT_ELF`.
+    /// A line a file: `MIX file groups kind:height:count ...`.
+    #[test]
+    #[ignore = "box tool: prints a table"]
+    fn level1_tables_of_plans() {
+        use super::super::whir_block::lean_plan;
+        let path = |name: &str| std::env::var(name).expect("a path");
+        let elf = std::fs::read(path("LRT_ELF")).expect("the ELF reads");
+        let table = lean_plan::release_table(&elf).expect("the release table");
+        let mut widths = std::collections::BTreeMap::<String, usize>::new();
+        for dir in path("LRT_PLANS").split(',') {
+            for file in std::fs::read_dir(dir).expect("a directory").flatten() {
+                let bytes = std::fs::read(file.path()).expect("a planned file reads");
+                let st = lean_plan::statement_of_published(&bytes).expect("a statement");
+                let plan = lean_plan::lean_plan(table, st.view()).expect("a lean plan");
+                let mut mix = std::collections::BTreeMap::<(&str, usize), usize>::new();
+                for (kind, shape) in plan.frame.kinds.iter().zip(&plan.frame.shapes) {
+                    *mix.entry((kind.as_str(), shape.1)).or_default() += 1;
+                    widths.insert(kind.clone(), shape.0);
+                }
+                let mix: Vec<String> = mix
+                    .iter()
+                    .map(|((kind, h), n)| format!("{kind}:{h}:{n}"))
+                    .collect();
+                let name = file.file_name();
+                println!(
+                    "MIX {} {} {} {}",
+                    name.to_string_lossy(),
+                    st.groups.len(),
+                    polys_of(&plan),
+                    mix.join(" ")
+                );
+            }
+        }
+        println!("WIDTHS {widths:?}");
+    }
+
+    /// Box tool, no assertion: what one more table of each kind and height adds to level 1's rows, in
+    /// the group it joins and in a group of its own. A line a statement: `ROWS kind h n alone groups
+    /// polys [rows by chip]`, `n` tables of the kind beside the base mix; `PAGE1` and `PAGE16` are
+    /// `n` runs of 1 and of 16 zero pages. The kinds a call kind needs are counted by the line of `n` 0.
+    #[test]
+    #[ignore = "box tool: prints a table"]
+    fn level1_rows_by_table() {
+        let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+        let heights: Vec<usize> = env_list("LRT_HEIGHTS", "0,2,4,8,12,16,17,18,19,20,21,23,25,27")
+            .iter()
+            .map(|h| h.parse().expect("a height"))
+            .collect();
+        let mut jobs: Vec<(String, usize, usize, bool)> = Vec::new();
+        for kind in mix_kinds() {
+            let mut seen = std::collections::BTreeSet::new();
+            for &h in &heights {
+                let h = kind_height(kind, h);
+                if seen.insert(h) {
+                    for n in 1..=4 {
+                        jobs.push((kind.to_string(), h, n, false));
+                        jobs.push((kind.to_string(), h, n, true));
+                    }
+                }
+            }
+        }
+        for n in 0..=8 {
+            jobs.push(("PAGE1".into(), 0, n, false));
+            jobs.push(("PAGE16".into(), 0, n, false));
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+                sc.spawn(|| {
+                    while let Some((kind, h, n, alone)) =
+                        jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let mut rows: Vec<(String, usize, usize)> =
+                            BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
+                        let pages = [1u64, 16][usize::from(kind == "PAGE16")];
+                        let runtime = match kind.starts_with("PAGE1") {
+                            true => vec![pages; *n],
+                            false => Vec::new(),
+                        };
+                        if runtime.is_empty() && !kind.starts_with("PAGE1") {
+                            // One entry a family: the base's own table is not doubled.
+                            rows.retain(|r| r.0 != *kind);
+                            rows.push((kind.clone(), *h, *n));
+                            add_partners(&mut rows, *h);
+                        }
+                        let own = match alone {
+                            true => vec![kind.clone()],
+                            false => Vec::new(),
+                        };
+                        let made = synth_full(elf, &rows, &own, &runtime, 0, 0).and_then(|st| {
+                            let table = super::super::whir_block::lean_plan::release_table(elf)?;
+                            let plan =
+                                super::super::whir_block::lean_plan::lean_plan(table, st.view())?;
+                            Ok((st.groups.len(), polys_of(&plan), rows_of(elf, &st)?))
+                        });
+                        match made {
+                            Ok((g, t, r)) => {
+                                println!("ROWS {kind} {h} {n} {} {g} {t} {r:?}", u8::from(*alone))
+                            }
+                            Err(e) => println!(
+                                "NO {kind} {h} {n} {} {}",
+                                u8::from(*alone),
+                                e.replace('\n', " ").chars().take(200).collect::<String>()
+                            ),
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     /// `build_release_rom`: every body the release's synthetic statements emit (the sweep:
     /// every format kind at every height 0..=26, alone and packed; block-like statements over
     /// the rigid groups' counts), into `rom`. No block statement is read. Prints per-spec

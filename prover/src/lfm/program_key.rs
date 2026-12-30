@@ -700,6 +700,12 @@ fn one_card_tiers(file: &[u8], compression: ProofCompression) -> Result<TierFile
     Ok(read)
 }
 
+/// Refuses to make a package over a tier file that some run's level 1 could outgrow in one chip
+/// ([`super::levels::holds_most_rows`]).
+fn holds_the_top(tiers: &TierFile, compression: ProofCompression) -> Result<(), String> {
+    super::levels::holds_most_rows(tiers, compression.last(), compression.stop())
+}
+
 /// What [`create`] built.
 pub struct Created {
     pub program: [u8; 32],
@@ -843,6 +849,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     let roots_s = t.elapsed().as_secs_f64();
 
     let tiers = tiers_of_runs(new, output_len, &key)?;
+    holds_the_top(&TierFile::from_bytes(&tiers.file)?, new.compression)?;
     let ids = new
         .shared
         .map_or((vm.rom, vm.macros), |s| (s.rom, s.macros));
@@ -1003,7 +1010,10 @@ pub fn import(
             }
             ROM => bodies = host::parse_rom(&bytes).map_err(named)?,
             BUNDLE => bundle_of(&bytes, &vm.verifier, &joined, elf).map_err(named)?,
-            TIERS => drop(one_card_tiers(&bytes, compression).map_err(named)?),
+            TIERS => {
+                let read = one_card_tiers(&bytes, compression).map_err(named)?;
+                holds_the_top(&read, compression).map_err(named)?;
+            }
             RANGE_TIERS => {
                 let read = TierFile::from_bytes(&bytes).map_err(named)?;
                 let (stop, last) = (compression.stop(), compression.last());
