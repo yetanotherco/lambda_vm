@@ -128,6 +128,10 @@ pub enum ProgramCommand {
         /// The verifier also derives level 1 whole and compares it with what it took from the files
         #[arg(long)]
         full: bool,
+        /// Plan from the package-time count alone, in less time and memory: the prove's own packing and its
+        /// level-1 program are left out, so a difference between the count and the prove is not seen
+        #[arg(long)]
+        counted: bool,
         /// Keep each input's planned file here, `<input>.plan`: a published file with no last proof, which
         /// `verify-program` refuses. It holds the statement a proof of the input would make
         #[arg(long, value_hint = ValueHint::DirPath)]
@@ -328,8 +332,15 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             input,
             verifier,
             full,
+            counted,
             files,
-        } => crate::plan_check::run(&package, &input, verifier, full, files.as_deref()),
+        } => crate::plan_check::run(
+            &package,
+            &input,
+            verifier,
+            (full, counted),
+            files.as_deref(),
+        ),
         ProgramCommand::ImportRelease {
             vm,
             elf,

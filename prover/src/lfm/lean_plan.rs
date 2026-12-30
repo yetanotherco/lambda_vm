@@ -2289,6 +2289,21 @@ impl TierBuilder {
         ))
     }
 
+    /// Rows `c`'s own tier on the anchor, nothing built: the rows it holds by group of tables, the
+    /// instruction chips' then the lean families'.
+    pub fn room_of(&self, c: [usize; crate::lfm::compiler::NUM_CHIPS]) -> Result<Vec<u64>, String> {
+        let plan = self
+            .anchor
+            .as_ref()
+            .ok_or("no anchor: no plan for the tier")?;
+        let (_rows, build) = super::super::levels::on_own_tiers(|| {
+            super::super::levels::level1_shape_for_tiers(plan, c, self.compression)
+        })?;
+        let tier = crate::lfm::designb_tier::level1_tier(&build.artifacts);
+        let sum = |l: &Vec<u32>| l.iter().map(|&n| u64::from(n)).sum();
+        Ok(tier.lfm_chunks.iter().chain(&tier.b3l).map(sum).collect())
+    }
+
     /// `statement`'s tier, its chain built when the tier is new: `(new, tier rows, seconds)`.
     pub fn add(
         &mut self,

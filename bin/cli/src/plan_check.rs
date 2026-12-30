@@ -135,8 +135,14 @@ fn refusal(side: &str, step: &str, said: &str) -> String {
     )
 }
 
-/// One input's line, and whether nothing in it is refused or differs.
-fn line(name: &str, plan: &Plan, said: Option<&Result<Said, String>>) -> (String, bool) {
+/// One input's line, and whether nothing in it is refused or differs. `counted`: the prove was not planned,
+/// so its id is not asked for.
+fn line(
+    name: &str,
+    plan: &Plan,
+    said: Option<&Result<Said, String>>,
+    counted: bool,
+) -> (String, bool) {
     let mut refused: Vec<String> = plan
         .refusals
         .iter()
@@ -144,7 +150,7 @@ fn line(name: &str, plan: &Plan, said: Option<&Result<Said, String>>) -> (String
         .collect();
     let mut differ = plan.differ.clone();
     let [count, prove, key] = &plan.ids;
-    let same = count.is_some() && count == prove && prove == key;
+    let same = key.is_some() && count == key && (counted || prove == key);
     if !same && plan.differ.is_empty() {
         differ.push("the statement ids".into());
     }
@@ -156,7 +162,8 @@ fn line(name: &str, plan: &Plan, said: Option<&Result<Said, String>>) -> (String
             if let Some(why) = &said.refusal {
                 refused.push(refusal("verifier", "derive", why));
             }
-            let rows = plan.rows.map(|r| format!("{r:?}"));
+            let rows = plan.rows.or(plan.counted_rows);
+            let rows = rows.map(|r| format!("{r:?}"));
             if let (Some(ours), Some(theirs)) = (&rows, &said.rows)
                 && ours != theirs
             {
@@ -186,14 +193,19 @@ fn line(name: &str, plan: &Plan, said: Option<&Result<Said, String>>) -> (String
         .iter()
         .map(|(s, t)| format!("{}:{t:.3}", text(s)));
     let out = format!(
-        "{{\"input\":{},\"ok\":{ok},\"cycles\":{},\"tables\":{},\"groups\":{},\"runtime_pages\":{},\
-         \"rows\":{},\"tier\":{},\"bodies\":{},\"id\":{{\"count\":{},\"prove\":{},\"key\":{}}},\
+        "{{\"input\":{},\"ok\":{ok},\"cycles\":{},\"tables\":{},\"groups\":{},\"runtime_pages\":{},\"kinds\":{{{}}},\
+         \"rows\":{},\"tier\":{},\"needs\":{},\"over\":{{{}}},\"bodies\":{},\"id\":{{\"count\":{},\"prove\":{},\"key\":{}}},\
          \"verifier\":{verifier},\"refused\":{},\"differ\":{},\"s\":{{{}}}}}",
         text(name),
         plan.cycles,
         plan.tables,
         plan.groups,
         plan.runtime_pages,
+        plan.kinds
+            .iter()
+            .map(|(kind, (tables, rows))| format!("{}:[{tables},{rows}]", text(kind)))
+            .collect::<Vec<_>>()
+            .join(","),
         or_null(plan.rows.or(plan.counted_rows), |r| format!("{r:?}")),
         or_null(plan.tier, |t| format!(
             "{{\"exact\":{},\"own_rows\":{},\"entry_rows\":{},\"padding_pct\":{:.2}}}",
@@ -202,6 +214,12 @@ fn line(name: &str, plan: &Plan, said: Option<&Result<Said, String>>) -> (String
             t.entry_rows,
             (t.entry_rows as f64 / t.own_rows as f64 - 1.0) * 100.0
         )),
+        or_null(plan.needs, |n| format!("{n:?}")),
+        plan.over
+            .iter()
+            .map(|(name, by)| format!("{}:{by:.3}", text(name)))
+            .collect::<Vec<_>>()
+            .join(","),
         or_null(plan.bodies, |[needed, rom, own]| format!(
             "{{\"needed\":{needed},\"rom\":{rom},\"own\":{own},\"missing\":{}}}",
             needed - rom - own
@@ -221,7 +239,7 @@ pub fn run(
     package: &Path,
     inputs: &[PathBuf],
     verifier: Option<PathBuf>,
-    full: bool,
+    (full, counted): (bool, bool),
     files: Option<&Path>,
 ) -> Result<(), String> {
     if cfg!(feature = "cuda") {
@@ -240,14 +258,14 @@ pub fn run(
     let mut bad = 0;
     for path in inputs {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let plan = planner.plan(&read_private_input(Some(path))?);
+        let plan = planner.plan(&read_private_input(Some(path))?, counted);
         let file = plan.file.as_deref();
         if let (Some(dir), Some(file)) = (files, file) {
             let at = dir.join(format!("{name}.plan"));
             std::fs::write(&at, file).map_err(|e| format!("{}: {e}", at.display()))?;
         }
         let said = file.map(|file| verify(&verifier, package, file, full));
-        let (line, ok) = line(&name, &plan, said.as_ref());
+        let (line, ok) = line(&name, &plan, said.as_ref(), counted);
         println!("PLAN {line}");
         bad += usize::from(!ok);
     }

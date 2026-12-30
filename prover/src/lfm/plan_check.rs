@@ -23,11 +23,14 @@ use std::time::Instant;
 use super::*;
 use crate::block_whir::{BlockFormat, PreparedRoots, packed_statement};
 use crate::lfm::compiler::NUM_CHIPS;
-use crate::lfm::designb_tier::{level1_tier, release_tiers, tier_bytes, tier_rows};
+use crate::lfm::designb_tier::{TierNeeds, level1_tier, release_tiers, tier_bytes, tier_rows};
+use crate::lfm::l1_key::LastShape;
 use crate::lfm::last_level::{
     BLOCK_WIRE_CODE, LAST_FILE_MAGIC, block_file_version, put_group_point_sets,
 };
-use crate::lfm::levels::{level_plan_with, level1_plan, level1_program, level1_shape_for_tiers};
+use crate::lfm::levels::{
+    level_plan_with, level1_needs, level1_plan, level1_program, level1_shape_for_tiers,
+};
 use crate::lfm::verifier_key::KeyMode;
 use crate::lfm::whir_block::{PartsOf, PreparedRootsFrom, WhirBlockPlan};
 use crate::lfm::wlfm::{ProgramRows, WlfmArtifacts, group_point_shape};
@@ -63,6 +66,43 @@ pub struct TierFound {
     pub exact: bool,
 }
 
+/// The groups of tables an entry holds rows for, in its order: the instruction chips, then the lean
+/// families.
+pub const GROUPS: [&str; 16] = [
+    "const",
+    "balu",
+    "xalu",
+    "select",
+    "bitdec",
+    "lanes",
+    "hint",
+    "public",
+    "range",
+    "rounds",
+    "heads",
+    "muxes",
+    "caps",
+    "cap reads",
+    "blake2b rounds",
+    "blake2b heads",
+];
+
+/// The groups of `needs` that entry `t` has no room for, each with its need over the room. `None` for an
+/// entry of another round form or count of groups, which no rows would fit.
+fn over(needs: &TierNeeds, t: &LastShape) -> Option<Vec<(&'static str, f64)>> {
+    if t.rounds != needs.rounds || t.lfm_chunks.len() != needs.lfm.len() {
+        return None;
+    }
+    let room = t.lfm_chunks.iter().chain(&t.b3l);
+    let room = room.map(|c| c.iter().map(|&n| u64::from(n)).sum::<u64>());
+    let each = needs.lfm.iter().chain(&needs.lean).zip(room).zip(GROUPS);
+    Some(
+        each.filter(|((need, room), _)| *need > room)
+            .map(|((need, room), name)| (name, *need as f64 / room as f64))
+            .collect(),
+    )
+}
+
 /// What [`Planner::plan`] found.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
@@ -70,10 +110,16 @@ pub struct Plan {
     pub tables: usize,
     pub groups: usize,
     pub runtime_pages: u64,
+    /// The counted tables by kind: how many, and their rows in all.
+    pub kinds: std::collections::BTreeMap<String, (usize, u64)>,
     /// Level 1's rows by chip: the emitted program's, and the count pass's under the package's key.
     pub rows: Option<[usize; NUM_CHIPS]>,
     pub counted_rows: Option<[usize; NUM_CHIPS]>,
     pub tier: Option<TierFound>,
+    /// The rows a covering entry must hold, by [`GROUPS`].
+    pub needs: Option<[u64; GROUPS.len()]>,
+    /// Where no entry covers: how far each group is above the entry it is least above, need over room.
+    pub over: Vec<(&'static str, f64)>,
     /// Level 1's templates: needed, in the ROM, among the program's own.
     pub bodies: Option<[usize; 3]>,
     /// The statement ids of the count, of the prove's packing and of the plan under the package's key.
@@ -233,21 +279,32 @@ impl Planner {
         )
     }
 
-    /// Plans the run on `input`.
-    pub fn plan(&self, input: &[u8]) -> Plan {
+    /// Plans the run on `input`. With `counted`, from the package-time count alone: the prove's packing and
+    /// level 1's program are left out, and nothing says the prove packs what was counted.
+    pub fn plan(&self, input: &[u8], counted: bool) -> Plan {
+        let count_alone = counted;
         let mut out = Plan::default();
         let counted = out.step("count", || {
             estimate::counted_block(&self.parsed, input.to_vec()).map_err(|e| e.to_string())
         });
         let counted = counted.map(|(layout, statement)| {
             out.cycles = layout.cycles;
+            for table in &layout.tables {
+                let kind = table.name.split('[').next().unwrap_or(&table.name);
+                let (tables, rows) = out.kinds.entry(kind.into()).or_default();
+                *tables += 1;
+                *rows += table.padded_rows as u64;
+            }
             statement
         });
-        let packed = out.step("pack", || {
-            let (format, opts, options) = crate::lfm::levels::default_block_base()?;
-            packed_statement(self.elf.as_slice().into(), input, &opts, &format, &options)
-                .map_err(|e| e.to_string())
-        });
+        let packed = match count_alone {
+            true => None,
+            false => out.step("pack", || {
+                let (format, opts, options) = crate::lfm::levels::default_block_base()?;
+                packed_statement(self.elf.as_slice().into(), input, &opts, &format, &options)
+                    .map_err(|e| e.to_string())
+            }),
+        };
         if let (Some(a), Some((b, _))) = (&counted, &packed)
             && let Some(what) = difference(a, b)
         {
@@ -302,11 +359,13 @@ impl Planner {
         let Some(plan) = proved.as_ref().or(keyed.as_ref()) else {
             return out;
         };
-        out.rows = out.step("level 1's program", || {
-            let program = level1_program(plan)?.0;
-            crate::lfm::designb_host::join_v3_checks()?;
-            Ok(ProgramRows::of(&program).real)
-        });
+        if !count_alone {
+            out.rows = out.step("level 1's program", || {
+                let program = level1_program(plan)?.0;
+                crate::lfm::designb_host::join_v3_checks()?;
+                Ok(ProgramRows::of(&program).real)
+            });
+        }
         if let (Some(a), Some(b)) = (out.rows, out.counted_rows)
             && a != b
         {
@@ -342,6 +401,17 @@ impl Planner {
                 entry_rows: tier_rows(&found),
                 exact: tier_bytes(&own) == tier_bytes(&found),
             });
+        }
+        let needs = out.step("level 1's needs", || level1_needs(plan, rows, compression));
+        if let Some(needs) = needs {
+            let all: Vec<u64> = needs.lfm.iter().chain(&needs.lean).copied().collect();
+            out.needs = all.try_into().ok();
+            if let (None, Ok(Some(file))) = (&found, release_tiers()) {
+                let worst = |o: &Vec<(&str, f64)>| o.iter().map(|o| o.1).fold(0.0, f64::max);
+                let each = file.entries.iter().filter_map(|e| over(&needs, &e.l1));
+                let least = each.min_by(|a, b| worst(a).total_cmp(&worst(b)));
+                out.over = least.unwrap_or_default();
+            }
         }
         if let Some((_, build)) = found.or(own) {
             out.file = out.step("the file", || {

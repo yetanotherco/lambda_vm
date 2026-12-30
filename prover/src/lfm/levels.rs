@@ -662,36 +662,16 @@ fn level1_panicked<T>(builder: &Option<Result<T, String>>) -> String {
     }
 }
 
-/// [`tier_cover`]'s rule on `file` for the level named `what`.
-fn cover_in(
-    file: &super::designb_tier::TierFile,
+/// What a tier that covers the level named `what`, of rows `rows`, must hold ([`cover_in`]).
+fn tier_needs(
     what: &str,
     rows: &super::wlfm::ProgramRows,
     levers: &WlfmLevers,
     rounds: Option<u8>,
-    i: usize,
-) -> Result<super::wlfm::canon_tiers::Mode, String> {
+) -> Result<super::designb_tier::TierNeeds, String> {
     use super::compiler::chip;
-    use super::designb_tier::{TierNeeds, tier_bytes};
-    use super::wlfm::canon_tiers::{self as ct, Mode};
-    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
-    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
-    let tier = super::l1_key::LastShape {
-        lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
-        b3l: [
-            v(&b3l.rounds),
-            v(&b3l.heads),
-            v(&b3l.muxes),
-            v(&b3l.caps),
-            v(&b3l.cap_reads),
-            v(b3l.b2l_rounds()),
-            v(b3l.b2l_heads()),
-        ],
-        rounds,
-    };
-    if file.lookup(&tier).is_ok() {
-        return Ok(Mode::Tier(i));
-    }
+    use super::designb_tier::TierNeeds;
+    use super::wlfm::canon_tiers::Mode;
     // What a covering tier must hold: each LFM group's rows (the range group's natural chunks)
     // and each lean family's (the round rows as the natural shape cuts them).
     let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts)?;
@@ -714,7 +694,7 @@ fn cover_in(
         ));
     }
     let sum = |l: &[usize]| l.iter().map(|&n| n as u64).sum::<u64>();
-    let needs = TierNeeds {
+    Ok(TierNeeds {
         lfm: groups
             .iter()
             .zip(&natural_lfm)
@@ -730,7 +710,52 @@ fn cover_in(
             sum(natural_b3l.b2l_heads()),
         ],
         rounds,
+    })
+}
+
+/// [`tier_needs`] of `plan`'s level 1 with rows by chip `totals` under `compression`.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn level1_needs(
+    plan: &WhirBlockPlan,
+    totals: [usize; super::compiler::NUM_CHIPS],
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierNeeds, String> {
+    let (rows, _) = on_own_tiers(|| level1_shape_for_tiers(plan, totals, compression))?;
+    let (stop, last) = (compression.stop(), compression.last());
+    let (_, levers) = level_format(1, last, level1_kind(plan), known_last(stop, 1));
+    tier_needs("level 1", &rows, &levers, level_rounds(plan))
+}
+
+/// [`tier_cover`]'s rule on `file` for the level named `what`.
+fn cover_in(
+    file: &super::designb_tier::TierFile,
+    what: &str,
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    use super::designb_tier::tier_bytes;
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
+    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+    let tier = super::l1_key::LastShape {
+        lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
+        b3l: [
+            v(&b3l.rounds),
+            v(&b3l.heads),
+            v(&b3l.muxes),
+            v(&b3l.caps),
+            v(&b3l.cap_reads),
+            v(b3l.b2l_rounds()),
+            v(b3l.b2l_heads()),
+        ],
+        rounds,
     };
+    if file.lookup(&tier).is_ok() {
+        return Ok(Mode::Tier(i));
+    }
+    let needs = tier_needs(what, rows, levers, rounds)?;
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \

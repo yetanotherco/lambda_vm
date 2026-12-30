@@ -377,7 +377,7 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
-        Some("tierceil") | Some("tiercheck") => {
+        Some("tierceil") | Some("tiercheck") | Some("tierroom") => {
             // `lean_plan tierceil <verifier key> <jobs.tsv> <compression> <rows> <mode> <index>
             // <out dir>`: design B change U's tiers from level-1 rows alone, anchored on the first
             // job's plan. <rows>: one statement a line, its rows by chip (the tierkey census's
@@ -436,6 +436,14 @@ fn main() {
             builder
                 .anchor_on(&elf, st.view(), &vk)
                 .expect("the anchor's plan");
+            // `lean_plan tierroom <verifier key> <jobs.tsv> <compression> <rows> <mode> all -`: the
+            // rows each candidate's own tier holds by group of tables, nothing built.
+            if args[1] == "tierroom" {
+                for c in &candidates {
+                    println!("{:?}", builder.room_of(*c).expect("a tier"));
+                }
+                return;
+            }
             if args[1] == "tiercheck" {
                 let (mut ok, mut refused) = (0usize, 0usize);
                 for (i, c) in candidates.iter().enumerate() {
