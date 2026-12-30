@@ -411,6 +411,12 @@ impl DeviceColumns {
         let stream = be.next_stream();
         // SAFETY: every element is written by the copies and widens below.
         let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, total) }.ok()?;
+        // Declared after `buffer`, so it drops first: a copy already queued has
+        // read its host buffer before an early return lets the caller free it.
+        let mut drain = crate::device::DrainOnErr {
+            stream: &stream,
+            armed: true,
+        };
         let mut spans = Vec::new();
         let mut at = 0usize;
         let mut checks = crate::fill::FillChecks::default();
@@ -462,6 +468,8 @@ impl DeviceColumns {
             }
         }
         stream.synchronize().ok()?;
+        drain.armed = false;
+        drop(drain);
         if prepaid {
             room.shrink(room.bytes() - words);
         }

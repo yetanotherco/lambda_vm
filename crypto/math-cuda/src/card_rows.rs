@@ -431,6 +431,12 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
     let stream = be.next_stream();
     // SAFETY: every element is written by the copies and kernels below.
     let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, total) }.ok()?;
+    // Declared after `buffer`, so it drops first: a copy already queued has
+    // read its host buffer before an early return lets the caller free it.
+    let mut drain = crate::device::DrainOnErr {
+        stream: &stream,
+        armed: true,
+    };
     let mut spans = Vec::new();
     let mut checks = FillChecks::default();
 
@@ -527,6 +533,8 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         }
     }
     stream.synchronize().ok()?;
+    drain.armed = false;
+    drop(drain);
     clocks.into_iter().for_each(TableClock::add);
     if !checks.passed(&stream).ok()? {
         add(&counters().declined, 1);

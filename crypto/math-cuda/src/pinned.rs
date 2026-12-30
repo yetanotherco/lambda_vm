@@ -23,11 +23,14 @@
 //! The arenas' hooks carve each extent from the pool, or take it from
 //! jemalloc's default hooks once the pool is spent. They never decommit or
 //! unmap an extent, and never merge two extents that lie in different pieces
-//! of the pool (each piece is locked apart). A purge asks the default hooks to
-//! return the pages of a free extent they made (they can refuse) and keeps its
-//! addresses for reuse; it never touches the pool's. They allocate nothing and
-//! lock nothing (their bookkeeping is atomics in statics), so jemalloc is never
-//! re-entered and no driver call waits on them.
+//! of the pool (each piece is locked apart). At a purge, and when the last
+//! thread bound to it leaves, an arena gives its free extents back to the
+//! hooks, and any arena's next extent can come from them: the pool's as they
+//! are, the others with their pages returned to the system (where it takes
+//! them) and only once the pool is spent. So a block's allocations find the
+//! pool whole again after a purge, whichever arenas the block before it filled.
+//! The hooks allocate nothing, and the locks they take are held for a search of
+//! a list and no driver call, so jemalloc is never re-entered.
 //!
 //! A copy from or into page-locked memory returns before the DMA ends, where
 //! one through pageable memory returns after it. The buffers made here are
@@ -37,8 +40,8 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use cudarc::driver::sys;
@@ -50,9 +53,9 @@ pub const ARENAS: usize = 8;
 /// The smallest allocation that binds: above any thread cache.
 pub const MIN_BYTES: usize = 1 << 20;
 
-/// The most an arena asks of its hooks at once (`retain_grow_limit`): what a
-/// piece can lose at its end to a request that does not fit.
-pub const GROW_LIMIT: usize = 64 << 20;
+/// The least the hooks ask of the default ones at once: what the extent they
+/// need leaves of it serves the next ones.
+pub const OVERFLOW_STEP: usize = 64 << 20;
 
 /// The pool is locked a piece at a time; an extent never spans two pieces.
 pub const PIECE: usize = 1 << 30;
@@ -416,6 +419,8 @@ pub fn lock_pool() -> Option<PoolLocked> {
                 chunk.pinned.store(locked, Ordering::Relaxed);
                 chunk.pool.store(true, Ordering::Relaxed);
                 chunk.ready.store(true, Ordering::Release);
+                let start = piece as usize;
+                lists().pool.put(start, start + len, |_| false);
             }
         },
     )?;
@@ -586,7 +591,7 @@ pub fn unused_bytes() -> u64 {
     let len = POOL_LEN.load(Ordering::Relaxed) as u64;
     let held = live_bytes()
         .map(touched)
-        .unwrap_or(CURSOR.load(Ordering::Relaxed) as u64);
+        .unwrap_or(CARVED.load(Ordering::Relaxed) as u64);
     len.saturating_sub(held.min(len))
 }
 
@@ -756,7 +761,8 @@ fn control<T: Default>(name: &str) -> Option<T> {
 }
 
 /// The resident bytes of the extents the default hooks made for the arenas;
-/// all they ever made when an extent was not recorded ([`MAX_CHUNKS`]).
+/// all the arenas ever took of them when an extent was not recorded
+/// ([`MAX_CHUNKS`]).
 fn overflow_resident_bytes() -> u64 {
     let n = NCHUNKS.load(Ordering::Acquire);
     if n > MAX_CHUNKS {
@@ -864,8 +870,8 @@ static POOL_TRIED: AtomicBool = AtomicBool::new(false);
 static POOL_READY: AtomicBool = AtomicBool::new(false);
 static POOL_BASE: AtomicUsize = AtomicUsize::new(0);
 static POOL_LEN: AtomicUsize = AtomicUsize::new(0);
-/// Bytes of the pool handed out so far: it is handed out front to back, once.
-static CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of the pool the arenas have now.
+static CARVED: AtomicUsize = AtomicUsize::new(0);
 
 /// What the pool did so far in this process.
 #[derive(Clone, Copy, Debug, Default)]
@@ -875,8 +881,9 @@ pub struct Stats {
     pub locked_bytes: u64,
     /// Seconds locking it took.
     pub lock_seconds: f64,
-    /// Bytes of the pool the arenas took, and bytes they took from the default
-    /// hooks once it was spent (pageable).
+    /// Bytes of the pool the arenas have now (taken and not given back), and
+    /// all the pageable bytes they ever took once it was spent, those given back
+    /// and taken again included.
     pub carved_bytes: u64,
     pub spilled_bytes: u64,
     /// Bytes [`note_upload`] saw, and how many of them came from the pool.
@@ -905,7 +912,7 @@ pub fn stats() -> Stats {
         pool_bytes: POOL_LEN.load(Ordering::Relaxed) as u64,
         locked_bytes: POOL_LOCKED.load(Ordering::Relaxed),
         lock_seconds: LOCK_NANOS.load(Ordering::Relaxed) as f64 * 1e-9,
-        carved_bytes: CURSOR.load(Ordering::Relaxed) as u64,
+        carved_bytes: CARVED.load(Ordering::Relaxed) as u64,
         spilled_bytes: SPILLED_BYTES.load(Ordering::Relaxed),
         upload_bytes: UPLOAD_BYTES.load(Ordering::Relaxed),
         upload_pinned: UPLOAD_PINNED.load(Ordering::Relaxed),
@@ -932,32 +939,129 @@ static SHRINKS: AtomicU64 = AtomicU64::new(0);
 static SHRUNK_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHRINK_MOVED: AtomicU64 = AtomicU64::new(0);
 
-/// An extent of `size` bytes at `alignment` from the pool, inside one piece;
-/// `None` once the pool cannot give it.
-fn carve(size: usize, alignment: usize) -> Option<usize> {
-    let (base, len) = (
-        POOL_BASE.load(Ordering::Relaxed),
-        POOL_LEN.load(Ordering::Relaxed),
-    );
-    if size > PIECE || len == 0 {
-        return None;
-    }
-    let align = alignment.max(1);
-    let mut cursor = CURSOR.load(Ordering::Relaxed);
-    loop {
-        let mut at = (base + cursor).next_multiple_of(align) - base;
-        let piece_end = (at / PIECE + 1) * PIECE;
-        if at + size > piece_end {
-            at = (base + piece_end).next_multiple_of(align) - base;
-        }
-        if at + size > len {
-            return None;
-        }
-        match CURSOR.compare_exchange_weak(cursor, at + size, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return Some(base + at),
-            Err(now) => cursor = now,
+// ── The free ranges ─────────────────────────────────────────────────────────
+
+/// The free ranges a list holds; one more is refused, and stays with the arena
+/// that gives it.
+const MAX_RANGES: usize = 1 << 12;
+
+/// Free address ranges, `(start, end)`, in address order.
+struct Ranges {
+    len: usize,
+    at: [(usize, usize); MAX_RANGES],
+}
+
+impl Ranges {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            at: [(0, 0); MAX_RANGES],
         }
     }
+
+    /// `size` bytes at `alignment` from the first range that can give them and
+    /// still have some left after them; `None` when no range can.
+    ///
+    /// The bytes left keep two arenas' extents from being merged. jemalloc
+    /// marks the first extent of what a hook hands out, and joins a free extent
+    /// to the one before it, or grows an allocation in place into the one after
+    /// it, unless the later of the two carries that mark; with `retain` on it
+    /// does not compare their arenas. An arena can give back the front of what
+    /// it was handed and keep the rest, whose first extent has no mark. If the
+    /// front then went to another arena up to its last byte, the two would
+    /// touch and could be joined. So nothing handed out reaches the end of its
+    /// range, and an extent of another arena that starts right after one is
+    /// always the first of its own.
+    fn take(&mut self, size: usize, alignment: usize) -> Option<usize> {
+        for k in 0..self.len {
+            let (start, end) = self.at[k];
+            let at = start.checked_next_multiple_of(alignment.max(1))?;
+            if at.checked_add(size)? >= end {
+                continue;
+            }
+            if at == start {
+                self.at[k].0 = at + size;
+            } else if self.len < MAX_RANGES {
+                self.at.copy_within(k..self.len, k + 1);
+                self.at[k].1 = at;
+                self.at[k + 1].0 = at + size;
+                self.len += 1;
+            } else {
+                continue;
+            }
+            return Some(at);
+        }
+        None
+    }
+
+    /// `start..end` is free, joined to the ranges it touches where `joins` says
+    /// they can be one across the address between them. `false`, and nothing
+    /// changed, when the list has no room for it.
+    fn put(&mut self, start: usize, end: usize, joins: impl Fn(usize) -> bool) -> bool {
+        let k = self.at[..self.len].partition_point(|&(at, _)| at < start);
+        let before = k > 0 && self.at[k - 1].1 == start && joins(start);
+        let after = k < self.len && self.at[k].0 == end && joins(end);
+        match (before, after) {
+            (true, true) => {
+                self.at[k - 1].1 = self.at[k].1;
+                self.at.copy_within(k + 1..self.len, k);
+                self.len -= 1;
+            }
+            (true, false) => self.at[k - 1].1 = end,
+            (false, true) => self.at[k].0 = start,
+            (false, false) if self.len < MAX_RANGES => {
+                self.at.copy_within(k..self.len, k + 1);
+                self.at[k] = (start, end);
+                self.len += 1;
+            }
+            (false, false) => return false,
+        }
+        true
+    }
+}
+
+/// What the hooks have to hand out before they ask the default ones.
+struct Lists {
+    /// The pool's.
+    pool: Ranges,
+    /// Of the extents the default hooks made: pages returned, zeros when read.
+    overflow: Ranges,
+    /// Where the part of the pool no arena ever had begins: zeros from there on.
+    fresh: usize,
+}
+
+static LISTS: Mutex<Lists> = Mutex::new(Lists {
+    pool: Ranges::new(),
+    overflow: Ranges::new(),
+    fresh: 0,
+});
+
+fn lists() -> MutexGuard<'static, Lists> {
+    LISTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether two free ranges that meet at `at` can be one: inside one chunk.
+fn joins(at: usize) -> bool {
+    may_merge(at - 1, at + 1)
+}
+
+/// The bytes of the largest range the pool has free, for a test.
+#[doc(hidden)]
+pub fn largest_free_range() -> usize {
+    let lists = lists();
+    let ranges = &lists.pool.at[..lists.pool.len];
+    ranges.iter().map(|(at, end)| end - at).max().unwrap_or(0)
+}
+
+/// An extent of `size` bytes at `alignment` from the pool, inside one piece,
+/// and whether it is still all zeros; `None` when the pool cannot give it.
+fn carve(size: usize, alignment: usize) -> Option<(usize, bool)> {
+    let mut lists = lists();
+    let at = lists.pool.take(size, alignment)?;
+    let zeros = at >= lists.fresh;
+    lists.fresh = lists.fresh.max(at + size);
+    CARVED.fetch_add(size, Ordering::Relaxed);
+    Some((at, zeros))
 }
 
 // ── The arenas ──────────────────────────────────────────────────────────────
@@ -1034,17 +1138,6 @@ fn make_arenas() -> Option<Arenas> {
             if rc != 0 {
                 return None;
             }
-            // Only where jemalloc retains what it maps (Linux); elsewhere
-            // each extent is asked for at its own size and there is no limit.
-            let name = std::ffi::CString::new(format!("arena.{id}.retain_grow_limit")).ok()?;
-            let mut limit = GROW_LIMIT;
-            let _ = jem::mallctl(
-                name.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                (&raw mut limit).cast(),
-                std::mem::size_of::<usize>(),
-            );
             never_decay(*id);
         }
         let mut ids = [0u32; ARENAS];
@@ -1234,6 +1327,12 @@ static HOOKS: Hooks = Hooks(std::cell::UnsafeCell::new(jem::extent_hooks_t {
 /// jemalloc's own hooks, which map memory once the pool is spent.
 static DEFAULT_HOOKS: AtomicPtr<jem::extent_hooks_t> = AtomicPtr::new(std::ptr::null_mut());
 
+/// An extent from the pool, then from what the arenas gave back of the default
+/// hooks' extents, then from the default hooks. jemalloc first asks for a step
+/// larger than the extent it needs, without asking for committed memory, and
+/// for the extent itself when that is refused. The step is always refused: the
+/// arena would keep the part it does not use for good, where a purge does not
+/// reach it.
 unsafe extern "C" fn hook_alloc(
     _hooks: *mut jem::extent_hooks_t,
     new_addr: *mut c_void,
@@ -1243,28 +1342,46 @@ unsafe extern "C" fn hook_alloc(
     commit: *mut bool,
     arena_ind: u32,
 ) -> *mut c_void {
-    // An extent where jemalloc asks for it is never in the pool.
-    if new_addr.is_null()
-        && let Some(at) = carve(size, alignment)
-    {
-        // SAFETY: jemalloc's out-parameters. The pool's bytes are handed out
-        // once, zeroed and committed.
-        unsafe {
-            *zero = true;
-            *commit = true;
+    // SAFETY: jemalloc's in and out-parameters, valid for the call.
+    let (zero, commit) = unsafe { (&mut *zero, &mut *commit) };
+    // How jemalloc 5.3.0 asks for a step (`extent_grow_retained`), and nothing
+    // else does. It is no part of the hooks' documented contract: should an
+    // update change it, `tests/pool_hand_back.rs` fails.
+    if !*commit {
+        return std::ptr::null_mut();
+    }
+    // An extent where jemalloc asks for it is never on the lists.
+    if new_addr.is_null() {
+        if let Some((at, zeros)) = carve(size, alignment) {
+            if *zero && !zeros {
+                // SAFETY: the extent is mapped, writable and no one else's.
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0, size) };
+            }
+            *zero |= zeros;
+            return at as *mut c_void;
         }
-        return at as *mut c_void;
+        if let Some(at) = lists().overflow.take(size, alignment) {
+            SPILLED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+            *zero = true;
+            return at as *mut c_void;
+        }
     }
     let defaults = DEFAULT_HOOKS.load(Ordering::Acquire);
+    // Always more than the extent, so that its own size can come from the list
+    // again ([`Ranges::take`]).
+    let step = if new_addr.is_null() {
+        (size + alignment).max(OVERFLOW_STEP)
+    } else {
+        size
+    };
     // SAFETY: the default table is jemalloc's static one, and its `alloc` is
-    // called with the arguments jemalloc gave this one; committed memory is
-    // asked for, as the hooks never commit later.
+    // called with the arguments jemalloc gave this one, the size raised to a
+    // step.
     let ptr = unsafe {
         let Some(alloc) = defaults.as_ref().and_then(|d| d.alloc) else {
             return std::ptr::null_mut();
         };
-        *commit = true;
-        alloc(defaults, new_addr, size, alignment, zero, commit, arena_ind)
+        alloc(defaults, new_addr, step, alignment, zero, commit, arena_ind)
     };
     if ptr.is_null() {
         return ptr;
@@ -1274,23 +1391,43 @@ unsafe extern "C" fn hook_alloc(
     if k < MAX_CHUNKS {
         let chunk = &CHUNKS[k];
         chunk.base.store(ptr as usize, Ordering::Relaxed);
-        chunk.len.store(size, Ordering::Relaxed);
+        chunk.len.store(step, Ordering::Relaxed);
         chunk.ready.store(true, Ordering::Release);
+        if step > size && *zero {
+            let at = ptr as usize;
+            lists().overflow.put(at + size, at + step, joins);
+        }
     }
     ptr
 }
 
-/// Kept: no extent's addresses go back to the system while the process lives
-/// (jemalloc retains them and reuses them). The pages of an extent outside
-/// the pool can, at a purge ([`hook_purge_forced`]).
+/// A purge gives a free extent back (jemalloc also purges an arena when the last
+/// thread bound to it leaves, so at the end of most scopes): it goes on its
+/// list, for any arena, and its addresses stay mapped. An extent outside the
+/// pool goes there only once its pages went back to the system, so that the
+/// list never holds memory. Refused (`true`), and kept by its arena, when they
+/// did not, when the extent was not recorded, or when the list is full.
 unsafe extern "C" fn hook_dalloc(
-    _hooks: *mut jem::extent_hooks_t,
-    _addr: *mut c_void,
-    _size: usize,
+    hooks: *mut jem::extent_hooks_t,
+    addr: *mut c_void,
+    size: usize,
     _committed: bool,
-    _arena_ind: u32,
+    arena_ind: u32,
 ) -> bool {
-    true
+    let at = addr as usize;
+    if in_pool(at, size) {
+        let taken = lists().pool.put(at, at + size, joins);
+        if taken {
+            CARVED.fetch_sub(size, Ordering::Relaxed);
+        }
+        return !taken;
+    }
+    // SAFETY: the extent is free and jemalloc's to give, as at a purge.
+    if chunk_of(at).is_none() || unsafe { hook_purge_forced(hooks, addr, size, 0, size, arena_ind) }
+    {
+        return true;
+    }
+    !lists().overflow.put(at, at + size, joins)
 }
 
 /// Whether any of `len` bytes from `at` lie in the pool, locked or not.
@@ -1686,7 +1823,7 @@ mod tests {
         let _ = on();
         let base = POOL_BASE.load(Ordering::Relaxed);
         for size in [PAGE, 3 << 20, 64 << 20, 200 << 20] {
-            let at = carve(size, PAGE).expect("room in the pool");
+            let (at, _) = carve(size, PAGE).expect("room in the pool");
             assert_eq!(
                 (at - base) / PIECE,
                 (at + size - 1 - base) / PIECE,
@@ -1781,6 +1918,42 @@ mod tests {
         assert!(USABLE.load(Ordering::Relaxed) >= given + (40 << 20));
         assert!(touched(40 << 20) < 40 << 20);
         give(taken, bytes);
+    }
+
+    /// The first range that fits gives its front, never its last bytes; what
+    /// comes back joins what it touches, except where it may not.
+    #[test]
+    fn free_ranges_are_taken_from_the_front_and_joined_when_given_back() {
+        let any = |_: usize| true;
+        let mut free = Box::new(Ranges::new());
+        assert!(free.put(100, 200, any) && free.put(200, 300, |at| at != 200));
+        assert_eq!(free.at[..free.len], [(100, 200), (200, 300)]);
+        assert_eq!(free.take(100, 1), None, "nothing would be left after it");
+        assert_eq!(free.take(99, 1), Some(100));
+        assert_eq!(free.take(40, 1), Some(200));
+        assert_eq!(free.take(40, 64), Some(256), "aligned, inside its range");
+        assert_eq!(free.at[..free.len], [(199, 200), (240, 256), (296, 300)]);
+        assert!(free.put(256, 296, any), "joined on both sides");
+        assert!(free.put(150, 199, any), "joined to the one after");
+        assert_eq!(free.at[..free.len], [(150, 200), (240, 300)]);
+        assert!(free.put(200, 210, |_| false), "touching, kept apart");
+        assert_eq!(free.at[..free.len], [(150, 200), (200, 210), (240, 300)]);
+    }
+
+    /// A full list refuses a range it cannot join and takes one it can.
+    #[test]
+    fn a_full_list_of_free_ranges_refuses_one_more() {
+        let mut free = Box::new(Ranges::new());
+        for k in 0..MAX_RANGES {
+            assert!(free.put(10 * k, 10 * k + 5, |_| true));
+        }
+        let end = 10 * MAX_RANGES;
+        assert!(!free.put(end, end + 5, |_| true));
+        assert_eq!(free.take(1, 4), Some(0), "a front needs no more room");
+        assert_eq!(free.take(1, 6), Some(30), "a middle does: passed over");
+        assert!(free.put(5, 10, |_| true), "joined to both sides");
+        assert!(free.put(end, end + 5, |_| true));
+        assert_eq!(free.len, MAX_RANGES);
     }
 
     #[test]
@@ -1879,14 +2052,14 @@ mod tests {
         assert_eq!(arena, arenas.logs, "the logs' own arena");
         assert!(!arenas.ids.contains(&arena), "not a shared one");
         // The same address: the freed extent taken again, not more of the
-        // pool (the cursor itself moves under the module's other tests).
+        // pool.
         assert_eq!(again, first, "the freed buffer, taken again");
     }
 
     /// Many threads taking scoped allocations at once (as the executor's
     /// thread takes its window buffers while the producers take theirs): each
     /// gets extents of the pool of its own, none overlapping another's, each
-    /// holding what its thread wrote; the pool's cursor is a compare-and-swap,
+    /// holding what its thread wrote; the pool's free ranges are under a lock,
     /// each arena jemalloc's own locks.
     #[test]
     fn scoped_allocations_from_many_threads_at_once_never_share_the_pools_bytes() {
