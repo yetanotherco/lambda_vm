@@ -1916,7 +1916,7 @@ mod tests {
         // Other tests allocate beside this one: only the bounds are exact.
         assert!(REQUESTED.load(Ordering::Relaxed) >= asked + bytes as u64);
         assert!(USABLE.load(Ordering::Relaxed) >= given + (40 << 20));
-        assert!(touched(40 << 20) < 40 << 20);
+        assert!(touched_of(40 << 20, bytes as u64, usable(bytes)) < 40 << 20);
         give(taken, bytes);
     }
 
@@ -2021,7 +2021,7 @@ mod tests {
     }
 
     /// The executor's buffers' arena is one, whatever thread asks: a buffer
-    /// freed on one thread is the next thread's (its very address).
+    /// freed on one thread is the next thread's (its very extent).
     #[test]
     fn the_exec_logs_arena_is_one_for_every_thread_and_reuses_a_freed_buffer() {
         let arenas = on();
@@ -2051,9 +2051,9 @@ mod tests {
         .expect("another thread");
         assert_eq!(arena, arenas.logs, "the logs' own arena");
         assert!(!arenas.ids.contains(&arena), "not a shared one");
-        // The same address: the freed extent taken again, not more of the
-        // pool.
-        assert_eq!(again, first, "the freed buffer, taken again");
+        // The same extent, not more of the pool. (jemalloc moves a large
+        // allocation's start by a random offset inside the extent's first page.)
+        assert_eq!(again / PAGE, first / PAGE, "the freed buffer, taken again");
     }
 
     /// Many threads taking scoped allocations at once (as the executor's
