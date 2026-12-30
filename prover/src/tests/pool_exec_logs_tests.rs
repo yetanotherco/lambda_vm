@@ -118,9 +118,10 @@ fn spend_the_pool(window_bytes: usize) -> Vec<Vec<u8>> {
             break;
         }
     }
+    // What is left lies between the buffers, in ranges too small for one more.
     let spent = math_cuda::pinned::stats();
     assert!(
-        spent.carved_bytes + (4 << 20) >= spent.pool_bytes,
+        spent.carved_bytes + (16 << 20) >= spent.pool_bytes,
         "the pool handed out to its end: {spent:?}"
     );
     held
@@ -187,8 +188,9 @@ fn resident(at: usize, len: usize) -> bool {
 /// 2. A purge of every arena (`alloc_purge::purge_now`) once those buffers
 ///    went back to the pool's arenas hands none of the pool's pages back: a
 ///    freed window buffer's pages are still resident after it (`mincore`; a
-///    page handed back with `MADV_DONTNEED` would not be), nothing more is
-///    carved or locked, and a buffer taken again lies in the pool.
+///    page handed back with `MADV_DONTNEED` would not be), the arenas hold no
+///    more of the pool, nothing more is locked, and a buffer taken again lies in
+///    the pool.
 /// 3. The pool spent: the windows' buffers are pageable, the spill is counted,
 ///    and the logs are the same again.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -270,10 +272,12 @@ fn pooled_executor_log_buffers_hold_the_same_logs_survive_a_purge_and_spill_when
         freed.iter().all(|&a| resident(a, window_bytes)),
         "a purge handed a freed window buffer's pages back"
     );
-    assert_eq!(
-        (after.locked_bytes, after.carved_bytes),
-        (before.locked_bytes, before.carved_bytes),
-        "nothing re-locked, nothing more carved"
+    assert_eq!(after.locked_bytes, before.locked_bytes, "nothing re-locked");
+    assert!(
+        after.carved_bytes <= before.carved_bytes,
+        "the arenas gave the pool room back, or kept it: {} to {} bytes",
+        before.carved_bytes,
+        after.carved_bytes
     );
     let again = pooled_log_buffer(window);
     assert!(

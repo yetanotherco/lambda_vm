@@ -216,8 +216,8 @@ pub struct Stats {
     pub pool_bytes: u64,
     pub locked_bytes: u64,
     pub lock_seconds: f64,
-    /// Bytes handed out from the pool, and pageable bytes handed out once it
-    /// was spent.
+    /// Bytes of the pool its arenas have now (a purge gives back what they
+    /// hold free), and all the pageable bytes they ever took once it was spent.
     pub carved_bytes: u64,
     pub spilled_bytes: u64,
     /// Bytes a group's upload sent, and how many came from the pool.

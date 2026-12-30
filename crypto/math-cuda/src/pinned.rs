@@ -23,14 +23,14 @@
 //! The arenas' hooks carve each extent from the pool, or take it from
 //! jemalloc's default hooks once the pool is spent. They never decommit or
 //! unmap an extent, and never merge two extents that lie in different pieces
-//! of the pool (each piece is locked apart). At a purge an arena gives its free
-//! extents back to the hooks, and any arena's next extent can come from them:
-//! the pool's as they are, the others with their pages returned to the system
-//! (where it takes them) and only once the pool is spent. So a block's
-//! allocations find the pool whole again after a purge, whichever arenas the
-//! block before it filled. The hooks allocate nothing, and the locks they take
-//! are held for a search of a list and no driver call, so jemalloc is never
-//! re-entered.
+//! of the pool (each piece is locked apart). At a purge, and when the last
+//! thread bound to it leaves, an arena gives its free extents back to the
+//! hooks, and any arena's next extent can come from them: the pool's as they
+//! are, the others with their pages returned to the system (where it takes
+//! them) and only once the pool is spent. So a block's allocations find the
+//! pool whole again after a purge, whichever arenas the block before it filled.
+//! The hooks allocate nothing, and the locks they take are held for a search of
+//! a list and no driver call, so jemalloc is never re-entered.
 //!
 //! A copy from or into page-locked memory returns before the DMA ends, where
 //! one through pageable memory returns after it. The buffers made here are
@@ -761,7 +761,8 @@ fn control<T: Default>(name: &str) -> Option<T> {
 }
 
 /// The resident bytes of the extents the default hooks made for the arenas;
-/// all they ever made when an extent was not recorded ([`MAX_CHUNKS`]).
+/// all the arenas ever took of them when an extent was not recorded
+/// ([`MAX_CHUNKS`]).
 fn overflow_resident_bytes() -> u64 {
     let n = NCHUNKS.load(Ordering::Acquire);
     if n > MAX_CHUNKS {
@@ -881,8 +882,8 @@ pub struct Stats {
     /// Seconds locking it took.
     pub lock_seconds: f64,
     /// Bytes of the pool the arenas have now (taken and not given back), and
-    /// all the bytes ever taken from the default hooks once it was spent
-    /// (pageable).
+    /// all the pageable bytes they ever took once it was spent, those given back
+    /// and taken again included.
     pub carved_bytes: u64,
     pub spilled_bytes: u64,
     /// Bytes [`note_upload`] saw, and how many of them came from the pool.
@@ -1334,6 +1335,9 @@ unsafe extern "C" fn hook_alloc(
 ) -> *mut c_void {
     // SAFETY: jemalloc's in and out-parameters, valid for the call.
     let (zero, commit) = unsafe { (&mut *zero, &mut *commit) };
+    // How jemalloc 5.3.0 asks for a step (`extent_grow_retained`), and nothing
+    // else does. It is no part of the hooks' documented contract: should an
+    // update change it, `tests/pool_hand_back.rs` fails.
     if !*commit {
         return std::ptr::null_mut();
     }
@@ -1348,6 +1352,7 @@ unsafe extern "C" fn hook_alloc(
             return at as *mut c_void;
         }
         if let Some(at) = lists().overflow.take(size, alignment) {
+            SPILLED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
             *zero = true;
             return at as *mut c_void;
         }
@@ -1372,7 +1377,7 @@ unsafe extern "C" fn hook_alloc(
     if ptr.is_null() {
         return ptr;
     }
-    SPILLED_BYTES.fetch_add(step as u64, Ordering::Relaxed);
+    SPILLED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
     let k = NCHUNKS.fetch_add(1, Ordering::AcqRel);
     if k < MAX_CHUNKS {
         let chunk = &CHUNKS[k];
@@ -1387,11 +1392,12 @@ unsafe extern "C" fn hook_alloc(
     ptr
 }
 
-/// A purge gives a free extent back: it goes on its list, for any arena, and
-/// its addresses stay mapped. An extent outside the pool goes there only once
-/// its pages went back to the system, so that the list never holds memory.
-/// Refused (`true`), and kept by its arena, when they did not, when the extent
-/// was not recorded, or when the list is full.
+/// A purge gives a free extent back (jemalloc also purges an arena when the last
+/// thread bound to it leaves, so at the end of most scopes): it goes on its
+/// list, for any arena, and its addresses stay mapped. An extent outside the
+/// pool goes there only once its pages went back to the system, so that the
+/// list never holds memory. Refused (`true`), and kept by its arena, when they
+/// did not, when the extent was not recorded, or when the list is full.
 unsafe extern "C" fn hook_dalloc(
     hooks: *mut jem::extent_hooks_t,
     addr: *mut c_void,

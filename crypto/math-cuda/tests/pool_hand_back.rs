@@ -98,12 +98,24 @@ fn a_block_finds_the_pool_whole_after_a_long_one() {
 
     // An arena gives back the front of an extent and keeps the rest: the front
     // never goes whole to another arena, or jemalloc could join the two arenas'
-    // free extents (`Ranges::take` in the pool).
+    // free extents (`Ranges::take` in the pool). A thread stays bound to the
+    // first arena: when the last one leaves, jemalloc purges it.
     let (whole, half) = (40 * MIB, 16 * MIB);
-    give(take(PoolClass::ExecLogs, whole, 0), whole);
+    let (bound, is_bound) = std::sync::mpsc::channel();
+    let (leave, stay) = std::sync::mpsc::channel::<()>();
+    let stays = std::thread::spawn(move || {
+        let _scope = pinned::scope_in(PoolClass::ExecLogs, whole);
+        bound.send(()).expect("the test waits");
+        let _ = stay.recv();
+    });
+    is_bound.recv().expect("bound");
+    let first = take(PoolClass::ExecLogs, whole, 0);
+    let carved = pinned::stats().carved_bytes;
+    give(first, whole);
     let front = take(PoolClass::ExecLogs, half, 0);
     let rest = take(PoolClass::ExecLogs, half, 0);
-    assert_eq!(rest / MIB - front / MIB, 16, "one extent, split");
+    assert_eq!(rest / MIB - front / MIB, 16, "one after the other");
+    assert_eq!(pinned::stats().carved_bytes, carved, "one extent, split");
     give(front, half);
     purge();
     let other = take(PoolClass::Shared, half, 0);
@@ -121,6 +133,8 @@ fn a_block_finds_the_pool_whole_after_a_long_one() {
     assert!(holds(a, whole, 3) && holds(b, whole, 4));
     give(a, whole);
     give(b, whole);
+    drop(leave);
+    stays.join().expect("the bound thread");
     purge();
 
     // Purges inside a block, with other arenas' buffers live between the
