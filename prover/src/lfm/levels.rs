@@ -4363,6 +4363,9 @@ fn with_second_pass(
         refused.by_key, refused.why
     );
     crate::SECOND_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The first pass's freed pages go back first: another thread's arena would not reuse them, and the
+    // second, larger walk's would come on top.
+    let _ = crate::alloc_purge::purge_now();
     let before = crate::replay_misfits();
     let verdict = pass(second).map_err(|r| r.why);
     eprintln!(

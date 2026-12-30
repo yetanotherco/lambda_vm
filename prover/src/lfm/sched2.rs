@@ -4062,8 +4062,8 @@ impl std::fmt::Display for Misfit {
 }
 
 /// Where what a first pass took for a group (`taken`, its literal lanes `slots`) is not the group's
-/// emission `own`: the first leaf that differs, if one does, and what differs. Both are expanded at the
-/// same bases, so equal means the same leaves, addresses, BLAKE3 and BLAKE2b rows and bus outputs: all
+/// emission `own`: the first leaf that differs, if one does, and what differs. Both are read at the same
+/// bases, so equal means the same leaves, addresses, BLAKE3 and BLAKE2b rows and bus outputs: all
 /// that level 1's program takes of a group.
 #[cfg(any(test, feature = "parallel"))]
 fn emission_difference(
@@ -4079,8 +4079,11 @@ fn emission_difference(
         return Some((None, format!("{n} literal lanes for {m} literal words")));
     }
     let (mut x, mut y) = (Flat::default(), Flat::default());
-    expand(taken, front_end, 0, 0, args, front_end, slots, &mut x);
-    expand(own, front_end, 0, 0, args, front_end, &own.slots, &mut y);
+    // The same runs over the same lanes are the same leaves; other runs can be too.
+    if taken.runs != own.runs || slots != own.slots {
+        expand(taken, front_end, 0, 0, args, front_end, slots, &mut x);
+        expand(own, front_end, 0, 0, args, front_end, &own.slots, &mut y);
+    }
     let n = x.len().min(y.len());
     if let Some(k) = (0..n).find(|&k| x.bodies[k] != y.bodies[k] || x.words_of(k) != y.words_of(k))
     {
