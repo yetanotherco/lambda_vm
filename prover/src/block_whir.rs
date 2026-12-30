@@ -69,6 +69,8 @@ pub use cluster::tcp as cluster_tcp;
 mod block_statement;
 mod format;
 mod memlog;
+#[cfg(all(test, feature = "cuda"))]
+mod memory_plan_card_tests;
 pub mod regen;
 pub(crate) mod slot_plan;
 mod verifier;
@@ -4769,6 +4771,8 @@ fn prove_block_whir_inner(
         }
     }
     lock_block_pool();
+    // Set again where the memory plan covers this prove; it stays for its levels.
+    multilinear::logup::set_host_tree_admission(None);
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
     // another prove, keeps this one's only until it ends, and the line below
     // counts this one's uploads alone.
@@ -5485,7 +5489,7 @@ fn past_budget(
     over_group_budget(&[open, &[next]].concat(), cap, max_polys)
 }
 
-fn over_group_budget(
+pub(crate) fn over_group_budget(
     shapes: &[(usize, usize)],
     cap: multilinear::whir_chain::StackVars,
     max_polys: usize,
@@ -5657,6 +5661,8 @@ struct SlotBuf<'a> {
     /// The group-cap choice left the slot plan: every table but the page group's goes to the
     /// ordinary packing; the page group stays the slot plan's (its prepared roots the key's).
     ordinary: bool,
+    /// The AIR indices of the prepared tables, from [`Packer::reserve_prepared`].
+    prepared: Vec<usize>,
 }
 
 struct SlotItem<'a> {
@@ -5793,10 +5799,11 @@ struct RangePack<'a, 'p> {
     prepared: Option<PreparedRun>,
 }
 
-/// The AIR index at which to reserve room, and the main shapes of the full run.
+/// The AIR index at which to reserve room, the AIR indices of the full run and their main shapes.
 #[derive(Clone)]
 struct PreparedRun {
     first: usize,
+    tables: Vec<usize>,
     shapes: Vec<(usize, usize)>,
 }
 
@@ -5877,8 +5884,9 @@ struct OwnGroups<'a, 'p> {
 
 impl<'a> Packer<'a, '_> {
     fn reserve_prepared(&mut self, prepared: PreparedRun) -> Result<(), Error> {
-        if self.slot.is_some() {
-            // The page group holds every prepared table.
+        if let Some(slot) = &mut self.slot {
+            // The slot machine keeps them in one page group.
+            slot.prepared = prepared.tables;
             return Ok(());
         }
         if let Some(range) = &mut self.range {
@@ -6366,6 +6374,9 @@ impl<'a> Packer<'a, '_> {
                 continue;
             }
             let streamed = matches!(key, Key::Streamed(..));
+            if matches!(key, Key::Air(i) if slot.prepared.contains(&i)) {
+                slot.stream.prepare(id);
+            }
             let closed = slot.stream.place(id, &kind, shape, streamed);
             let any = !closed.is_empty();
             for group in closed {
@@ -6587,6 +6598,8 @@ struct PackPlan {
     locals: usize,
     /// Route 2: the packer's slot machine replayed, and each held table's key and local send.
     slot: Option<(slot_plan::SlotStream, Vec<(Key, bool)>)>,
+    /// Under the slot replay, the prepared tables ([`PreparedRun::tables`]).
+    prepared: Vec<usize>,
 }
 
 /// [`PackPlan`]'s KECCAK_RND own open group.
@@ -6617,6 +6630,7 @@ impl PackPlan {
             group_keys: Vec::new(),
             locals: 0,
             slot: None,
+            prepared: Vec::new(),
         }
     }
 
@@ -6647,11 +6661,17 @@ impl PackPlan {
             .num_polys())
     }
 
-    fn reserve_prepared(&mut self, prepared: &[(usize, usize)]) -> Result<(), Error> {
+    fn reserve_prepared(&mut self, prepared: &PreparedRun) -> Result<(), Error> {
         if self.slot.is_some() {
+            self.prepared.clone_from(&prepared.tables);
             return Ok(());
         }
-        if close_for_prepared(&self.open_shapes, prepared, self.cap, self.max_polys)? {
+        if close_for_prepared(
+            &self.open_shapes,
+            &prepared.shapes,
+            self.cap,
+            self.max_polys,
+        )? {
             if self.own.as_ref().is_some_and(|own| !own.keys.is_empty()) {
                 self.close_own()?;
             }
@@ -6709,6 +6729,9 @@ impl PackPlan {
                 .ok_or_else(|| Error::Prover("the slot replay needs each table's kind".into()))?;
             let id = held.len();
             held.push((key, sends_local));
+            if matches!(key, Key::Air(i) if self.prepared.contains(&i)) {
+                stream.prepare(id);
+            }
             for ids in stream.place(id, kind, shape, matches!(key, Key::Streamed(..))) {
                 self.close_slot(&ids)?;
             }
@@ -6842,12 +6865,16 @@ pub(crate) fn estimate_groups(
         &mut first, &pages, &dense, decode, true, true,
     );
     let prepared = &first[prepared];
-    let prepared_shapes: Vec<_> = prepared.iter().map(|&i| shapes[i]).collect();
+    let prepared = PreparedRun {
+        first: prepared[0],
+        tables: prepared.to_vec(),
+        shapes: prepared.iter().map(|&i| shapes[i]).collect(),
+    };
     let order =
         crate::tables::trace_builder::hand_on_order_first(shapes.len(), &first, Some(bitwise));
     for i in order.into_iter().filter(|&i| !placed[i]) {
-        if i == prepared[0] {
-            plan.reserve_prepared(&prepared_shapes)?;
+        if i == prepared.first {
+            plan.reserve_prepared(&prepared)?;
         }
         plan.place_kind(
             Key::Air(i),
@@ -7118,8 +7145,7 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
             }
             if k < replayed {
                 if p == rest.prepared_run.first {
-                    plan.reserve_prepared(&rest.prepared_run.shapes)
-                        .map_err(e)?;
+                    plan.reserve_prepared(&rest.prepared_run).map_err(e)?;
                 }
                 let kind = slot_plan::kind_of(&rest.names[p]);
                 plan.place_kind(Key::Air(p), shape, rest.locals[p], Some(&kind))
@@ -8350,6 +8376,7 @@ fn lay_out_rest_streamed<'a>(
     let prepared = &first[prepared];
     let mut prepared_run = Some(PreparedRun {
         first: prepared[0],
+        tables: prepared.to_vec(),
         shapes: prepared
             .iter()
             .map(|&i| {
@@ -9074,6 +9101,9 @@ fn prove_streamed_on_host<'a>(
         && regen_mode == regen::RegenMode::Auto
         && deviations.memory_target.is_none()
         && !deviations.hand_off_all;
+    // A tree the card declines is charged only where a plan prices the block:
+    // two cards and ranges have none, and build every tree.
+    multilinear::logup::set_host_tree_admission(planned_auto.then_some(regen::admit_host_tree));
     let regen_ahead = match deviations.regen_windows {
         Some((streamed, _)) => regen::AheadPolicy::Fixed(streamed),
         None => match (planned_auto, regen::ahead_policy()) {
@@ -9776,8 +9806,10 @@ fn prove_streamed_on_host<'a>(
                     if planned_auto && own.windows.is_multiple_of(16) {
                         let rss = crate::alloc_purge::resident_bytes().unwrap_or(0);
                         let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
+                        // The tables are not counted yet: a lower bound.
+                        let work = regen::Workload::cycles(cycles);
                         let memory = regen::MemoryPlan::new(
-                            cycles, mapped_pool, locked_pool, rss, workspace, target,
+                            work, mapped_pool, locked_pool, rss, workspace, target,
                         );
                         let memory = if regen_off { memory.held() } else { memory };
                         if let Err(error) = memory.check_target(target) {
@@ -10198,17 +10230,25 @@ fn prove_streamed_on_host<'a>(
                     ledger.parts("builder", builder.heap_parts());
                     ledger.largest("builder", builder.largest_parts());
                 }
-                // The input's workload becomes known from the initial walk.
-                // Decide before laying out the finish or starting a replay.
+                // The block's peak is forecast from what the finish states before it
+                // builds a table (its header): the run's cycles, KECCAK_RND's tables and
+                // the call tables. A block past the target
+                // is refused here.
                 let cycles = (window_stamps.windows as u64).saturating_mul(window as u64);
-                if calibrated {
+                let plan_memory = |keccak_rnd: usize, call_counts: &[[u64; 2]]| -> Result<(), Error> {
+                    if !calibrated {
+                        return Ok(());
+                    }
                     // The finish still owns the last window, whose allocation
                     // needs room even when its trace is shorter than a window.
                     let cycles = cycles.saturating_add(window as u64);
+                    let work = regen::Workload::of(cycles, keccak_rnd, call_counts);
+                    #[cfg(all(test, feature = "cuda"))]
+                    memory_plan_card_tests::note(work);
                     let reading = HostReading::now();
                     let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
                     let memory = regen::MemoryPlan::new(
-                        cycles, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
+                        work, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
                     );
                     let memory = if regen_off { memory.held() } else { memory };
                     let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
@@ -10221,10 +10261,11 @@ fn prove_streamed_on_host<'a>(
                     eprintln!(
                         "BLOCK MEMORY PLAN: target {:.2} GiB · pool {:.2} GiB ({:.2} locked) · walked peak {:.2} GiB · \
                          hold {:.2} GiB · full regeneration {:.2} GiB · floor {:.2} GiB · \
-                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles",
+                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles · {} KECCAK_RND tables · {} call groups",
                         g(target), g(mapped_pool), g(locked_pool), g(reading.raw_hwm), g(memory.hold), g(memory.full_regen),
                         g(floor), g(memory.regen_workspace), g(selected),
                         g(if planned_auto { memory.drop_bytes } else { 0 }),
+                        work.keccak_rnd, work.call_groups,
                     );
                     if planned_auto {
                         memory.check_target(target)?;
@@ -10233,7 +10274,8 @@ fn prove_streamed_on_host<'a>(
                             spill.plan_drops(memory.drop_bytes);
                         }
                     }
-                }
+                    Ok(())
+                };
                 if regen_off && !planned_auto {
                     // The memory plan does not run here and no table may leave the host: the block
                     // goes on, and the log says what it may take.
@@ -10284,11 +10326,20 @@ fn prove_streamed_on_host<'a>(
                         );
                     }
                 }
-                // Partial drops: the last drop-back is past, so every table's
-                // fate is known as phase A commits it from here, and the early
-                // regenerator may start.
-                if let Some(regen) = walk_spill.as_ref().and_then(|spill| spill.regen.as_ref()) {
-                    regen.settle();
+                // Partial drops: once the last drop-back is past, every table's
+                // fate is known as phase A commits it, and the early regenerator
+                // may start. The memory plan is that last drop-back.
+                let settle = || {
+                    if let Some(regen) = walk_spill.as_ref().and_then(|spill| spill.regen.as_ref()) {
+                        regen.settle();
+                    }
+                };
+                let streams = options.rest_streams() && !deviations.omit_first_keccak_rnd;
+                if !(calibrated && streams) {
+                    // Without a streamed finish no header states the tables: the
+                    // plan is then the walk's lower bound, as during the walk.
+                    plan_memory(0, &[])?;
+                    settle();
                 }
                 // The table phase's marks, for `finish` alone.
                 crate::tables::trace_builder::build_stamps::start();
@@ -10301,7 +10352,6 @@ fn prove_streamed_on_host<'a>(
                 }
                 // The rest streamed: the header to the layout thread first,
                 // then each table as its wave is built, under the byte gate.
-                let streams = options.rest_streams() && !deviations.omit_first_keccak_rnd;
                 if streams {
                     let keep = live_recorder.is_some();
                     // The streamed chunks' regenerator: its thread waits
@@ -10337,6 +10387,10 @@ fn prove_streamed_on_host<'a>(
                     // window holds only its frontier.
                     start_early();
                     let emitted = builder.finish_streamed_keeping(&last, rest_gate, keep, bitwise_slot, terminal, |mut header| {
+                        if calibrated {
+                            plan_memory(header.table_counts.keccak_rnd, &header.call_counts)?;
+                            settle();
+                        }
                         if let Some(range) = range {
                             header.public_output_bytes = range.output();
                         }
@@ -10545,6 +10599,7 @@ fn prove_streamed_on_host<'a>(
                         decided: packing == SlotPacking::Ordinary
                             || skip_group_cap_choice(deviations),
                         ordinary: packing == SlotPacking::Ordinary,
+                        prepared: Vec::new(),
                     }),
                 };
                 // Off the inline path, the prepared columns wait until the
@@ -10693,6 +10748,7 @@ fn prove_streamed_on_host<'a>(
                     });
                     prepared_run = Some(PreparedRun {
                         first: prepared[0],
+                        tables: prepared.to_vec(),
                         shapes: rest_tables
                             .iter()
                             .filter(|(i, ..)| prepared.contains(i))

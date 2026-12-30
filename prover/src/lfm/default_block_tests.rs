@@ -725,6 +725,58 @@ fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
     assert!(ok, "the default block's child:\n{stdout}\n{stderr}");
 }
 
+/// ★ A full check that failed with a prove given up does not refuse the next prove of the process
+/// ([`super::designb_host::forget_v3_checks`]): a prove whose level 1 is refused after its program
+/// was made, its check failing too, then an honest one; then one whose early program is not used
+/// and whose check fails. Both honest files are, byte for byte, the one proved first. Run it alone,
+/// with `DEFAULT_BLOCK_CHILD=1`, `LAMBDA_VM_DETERMINISTIC_GRIND=1`, `LAMBDA_VM_FIXED_TRACE_HASH=1`,
+/// the release macros in `LAMBDA_DESIGNB_MACROS` and the tier file of compression 4 in
+/// `LAMBDA_DESIGNB_TIERS`. Not at the test posture, whose chain has no tier file.
+#[cfg(all(
+    feature = "designb-v3",
+    not(any(feature = "test-security", feature = "blake2b-320"))
+))]
+#[test]
+#[ignore = "proves a small block five times in a process of its own; needs release files"]
+fn a_failed_check_left_by_a_prove_given_up_does_not_refuse_the_next() {
+    use super::designb_host::sched2::items::FAIL_NEXT_CHECK;
+    use super::levels::{ALWAYS_EARLY_PROGRAM_FOR_TEST, set_level1_program_fault_for_test};
+    use crate::block_whir::{EarlyFault, set_early_fault_for_test};
+    use std::sync::atomic::Ordering::SeqCst;
+    let level = ProofCompression::Four;
+    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    let prove = || {
+        super::levels::prove_blake3_block_compression(&elf, &[], level, true)
+            .and_then(|run| BlockLevelsFile::of_compression(&run, level))
+            .and_then(|file| file.to_published_bytes(level))
+    };
+    let honest = prove().expect("an honest prove");
+
+    set_level1_program_fault_for_test(true);
+    FAIL_NEXT_CHECK.store(true, SeqCst);
+    let refused = prove().expect_err("an inadmissible level 1 is refused");
+    set_level1_program_fault_for_test(false);
+    assert!(refused.contains("not admissible"), "{refused}");
+    assert!(!FAIL_NEXT_CHECK.load(SeqCst), "its check had begun");
+    let next = prove().expect("the next prove joins its own check alone");
+    assert!(next == honest, "the next prove's file");
+
+    let unused = super::levels::early_mismatches();
+    ALWAYS_EARLY_PROGRAM_FOR_TEST.store(true, SeqCst);
+    set_early_fault_for_test(EarlyFault::PublicOutput);
+    FAIL_NEXT_CHECK.store(true, SeqCst);
+    let next = prove().expect("the final program's check alone is joined");
+    set_early_fault_for_test(EarlyFault::None);
+    ALWAYS_EARLY_PROGRAM_FOR_TEST.store(false, SeqCst);
+    assert_eq!(super::levels::early_mismatches(), unused + 1);
+    assert!(next == honest, "the file made from the final statement");
+
+    // A prove's own failed check still refuses it.
+    FAIL_NEXT_CHECK.store(true, SeqCst);
+    let refused = prove().expect_err("its own check failed");
+    assert!(refused.contains("failed by a test"), "{refused}");
+}
+
 /// Run by [`the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper`].
 #[cfg(feature = "test-security")]
 #[test]

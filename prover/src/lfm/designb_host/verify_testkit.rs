@@ -7,7 +7,7 @@ pub(crate) fn body_bytes(b: &Body) -> Vec<u8> {
     named_body_bytes(b, (b.label, b.n_instrs))
 }
 
-/// The `DBROM004` file of `bodies`, their labels and instruction counts kept.
+/// The `DBROM005` file of `bodies`, their labels and instruction counts kept.
 pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Vec<u8> {
     rom_file_of_bodies(bodies.map(|(h, b)| (h, body_bytes(b))).collect())
 }

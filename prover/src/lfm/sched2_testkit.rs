@@ -403,12 +403,13 @@ pub(super) fn record_of(d: &[u8]) -> Result<GroupRec, String> {
 pub(crate) struct MemoStore {
     pub(super) path: String,
     pub(super) inner: Mutex<(std::fs::File, u64, Vec<(String, u64, u64)>)>,
-    /// When set, only these keys' records are written; the others are counted
-    /// ([`MemoStore::counted`]: records, bytes).
+    /// When set, only these keys' records are written ([`MemoStore::writes`]); the others are
+    /// counted ([`MemoStore::counted`]).
     pub(super) only: Option<std::collections::HashSet<String>>,
     /// When set, only the keys of these macro classes ([`macro_key_class`]: `K`, `C`) are written.
     pub(super) classes: Option<String>,
-    pub(super) counted: Mutex<(usize, u64)>,
+    /// Every confirmed record's key and its bytes, written or not.
+    pub(super) counted: Mutex<HashMap<String, u64>>,
 }
 
 impl MemoStore {
@@ -422,7 +423,7 @@ impl MemoStore {
             inner: Mutex::new((std::fs::File::create(path)?, 0, Vec::new())),
             only,
             classes: None,
-            counted: Mutex::new((0, 0)),
+            counted: Default::default(),
         })
     }
     #[cfg(test)]
@@ -434,24 +435,30 @@ impl MemoStore {
     #[cfg(test)]
     /// Every confirmed record, written or not: (records, bytes).
     pub(crate) fn counted(&self) -> (usize, u64) {
-        *self.counted.lock().unwrap()
+        let c = self.counted.lock().unwrap();
+        (c.len(), c.values().sum())
+    }
+    /// Whether a record of `key` is written, not counted alone.
+    pub(super) fn writes(&self, key: &str) -> bool {
+        self.only.as_ref().is_none_or(|o| o.contains(key))
+            && self
+                .classes
+                .as_ref()
+                .is_none_or(|c| macro_key_class(key).is_some_and(|k| c.contains(k)))
+    }
+    #[cfg(test)]
+    /// `key`'s record is no longer confirmed: it leaves the index and the count (its bytes stay in the
+    /// file, which nothing then names).
+    pub(super) fn forget(&self, key: &str) {
+        self.counted.lock().unwrap().remove(key);
+        self.inner.lock().unwrap().2.retain(|x| x.0 != key);
     }
     pub(super) fn append(&self, key: &str, rec: &GroupRec) -> std::io::Result<()> {
         use std::io::Write as _;
         let b = record_bytes(rec);
-        {
-            let mut c = self.counted.lock().unwrap();
-            c.0 += 1;
-            c.1 += (key.len() + b.len()) as u64;
-        }
-        if self.only.as_ref().is_some_and(|o| !o.contains(key)) {
-            return Ok(());
-        }
-        if self
-            .classes
-            .as_ref()
-            .is_some_and(|c| !macro_key_class(key).is_some_and(|k| c.contains(k)))
-        {
+        let bytes = (key.len() + b.len()) as u64;
+        self.counted.lock().unwrap().insert(key.to_string(), bytes);
+        if !self.writes(key) {
             return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
@@ -478,10 +485,11 @@ impl MemoStore {
     }
 }
 
-/// A memo index's magic. Version 5: the keys hold a program's roots by their addresses alone
-/// ([`release_rel`]).
+/// A memo index's magic. Version 6: the records name bodies by ids that cover the whole template
+/// ([`super::super::body_id`]); since version 5 the keys hold a program's roots by their addresses
+/// alone ([`release_rel`]).
 #[cfg(test)]
-const MEMO_INDEX: &[u8; 8] = b"S2MIDX05";
+const MEMO_INDEX: &[u8; 8] = b"S2MIDX06";
 
 /// A release memo read lazily: its index in memory, a record read from the file the first
 /// time its key is asked for.
@@ -498,6 +506,12 @@ impl MemoIndex {
             return Err(format!(
                 "{path}.idx: a memo of version 4, whose keys hold a program's root values: no group \
                  has such a key now: make the memo again: refused"
+            ));
+        }
+        if d.starts_with(b"S2MIDX05") {
+            return Err(format!(
+                "{path}.idx: a memo of version 5, whose records name bodies by ids this build does \
+                 not make: make the memo again: refused"
             ));
         }
         if d.len() < 16 || &d[..8] != MEMO_INDEX {
@@ -592,7 +606,7 @@ pub(super) fn rc4_bytes(v: &mut Vec<u8>, r: &Rc) {
     }
 }
 
-/// One record of a `DBMAC005` file (little endian, LEB128 counts and words): the record's bodies
+/// One record of a `DBMAC006` file (little endian, LEB128 counts and words): the record's bodies
 /// once each (16 bytes each, in first use), then per run its body's number, its count and width,
 /// a flag for a stride that is not all zero (then the strides, zigzag), and its recipes
 /// ([`rc4_bytes`]); then the literal lanes, the three bases, the outputs, the `unread` offsets

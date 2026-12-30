@@ -1907,24 +1907,20 @@ pub(crate) fn prover_v3_items(
     }
     let rel = super::super::super::kc_bundle::release_pieces()?;
     let ids = body_ids(firsts);
-    #[cfg(feature = "designb-v3")]
-    let asked = super::super::held::begin();
+    #[cfg(test)]
+    let fails = FAIL_NEXT_CHECK.swap(false, std::sync::atomic::Ordering::SeqCst);
     checks().push(std::thread::spawn(move || {
-        // First what level 1 waits for: whether the bound package holds these bodies.
-        let bodies = ids();
-        #[cfg(feature = "designb-v3")]
-        if let Some(asked) = asked {
-            asked.answer(bodies.iter().map(|(_, id, body)| (*id, body)));
+        #[cfg(test)]
+        if fails {
+            return Err("failed by a test".into());
         }
-        let ids = bodies.iter().map(|(h, id, _)| (*h, *id)).collect();
-        prover_check(&v, &parts, &raw, rel, &ids)
+        prover_check(&v, &parts, &raw, rel, ids)
     }));
     Ok(out)
 }
 
-/// Each leaf body the prover names by its own digest: that digest, the release's id and the body, made on
-/// the check's thread.
-pub(crate) type BodyIds = Box<dyn FnOnce() -> Vec<(u128, u128, Body)> + Send>;
+/// The release's id of each leaf body the prover names by its own digest, made on the check's thread.
+pub(crate) type BodyIds = Box<dyn FnOnce() -> HashMap<u128, u128> + Send>;
 
 type Check = std::thread::JoinHandle<Result<String, String>>;
 
@@ -1947,17 +1943,18 @@ fn prover_check(
     parts: &[Flat],
     raw: &super::pcut::RawCuts,
     rel: Option<&'static super::super::super::builder::kc_piece::PieceRelease>,
-    ids: &HashMap<u128, u128>,
+    ids: BodyIds,
 ) -> Result<String, String> {
     let t = Instant::now();
     let leaves = v.check_expansion(parts)?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
+    let ids = ids();
     let (mut calls, mut stamped) = (0usize, 0usize);
     for (g, (cut, fl)) in raw.iter().zip(&parts[1..]).enumerate() {
         for c in cut.iter().flat_map(|c| &c.1).filter(|c| !c.hint) {
             calls += 1;
             if let Some(s) = rel.and_then(|r| r.stamp_by_digest(&c.key)) {
-                s.stands_for(fl, c.lo, c.hi, ids).map_err(|e| {
+                s.stands_for(fl, c.lo, c.hi, &ids).map_err(|e| {
                     format!(
                         "group {g}'s call at leaf {} is not its pinned template {}: {e}",
                         c.lo,

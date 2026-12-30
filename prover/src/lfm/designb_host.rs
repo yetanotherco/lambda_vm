@@ -45,10 +45,6 @@ use math::field::traits::IsPrimeField;
 /// The design B verifier: level 1's digested columns from the release key's ROM and a schedule.
 pub(crate) mod verify;
 
-/// The bodies of the package a prover is bound to, asked by the prove itself.
-#[cfg(feature = "designb-v3")]
-pub(crate) mod held;
-
 const NONE: u32 = u32::MAX;
 thread_local! {
     /// The last emitted plan's prepared-columns line (a report).
@@ -291,14 +287,27 @@ fn for_each_addr_grouped(instr: &mut Instr, f: &mut impl FnMut(&mut Addr, u32)) 
 }
 
 /// A body's id: BLAKE3 (fixed across platforms and toolchains, unlike the standard library's
-/// hasher) over its rows and cells, the first 128 bits.
+/// hasher) over its whole template, the first 128 bits: the first value word and the word count
+/// ([`Self::words`]), then per chip the rows, the width and the cell counts ([`Self::chip`]) and
+/// each cell's constant and word.
 struct H2(Vec<u8>);
 impl H2 {
     fn new() -> Self {
-        Self(b"design-b body id v2".to_vec())
+        Self(b"design-b body id v3".to_vec())
     }
     fn u(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    /// What a template states before its chips.
+    fn words(&mut self, val0: u32, n_words: u32) {
+        self.u(val0 as u64);
+        self.u(n_words as u64);
+    }
+    /// What a template states of a chip before its cells.
+    fn chip(&mut self, rows: usize, width: usize, constants: usize, words: usize) {
+        for v in [rows, width, constants, words] {
+            self.u(v as u64);
+        }
     }
     fn fin(&self) -> u128 {
         let h = blake3::hash(&self.0);
@@ -307,11 +316,11 @@ impl H2 {
 }
 
 /// Where `held` differs from `derived` as a template, `None` when it does not: the first value
-/// word and the word count, then per chip what [`body_id`] hashes (the rows, each cell's canonical
-/// constant and word) and what it does not (the width, the cell counts). The label, the instruction
-/// count and the cell cache are not template content. A held body is selected by its 128-bit id
-/// alone; this is what makes the selection the derived template itself, not a body that shares its
-/// id.
+/// word and the word count, then per chip the rows, the width, the cell counts and each cell's
+/// canonical constant and word, all of which [`body_id`] hashes. The label, the instruction count
+/// and the cell cache are not template content. Where a leaf is derived, this holds the body its
+/// 128-bit id selected to the derived template in full. A template that only a record names is not
+/// derived: there the id, which covers the same fields, and the ROM's pin hold it.
 #[cfg(any(test, feature = "canon-tiers"))]
 pub(crate) fn template_difference(held: &Body, derived: &Body) -> Option<String> {
     if (held.val0, held.n_words) != (derived.val0, derived.n_words) {
@@ -352,12 +361,14 @@ pub(crate) fn template_difference(held: &Body, derived: &Body) -> Option<String>
     None
 }
 
-/// `b`'s id recomputed from its template ([`derive`] hashes the same rows and cells): what a
-/// ROM's stored id must equal.
+/// `b`'s id recomputed from its whole template, as [`derive`] hashes it: what a ROM's stored id must
+/// equal.
 pub(crate) fn body_id(b: &Body) -> u128 {
     let mut h = H2::new();
+    h.words(b.val0, b.n_words);
     for c in 0..NUM_CHIPS {
-        h.u(b.rows[c] as u64);
+        let (cst, word) = (b.cst[c].len(), b.word[c].len());
+        h.chip(b.rows[c] as usize, b.width[c], cst, word);
         for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
             h.u(canon(x));
             h.u(*w as u64);
@@ -548,7 +559,11 @@ fn derive(
     let ga = compiler::emit_rows(&na, 0, 0).take_groups();
     let gb = compiler::emit_rows(&nb, 4, 8).take_groups();
     let (aa, ab) = (ga.as_array(), gb.as_array());
+    let mut words = vec![a_lo, b3 as u64, b2 as u64];
+    words.extend_from_slice(&ext);
+    words.extend_from_slice(&vals);
     let mut h = H2::new();
+    h.words(w_val0, words.len() as u32);
     let mut rows = [0u32; NUM_CHIPS];
     let mut width = [0usize; NUM_CHIPS];
     let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
@@ -558,7 +573,7 @@ fn derive(
         let r = aa[c].real_rows;
         rows[c] = r as u32;
         width[c] = w;
-        h.u(r as u64);
+        h.chip(r, w, r * w, r * w);
         let mut cs = Vec::with_capacity(r * w);
         let mut ws = Vec::with_capacity(r * w);
         for i in 0..r * w {
@@ -589,9 +604,6 @@ fn derive(
         cst[c] = cs;
         word[c] = ws;
     }
-    let mut words = vec![a_lo, b3 as u64, b2 as u64];
-    words.extend_from_slice(&ext);
-    words.extend_from_slice(&vals);
     let body = Body {
         rows,
         width,
@@ -1425,18 +1437,11 @@ pub(crate) fn with_v3_cuts<R>(
         r
     })
 }
-/// Forgets the full checks of a cluster attempt that was given up.
+/// Forgets the full checks of a prove that was given up. A prove calls it before it starts its own:
+/// one that failed leaves its checks unjoined, and the next prove would take them for its own.
 pub(crate) fn forget_v3_checks() {
     #[cfg(feature = "designb-v3")]
     sched2::items::forget_prover_checks();
-}
-
-/// Refuses the level 1 paged last when the bound package's verifier would find a body of it missing
-/// ([`held::join`]).
-pub(crate) fn join_held_bodies() -> Result<(), String> {
-    #[cfg(feature = "designb-v3")]
-    held::join()?;
-    Ok(())
 }
 
 /// Layout v3's full checks of the levels proved so far ([`sched2::items::join_prover_checks`]).
@@ -1484,7 +1489,7 @@ fn order_v3(
     let (raw, keys, by) = cuts.ok_or("layout v3: no cuts handed to the page order")?;
     let keys = sched2::kcclose::full_keys(&keys, rel);
     // For the full check beside the proof: the release's id of each leaf body the prover names by
-    // its own digest, and the body, derived there from one leaf's instructions (copied here).
+    // its own digest, derived there from one leaf's instructions (copied here).
     let absolute: Vec<bool> =
         absolute[..absolute.iter().rposition(|&a| a).map_or(0, |i| i + 1)].to_vec();
     let body_ids = |firsts: Vec<(u128, usize)>| -> sched2::items::BodyIds {
@@ -1500,8 +1505,7 @@ fn order_v3(
             segs.iter()
                 .map(|(h, seg, b3, b2)| {
                     let (b3, b2) = (*b3 as usize, *b2 as usize);
-                    let (id, _, body) = derive(seg, b3, b2, &absolute, &mask, "full check");
-                    (*h, id, body)
+                    (*h, derive(seg, b3, b2, &absolute, &mask, "full check").0)
                 })
                 .collect()
         })
@@ -4387,108 +4391,101 @@ pub(crate) mod tests {
         )
     }
 
-    /// Writes `rom` to `path` as the release ROM file (`DBROM004`, [`verify::rom_file`]), after the
+    /// The release ROM file of `rom` (`DBROM005`): each body with no label and no instruction count, as
+    /// in a program's own file. Those two are of the statement that met the body first, which depends on
+    /// the order the workers ended in, and the key's pin covers a body's bytes: so one statement list
+    /// gives one file and one pin, whoever makes it.
+    fn rom_file_unnamed(rom: &HashMap<u128, Option<Arc<Body>>>) -> Vec<u8> {
+        let held = rom.iter().filter_map(|(h, b)| Some((*h, b.as_deref()?)));
+        let bytes = held.map(|(h, b)| (h, verify::named_body_bytes(b, ("", 0))));
+        verify::rom_file_of_bodies(bytes.collect())
+    }
+
+    /// Whether the ROM file `given` is `mine`, this build's own: read whole first, as a verifier reads it
+    /// (its number, its header's digest against its index, each body against its digest and its id), so an
+    /// old or damaged file is refused and not compared; then pin against pin. The pin, or why not.
+    fn same_rom(given: &[u8], mine: &[u8]) -> Result<String, String> {
+        verify::parse_rom(given).map_err(|e| format!("not a ROM this build reads: {e}"))?;
+        let pin = |rom: &[u8]| verify::rom_index(rom).map(|index| hex(&index.digest));
+        match (pin(given)?, pin(mine)?) {
+            (given, mine) if given == mine => Ok(format!("pinned {given}, as this build's sweep")),
+            (given, mine) => Err(format!("pinned {given}, this build's sweep gives {mine}")),
+        }
+    }
+
+    /// ★ The check that a build reproduces a ROM takes the file that is the build's own and no other: not
+    /// one of the same bodies under an older header, number or digest, not a damaged one, not another ROM.
+    #[test]
+    fn a_build_reproduces_only_the_rom_it_reads_whole() {
+        let file = |ns: &[u64]| {
+            let bodies = ns.iter().map(|&n| verify::tests::body(&[(n, 0)], 3));
+            rom_file_unnamed(&bodies.map(|b| (body_id(&b), Some(Arc::new(b)))).collect())
+        };
+        let mine = file(&[1, 2]);
+        same_rom(&mine, &mine).expect("its own");
+        let refused = |given: &[u8], why: &str| {
+            let e = same_rom(given, &mine).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        // The same index and bodies, so the same recomputed pin, under an older header.
+        let mut old = mine.clone();
+        old[8..40].copy_from_slice(&[7; 32]);
+        assert_eq!(verify::index_pin(&old), verify::index_pin(&mine));
+        refused(&old, "the ROM index digest differs from its header");
+        let mut number = mine.clone();
+        number[..8].copy_from_slice(b"DBROM004");
+        refused(&number, "a DBROM004 file");
+        // A body's byte changed under an honest index.
+        let mut damaged = mine.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(verify::index_pin(&damaged), verify::index_pin(&mine));
+        refused(&damaged, "not its index digest's");
+        refused(&file(&[1, 3]), "this build's sweep gives");
+    }
+
+    /// Writes `rom` to `path` as the release ROM file ([`rom_file_unnamed`]), after the
     /// whole-ROM checks a verifier no longer runs: `order` must be the positional order of
     /// [`rom_digest`] (the release build's), and every body is stored under its own id.
     pub(crate) fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
         assert_eq!(rom_digest(rom).1, order, "the positional order");
-        let held = rom
-            .iter()
-            .filter_map(|(h, b)| b.as_deref().map(|b| (*h, b)));
-        for (h, b) in held.clone() {
+        for (h, b) in rom.iter().filter_map(|(h, b)| Some((*h, b.as_deref()?))) {
             assert_eq!(body_id(b), h, "a body under its own id");
         }
-        std::fs::write(path, verify::rom_file(held)).expect("write the ROM");
+        std::fs::write(path, rom_file_unnamed(rom)).expect("write the ROM");
     }
 
-    /// Reads a release ROM file: `DBROM004` by the verifier's reader ([`verify::parse_rom`]), and
-    /// a `DBROM002` file (the format before per-body digests, for converting old release files)
-    /// with its whole-ROM checks ([`load_rom2`]).
+    /// ★ The release ROM's file is a function of its bodies' templates alone: the labels and the
+    /// instruction counts they were met under, and the map's order, change no byte of it.
+    #[test]
+    fn a_rom_file_depends_on_its_templates_alone() {
+        let named = |labels: [&'static str; 3], n_instrs: u32| {
+            let bodies = [3u64, 1, 2].map(|n| verify::tests::body(&[(n, 0)], 3));
+            let named = bodies.into_iter().zip(labels).map(|(mut b, label)| {
+                (b.label, b.n_instrs) = (label, n_instrs);
+                (body_id(&b), Some(Arc::new(b)))
+            });
+            named.collect::<HashMap<_, _>>()
+        };
+        let one = rom_file_unnamed(&named(["a", "b", "c"], 1));
+        assert_eq!(one, rom_file_unnamed(&named(["longer", "", "a"], 7)));
+        let read = verify::parse_rom(&one).expect("a ROM");
+        assert_eq!(read.len(), 3);
+        let other = verify::tests::body(&[(4, 0)], 3);
+        let mut more = named(["a", "b", "c"], 1);
+        more.insert(body_id(&other), Some(Arc::new(other)));
+        assert_ne!(
+            verify::index_pin(&one),
+            verify::index_pin(&rom_file_unnamed(&more))
+        );
+    }
+
+    /// Reads a release ROM file by the verifier's reader ([`verify::parse_rom`]).
     pub(crate) fn load_rom(path: &str) -> Result<HashMap<u128, Option<Arc<Body>>>, String> {
         let d = std::fs::read(path).map_err(|e| format!("read the ROM: {e}"))?;
-        if d.starts_with(b"DBROM002") {
-            return load_rom2(path);
-        }
         Ok(verify::parse_rom(&d)?
             .into_iter()
             .map(|(h, b)| (h, Some(b)))
             .collect())
-    }
-
-    /// Reads a `DBROM002` ROM, refusing one whose body is stored under an id that is not
-    /// its template's, whose bodies are out of positional order, or whose digest differs.
-    pub(crate) fn load_rom2(path: &str) -> Result<HashMap<u128, Option<Arc<Body>>>, String> {
-        let d = std::fs::read(path).map_err(|e| format!("read the ROM: {e}"))?;
-        if d.len() < 48 || &d[..8] != b"DBROM002" {
-            return Err("not a version 2 ROM file".into());
-        }
-        let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
-        let mut cur = std::io::Cursor::new(&d[40..]);
-        let mut take = |n: usize| -> Result<Vec<u8>, String> {
-            use std::io::Read;
-            let mut v = vec![0u8; n];
-            cur.read_exact(&mut v)
-                .map_err(|_| "a truncated ROM file".to_string())?;
-            Ok(v)
-        };
-        let u32_ = |s: Vec<u8>| u32::from_le_bytes(s[..].try_into().unwrap());
-        let u64_ = |s: Vec<u8>| u64::from_le_bytes(s[..].try_into().unwrap());
-        let n = u64_(take(8)?) as usize;
-        let mut rom = HashMap::with_capacity(n.min(1 << 20));
-        let mut order = Vec::with_capacity(n.min(1 << 20));
-        for pos in 0..n {
-            let h = u128::from_le_bytes(take(16)?[..].try_into().unwrap());
-            let ll = u32_(take(4)?) as usize;
-            let label: &'static str = Box::leak(
-                String::from_utf8(take(ll)?)
-                    .map_err(|_| "a label")?
-                    .into_boxed_str(),
-            );
-            let n_instrs = u32_(take(4)?);
-            let n_words = u32_(take(4)?);
-            let val0 = u32_(take(4)?);
-            let mut rows = [0u32; NUM_CHIPS];
-            let mut width = [0usize; NUM_CHIPS];
-            let mut cst: [Vec<FE>; NUM_CHIPS] = Default::default();
-            let mut word: [Vec<u32>; NUM_CHIPS] = Default::default();
-            for c in 0..NUM_CHIPS {
-                rows[c] = u32_(take(4)?);
-                width[c] = u32_(take(4)?) as usize;
-                let k = u64_(take(8)?) as usize;
-                for _ in 0..k {
-                    cst[c].push(FE::from(u64_(take(8)?)));
-                    word[c].push(u32_(take(4)?));
-                }
-            }
-            let body = Body {
-                rows,
-                width,
-                cst,
-                word,
-                n_words,
-                val0,
-                n_instrs,
-                label,
-                nz: Default::default(),
-            };
-            if body_id(&body) != h {
-                return Err(format!(
-                    "body {pos} is stored under an id that is not its own"
-                ));
-            }
-            if rom.insert(h, Some(Arc::new(body))).is_some() {
-                return Err(format!("body {pos} is stored twice"));
-            }
-            order.push(h);
-        }
-        let (dig, positional) = rom_digest(&rom);
-        if positional != order {
-            return Err("the bodies are not in positional order".into());
-        }
-        if dig != want {
-            return Err("the ROM digest differs from its header".into());
-        }
-        Ok(rom)
     }
 
     /// The release key: the ROM digest, the release constant list, the prepared roots and the
@@ -4736,6 +4733,14 @@ pub(crate) mod tests {
             save_rom(&path, &frozen, &order);
             println!("DBH RELEASE ROM written to {path}");
         }
+        // `DBH_ROM_IS`: a ROM file whose pin this build's own sweep must give. The check of a verifier
+        // build: a build that derives another body for some statement of the list fails it.
+        if let Ok(path) = std::env::var("DBH_ROM_IS") {
+            let given = std::fs::read(&path).expect("DBH_ROM_IS");
+            let said = same_rom(&given, &rom_file_unnamed(&frozen));
+            println!("DBH ROM CHECK: {path}: {said:?}");
+            said.expect("this build reproduces the ROM");
+        }
         let t1 = Instant::now();
         let table = super::super::whir_block::lean_plan::ShapeTable::from_release(&elf)
             .expect("shape table");
@@ -4837,6 +4842,13 @@ pub(crate) mod tests {
             tested.iter().filter(|t| t.2).count(),
             tested.iter().filter(|t| t.3 == 0).count(),
             if zero == n { "PASS" } else { "FAIL" }
+        );
+        // A ROM written for a release holds every body its own jobs need. (A coverage run, which writes
+        // none, reports and passes.)
+        assert!(
+            zero == n || std::env::var("DBH_ROM_OUT").is_err(),
+            "the ROM written lacks bodies of {} of {n} jobs",
+            n - zero
         );
     }
 }
@@ -5134,32 +5146,6 @@ mod release_rule_tests {
         let mask = mult_mask();
         let r = std::panic::catch_unwind(|| derive(&[add(10, 7, 0)], 0, 0, &[], &mask, "mutant"));
         assert!(r.is_err(), "the ROM build refuses it");
-    }
-
-    /// Test release files only (`--ignored`; the release build writes `DBROM004` itself): the
-    /// `DBROM002` ROM `KCROM_ROM_IN`, read with every whole-ROM check (ids, positional order, the
-    /// recomputed digest), written as `DBROM004` to `KCROM_ROM_OUT` and read back by the verifier's
-    /// reader.
-    #[test]
-    #[ignore = "converts the ROM file the environment names"]
-    fn kcrom_rom3_from_rom2() {
-        use super::tests::{load_rom, rom_digest, save_rom};
-        let get = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
-        let (from, to) = (get("KCROM_ROM_IN"), get("KCROM_ROM_OUT"));
-        assert!(std::fs::read(&from).unwrap().starts_with(b"DBROM002"));
-        let rom = load_rom(&from).expect("a DBROM002 ROM");
-        let (dig, order) = rom_digest(&rom);
-        save_rom(&to, &rom, &order);
-        let back = load_rom(&to).expect("the DBROM004 ROM reads");
-        assert_eq!(rom_digest(&back).0, dig);
-        let pin = verify::rom_index(&std::fs::read(&to).unwrap())
-            .expect("an index")
-            .digest;
-        println!(
-            "KCROM ROM: {} bodies, pin {}",
-            back.len(),
-            pin.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
     }
 
     /// The release ROM file round-trips through the verifier's reader, and a changed header

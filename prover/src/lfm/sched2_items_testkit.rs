@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// The next full check begun fails, whatever its program (process wide).
+pub(crate) static FAIL_NEXT_CHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A check that failed, left unjoined as a failed prove leaves it.
+#[cfg(all(feature = "designb-v3", feature = "cuda", feature = "test-security"))]
+pub(crate) fn leave_a_failed_check() {
+    checks().push(std::thread::spawn(|| Err("failed by a test".into())));
+}
+
 /// The reduction of every template from its items (in this block).
 pub(crate) fn reductions(items: &mut [It], tmpls: &[impl AsRef<Tmpl>]) -> Vec<Red> {
     reductions_but(items, tmpls, &[])

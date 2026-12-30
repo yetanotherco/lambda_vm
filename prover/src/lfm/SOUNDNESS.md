@@ -279,7 +279,7 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   read, and a read of one of the body's own cells comes after its write. What
   a body reads by a fixed address is a release constant; everything else it
   reads from outside is a word of its leaf. The rows are the compiler's, so
-  (U′) holds inside the body by the layout above. The file (`DBROM004`)
+  (U′) holds inside the body by the layout above. The file (`DBROM005`)
   starts with an index: per body its id, length and BLAKE3. The verifier key
   pins the index digest (over a domain string, the index and the format
   constants: the canonical tier rule and the release constant list), and the
@@ -293,19 +293,19 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   (`verify::check_premises`): no leaf writes address 0; the leaves' write
   extents, in program order, go upwards without overlap, so two leaves never
   write one address; every outside read starts above 0 and lies inside what the
-  leaves before it wrote. A leaf whose body the file does not hold is refused.
-  Only under the empty ROM, of a program with no libraries, does the walk take
-  the body it derived itself from its own emission of that leaf
-  (`sched2::local_bodies`), and never one that a stored group names. The rule
-  looks at the ROM alone, not at the command: under a non-empty ROM a body it
-  lacks is refused, by `verify` and by a program package alike.
+  leaves before it wrote. The walk derives the body of every leaf it emits. One
+  that a file holds is compared with it in full; one that no file holds is the
+  derived body itself (`sched2::local_bodies`), under the empty ROM and any
+  other alike. For an emitted leaf a ROM is a second copy to compare with, not
+  a source. A body that a stored group names is not emitted there and is never
+  taken from the walk.
   A package made over a ROM shared by programs has a second file, of the bodies
   the program's own runs need and that ROM lacks. The program key pins it, and
   it is read by the same rules, its pin first
-  (`verify::with_own_bodies`); a template both files hold is refused, and so is
-  a leaf whose body neither holds. A leaf the walk emits is compared in full with
-  the body held for it, from either file. A template that a macro or bundle
-  record names is not emitted, so its body is the shared ROM's or the proof is
+  (`verify::with_own_bodies`); a template both files hold is refused. A leaf the
+  walk emits is compared in full with the body held for it, from either file. A
+  template that a macro or bundle record names is not emitted, so its body is
+  the shared ROM's or the proof is
   refused (`sched2::local_bodies`); a stored template with a leaf in the
   program's own file is not loaded, and its calls run their body.
 - *Records shared by programs.* The keys of a K / C record and of a release
@@ -338,8 +338,10 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   requires the shipped items to equal a fresh search.
 
 So a read of address 0 is refused at one of two places. A 0 fixed inside a body
-is refused when the file of bodies is made, and only there: the columns hold it
-as a constant, which no later check looks at. A 0 that reaches a leaf through a
+is refused where the body is derived, by whoever makes the file of bodies and by
+the verifier for each leaf it emits. A body that only a record names was derived
+when the file was made, and only then: the columns hold the 0 as a constant,
+which no later check looks at. A 0 that reaches a leaf through a
 word (a leaf's own words, a stored group's arguments, a template's ports, a
 range leaf's words on two cards) is refused for every proof, by the checks
 between leaves.

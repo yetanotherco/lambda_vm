@@ -181,16 +181,19 @@ tunnel to keep inputs confidential.
 
 `prove` sizes its host memory to a target: by default the smaller of the cgroup's memory limit and the
 machine's `MemTotal`, less 10 GiB. Every table stays in memory until it is opened, so the target does not lower what a
-block takes: a block whose forecast passes it is refused by name during the execution, with the forecast, the target
-and the host's memory, and a series goes on with the next block. To leave room for other processes, set the target
-yourself:
+block takes: a block whose forecast passes it is refused by name, with the forecast, the target and the host's memory,
+and a series goes on with the next block. The forecast grows with the guest's cycles and with the tables of its keccak
+and accelerator calls. Its cycles are checked while the block executes, its tables when the execution has ended and
+before the last of them are built. Later still, if the card has no room for part of a proof, that part is built in host
+memory, tens of GiB at a time; it is refused first when it would pass the target, which can be tens of seconds into the
+block. To leave room for other processes, set the target yourself:
 
 ```sh
 LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB=24 cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof
 ```
 
 The value is in GiB (fractions allowed); the proof's bytes do not depend on it. The `BLOCK MEMORY PLAN` line on stderr
-gives the forecast and the target. The check runs for one card with the production options; elsewhere a
+gives the forecast and the target. These checks run for one card with the production options; elsewhere a
 `BLOCK MEMORY WARNING` line says that a block is past the target, and the block goes on. Dropping tables and rebuilding
 them for the openings (live regeneration, `LAMBDA_VM_BLOCK_REGEN`) is off in this version. The old name
 `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
@@ -242,6 +245,11 @@ at the group's point and compares the resulting digest with the one the final
 proof publishes. It then verifies the final proof and checks the statement's
 claim. An optional `--compression` requires the file to declare that level.
 
+ROM (read-only memory, by analogy): a pre-made table of level-1 code pieces (bodies), looked up by id,
+pinned by the program key and only ever read. This is not the guest program's ROM in the sense other zkVMs
+use the word (the table of the guest's own instructions); it holds pieces of the recursion's level-1
+program.
+
 The same verifier accepts tight range archives from `prove --topology`, which
 uses the same compression flag, environment word and default. The range archive
 carries its canonical leaf map and each leaf's grouped evaluation points.
@@ -263,7 +271,7 @@ in one and which digest to compare.
 cli vm-key -o <VM.key> [--prover-stamp <HEX>]          # the VM's key: names no program
 cli build-stamp                                        # a build's stamp, for --prover-stamp
 cli program-key <VM.key> <guest.elf> --digest|--output-len 0|32|192|--ethrex -o <PACKAGE>
-                [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>]
+                [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>] [--compression 1|2|3|4]
                 [--rom <FILE> --macros <FILE>]         # shared by programs; --tiers and --input may go with them
 cli check-package <PACKAGE> [--input <FILE>]...        # derive its roots, tier entries and own bodies again
                 [--rom <FILE> --macros <FILE>]         # your copies of the shared files it was made with
@@ -274,8 +282,9 @@ cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only
                 [--chain-config-hash <HEX>] [--time]
 ```
 
-A package is written whole or not at all, and never over another one or over a file (an empty
-directory that another process makes at its place in the last moment is replaced).
+Nobody opens part of a package: it is made beside its place and renamed (after a power loss, make it
+again). It is never written over another one or over a file (an empty directory that another process
+makes at its place in the last moment is replaced).
 
 `prove-program` takes new files only. Before proving it refuses a proof or an output that exists, a path
 that does not end in a file name, a name in `.tmp` or `.link` (its temporary files have such names) and
@@ -288,7 +297,7 @@ that ignores it, are refused only after the prove.
 
 `import-release` copies the release's files and refuses a release that can't do what the package claims:
 no one-card tier file, another compression, a file cut short, or two bundles not made from the same
-recordings.
+recordings. How those files are made: [Making a tuned release](../../docs/tuned_release.md).
 
 ### Prove across machines
 

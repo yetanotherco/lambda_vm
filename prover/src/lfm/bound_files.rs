@@ -203,7 +203,7 @@ pub(crate) fn alone(name: &str, vars: &[(&str, &std::ffi::OsStr)]) -> bool {
         run.env_remove(env);
     }
     let out = run
-        .args([name, "--exact", "--nocapture"])
+        .args([name, "--exact", "--nocapture", "--include-ignored"])
         .env(CHILD, "1")
         .envs(vars.iter().copied())
         .output()

@@ -31,8 +31,8 @@ fn a_package_is_made_proved_and_verified() {
             "import a library that does not fit" => import_unfit(&dir),
             "verify the import" => verify(&dir, "imported.pkg"),
             "verify a wrong length" => verify_a_wrong_length(&dir),
-            "prove short" => prove_short(&dir),
-            "verify short" => verify_short(&dir),
+            "prove what the files lack" => prove_uncovered(&dir),
+            "verify what the files lack" => verify_uncovered(&dir),
             other => panic!("no role {other}"),
         };
     }
@@ -51,8 +51,8 @@ fn a_package_is_made_proved_and_verified() {
         "import",
         "verify the import",
         "verify a wrong length",
-        "prove short",
-        "verify short",
+        "prove what the files lack",
+        "verify what the files lack",
     ] {
         let mut vars = vec![
             (ROLE, role.as_ref()),
@@ -155,7 +155,8 @@ fn make(dir: &Path) {
 }
 
 /// A package over a ROM shared by programs, which lacks three bodies of the run, and a copy whose file
-/// of own bodies lacks one of the three, pinned again by its key.
+/// of own bodies holds none of the three, pinned again by its key: no file holds what the run needs, as
+/// when a block has leaves of a form that neither the ROM's statements nor the package's runs had.
 fn make_shared(dir: &Path) {
     let (shared, all, own) = tests::shared_but_three(&guest(), INPUT);
     let new = NewProgram {
@@ -173,18 +174,20 @@ fn make_shared(dir: &Path) {
     let made = create(&vm, &new, &package).expect("made");
     assert_eq!(made.own_bodies, 3);
 
-    let short = dir.join("short.pkg");
-    std::fs::create_dir_all(short.join("files")).unwrap();
-    std::fs::copy(package.join("guest.elf"), short.join("guest.elf")).unwrap();
+    let lacks = dir.join("lacks.pkg");
+    std::fs::create_dir_all(lacks.join("files")).unwrap();
+    std::fs::copy(package.join("guest.elf"), lacks.join("guest.elf")).unwrap();
     for file in std::fs::read_dir(package.join("files")).unwrap() {
         let file = file.unwrap();
-        std::fs::copy(file.path(), short.join("files").join(file.file_name())).unwrap();
+        std::fs::copy(file.path(), lacks.join("files").join(file.file_name())).unwrap();
     }
-    let two = own_file(&tests::part(&all, &own[..2]));
+    let none = own_file(&tests::part(&all, &[]));
     let mut key = ProgramKey::from_bytes(&read(&package.join("program.key")).unwrap()).unwrap();
-    key.own_bodies = Some(host::index_pin(&two).unwrap());
-    write(&short.join("files").join(OWN_BODIES), &two).unwrap();
-    write(&short.join("program.key"), &key.to_bytes()).unwrap();
+    key.own_bodies = Some(host::index_pin(&none).unwrap());
+    write(&lacks.join("files").join(OWN_BODIES), &none).unwrap();
+    write(&lacks.join("program.key"), &key.to_bytes()).unwrap();
+    let ids: String = own.iter().map(|h| format!("{h:032x}\n")).collect();
+    write(&dir.join("lacking"), ids.as_bytes()).unwrap();
 }
 
 /// The program's proof under the package imported for another length of output.
@@ -195,21 +198,36 @@ fn verify_a_wrong_length(dir: &Path) {
     assert!(e.contains("the proof states 48 public bytes"), "{e}");
 }
 
-/// The prove refuses, before level 1 is proved, a run whose bodies the package does not hold.
-fn prove_short(dir: &Path) {
-    let prover = Prover::bind(&dir.join("short.pkg")).expect("bound to prove");
-    let run = prove_blake3_block_compression(prover.elf(), INPUT, prover.compression(), true);
-    let e = run.err().expect("a body is missing");
-    assert!(e.contains("this run needs 1 level-1 bodies"), "{e}");
-    assert!(e.contains("refused before level 1 is proved"), "{e}");
+/// ★ A run is proved under a package whose files lack bodies that it needs.
+fn prove_uncovered(dir: &Path) {
+    let prover = Prover::bind(&dir.join("lacks.pkg")).expect("bound to prove");
+    let level = prover.compression();
+    let run = prove_blake3_block_compression(prover.elf(), INPUT, level, true).expect("proved");
+    let file = BlockLevelsFile::of_compression(&run, level).unwrap();
+    let proof = file.to_published_bytes(level).unwrap();
+    write(&dir.join("proof of what the files lack"), &proof).unwrap();
 }
 
-/// A verifier of the package that lacks a body refuses the proof the whole package takes.
-fn verify_short(dir: &Path) {
-    let proof = read(&dir.join("proof")).unwrap();
-    let verifier = Verifier::bind(&dir.join("short.pkg")).expect("bound to verify");
-    let e = verifier.verify_output(&proof, INPUT).unwrap_err();
-    assert!(e.contains("level 1 has 1 templates"), "{e}");
+/// ★ And verified: the walk takes the three bodies it derived. So is the proof made under the package
+/// that holds them. An altered output is refused as ever.
+fn verify_uncovered(dir: &Path) {
+    let verifier = Verifier::bind(&dir.join("lacks.pkg")).expect("bound to verify");
+    let walks = || super::super::kc_bundle::GATE_WALKS.lock().unwrap();
+    *walks() = Some(Default::default());
+    for name in ["proof of what the files lack", "proof"] {
+        let proof = read(&dir.join(name)).unwrap();
+        verifier.verify_output(&proof, INPUT).expect("verified");
+        let e = verifier.verify_output(&proof, b"another").unwrap_err();
+        assert!(e.contains("is not the one the proof states"), "{e}");
+    }
+    let counted = walks().take().expect("the walks' count");
+    let ids = counted.local.iter().map(|h| format!("{h:032x}\n"));
+    let taken: String = ids.collect();
+    let lacking = String::from_utf8(read(&dir.join("lacking")).unwrap()).unwrap();
+    assert_eq!(taken, lacking, "the bodies the walks took themselves");
+    // A release gate over such a proof fails: a release's ROM is to hold every body.
+    let e = counted.every_template_held("a proof").unwrap_err();
+    assert!(e.contains("the ROM lacks 3 templates"), "{e}");
 }
 
 /// The one proof, made under the package over a shared ROM. The other packages of the program pin the

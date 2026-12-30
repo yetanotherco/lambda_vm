@@ -326,6 +326,85 @@ impl GroupRec {
     }
 }
 
+/// One recording `norm` of `key`, made under the commit label `label`, in a lean memo: its digest alone at
+/// first, the record when a second one agrees, nothing once one differs. A release memo's record
+/// ([`Disk::Write`]) is also undone by a later one that differs: a key is written when all its recordings
+/// agree, so the order they come in decides nothing.
+fn recorded(
+    memo: &Memo,
+    disk: Disk<'_>,
+    key: &str,
+    mut norm: GroupRec,
+    label: u64,
+    instance: bool,
+    gst: &mut Stats,
+) -> Result<(), String> {
+    let d = norm.digest_wo_label();
+    let mut m = memo.lock().unwrap();
+    match m.remove(key) {
+        None => {
+            m.insert(key.to_string(), MemoState::Seen(d, label));
+            gst.recorded += 1;
+        }
+        Some(MemoState::Seen(d0, l0)) if d0 == d => {
+            norm.label_fixed = !instance && l0 == label;
+            match disk {
+                #[cfg(test)]
+                Disk::Write(store) => {
+                    store.append(key, &norm).map_err(|e| e.to_string())?;
+                    m.insert(key.to_string(), MemoState::Stored(d));
+                }
+                _ => {
+                    m.insert(key.to_string(), MemoState::Confirmed(Arc::new(norm)));
+                }
+            }
+            gst.confirmed_now += 1;
+        }
+        #[cfg(test)]
+        Some(MemoState::Stored(d0)) => {
+            let state = if d0 == d {
+                MemoState::Stored(d0)
+            } else {
+                if let Disk::Write(store) = disk {
+                    store.forget(key);
+                }
+                gst.inconsistent += 1;
+                MemoState::Inconsistent
+            };
+            m.insert(key.to_string(), state);
+        }
+        Some(MemoState::Confirmed(c)) => {
+            let c = if c.label_fixed && c.label != label && c.digest_wo_label() == d {
+                let mut n = (*c).clone();
+                n.label_fixed = false;
+                Arc::new(n)
+            } else {
+                c
+            };
+            m.insert(key.to_string(), MemoState::Confirmed(c));
+        }
+        Some(prev) => {
+            #[cfg(test)]
+            if let MemoState::Seen(_, l0) = &prev
+                && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
+            {
+                println!(
+                    "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
+                    macro_key_class(key).unwrap_or('?'),
+                    label,
+                    norm.runs.len(),
+                    norm.addrs,
+                    key.split('|').next().unwrap_or("")
+                );
+            }
+            let _ = prev;
+            m.insert(key.to_string(), MemoState::Inconsistent);
+            gst.inconsistent += 1;
+        }
+    }
+    Ok(())
+}
+
 /// The confirmed record of `a` and `b` (one key, two recordings): equal structure and words;
 /// for a value-captured group (`slots_free`) the literal lanes may differ and are dropped (the
 /// instance's own run gives them). Literal lanes that differ otherwise do not confirm (the label
@@ -358,9 +437,9 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
 pub(crate) enum MemoState {
     /// A lean memo's first recording: its digest (label aside) and label, nothing held.
     Seen(u128, u64),
-    /// A confirmed record written to the release memo file ([`Disk::Write`]), nothing held.
+    /// A confirmed record written to the release memo file ([`Disk::Write`]): its digest alone.
     #[cfg(test)]
-    Stored,
+    Stored(u128),
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
     Inconsistent,
@@ -1261,9 +1340,8 @@ fn derive_leaf(
     }
     let val0 = body.val0;
     // A body already held under `h` (the release ROM's on the verifier) is what every later step
-    // reads by `h`, and `h` is 128 bits: the held body must be the template derived here, in full
-    // (its rows and cells, which `h` hashes, and its widths, first value word and word count,
-    // which it does not), or a body that only shares the id would stand in for the leaf's.
+    // reads by `h`, and `h` is 128 bits: the held body must be the template derived here, in full,
+    // or a body that only shares the id would stand in for the leaf's.
     match rom.lock().unwrap().entry(h) {
         std::collections::hash_map::Entry::Occupied(held) => {
             if let Some(held) = held.get()
@@ -3013,66 +3091,8 @@ fn walk_parts(
                             {
                                 norm.slots.clear();
                             }
-                            let d = norm.digest_wo_label();
-                            let mut m = ctx.memo.lock().unwrap();
-                            match m.remove(key) {
-                                None => {
-                                    m.insert(key.clone(), MemoState::Seen(d, rec.label));
-                                    gst.recorded += 1;
-                                }
-                                Some(MemoState::Seen(d0, l0)) if d0 == d => {
-                                    norm.label_fixed = !instance && l0 == rec.label;
-                                    match ctx.disk {
-                                        #[cfg(test)]
-                                        Disk::Write(store) => {
-                                            store.append(key, &norm).map_err(|e| e.to_string())?;
-                                            m.insert(key.clone(), MemoState::Stored);
-                                        }
-                                        _ => {
-                                            m.insert(
-                                                key.clone(),
-                                                MemoState::Confirmed(Arc::new(norm)),
-                                            );
-                                        }
-                                    }
-                                    gst.confirmed_now += 1;
-                                }
-                                #[cfg(test)]
-                                Some(MemoState::Stored) => {
-                                    m.insert(key.clone(), MemoState::Stored);
-                                }
-                                Some(MemoState::Confirmed(c)) => {
-                                    let c = if c.label_fixed
-                                        && c.label != rec.label
-                                        && c.digest_wo_label() == d
-                                    {
-                                        let mut n = (*c).clone();
-                                        n.label_fixed = false;
-                                        Arc::new(n)
-                                    } else {
-                                        c
-                                    };
-                                    m.insert(key.clone(), MemoState::Confirmed(c));
-                                }
-                                Some(prev) => {
-                                    #[cfg(test)]
-                                    if let MemoState::Seen(_, l0) = &prev
-                                        && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
-                                    {
-                                        println!(
-                                            "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
-                                            classes_of.get(i).copied().unwrap_or('?'),
-                                            rec.label,
-                                            rec.runs.len(),
-                                            rec.addrs,
-                                            key.split('|').next().unwrap_or("")
-                                        );
-                                    }
-                                    let _ = prev;
-                                    m.insert(key.clone(), MemoState::Inconsistent);
-                                    gst.inconsistent += 1;
-                                }
-                            }
+                            let label = rec.label;
+                            recorded(ctx.memo, ctx.disk, key, norm, label, instance, &mut gst)?;
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
                         let mut m = ctx.memo.lock().unwrap();
@@ -3108,8 +3128,8 @@ fn walk_parts(
                                 gst.inconsistent += 1;
                             }
                             #[cfg(test)]
-                            Some(MemoState::Stored) => {
-                                m.insert(key.clone(), MemoState::Stored);
+                            Some(MemoState::Stored(d)) => {
+                                m.insert(key.clone(), MemoState::Stored(d));
                             }
                             Some(MemoState::Confirmed(c)) => {
                                 // A label-fixed record met another label: fit from the two.
@@ -3790,8 +3810,8 @@ pub(crate) struct EntryWalk {
     /// Template ids neither the release ROM holds nor this walk may take from its own derivation
     /// ([`local_bodies`]), distinct, in id order.
     pub(crate) missing: Vec<u128>,
-    /// The templates this walk emitted and derived itself, for a program whose ROM is empty; `None`
-    /// under any other ROM, which is to hold every template.
+    /// The files' bodies with the ones this walk emitted that neither holds ([`local_bodies`]); `None`
+    /// when they hold every one.
     pub(crate) local: Option<(RomMap, FactsMap)>,
     /// The units of page order version 2: each group's leaves (the non-empty ones).
     pub(crate) units: Vec<(usize, usize)>,
@@ -3800,17 +3820,17 @@ pub(crate) struct EntryWalk {
     pub(crate) v2: Option<units::V2>,
 }
 
-/// ★ The bodies of the templates `lacking` the release ROM (`rom`, `facts`) that this walk emitted:
-/// each one the body the walk's own emitter gave and [`derive_leaf`] checked and kept under its id,
-/// which is what a ROM's copy stands for. The ROM and the facts with them, and the ids still
-/// missing. An id that a macro record or a piece template NAMES was not emitted here, so it is
-/// never taken from the walk's bodies, whatever else derived it: it stays missing, and refused.
+/// ★ The templates `lacking` in the shared ROM that this walk emitted: what neither file holds is taken
+/// from the walk. `rom` and `facts` are the shared ROM's bodies with those of the program's own file.
 ///
-/// Only the empty ROM, of a program with no libraries, lacks them by design. Any other is to hold every
-/// template its blocks need, with the pinned file of the program's own bodies where one is bound.
-/// `rom` holds those too and `lacking` counts them as lacking: such a body stands for a template the
-/// walk emitted, which was held to it in full, and stays missing where a record names it. Each
-/// template in neither file stays missing.
+/// The walk derived a body for each template it emitted ([`derive_leaf`]): one that a file holds was
+/// compared with it in full, and one that no file holds is that derived body itself, which is what a
+/// file's copy stands for. So a block whose leaves have a form no file met is verified like any other.
+/// An id that a macro record or a piece template NAMES was not emitted there: it is never taken from the
+/// walk nor from the program's own file, whatever else derived it. It stays missing, and refused.
+///
+/// The ROM and the facts with the bodies taken (`None`: none was needed), and the ids still missing.
+/// The release gate counts the bodies taken and fails on one: a release's ROM is to hold them all.
 fn local_bodies(
     held: &Rom,
     parts: &WalkParts,
@@ -3829,23 +3849,23 @@ fn local_bodies(
             named.extend(c.info.rec.runs.iter().map(|r| (r.body, ())));
         }
     }
-    if !rom.is_empty() {
-        let stays = |h: &u128| named.contains_key(h) || !rom.contains_key(h);
-        return (None, lacking.into_iter().filter(stays).collect());
-    }
     let held = held.lock().unwrap();
-    let (mut rom, mut facts) = (rom.clone(), facts.clone());
+    let mut with: Option<(RomMap, FactsMap)> = None;
     let mut missing = Vec::new();
     for h in lacking {
-        match held.get(&h) {
-            Some(Some(body)) if !named.contains_key(&h) => {
-                facts.insert(h, super::verify::Facts::of(body));
-                rom.insert(h, Arc::clone(body));
-            }
-            _ => missing.push(h),
+        if named.contains_key(&h) {
+            missing.push(h);
+        } else if !rom.contains_key(&h) {
+            let Some(Some(body)) = held.get(&h) else {
+                missing.push(h);
+                continue;
+            };
+            let (rom, facts) = with.get_or_insert_with(|| (rom.clone(), facts.clone()));
+            facts.insert(h, super::verify::Facts::of(body));
+            rom.insert(h, Arc::clone(body));
         }
     }
-    (Some((rom, facts)), missing)
+    (with, missing)
 }
 
 /// The units of page order version 2 of a walk: each group's leaves, the non-empty ones.
@@ -4013,10 +4033,10 @@ pub(crate) fn schedule_entries(
         Some((rom, facts, _)) => local_bodies(ctx.rom, &parts, missing, (rom, facts)),
         None => (None, missing),
     };
-    if let Some((rom, _)) = &local {
+    if let (Some((with, _)), Some((held, ..))) = (&local, units_with) {
         super::super::kc_bundle::gate_walk(|w| {
             w.local
-                .extend(rom.keys().filter(|h| !release.contains(h)).copied());
+                .extend(with.keys().filter(|h| !held.contains_key(h)).copied());
         });
     }
     let v2 = match units_with {
@@ -4073,7 +4093,7 @@ fn macro_key_class(key: &str) -> Option<char> {
 }
 
 /// The magic of a release macro file ([`macros_bytes`], [`MacroFile`]).
-const MACROS_MAGIC: &[u8; 8] = b"DBMAC005";
+const MACROS_MAGIC: &[u8; 8] = b"DBMAC006";
 
 /// The width in bytes of the suite's macro digests (the header's and each record's). A file
 /// states its width (the byte after the magic); a file of another width is refused by name.
@@ -4097,8 +4117,8 @@ enum MacroPart {
 /// chosen (BLAKE3 in its derive-key mode, a context per part).
 fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
     let mut h = blake3::Hasher::new_derive_key(match part {
-        MacroPart::Header => "lambda-vm DBMAC005 header",
-        MacroPart::Record => "lambda-vm DBMAC005 record",
+        MacroPart::Header => "lambda-vm DBMAC006 header",
+        MacroPart::Record => "lambda-vm DBMAC006 record",
     });
     for p in pieces {
         h.update(p);
@@ -4365,27 +4385,27 @@ impl MacroTop {
         Self::read(MacroSrc::File(f), len)
     }
 
-    /// ★ A `DBMAC005` file (little endian) starts with the magic, the width of its digests (one
+    /// ★ A `DBMAC006` file (little endian) starts with the magic, the width of its digests (one
     /// byte, the suite's [`MACRO_DIGEST`]), the header's digest ([`macro_header_digest`]) and the
     /// header's length; then the header ([`MacroFile::of_top`]) and the records. Reads the header
-    /// and checks it against the stated digest. Refuses a `DBMAC003` or `DBMAC004` file by name, a file of
+    /// and checks it against the stated digest. Refuses a `DBMAC003`, `DBMAC004` or `DBMAC005` file by name, a file of
     /// another digest width by name, a truncated top or header, a header digest that differs and
     /// a read the system refuses (its error named).
     fn read(src: MacroSrc, len: usize) -> Result<Self, String> {
         let top = src
             .read(0, MACROS_TOP.min(len))
             .map_err(|e| format!("reading its first bytes: {e}"))?;
-        for old in ["DBMAC003", "DBMAC004"] {
+        for old in ["DBMAC003", "DBMAC004", "DBMAC005"] {
             if top.starts_with(old.as_bytes()) {
-                return Err(format!("a {old} file: this verifier reads DBMAC005 only"));
+                return Err(format!("a {old} file: this verifier reads DBMAC006 only"));
             }
         }
         if top.len() < 9 || &top[..8] != MACROS_MAGIC {
-            return Err("not a DBMAC005 file".into());
+            return Err("not a DBMAC006 file".into());
         }
         if top[8] as usize != MACRO_DIGEST {
             return Err(format!(
-                "a DBMAC005 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
+                "a DBMAC006 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
                 top[8]
             ));
         }
@@ -4414,7 +4434,7 @@ impl MacroTop {
     }
 }
 
-/// A release macro file (`DBMAC005`). [`MacroTop`] reads and checks its header against the
+/// A release macro file (`DBMAC006`). [`MacroTop`] reads and checks its header against the
 /// header's digest (the digest a verifier key pins); [`Self::of_top`] parses it and indexes every
 /// key. A record is read, checked against its digest in the header, decoded and checked the first
 /// time it is asked for ([`Self::get`]), and kept: a verify reads, hashes and decodes only the few
@@ -4510,7 +4530,7 @@ impl MacroFile {
     }
 
     /// The templates the file's records name.
-    #[cfg(feature = "designb-v3")]
+    #[cfg(all(test, feature = "designb-v3"))]
     pub(crate) fn named_templates(&self) -> Result<std::collections::HashSet<u128>, String> {
         let mut out = std::collections::HashSet::new();
         for key in self.keys() {
@@ -4736,9 +4756,9 @@ mod tests {
     }
     use super::*;
 
-    /// ★ A template the ROM lacks is taken from the walk's own bodies only when the ROM is the empty
-    /// one, a group the walk emitted has it and no macro record names it; else it stays missing, and
-    /// the proof is refused.
+    /// ★ A template that neither file holds is taken from the walk's own bodies when a group the walk
+    /// emitted has it and no record names it, under the empty ROM and any other alike; else it stays
+    /// missing, and the proof is refused. The program's own file serves emitted templates alone.
     #[test]
     fn only_an_emitted_template_is_taken_from_the_walk() {
         let body = |n: u64| {
@@ -4787,7 +4807,7 @@ mod tests {
         let ids = || vec![0xa, 0xb, 0xc];
         let take = |held: &Rom, p: &WalkParts| {
             let (local, missing) = local_bodies(held, p, ids(), (&rom, &facts));
-            let (r, f) = local.expect("templates were lacking");
+            let (r, f) = local.unwrap_or_default();
             assert_eq!(r.len(), f.len());
             (r.len(), missing)
         };
@@ -4804,23 +4824,79 @@ mod tests {
             none.is_none() && missing.is_empty(),
             "a full ROM is read as before"
         );
-        // A tuned ROM, holding one of them: what it lacks is refused, emitted here or not.
-        let tuned: RomMap = [(0xa, body(1).unwrap())].into_iter().collect();
-        let under = |rom: &RomMap, captured: bool, lacking: Vec<u128>| {
+        // What a walk takes under a ROM that holds bodies, and what stays missing.
+        held.lock().unwrap().insert(0xb, body(2));
+        let under = |rom: &[u128], captured: bool, lacking: Vec<u128>| {
+            let rom: RomMap = rom.iter().map(|h| (*h, body(1).unwrap())).collect();
+            let facts: FactsMap = rom
+                .iter()
+                .map(|(h, b)| (*h, super::super::verify::Facts::of(b)))
+                .collect();
             let parts = parts(vec![group(false), group(captured)]);
-            let (none, missing) = local_bodies(&held, &parts, lacking, (rom, &facts));
-            assert!(none.is_none(), "nothing of the walk's is taken");
-            missing
+            let (with, missing) = local_bodies(&held, &parts, lacking, (&rom, &facts));
+            let mut taken: Vec<u128> = with.map_or_else(Vec::new, |(r, f)| {
+                assert!(rom.keys().all(|h| r.contains_key(h) && f.contains_key(h)));
+                assert_eq!(r.len(), f.len());
+                r.keys().filter(|h| !rom.contains_key(h)).copied().collect()
+            });
+            taken.sort_unstable();
+            (taken, missing)
         };
-        assert_eq!(under(&tuned, false, vec![0xc]), [0xc]);
-        // A program's own bodies beside a shared ROM (`rom` holds them, and they count as lacking the
-        // shared one): they stand for the emitted templates, never for one a record names.
-        let with_own: RomMap = [(0xa, body(1).unwrap()), (0xc, body(3).unwrap())]
-            .into_iter()
-            .collect();
-        assert!(under(&with_own, false, vec![0xc]).is_empty());
-        assert_eq!(under(&with_own, true, vec![0xc]), [0xc]);
-        assert_eq!(under(&with_own, false, vec![0xb, 0xc]), [0xb]);
+        // A ROM of one: the emitted templates it lacks are taken; a record's are refused.
+        assert_eq!(under(&[0xa], false, vec![0xc]), (vec![0xc], vec![]));
+        assert_eq!(
+            under(&[0xa], false, vec![0xb, 0xc]),
+            (vec![0xb, 0xc], vec![])
+        );
+        assert_eq!(under(&[0xa], true, vec![0xc]), (vec![], vec![0xc]));
+        // A template the walk never derived is refused under it too.
+        assert_eq!(under(&[0xa], false, vec![0xc, 0xd]), (vec![0xc], vec![0xd]));
+        // The program's own (`rom` holds it, and it counts as lacking in the shared one): it stands for
+        // the emitted template, never for one that a record names.
+        assert_eq!(under(&[0xa, 0xc], false, vec![0xc]), (vec![], vec![]));
+        assert_eq!(under(&[0xa, 0xc], true, vec![0xc]), (vec![], vec![0xc]));
+        assert_eq!(
+            under(&[0xa, 0xc], false, vec![0xb, 0xc]),
+            (vec![0xb], vec![])
+        );
+    }
+
+    /// ★ The release memo holds a key's record when it was recorded twice or more and all agree, whatever
+    /// the order: one that differs drops it, also after two that agreed.
+    #[test]
+    fn a_memo_record_needs_all_its_recordings_to_agree() {
+        let path = std::env::temp_dir().join(format!("memo-rule-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let store = MemoStore::create(path, None).expect("the memo file");
+        let memo: Memo = Mutex::new(HashMap::new());
+        let mut gst = Stats::default();
+        let cases: [(&str, &[u32], bool); 7] = [
+            ("one", &[1], false),
+            ("two", &[1, 1], true),
+            ("three", &[1, 1, 1], true),
+            ("last differs", &[1, 1, 2], false),
+            ("second differs", &[1, 2, 1], false),
+            ("first differs", &[2, 1, 1], false),
+            ("agree again after", &[1, 1, 2, 1, 1], false),
+        ];
+        for (key, recordings, _) in &cases {
+            for (n, reps) in recordings.iter().enumerate() {
+                let (rec, disk) = (kcclose::test_rec(*reps), Disk::Write(&store));
+                recorded(&memo, disk, key, rec, n as u64, false, &mut gst).expect("recorded");
+            }
+        }
+        let held = cases.iter().filter(|c| c.2).count();
+        assert_eq!(store.finish().unwrap().0, held);
+        assert_eq!(store.counted().0, held);
+        let back = MemoIndex::open(path).expect("the index");
+        for (key, _, written) in &cases {
+            assert_eq!(back.has(key), *written, "{key}");
+        }
+        let read = back.read("two").expect("held").expect("reads");
+        assert_eq!(read.runs, kcclose::test_rec(1).runs);
+        for end in ["", ".idx"] {
+            std::fs::remove_file(format!("{path}{end}")).unwrap();
+        }
     }
 
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding
@@ -4959,7 +5035,7 @@ mod tests {
         assert!(refused(&d).contains(differs));
         let mut d = good.clone();
         d[8] = 40;
-        assert!(refused(&d).contains("a DBMAC005 file of 40-byte digests"));
+        assert!(refused(&d).contains("a DBMAC006 file of 40-byte digests"));
         // The header's digest is of its own domain: the same bytes hashed as a record (or with
         // plain BLAKE3) are not it.
         let hl = u64::from_le_bytes(good[MACROS_TOP - 8..MACROS_TOP].try_into().unwrap()) as usize;
@@ -4970,9 +5046,9 @@ mod tests {
         assert_ne!(*blake3::hash(head).as_bytes(), header);
         let mut d = good.clone();
         d[0] = b'X';
-        assert!(refused(&d).contains("not a DBMAC005 file"));
+        assert!(refused(&d).contains("not a DBMAC006 file"));
         let mut d = good.clone();
-        for old in ["DBMAC003", "DBMAC004"] {
+        for old in ["DBMAC003", "DBMAC004", "DBMAC005"] {
             d[..8].copy_from_slice(old.as_bytes());
             assert!(refused(&d).contains(&format!("a {old} file")));
         }
@@ -5518,14 +5594,23 @@ mod tests {
         let mut rows = fresh();
         rows.rows[c] += 1;
         refused(rows, "another row count");
-        // The id hashes a chip's rows and cells but not its width.
+        // ★ The id covers what a template states beside its cells: three bodies of the same cells
+        // that differ in one such field each have three ids, none of them the honest one's.
+        let id = |change: fn(&mut Body, usize)| {
+            let mut b = fresh();
+            change(&mut b, c);
+            super::super::body_id(&b)
+        };
+        let ids = [
+            h,
+            id(|b, c| b.width[c] += 1),
+            id(|b, _| b.val0 += 1),
+            id(|b, _| b.n_words += 1),
+        ];
+        let distinct: std::collections::BTreeSet<u128> = ids.into_iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "{ids:032x?}");
         let mut wide = fresh();
         wide.width[c] += 1;
-        assert_eq!(
-            super::super::body_id(&wide),
-            h,
-            "the width is not in the id"
-        );
         refused(wide, "another width");
     }
 
@@ -6074,7 +6159,7 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -6150,7 +6235,7 @@ mod tests {
                 );
                 ix
             });
-        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC005` file), the verifier's
+        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC006` file), the verifier's
         // walk with them: frozen, K and C groups captured on a hit.
         let macros = std::env::var("S2_MACROS").ok().map(|path| {
             let m = parse_macros(&std::fs::read(&path).expect("the macro file"))
@@ -6849,7 +6934,7 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -6871,17 +6956,17 @@ mod tests {
         let back = MemoIndex::open(&out).expect("read the memo index back");
         let stored = m
             .iter()
-            .filter(|(_, v)| matches!(v, MemoState::Stored))
+            .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
             .count();
         let first = m
             .iter()
-            .find(|(_, v)| matches!(v, MemoState::Stored))
+            .find(|(_, v)| matches!(v, MemoState::Stored(_)))
             .map(|(k, _)| k.clone());
         let same = back.len() == saved
             && stored == all_records
             && m.iter()
-                .filter(|(_, v)| matches!(v, MemoState::Stored))
-                .filter(|(k, _)| store.only.as_ref().is_none_or(|o| o.contains(*k)))
+                .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
+                .filter(|(k, _)| store.writes(k))
                 .all(|(k, _)| back.has(k))
             && first
                 .filter(|k| back.has(k))

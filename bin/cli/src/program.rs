@@ -70,8 +70,8 @@ pub enum ProgramCommand {
         #[arg(long, conflicts_with = "tier_rungs", value_hint = ValueHint::FilePath)]
         tiers: Option<PathBuf>,
         /// Take this ROM of level-1 bodies, made once for every program, in place of the VM's empty
-        /// one. The bodies the program's runs need and the ROM lacks go in a file of the package; a
-        /// proof that needs another is refused by name
+        /// one. The bodies the program's runs need and the ROM lacks go in a file of the package; one
+        /// that neither holds is derived by the verifier itself
         #[arg(long, requires = "macros", value_hint = ValueHint::FilePath)]
         rom: Option<PathBuf>,
         /// Take this macro library, made once for every program with the ROM
@@ -167,9 +167,6 @@ pub enum ProgramCommand {
     },
 
     /// Prove a package's program
-    ///
-    /// A run that needs a level-1 body in no file of the package, which the verifier would refuse, is
-    /// refused by the prove itself, before level 1 is proved: no proof is written.
     ProveProgram {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
@@ -488,15 +485,19 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
 }
 
-/// What a verify takes from the package without deriving it again, and what settles it. The advice to
-/// run `check-package` is left out for an ethrex package: it may be a tuned release's, whose files
+/// What a verify takes from the package without deriving it again, and what settles it: the key pins it
+/// all, `check-package` derives the roots and the entries. The advice to run it is left out for an ethrex package: it may be a tuned release's, whose files
 /// `check-package` refuses because the ELF alone does not give them.
 fn trusted(app: App) -> String {
-    let said = "The package's prepared roots and tier entries were not derived from its ELF here: \
-                compare the program key with a known-good one";
+    let said = "The package's prepared roots, its tier entries and any ROM, macro library or bundle it \
+                was made with were not derived from its ELF here: compare the program key with a \
+                known-good one";
     match app {
         App::Ethrex => said.into(),
-        App::Raw | App::Digest => format!("{said}, or derive them with `check-package`"),
+        App::Raw | App::Digest => format!(
+            "{said}, or derive the roots and the entries with `check-package`, which holds a shared \
+             ROM and macro library to your copies"
+        ),
     }
 }
 
@@ -587,6 +588,7 @@ fn verify(
                 (v.key, v.program, said)
             }),
         };
+        let bodies_before = prover::bodies_derived();
         let verdict = if time {
             let (verdict, stamps, census) = verify_stamps::record_with_census(check);
             print_verify_steps(read, &stamps);
@@ -606,6 +608,10 @@ fn verify(
             hex(&program)
         );
         println!("{said}");
+        println!(
+            "Level-1 bodies in no file of the package, derived here: {}",
+            prover::bodies_derived() - bodies_before
+        );
     }
     Ok(())
 }

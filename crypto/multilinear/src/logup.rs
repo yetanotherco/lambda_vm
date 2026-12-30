@@ -198,6 +198,52 @@ pub fn host_tree_lean() -> bool {
     *ON.get_or_init(|| math::env_word::switch_or(HOST_TREE_LEAN_ENV, false))
 }
 
+/// Whether the host has room for a tree of these bytes; a refusal names why.
+pub type HostTreeAdmission = fn(u64) -> Result<(), &'static str>;
+
+static HOST_TREE_ADMISSION: std::sync::RwLock<Option<HostTreeAdmission>> =
+    std::sync::RwLock::new(None);
+
+/// Sets who admits a declined tree to the host ([`admit_host_tree`]) from now
+/// on: the prover's memory plan, for a prove it covers and its levels; `None`
+/// for any other prove, whose trees are all built.
+pub fn set_host_tree_admission(admission: Option<HostTreeAdmission>) {
+    *HOST_TREE_ADMISSION
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = admission;
+}
+
+/// Whether a prove's trees are charged now.
+pub fn host_trees_are_charged() -> bool {
+    HOST_TREE_ADMISSION
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+/// What a tree built on the host takes at its peak: the table's factors lifted
+/// (`factors` of them, 32 B a cell with their base words) and the tree over
+/// `cells` padded cells (two layers' worth of two extension words).
+pub fn host_tree_bytes(rows: usize, factors: usize, cells: usize) -> u64 {
+    (rows as u64)
+        .saturating_mul(factors as u64)
+        .saturating_mul(32)
+        .saturating_add((cells as u64).saturating_mul(96))
+}
+
+/// Charges a host tree against the memory target before it allocates. Without
+/// an admission set every tree is admitted. It reserves nothing: a covered
+/// prove argues one group at a time, so its trees ask one after another.
+pub fn admit_host_tree(bytes: u64) -> Result<(), Error> {
+    let admission = *HOST_TREE_ADMISSION
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(admission) = admission else {
+        return Ok(());
+    };
+    admission(bytes).map_err(|reason| Error::HostMemory { reason })
+}
+
 /// [`input_layer`] of `interactions` over a table's factors, lifting only the
 /// factors the interactions read ([`crate::constraint_argument::TraceData::factors_at`])
 /// rather than the whole trace: the same layer, cell for cell. For a wide

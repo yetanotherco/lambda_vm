@@ -644,6 +644,41 @@ pub fn with_opening_release<R>(
     argue()
 }
 
+thread_local! {
+    /// Gives back the columns of the next group that went up beside this
+    /// thread's argue ([`with_next_upload`]); taken by its one call.
+    static NEXT_UPLOAD: std::cell::Cell<Option<Box<dyn FnOnce() -> bool>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `argue` with `give_back`, which drops the next group's columns from
+/// the card (they then go up at that group's own turn) and says whether it
+/// did. An argue whose tree the card refuses calls it once
+/// ([`take_back_next_upload`]) before it builds the tree on the host.
+#[doc(hidden)]
+pub fn with_next_upload<R>(
+    give_back: Option<Box<dyn FnOnce() -> bool>>,
+    argue: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<Box<dyn FnOnce() -> bool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NEXT_UPLOAD.with(|slot| slot.set(self.0.take()));
+        }
+    }
+    let _restore = Restore(NEXT_UPLOAD.with(|slot| slot.replace(give_back)));
+    argue()
+}
+
+/// The next group's columns off the card, when this argue runs beside their
+/// upload and has not taken them back yet. `true`: the ledger has their room
+/// again.
+pub(crate) fn take_back_next_upload() -> bool {
+    NEXT_UPLOAD
+        .with(|slot| slot.take())
+        .is_some_and(|give_back| give_back())
+}
+
 /// Wait for the neighboring opening to drop its working set. One tree can
 /// wait per argue. On timeout the zerocheck can still use the signal.
 #[cfg(feature = "cuda")]
@@ -1889,5 +1924,26 @@ mod grid_split_tests {
             add_low_grid(&mut bad_degree, &low_at_five(&misplaced_low));
             assert_eq!(verify(&bad_degree), Err(crate::Error::BatchMismatch));
         }
+    }
+}
+
+#[cfg(test)]
+mod next_upload_tests {
+    use super::*;
+
+    /// The hook runs once, only inside its argue, and an argue without one
+    /// gives nothing back.
+    #[test]
+    fn the_next_upload_is_given_back_once() {
+        assert!(!take_back_next_upload());
+        with_next_upload(Some(Box::new(|| true)), || {
+            assert!(take_back_next_upload());
+            assert!(!take_back_next_upload());
+        });
+        with_next_upload(Some(Box::new(|| false)), || {
+            assert!(!take_back_next_upload(), "the card had declined it");
+        });
+        with_next_upload(Some(Box::new(|| true)), || {});
+        assert!(!take_back_next_upload(), "gone with its argue");
     }
 }

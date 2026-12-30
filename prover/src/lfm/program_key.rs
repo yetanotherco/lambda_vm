@@ -29,7 +29,7 @@ use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 
 use super::bound_files::{self, BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST};
 use super::cluster_levels;
-use super::designb_host::{Body, RomMap, held, sched2, template_difference, verify as host};
+use super::designb_host::{Body, RomMap, sched2, template_difference, verify as host};
 use super::designb_tier::TierFile;
 use super::kc_bundle::{self, KC_SOURCE_DIGEST};
 use super::last_level::ProofCompression;
@@ -178,6 +178,23 @@ impl VmKey {
         Self::same("format", self.format, mine.format)?;
         Self::same("ROM", self.rom, mine.rom)?;
         Self::same("macro library", self.macros, mine.macros)
+    }
+
+    /// Whether this build may make or check a package of this key: the key is this VM's, and this build
+    /// is one of the two it names. An entry's closing roots are the upper levels' programs, so a third
+    /// build would put its own programs in a package stamped for the two.
+    fn made_here(&self) -> Result<(), String> {
+        self.of_this_vm()?;
+        if ![self.verifier, self.prover].contains(&KC_SOURCE_DIGEST) {
+            return Err(format!(
+                "a VM key for the builds {}.. (verifier) and {}.. (prover), and this build is {}..: \
+                 make or check a package with one of those two: refused",
+                &hex(&self.verifier)[..16],
+                &hex(&self.prover)[..16],
+                &hex(&KC_SOURCE_DIGEST)[..16]
+            ));
+        }
+        Ok(())
     }
 
     fn same(what: &str, theirs: [u8; 32], own: [u8; 32]) -> Result<(), String> {
@@ -825,7 +842,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     };
     bound_files::none_yet()?;
     absent(dst)?;
-    vm.of_this_vm()?;
+    vm.made_here()?;
     verifiable(new.compression)?;
     if new.rungs > TierBuilder::MOST_RUNGS {
         return Err(format!(
@@ -1156,21 +1173,12 @@ pub struct Prover {
 }
 
 impl Prover {
-    /// Binds this process to prove the program of `package`, once. A prove in it then refuses, before
-    /// level 1 is proved, a run that needs a level-1 body the package's files do not hold where its
-    /// verifier looks for it ([`held`]): its verifier would refuse the proof.
-    ///
-    /// Run one prove at a time in the process: that answer is kept once a process, so of two proves that
-    /// overlap one could be let through on the other's, or refused for want of its own. The verifier
-    /// refuses a proof that lacks a body in any case.
+    /// Binds this process to prove the program of `package`, once. A run that needs a level-1 body
+    /// neither the package's ROM nor its file of the program's own bodies holds is proved like any
+    /// other: its verifier derives that body itself.
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, true)?;
         super::release_files::hold_program(&key)?;
-        let file = |name: &str| package.join("files").join(name);
-        let (rom, own) = (file(NAMES[ROM]), file(OWN_BODIES));
-        let pin = key.designb_rom().ok_or("the program's key pins no ROM")?;
-        let own = program.own_bodies.map(|pin| (own.as_path(), pin));
-        held::Held::read((&rom, pin), own)?.keep();
         Ok(Self { program, elf })
     }
 
@@ -1221,7 +1229,7 @@ pub fn check(
 ) -> Result<Checked, String> {
     bound_files::none_yet()?;
     let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)?;
-    program.vm.of_this_vm()?;
+    program.vm.made_here()?;
     let elf = read(&package.join("guest.elf"))?;
     program.key.check(&elf)?;
     let tiers = read(&package.join("files").join(NAMES[TIERS]))?;
@@ -1395,6 +1403,10 @@ pub mod plan_check;
 mod flow_tests;
 
 #[cfg(test)]
+#[path = "program_key_stack_tests.rs"]
+mod stack_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1534,6 +1546,49 @@ mod tests {
         }
     }
 
+    /// ★ A build that is neither of the two a VM key names makes no package of that key and checks none:
+    /// the tier entries it would derive are its own upper levels'. Each of the two may do both.
+    #[test]
+    fn a_third_build_makes_and_checks_no_package() {
+        let (me, other) = (KC_SOURCE_DIGEST, [7; 32]);
+        let vm = |verifier, prover| VmKey {
+            verifier,
+            prover,
+            ..VmKey::of_this_build(None).unwrap()
+        };
+        for (verifier, prover) in [(me, me), (me, other), (other, me)] {
+            vm(verifier, prover).made_here().expect("one of the two");
+        }
+        let third = vm(other, [8; 32]);
+        third.of_this_vm().expect("this VM's in all but the stamps");
+        let refused = |e: String| {
+            assert!(
+                e.contains("make or check a package with one of those two"),
+                "{e}"
+            );
+        };
+        let dir = std::env::temp_dir().join(format!("third-build-{}", std::process::id()));
+        let package = dir.join("guest.pkg");
+        let new = NewProgram {
+            elf: b"never read",
+            app: App::Digest,
+            output_len: None,
+            compression: ProofCompression::Four,
+            inputs: &[],
+            rungs: 0,
+            tiers: None,
+            shared: None,
+        };
+        refused(create(&third, &new, &package).err().expect("a third build"));
+        assert!(!package.exists());
+        std::fs::create_dir_all(&package).unwrap();
+        let mut key = program(b"elf", |k| k.with_designb_tiers([5; 32]));
+        key.vm = third;
+        write(&package.join("program.key"), &key.to_bytes()).unwrap();
+        refused(check(&package, &[], None).err().expect("a third build"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// ★ An entry above the run has more rows of what grows with a run, and the run's own PUBLIC table:
     /// level 1 publishes the same few words however long the run is. The builder still answers for the
     /// run afterwards.
@@ -1666,7 +1721,8 @@ mod tests {
         assert!(e.contains("public bytes"), "{e}");
     }
 
-    /// A program's package end to end but for a proof, in one process: made from the ELF alone,
+    /// A program's package end to end but for a proof, in one process, for a prover of another build, as
+    /// a verifier's build with no card makes it: made from the ELF alone,
     /// checked, and then bound, which making it must not have prevented. A key with another root and
     /// a tier file with another entry, each pinned by its key, are refused by the check alone.
     #[test]
@@ -1690,7 +1746,7 @@ mod tests {
             tiers: None,
             shared: None,
         };
-        let vm = VmKey::of_this_build(None).unwrap();
+        let vm = VmKey::of_this_build(Some([9; 32])).unwrap();
         let made = create(&vm, &new, &package).expect("made");
         assert_eq!(made.tiers, 1);
         let held = check(&package, new.inputs, None).expect("held");
@@ -1739,6 +1795,10 @@ mod tests {
             (made.key, made.program)
         );
         Verifier::bind(&package).expect("the same package again");
+        let e = Prover::bind(&package)
+            .err()
+            .expect("not the prover's build");
+        assert!(e.contains("its prover is"), "{e}");
         // The same place, files and roots under a key of another output mode: another program key.
         let mut raw = key();
         raw.app = App::Raw;

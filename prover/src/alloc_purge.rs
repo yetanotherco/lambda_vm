@@ -1019,6 +1019,44 @@ pub(crate) fn purge_unless_retained() -> Option<Purge> {
     gated_purge()
 }
 
+/// A one-machine job's outcome, a failed one's freed pages returned first: the
+/// job stopped before the boundaries that purge, and nothing it freed is of use
+/// to the next one, which would start on top of them.
+pub(crate) fn purge_failed_job<T, E>(outcome: Result<T, E>) -> Result<T, E> {
+    purge_if_failed(outcome, gated_purge)
+}
+
+fn purge_if_failed<T, E>(
+    outcome: Result<T, E>,
+    purge: impl FnOnce() -> Option<Purge>,
+) -> Result<T, E> {
+    if outcome.is_err()
+        && let Some(purge) = purge()
+    {
+        eprintln!(
+            "ALLOC PURGE: failed job, kept pages returned in {:.3}s · jemalloc resident {} to {} bytes",
+            purge.secs, purge.resident_before, purge.resident_after,
+        );
+    }
+    outcome
+}
+
+#[test]
+fn only_a_failed_job_returns_its_pages_at_once() {
+    let calls = std::cell::Cell::new(0);
+    let purge = || {
+        calls.set(calls.get() + 1);
+        None
+    };
+    assert_eq!(purge_if_failed(Ok::<_, ()>(7), purge), Ok(7));
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        purge_if_failed(Err::<(), _>("refused"), purge),
+        Err("refused")
+    );
+    assert_eq!(calls.get(), 1);
+}
+
 /// Whether this boundary keeps its freed pages: no memory pressure noted and
 /// [`keep_pages`] keeps them.
 fn retained() -> bool {
@@ -1116,8 +1154,19 @@ fn jemalloc_purge_all() -> bool {
     rc == 0
 }
 
-/// This process's resident bytes (`VmRSS`), on Linux.
+/// This process's resident bytes, the page-locked pool's unused part taken
+/// off ([`raw_resident_bytes`]).
 pub fn resident_bytes() -> Option<u64> {
+    // The page-locked pool's unused part is resident from its lock on, but it
+    // is the room the block's later allocations take: counted once, as they
+    // are taken.
+    Some(raw_resident_bytes()?.saturating_sub(multilinear::pinned::unused_pool_bytes()))
+}
+
+/// This process's resident bytes (`VmRSS`), on Linux, the page-locked pool
+/// whole: what the host really holds, for a decision on memory the pool will
+/// not serve.
+pub(crate) fn raw_resident_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let kib: u64 = status
         .lines()
@@ -1126,10 +1175,7 @@ pub fn resident_bytes() -> Option<u64> {
         .nth(1)?
         .parse()
         .ok()?;
-    // The page-locked pool's unused part is resident from its lock on, but it
-    // is the room the block's later allocations take: counted once, as they
-    // are taken.
-    Some((kib << 10).saturating_sub(multilinear::pinned::unused_pool_bytes()))
+    Some(kib << 10)
 }
 
 #[cfg(test)]

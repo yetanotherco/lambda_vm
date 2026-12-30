@@ -6,7 +6,7 @@
 //! 2. the statement the prove packs, and its prepared roots
 //!    ([`packed_statement`](crate::block_whir::packed_statement));
 //! 3. level 1's plan and program from that statement, and its plan from the package's key alone;
-//! 4. the templates of level 1 against the package's bodies ([`held`]);
+//! 4. the templates of level 1 that the package's files hold; its verifier derives the others;
 //! 5. level 1's tier in the package's file.
 //!
 //! It ends in a file for the package's own verifier ([`Plan::file`]): a published proof with that
@@ -43,10 +43,8 @@ pub struct Planner {
     key: VerifierKey,
     elf: Vec<u8>,
     parsed: Elf,
-    held: held::Held,
-    /// The ROM is the VM's empty one: its verifier derives every body itself.
-    derives_bodies: bool,
-    macros: PathBuf,
+    /// The ids of the ROM's bodies, and of the program's own.
+    held: [std::collections::HashSet<u128>; 2],
 }
 
 /// A step that refused, and what it said.
@@ -217,10 +215,21 @@ impl Planner {
             return Err("the tier file is not the one the program key pins: refused".into());
         }
         one_card_tiers(&tiers, program.compression)?;
-        let pin = key.designb_rom().ok_or("the program's key pins no ROM")?;
-        let (rom, own) = (file(NAMES[ROM]), file(OWN_BODIES));
-        let own = program.own_bodies.map(|pin| (own.as_path(), pin));
-        let held = held::Held::read((&rom, pin), own)?;
+        let ids = |path: PathBuf, pin: Option<[u8; 32]>| {
+            let index = host::rom_index(&read(&path)?)?;
+            match pin == Some(index.digest) {
+                true => Ok(index.bodies.into_iter().map(|b| b.0).collect()),
+                false => Err(format!(
+                    "{}: not the file the program key pins: refused",
+                    path.display()
+                )),
+            }
+        };
+        let own = match program.own_bodies {
+            Some(pin) => ids(file(OWN_BODIES), Some(pin))?,
+            None => Default::default(),
+        };
+        let held = [ids(file(NAMES[ROM]), key.designb_rom())?, own];
         let parsed = Elf::load(&elf).map_err(|e| format!("ELF: {e}"))?;
         let macros = file(NAMES[MACROS]);
         let top = sched2::MacroTop::of_bytes(read(&macros)?)?;
@@ -250,8 +259,6 @@ impl Planner {
         }
         release_tiers()?.ok_or("the package's tier file was not taken")?;
         Ok(Self {
-            derives_bodies: pin == program.vm.rom,
-            macros,
             program,
             key,
             elf,
@@ -373,18 +380,10 @@ impl Planner {
                 .push(format!("program / count: level 1's rows {a:?} / {b:?}"));
         }
         if let Some(needed) = out.step("level 1's bodies", || host::derived_bodies(plan)) {
-            let (shared, own) = self.held.count(&needed);
-            out.bodies = Some([needed.len(), shared, own]);
-            if !self.derives_bodies {
-                let named = || {
-                    let top = sched2::MacroTop::of_bytes(read(&self.macros)?)?;
-                    sched2::MacroFile::of_top(top)?.named_templates()
-                };
-                out.step("bodies in the package", || {
-                    let needed = needed.iter().map(|(h, b)| (*h, &**b)).collect();
-                    self.held.covers(&needed, named)
-                });
-            }
+            let of = |ids: &std::collections::HashSet<u128>| {
+                needed.keys().filter(|h| ids.contains(h)).count()
+            };
+            out.bodies = Some([needed.len(), of(&self.held[0]), of(&self.held[1])]);
         }
         let Some(rows) = out.rows.or(out.counted_rows) else {
             return out;
@@ -468,7 +467,7 @@ fn unproved_file(
 
 /// The refusals of a package's statement by kind: words of each one's message, the words that open it in
 /// its source, and that source.
-const SITES: [(&str, [&str; 2], &str, &str); 10] = [
+const SITES: [(&str, [&str; 2], &str, &str); 9] = [
     (
         "tier",
         ["no entry covers its rows", "and no entry covers its rows"],
@@ -492,15 +491,6 @@ const SITES: [(&str, [&str; 2], &str, &str); 10] = [
         ],
         "lfm/designb_host/verify.rs",
         include_str!("designb_host/verify.rs"),
-    ),
-    (
-        "body",
-        [
-            "level-1 bodies that neither",
-            "this run needs {} level-1 bodies that neither",
-        ],
-        "lfm/designb_host/held.rs",
-        include_str!("designb_host/held.rs"),
     ),
     (
         "record",

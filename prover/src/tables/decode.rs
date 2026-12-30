@@ -472,7 +472,7 @@ pub fn instructions_from_elf(elf: &Elf) -> Result<Instructions, InstructionError
 }
 
 /// Include the CPU padding row, then pad to a power of two.
-fn decode_rows(instructions: usize) -> usize {
+pub(crate) fn decode_rows(instructions: usize) -> usize {
     (instructions + 1).next_power_of_two().max(2)
 }
 

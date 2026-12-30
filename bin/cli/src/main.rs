@@ -1597,6 +1597,7 @@ fn cmd_verify_block_levels(
             }
         };
         let chains_before = prover::chains_verified();
+        let bodies_before = prover::bodies_derived();
         let verdict = if time {
             let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
             print_verify_steps(read, &stamps);
@@ -1612,6 +1613,10 @@ fn cmd_verify_block_levels(
         println!(
             "WHIR opening chains verified: {}",
             prover::chains_verified() - chains_before
+        );
+        println!(
+            "Level-1 bodies in no release file, derived here: {}",
+            prover::bodies_derived() - bodies_before
         );
         println!("Chain configuration hash: {}", output.chain_config_hash);
         println!("Output: {}", hex(&file.statement.public_output));
