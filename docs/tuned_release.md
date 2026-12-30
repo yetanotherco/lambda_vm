@@ -112,7 +112,10 @@ lp-v tiermerge one-card.tiers new entries/*.tiers
 
 It took 76 minutes for compression 2 on 32 cores, and 77 GB of memory for the largest entry. For compressions 2, 3
 and 4 the ten largest entries and three others were made on a second build too, with the same bytes; two for compression
-1. Of its 992 sizes, compression 1 refuses the 267 that one chain does not close.
+1. Of the 992 sizes, compression 1 refuses the 267 that one chain does not close; each was tried.
+
+CI builds again only the smallest entry of 2, of 3 and of 4 levels (compression 1 has entries of 2 levels alone). The
+entries of 5 levels, 30 at compression 4 and 7 each at 2 and 3, are too large for it.
 
 **How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
 format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no

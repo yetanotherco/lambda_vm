@@ -10231,18 +10231,21 @@ fn prove_streamed_on_host<'a>(
                     ledger.largest("builder", builder.largest_parts());
                 }
                 // The block's peak is forecast from what the finish states before it
-                // builds a table (its header): the run's cycles, KECCAK_RND's tables and
-                // the call tables. A block past the target
+                // builds a table (its header): the run's cycles and every kind's tables. A
+                // block past the target
                 // is refused here.
                 let cycles = (window_stamps.windows as u64).saturating_mul(window as u64);
-                let plan_memory = |keccak_rnd: usize, call_counts: &[[u64; 2]]| -> Result<(), Error> {
+                let plan_memory = |header: Option<&crate::tables::trace_builder::RestHeader>| -> Result<(), Error> {
                     if !calibrated {
                         return Ok(());
                     }
                     // The finish still owns the last window, whose allocation
                     // needs room even when its trace is shorter than a window.
                     let cycles = cycles.saturating_add(window as u64);
-                    let work = regen::Workload::of(cycles, keccak_rnd, call_counts);
+                    let work = header.map_or_else(
+                        || regen::Workload::cycles(cycles),
+                        |header| regen::Workload::of(cycles, header),
+                    );
                     #[cfg(all(test, feature = "cuda"))]
                     memory_plan_card_tests::note(work);
                     let reading = HostReading::now();
@@ -10261,11 +10264,11 @@ fn prove_streamed_on_host<'a>(
                     eprintln!(
                         "BLOCK MEMORY PLAN: target {:.2} GiB · pool {:.2} GiB ({:.2} locked) · walked peak {:.2} GiB · \
                          hold {:.2} GiB · full regeneration {:.2} GiB · floor {:.2} GiB · \
-                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles · {} KECCAK_RND tables · {} call groups",
+                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles · tables {}",
                         g(target), g(mapped_pool), g(locked_pool), g(reading.raw_hwm), g(memory.hold), g(memory.full_regen),
                         g(floor), g(memory.regen_workspace), g(selected),
                         g(if planned_auto { memory.drop_bytes } else { 0 }),
-                        work.keccak_rnd, work.call_groups,
+                        work.tables,
                     );
                     if planned_auto {
                         memory.check_target(target)?;
@@ -10338,7 +10341,7 @@ fn prove_streamed_on_host<'a>(
                 if !(calibrated && streams) {
                     // Without a streamed finish no header states the tables: the
                     // plan is then the walk's lower bound, as during the walk.
-                    plan_memory(0, &[])?;
+                    plan_memory(None)?;
                     settle();
                 }
                 // The table phase's marks, for `finish` alone.
@@ -10388,7 +10391,7 @@ fn prove_streamed_on_host<'a>(
                     start_early();
                     let emitted = builder.finish_streamed_keeping(&last, rest_gate, keep, bitwise_slot, terminal, |mut header| {
                         if calibrated {
-                            plan_memory(header.table_counts.keccak_rnd, &header.call_counts)?;
+                            plan_memory(Some(&header))?;
                             settle();
                         }
                         if let Some(range) = range {

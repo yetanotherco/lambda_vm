@@ -459,8 +459,9 @@ jobs:
                 | test(a_level_whose_fixed_columns_spill_does_not_end_a_chain)'
 
   # The VM's own tier files, which exist only at the production posture, so no other job sees them: their digests, the
-  # smallest entry of 2, 3 and 4 levels built again (a file older than the upper levels' programs is caught there), level
-  # 1's rows against the bound of the largest entry, and packages made with them.
+  # smallest entry of 2, 3 and 4 levels built again (a file older than the upper levels' programs is caught there; those
+  # of 5 levels are too large, and compression 1 has 2 levels alone), level 1's rows against the bound of the largest
+  # entry, and packages made with them.
   test-tier-files:
     name: Tier files (production posture)
     needs: guest-elfs
