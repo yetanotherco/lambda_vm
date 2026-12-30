@@ -13,6 +13,7 @@
 //! checked at the group's end ([`StampCall::selects_hold`]); a group that differs is emitted in full.
 //! The whole form is pinned by the verifier key (section (d) of the K / C bundle).
 
+use super::super::super::builder::WordMap;
 use super::super::super::builder::kc_piece::TemplateReads;
 use super::super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
 use super::*;
@@ -737,8 +738,11 @@ impl StampInfo {
             }
         }
         let leaves = kcclose::recipe_leaves(&rec);
+        // Each base and each constant takes its place at its first use, found again by value.
         let mut comps: Vec<Comp> = Vec::new();
         let mut consts: Vec<u64> = Vec::new();
+        let mut comp_at: WordMap<Comp, u32> = WordMap::default();
+        let mut const_at: WordMap<u64, u32> = WordMap::default();
         let (mut bodies, mut woff) = (Vec::new(), vec![0u32]);
         // Per word: a base (its index) and an offset, or a constant (its index).
         let mut words: Vec<(bool, u32, i64)> = Vec::new();
@@ -756,17 +760,16 @@ impl StampInfo {
                     _ => return Err("a recipe of another kind".into()),
                 };
                 let o = i64::try_from(o).map_err(|_| "an offset past 2^63")?;
-                let ix = |n: Option<usize>, len: usize| n.unwrap_or(len) as u32;
                 words.push(match c {
                     Ok(c) => {
-                        let i = ix(comps.iter().position(|x| *x == c), comps.len());
+                        let i = *comp_at.entry(c).or_insert(comps.len() as u32);
                         if i as usize == comps.len() {
                             comps.push(c);
                         }
                         (true, i, o)
                     }
                     Err(v) => {
-                        let i = ix(consts.iter().position(|x| *x == v), consts.len());
+                        let i = *const_at.entry(v).or_insert(consts.len() as u32);
                         if i as usize == consts.len() {
                             consts.push(v);
                         }
