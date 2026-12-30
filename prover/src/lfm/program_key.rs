@@ -729,10 +729,23 @@ fn one_card_tiers(file: &[u8], compression: ProofCompression) -> Result<TierFile
     Ok(read)
 }
 
-/// Refuses to make a package over a tier file that some run's level 1 could outgrow in one chip
-/// ([`super::levels::holds_most_rows`]).
-fn holds_the_top(tiers: &TierFile, compression: ProofCompression) -> Result<(), String> {
-    super::levels::holds_most_rows(tiers, compression.last(), compression.stop())
+/// Refuses to make a package over tier file `bytes` if some run's level 1 could outgrow it in one chip
+/// ([`super::levels::holds_most_rows`]). A final proof of compression 1 holds one chain, so the format
+/// itself refuses a larger run there and no file has an entry for it: the VM's own file, every size that
+/// one chain closes, is the only one taken.
+fn holds_the_top(bytes: &[u8], compression: ProofCompression) -> Result<(), String> {
+    if compression != ProofCompression::One || crate::security_posture::TEST_POSTURE {
+        let tiers = TierFile::from_bytes(bytes)?;
+        return super::levels::holds_most_rows(&tiers, compression.last(), compression.stop());
+    }
+    match ladder::file(compression)? == Some(bytes) {
+        true => Ok(()),
+        false => Err(
+            "a package of compression 1 takes the VM's own tier file alone, since no file can hold the \
+             largest run there: leave --tiers out, or use compression 3 or 4: refused"
+                .into(),
+        ),
+    }
 }
 
 /// What [`create`] built.
@@ -866,7 +879,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     let roots_s = t.elapsed().as_secs_f64();
 
     let tiers = tiers_of(new, output_len, &key)?;
-    holds_the_top(&TierFile::from_bytes(&tiers.file)?, new.compression)?;
+    holds_the_top(&tiers.file, new.compression)?;
     let ids = new
         .shared
         .map_or((vm.rom, vm.macros), |s| (s.rom, s.macros));
@@ -1028,8 +1041,8 @@ pub fn import(
             ROM => bodies = host::parse_rom(&bytes).map_err(named)?,
             BUNDLE => bundle_of(&bytes, &vm.verifier, &joined, elf).map_err(named)?,
             TIERS => {
-                let read = one_card_tiers(&bytes, compression).map_err(named)?;
-                holds_the_top(&read, compression).map_err(named)?;
+                one_card_tiers(&bytes, compression).map_err(named)?;
+                holds_the_top(&bytes, compression).map_err(named)?;
             }
             RANGE_TIERS => {
                 let read = TierFile::from_bytes(&bytes).map_err(named)?;
