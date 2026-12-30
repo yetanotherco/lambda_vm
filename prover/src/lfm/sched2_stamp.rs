@@ -554,6 +554,16 @@ impl CallPart {
     pub(super) fn leaves(&self) -> usize {
         self.n * self.info.prep.leaves
     }
+
+    /// Whether its first leaf in the group is leaf `k` or one before it.
+    pub(super) fn starts_by(&self, k: usize) -> bool {
+        self.leaf <= k
+    }
+
+    /// Its template's key digest.
+    pub(super) fn template(&self) -> [u8; 32] {
+        self.info.digest
+    }
 }
 
 /// The template of one hint leaf of body `body` under the key's ROM, made at its first use and kept:

@@ -1596,6 +1596,7 @@ fn cmd_verify_block_levels(
         };
         let chains_before = prover::chains_verified();
         let bodies_before = prover::bodies_derived();
+        let second = SecondPass::before();
         let verdict = if time {
             let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
             print_verify_steps(read, &stamps);
@@ -1606,6 +1607,7 @@ fn cmd_verify_block_levels(
         } else {
             verify()
         };
+        let misfits = second.found(proof);
         let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
         eprintln!("Verification succeeded!");
         println!(
@@ -1616,6 +1618,7 @@ fn cmd_verify_block_levels(
             "Level-1 bodies in no release file, derived here: {}",
             prover::bodies_derived() - bodies_before
         );
+        println!("{misfits}");
         println!("Chain configuration hash: {}", output.chain_config_hash);
         println!("Output: {}", hex(&file.statement.public_output));
         if time {
@@ -1630,6 +1633,32 @@ fn cmd_verify_block_levels(
         }
     }
     Ok(())
+}
+
+/// The process's counts before one verify, for what its second pass finds
+/// ([`prover::replay_misfits`]).
+struct SecondPass(usize, usize);
+
+impl SecondPass {
+    fn before() -> Self {
+        Self(prover::second_passes(), prover::replay_misfits())
+    }
+
+    /// Names the file on the error output when its verify made a second pass, accepted or not. Returns
+    /// the summary's line for one that verifies.
+    fn found(self, file: &Path) -> String {
+        let (passes, misfits) = (
+            prover::second_passes() - self.0,
+            prover::replay_misfits() - self.1,
+        );
+        if passes > 0 {
+            eprintln!(
+                "SECOND PASS on {}: {misfits} recorded groups did not fit (see DBV REPLAY MISFIT above)",
+                file.display()
+            );
+        }
+        format!("Recorded groups that did not fit, derived here by a second pass: {misfits}")
+    }
 }
 
 /// `verify --time`'s step lines: the input files read (before the

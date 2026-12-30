@@ -333,7 +333,7 @@ pub(crate) fn check_kc_pin(
     }
     #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     let _ = key;
-    Ok(KcPin(()))
+    Ok(KcPin(Pass::First))
 }
 
 /// ★ A verify entry checked its key's K / C pin ([`check_kc_pin`], called by the two verify
@@ -342,7 +342,36 @@ pub(crate) fn check_kc_pin(
 /// ([`level1_schedule`]). A walk without it (a diagnostic: the lean_plan example's key rows) runs
 /// with no bundle, whatever a verify earlier in the same process pinned.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct KcPin(());
+pub(crate) struct KcPin(Pass);
+
+/// Which pass of a verify a walk is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// The one every verify makes: under a pinned bundle the K / C groups are replayed from their records
+    /// and the pieces stamped from their templates, by key alone.
+    First,
+    /// The one after a refusal that a record not fitting its group would give: every group emitted.
+    Second,
+}
+
+impl KcPin {
+    /// A first pass's pin with no key checked (tests).
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(Pass::First)
+    }
+
+    /// The second pass's pin, once: a second pass has none after it. None either under the full check
+    /// or the release gate's arm: there the first walk was already held to every group's emission, and a
+    /// record that does not fit is to fail the gate.
+    pub(crate) fn second_pass(self) -> Option<Self> {
+        #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+        let arm = super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
+        let arm = false;
+        (self.0 == Pass::First && !arm && !super::full_check()).then_some(Self(Pass::Second))
+    }
+}
 
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
@@ -1158,6 +1187,9 @@ pub(crate) struct EntrySchedule {
     /// The release key with the templates neither file holds that this schedule's walk derived itself
     /// ([`super::sched2::EntryWalk::local`]); `None` when none was needed.
     pub(crate) local: Option<Box<ReleaseKey>>,
+    /// What this schedule's walk took by key alone, with nothing of the group's own to hold it to: the
+    /// K / C groups replayed from the pinned bundle's records, and the leaves of the stamped pieces.
+    pub(crate) by_key: usize,
 }
 
 impl EntrySchedule {
@@ -1622,10 +1654,16 @@ fn walk_on(
     // compares it with capture instead. No pin (a diagnostic walk): no bundle.
     #[cfg(feature = "parallel")]
     let kc = match pin {
-        Some(_) => sched2::KcWalk::of(
-            super::super::kc_bundle::pinned_bundle(),
-            super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
-        ),
+        Some(KcPin(pass)) => {
+            let first = sched2::KcWalk::of(
+                super::super::kc_bundle::pinned_bundle(),
+                super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
+            );
+            match pass {
+                Pass::First => first,
+                Pass::Second => first.emitted(state.macros.map(|(_, file)| file))?,
+            }
+        }
         None => sched2::KcWalk::Off,
     };
     #[cfg(not(feature = "parallel"))]
@@ -1789,6 +1827,12 @@ fn walk_on(
             st.kc_shadow_equal,
             st.kc_shadow_uncovered
         ),
+        sched2::KcWalk::Emitted(..) => {
+            crate::REPLAY_MISFITS.fetch_add(st.misfits.len(), std::sync::atomic::Ordering::Relaxed);
+            for m in &st.misfits {
+                eprintln!("DBV REPLAY MISFIT: {m}; this pass uses the emission");
+            }
+        }
         sched2::KcWalk::Off | sched2::KcWalk::Apart => {}
     }
     if let Some(h) = ws.missing.iter().find(|h| key.own.contains(h)) {
@@ -1824,6 +1868,7 @@ fn walk_on(
         shipped,
         lazy: OnceLock::new(),
         local,
+        by_key: st.kc_replayed + st.stamped.max(st.stamped_leaves),
     })
 }
 
@@ -2878,6 +2923,7 @@ pub(crate) mod tests {
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
             local: None,
+            by_key: 0,
         }
     }
 

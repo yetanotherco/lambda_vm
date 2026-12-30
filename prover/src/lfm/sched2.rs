@@ -1195,9 +1195,28 @@ pub(crate) enum KcWalk {
     /// and the replay must equal it, else the proof is refused.
     #[cfg(feature = "parallel")]
     Shadow(&'static super::super::kc_bundle::KcBundle),
+    /// A verify's second pass ([`emit_all`]): every group emitted, as under [`Self::Off`]. The bundle
+    /// gives the pieces' cuts, and with the release macros it says what the first pass took by key
+    /// alone, which each group's own emission is compared with ([`Misfit`]). Nothing here is used from
+    /// them in place of an emission.
+    #[cfg(feature = "parallel")]
+    Emitted(
+        &'static super::super::kc_bundle::KcBundle,
+        &'static MacroFile,
+    ),
 }
 
 impl KcWalk {
+    /// [`Self::Replay`]'s second pass under the release macros `file`; no other mode has one: what a
+    /// walk without a replayed record takes by key alone, no key pins.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn emitted(self, file: Option<&'static MacroFile>) -> Result<Self, String> {
+        match (self, file) {
+            (Self::Replay(b), Some(file)) => Ok(Self::Emitted(b, file)),
+            _ => Err("design B verify: a second pass of a walk that replays nothing".into()),
+        }
+    }
+
     /// The verifier walk's mode: a pinned bundle replays, or shadows under the gate's arm.
     #[cfg(feature = "parallel")]
     pub(crate) fn of(
@@ -1216,7 +1235,7 @@ impl KcWalk {
     pub(crate) fn bundle(self) -> Option<&'static super::super::kc_bundle::KcBundle> {
         match self {
             Self::Off | Self::Apart => None,
-            Self::Replay(b) | Self::Shadow(b) => Some(b),
+            Self::Replay(b) | Self::Shadow(b) | Self::Emitted(b, _) => Some(b),
         }
     }
 }
@@ -1256,6 +1275,8 @@ pub(crate) struct Stats {
     whole: Option<GroupRec>,
     /// An emitted group's own literal lanes ([`GroupPart::lanes`]).
     lanes: Option<Vec<u64>>,
+    /// Under [`KcWalk::Emitted`]: the groups whose emission is not what the first pass took.
+    pub(crate) misfits: Vec<Misfit>,
     /// Emitted groups whose record is an earlier group's of their key ([`one_record`]).
     pub(crate) shared: usize,
     pub(crate) stamped_leaves: usize,
@@ -1831,9 +1852,14 @@ fn record_group(
     let port_addrs: &[u64] = v3_lib.as_ref().map_or(&[], |l| &l.stamp_ports);
     let mut next = splices.iter().peekable();
     // The stamped calls stay calls ([`stamp::CallPart`]), the record the leaves between them; the
-    // full check also makes the whole record, to compare with the full emission's.
+    // full check and a second pass also make the whole record, to compare with the full emission's.
     let infos = stamp::infos().unwrap_or(&[]);
-    let mut whole = (!stamps.is_empty() && items::full_check()).then(RunsBuilder::default);
+    #[cfg(feature = "parallel")]
+    let compared = matches!(ctx.kc, KcWalk::Emitted(..));
+    #[cfg(not(feature = "parallel"))]
+    let compared = false;
+    let mut whole =
+        (!stamps.is_empty() && (compared || items::full_check())).then(RunsBuilder::default);
     let mut calls: Vec<stamp::CallPart> = Vec::with_capacity(stamps.len() - hinted);
     let mut leaf = 0usize;
     for k in 0..=per.len() {
@@ -2884,10 +2910,7 @@ fn walk_parts(
                             };
                             let r = kc_replay(ctx.kc, plan, &front, g, &b, &prologue)?;
                             if let Some((d, kr, lanes)) = &r
-                                && kr.stream == rec.stream
-                                && kr.addrs == rec.addrs
-                                && kr.outputs == rec.outputs
-                                && lanes.len() == rec.slot_words()
+                                && replays(kr, lanes, &rec)
                             {
                                 gst.captured += 1;
                                 gst.kc_replayed += 1;
@@ -3083,6 +3106,25 @@ fn walk_parts(
                             }
                             r => r?,
                         };
+                        // A second pass: the group is its emission above; what the first pass took
+                        // for it by key alone is made again and compared, never used.
+                        #[cfg(feature = "parallel")]
+                        let mut misfit = None;
+                        #[cfg(feature = "parallel")]
+                        if matches!(ctx.kc, KcWalk::Emitted(..))
+                            && v3_collect.is_some()
+                            && stamp::infos().is_some()
+                        {
+                            let mut other = Stats::default();
+                            misfit = match run(true, &mut other) {
+                                Ok(_) => {
+                                    stamped_misfit(&other, &gst.v3_cut, &rec, &args, front_end)
+                                }
+                                // The first pass emitted this group in full too.
+                                Err(e) if e == stamp::SELECTS => None,
+                                Err(e) => Some((None, e)),
+                            };
+                        }
                         // The full check (tests, gates, `DBV_CROSS=1`): the group emitted in full
                         // gives the stamped record and cut.
                         if let Some(whole) = gst.whole.take() {
@@ -3101,6 +3143,37 @@ fn walk_parts(
                                 })?;
                             gst.v3_cut = cut;
                             gst.stamp_checked += 1;
+                        }
+                        #[cfg(feature = "parallel")]
+                        if let KcWalk::Emitted(_, file) = ctx.kc {
+                            let class = classes_of.get(i).copied().unwrap_or('?');
+                            if matches!(class, 'K' | 'C') {
+                                let prologue = match kc_prologue {
+                                    Some(p) => p,
+                                    None => prologue_digest_of(
+                                        &b.closed_prologue().ok_or("an open pool")?,
+                                    ),
+                                };
+                                kc_prologue = Some(prologue);
+                                misfit = replay_misfit(
+                                    (ctx.kc, file, key.as_str()),
+                                    plan,
+                                    &front,
+                                    (g, class),
+                                    &b,
+                                    &prologue,
+                                    &rec,
+                                    &args,
+                                    front_end,
+                                );
+                            }
+                            gst.misfits.extend(misfit.map(|(record, what)| Misfit {
+                                group: g,
+                                class,
+                                key: *blake3::hash(key.as_bytes()).as_bytes(),
+                                record,
+                                what,
+                            }));
                         }
                         if !ctx.learn {
                             gst.lanes = Some(std::mem::take(&mut rec.slots));
@@ -3224,6 +3297,7 @@ fn walk_parts(
         st.kc_replayed += gst.kc_replayed;
         st.kc_hits.extend(gst.kc_hits.iter().copied());
         st.shared += gst.shared;
+        st.misfits.extend(gst.misfits.iter().cloned());
         st.v3_calls += gst.v3_calls;
         st.stamped += gst.stamped;
         st.stamped_leaves += gst.stamped_leaves;
@@ -3925,21 +3999,189 @@ fn full_emission(
     workers: usize,
 ) -> Result<(WalkParts, String), String> {
     let closed = || kcclose::closed_lib().map(|l| l.map_or(0, |l| l.made().records));
+    let _alone = kcclose::full_walk_alone();
+    let before = closed()?;
+    let mut st = Stats::default();
+    let parts = emit_all(ctx, KcWalk::Off, plan, of, workers, &mut st)?;
+    let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
+    let taken = nothing_taken(&st, calls, closed()? - before)?;
+    Ok((parts, taken))
+}
+
+/// ★ The walk with every group's body run: of [`full_emission`] (`kc` off), and of a verify's second
+/// pass ([`KcWalk::Emitted`], which adds a comparison that only reports). It is refused if it took a
+/// macro record, a replay or a stamped piece call. The release gives it its ROM, which every emitted
+/// leaf's own derivation is compared with, its shape table and its pieces' cuts.
+fn emit_all(
+    ctx: &Ctx<'_>,
+    kc: KcWalk,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<WalkParts, String> {
     let memo: Memo = Mutex::new(HashMap::new());
     let full = Ctx {
         memo: &memo,
         disk: Disk::None,
         capture: false,
-        kc: KcWalk::Off,
+        kc,
         ..*ctx
     };
-    let _alone = kcclose::full_walk_alone();
-    let before = closed()?;
-    let mut st = Stats::default();
-    let parts = walk_parts(&full, plan, of, workers, &mut st)?;
+    let parts = walk_parts(&full, plan, of, workers, st)?;
     let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
-    let taken = nothing_taken(&st, calls, closed()? - before)?;
-    Ok((parts, taken))
+    nothing_taken(st, calls, 0)?;
+    Ok(parts)
+}
+
+/// A group for which what a verify's first pass took by key alone (a K / C record of the pinned bundle,
+/// its stamped piece templates) is not what the group emits: found by the second pass, which uses the
+/// emission.
+#[derive(Clone, Debug)]
+pub(crate) struct Misfit {
+    group: usize,
+    class: char,
+    /// The digest of the group's macro key.
+    key: [u8; 32],
+    /// The key digest of the K / C record, or of the piece template that differs, when one is named.
+    record: Option<[u8; 32]>,
+    what: String,
+}
+
+impl std::fmt::Display for Misfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hex = |d: &[u8; 32]| super::super::kc_bundle::hex(d)[..16].to_string();
+        write!(
+            f,
+            "group {} (class {}, macro key {}, {} key {}): {}",
+            self.group,
+            self.class,
+            hex(&self.key),
+            if matches!(self.class, 'K' | 'C') {
+                "record"
+            } else {
+                "piece template"
+            },
+            self.record.as_ref().map_or("not named".into(), hex),
+            self.what
+        )
+    }
+}
+
+/// Where what a first pass took for a group (`taken`, its literal lanes `slots`) is not the group's
+/// emission `own`: the first leaf that differs, if one does, and what differs. Both are expanded at the
+/// same bases, so equal means the same leaves, addresses, BLAKE3 and BLAKE2b rows and bus outputs: all
+/// that level 1's program takes of a group.
+#[cfg(any(test, feature = "parallel"))]
+fn emission_difference(
+    taken: &GroupRec,
+    slots: &[u64],
+    own: &GroupRec,
+    args: &Args,
+    front_end: u64,
+) -> Option<(Option<usize>, String)> {
+    // Lanes short of the record's literal words cannot be expanded.
+    if slots.len() != taken.slot_words() {
+        let (n, m) = (slots.len(), taken.slot_words());
+        return Some((None, format!("{n} literal lanes for {m} literal words")));
+    }
+    let (mut x, mut y) = (Flat::default(), Flat::default());
+    expand(taken, front_end, 0, 0, args, front_end, slots, &mut x);
+    expand(own, front_end, 0, 0, args, front_end, &own.slots, &mut y);
+    let n = x.len().min(y.len());
+    if let Some(k) = (0..n).find(|&k| x.bodies[k] != y.bodies[k] || x.words_of(k) != y.words_of(k))
+    {
+        let (a, b) = (x.words_of(k), y.words_of(k));
+        let what = match a.iter().zip(b).position(|(a, b)| a != b) {
+            _ if x.bodies[k] != y.bodies[k] => {
+                format!(
+                    "template {:032x}, emitted {:032x}",
+                    x.bodies[k], y.bodies[k]
+                )
+            }
+            Some(w) => format!("word {w} is {}, emitted {}", a[w], b[w]),
+            None => format!("{} words, emitted {}", a.len(), b.len()),
+        };
+        return Some((Some(k), format!("leaf {k} of {}: {what}", y.len())));
+    }
+    if x.len() != y.len() {
+        return Some((None, format!("{} leaves, emitted {}", x.len(), y.len())));
+    }
+    let sizes = |r: &GroupRec| (r.addrs, r.b3, r.b2);
+    if sizes(taken) != sizes(own) {
+        let (a, b) = (sizes(taken), sizes(own));
+        return Some((
+            None,
+            format!("addresses and hash rows {a:?}, emitted {b:?}"),
+        ));
+    }
+    (taken.outputs != own.outputs).then(|| (None, "other bus outputs".into()))
+}
+
+/// [`Misfit`]'s record and text for K / C group `g` of class `class`, emitted as `own`: `None` when the
+/// first pass did not replay it, or its replay is its emission. An error of the replay is a difference:
+/// it refuses the first pass, never this one.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn replay_misfit(
+    (kc, file, key): (KcWalk, &MacroFile, &str),
+    plan: &WhirBlockPlan,
+    front: &super::super::whir_block::LeafFront,
+    (g, class): (usize, char),
+    b: &LfmBuilder,
+    prologue: &[u8; 32],
+    own: &GroupRec,
+    args: &Args,
+    front_end: u64,
+) -> Option<(Option<[u8; 32]>, String)> {
+    let replayed = || -> Result<Option<_>, String> {
+        let facts = plan.kc_facts(front, g, b, Some(class))?;
+        if super::super::kc_shape::kc_admit(&facts).is_err() {
+            return Ok(None);
+        }
+        let Some(rec) = file.get(key).transpose()? else {
+            return Ok(None);
+        };
+        Ok(kc_replay(kc, plan, front, g, b, prologue)?
+            .filter(|(_, kr, lanes)| replays(kr, lanes, &rec))
+            .map(|(d, _, lanes)| (d, rec, lanes)))
+    };
+    match replayed() {
+        Err(e) => Some((None, e)),
+        Ok(None) => None,
+        Ok(Some((d, rec, lanes))) => {
+            emission_difference(&rec, &lanes, own, args, front_end).map(|(_, what)| (Some(d), what))
+        }
+    }
+}
+
+/// Whether a K / C group whose bundle record is `kr` and whose lanes from it are `lanes` takes them over
+/// its release macro `rec`: the two records state one structure.
+#[cfg(feature = "parallel")]
+fn replays(kr: &super::super::kc_bundle::KcRecord, lanes: &[u64], rec: &GroupRec) -> bool {
+    kr.stream == rec.stream
+        && kr.addrs == rec.addrs
+        && kr.outputs == rec.outputs
+        && lanes.len() == rec.slot_words()
+}
+
+/// [`Misfit`]'s record and text for an F / W / P group emitted as `own` with cut `cut`: `stamped` is its
+/// run with every held piece stamped. The template named is the call's that holds the first leaf that
+/// differs, or the last one before it.
+#[cfg(feature = "parallel")]
+fn stamped_misfit(
+    stamped: &Stats,
+    cut: &Option<(usize, Vec<items::V3Call>)>,
+    own: &GroupRec,
+    args: &Args,
+    front_end: u64,
+) -> Option<(Option<[u8; 32]>, String)> {
+    // No stamped call: nothing by key alone.
+    let whole = stamped.whole.as_ref()?;
+    let (leaf, what) = emission_difference(whole, &whole.slots, own, args, front_end)
+        .or_else(|| (stamped.v3_cut != *cut).then(|| (None, "another cut".into())))?;
+    let of = leaf.and_then(|k| stamped.calls.iter().rev().find(|c| c.starts_by(k)));
+    Some((of.map(stamp::CallPart::template), what))
 }
 
 /// Refuses a walk that took anything from the release: `calls` stamped calls in its groups, `closed`
@@ -3996,7 +4238,11 @@ pub(crate) fn schedule_entries(
     units_with: Option<(&RomMap, &FactsMap, &units::PrepCache)>,
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
-    let parts = walk_parts(ctx, plan, of, workers, st)?;
+    let parts = match ctx.kc {
+        #[cfg(feature = "parallel")]
+        KcWalk::Emitted(..) => emit_all(ctx, ctx.kc, plan, of, workers, st)?,
+        _ => walk_parts(ctx, plan, of, workers, st)?,
+    };
     // Under the units (page order v2 evaluated from the records) the entries are not on the
     // schedule's path: the shape takes its rows from the units, the premises make the entries
     // beside the upper levels ([`units::V2::walk_entries`]).
@@ -6662,6 +6908,56 @@ mod tests {
         let runs = recs.iter().flat_map(|(_, r)| &r.runs);
         let named = runs.map(|r| r.body).collect();
         (macros_bytes(&recs), named)
+    }
+
+    /// What a first pass took for a group is its emission only when every leaf, size and bus output is:
+    /// a second pass names the first leaf that is not, and the word.
+    #[test]
+    fn a_record_that_is_not_the_emission_is_named() {
+        let own = kcclose::test_rec(10);
+        let args = Args {
+            label: 3,
+            carried: vec![11, 12, 13],
+            answers: Vec::new(),
+            hinted_end: 0,
+        };
+        let differs =
+            |taken: &GroupRec, slots: &[u64]| emission_difference(taken, slots, &own, &args, 1000);
+        assert_eq!(differs(&own, &own.slots), None);
+        // The literal lane: the group's one leaf of body 0xc, after ten repeats of two leaves.
+        let (leaf, what) = differs(&own, &[43]).expect("another literal");
+        assert_eq!(
+            (leaf, what.as_str()),
+            (Some(20), "leaf 20 of 27: word 0 is 43, emitted 42")
+        );
+        let (leaf, what) = differs(&own, &[]).expect("no literal");
+        assert_eq!(
+            (leaf, what.as_str()),
+            (None, "0 literal lanes for 1 literal words")
+        );
+        let edits: [(fn(&mut GroupRec), Option<usize>, &str); 7] = [
+            (|r| r.runs[0].body = 0xd, Some(0), "template"),
+            (
+                |r| r.runs[1].base[1] = Rc::Carried(1),
+                Some(1),
+                "word 1 is 12, emitted 13",
+            ),
+            (
+                |r| r.runs[1].base[2] = Rc::Val(8),
+                Some(1),
+                "word 2 is 8, emitted 7",
+            ),
+            (|r| drop(r.runs.pop()), None, "26 leaves, emitted 27"),
+            (|r| r.addrs += 1, None, "addresses"),
+            (|r| r.b3 += 1, None, "hash rows"),
+            (|r| r.outputs.push((1, 2)), None, "bus outputs"),
+        ];
+        for (edit, leaf, what) in edits {
+            let mut taken = own.clone();
+            edit(&mut taken);
+            let (at, why) = differs(&taken, &own.slots).expect(what);
+            assert!(at == leaf && why.contains(what), "{what}: {at:?} {why}");
+        }
     }
 
     /// ★ A record is shared only when it is the first of its key in every field: one that differs

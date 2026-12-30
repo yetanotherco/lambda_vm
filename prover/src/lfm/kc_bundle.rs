@@ -2152,11 +2152,41 @@ mod tests {
         // `keyed_shape` -> `level1_schedule` -> `walk_schedule`). The lean_plan example's key
         // rows diagnostic walks without one, so it never replays, whatever a verify earlier in
         // the same process pinned.
-        let made = sites(concat!("KcPin", "(())"), concat!("struct ", "KcPin"));
+        let made = sites(
+            concat!("KcPin", "(Pass::First)"),
+            concat!("struct ", "KcPin"),
+        );
         assert_eq!(
             made,
             vec![("lfm/designb_host/verify.rs".into(), "check_kc_pin".into())]
         );
+        // A second pass's pin comes from a first pass's alone, asked for in one place; its walk is
+        // made from the first pass's mode, and there alone.
+        for (needle, at) in [
+            (
+                concat!("Self", "(Pass::Second)"),
+                ("lfm/designb_host/verify.rs", "second_pass"),
+            ),
+            (
+                concat!("KcPin", "::second_pass"),
+                ("lfm/levels.rs", "with_second_pass"),
+            ),
+            (
+                concat!("with_second_pass", "(kc"),
+                ("lfm/levels.rs", "verify_blake3_block_compression_using"),
+            ),
+            (
+                concat!(".emitted", "("),
+                ("lfm/designb_host/verify.rs", "walk_on"),
+            ),
+        ] {
+            let found = sites(needle, concat!("fn ", "x"));
+            assert_eq!(
+                found,
+                vec![(at.0.to_string(), at.1.to_string())],
+                "{needle}"
+            );
+        }
         let callers = |f: &str| sites(&format!("{f}("), &format!("fn {f}"));
         let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
             v.iter()
@@ -2204,12 +2234,19 @@ mod tests {
                 );
             }
         }
-        for v in [concat!("Self", "::Replay("), concat!("Self", "::Shadow(")] {
+        for (v, by) in [
+            (
+                concat!("Self", "::Replay("),
+                &["of", "bundle", "emitted"][..],
+            ),
+            (concat!("Self", "::Shadow("), &["of", "bundle"][..]),
+            (concat!("Self", "::Emitted("), &["emitted", "bundle"][..]),
+        ] {
             let made = sites(v, concat!("fn ", "x"));
             assert!(!made.is_empty());
             assert!(
                 made.iter()
-                    .all(|(f, func)| f == "lfm/sched2.rs" && (func == "of" || func == "bundle")),
+                    .all(|(f, func)| f == "lfm/sched2.rs" && by.contains(&func.as_str())),
                 "{v}: {made:?}"
             );
         }
@@ -2224,6 +2261,15 @@ mod tests {
             (
                 concat!("KcWalk", "::Shadow("),
                 &[("lfm/designb_host/verify.rs", "walk_on")][..],
+            ),
+            (
+                concat!("KcWalk", "::Emitted("),
+                &[
+                    ("lfm/sched2.rs", "record_group"),
+                    ("lfm/sched2.rs", "schedule_entries"),
+                    ("lfm/sched2.rs", "walk_parts"),
+                    ("lfm/designb_host/verify.rs", "walk_on"),
+                ][..],
             ),
         ] {
             for (f, func) in sites(v, concat!("fn ", "x")) {
@@ -2281,7 +2327,7 @@ mod tests {
         assert_eq!(
             walkers.into_iter().collect::<Vec<_>>(),
             vec![
-                ("lfm/sched2.rs".to_string(), "full_emission".to_string()),
+                ("lfm/sched2.rs".to_string(), "emit_all".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
                 (
@@ -2294,15 +2340,28 @@ mod tests {
                 ),
             ]
         );
-        // The full check's second walk takes no record, replay or stamp.
+        // The walk with every group emitted, of the full check and of a second pass, takes no record,
+        // replay or stamp, and is refused if it did.
         let text = std::fs::read_to_string(root.join("lfm/sched2.rs")).unwrap();
-        let at = text.find(concat!("fn ", "full_emission(")).unwrap();
-        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
-        for x in ["disk: Disk::None,", "capture: false,", "kc: KcWalk::Off,"] {
-            assert!(body.contains(x), "{x}");
+        let body = |name: &str| {
+            let at = text.find(&format!("fn {name}(")).unwrap();
+            &text[at..at + text[at..].find("\n}\n").unwrap()]
+        };
+        let all = body("emit_all");
+        for x in ["disk: Disk::None,", "capture: false,", "memo: &memo,"] {
+            assert!(all.contains(x), "{x}");
         }
-        assert_eq!(body.matches(concat!("walk_parts", "(")).count(), 1);
-        assert!(body.contains(concat!("walk_parts", "(&full, ")));
+        assert_eq!(all.matches(concat!("walk_parts", "(")).count(), 1);
+        assert!(all.contains(concat!("walk_parts", "(&full, ")));
+        assert!(all.contains("nothing_taken(st, calls, 0)?;"));
+        assert_eq!(
+            non_test(concat!("emit_all", "("), concat!("fn ", "emit_all"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["full_emission", "schedule_entries"]
+                .map(|f| ("lfm/sched2.rs".to_string(), f.to_string()))
+        );
+        assert!(body("full_emission").contains(concat!("emit_all", "(ctx, KcWalk::Off, ")));
         // The release's recording walks on a context of its own, with no bundle.
         let text = std::fs::read_to_string(root.join("lfm/sched2_prec.rs")).unwrap();
         let at = text.find(concat!("fn ", "closed_walk(")).unwrap();
