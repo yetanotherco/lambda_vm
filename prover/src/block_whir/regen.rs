@@ -412,8 +412,11 @@ pub(super) struct TableCost {
 /// allocator gives freed pages back ([`super::PRESSURE_SHARE`]): with a target
 /// far above it, a block keeps them and can peak several GiB higher.
 /// BLAKE2B's finish holds what its few runs took beyond the other kinds.
-/// Priced by analogy, not measured: the two P-256 kinds ([`UNPRICED`]), which
-/// the block guest does not call.
+/// A KECCAK_RND table's cost holds its share of its group's LOCAL_BYTES table.
+///
+/// Priced by analogy, not measured: the two P-256 kinds ([`UNPRICED`]), which the
+/// block guest does not call. Measure them before it does: the guess reads tens of
+/// GiB high on a block full of such calls.
 const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
     ("ARITH256", 112, 168, 18),
     ("ARITH256_DIV", 71, 128, 18),
@@ -917,458 +920,399 @@ fn the_forecast_covers_every_measured_peak() {
     }
 }
 
-/// Peaks measured on one card with every table held, each on the smallest host
-/// its forecast admitted it to and in a process of its own: cycles in units of
-/// 0.1 M, the tables the header stated, its page tables, the pool and the peak in GiB.
+/// Proves on one card, each on the smallest host its forecast admitted it to and in
+/// a process of its own: what was proved, whether the costs were fitted to it, cycles in
+/// units of 0.1 M, the tables the header stated, its page tables, the pool in GiB, and the
+/// readings: the peak and the held columns in GiB, level 1's program in M instructions.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-const TABLE_PEAKS: [(u64, &[(&str, u64)], u64, u64, f64); 12] = [
-    // a mainnet block of 272 M cycles
+const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 26] = [
     (
-        2716,
-        &[
-            ("ARITH256", 1),
-            ("ARITH256_DIV", 1),
-            ("BN254", 1),
-            ("BRANCH", 9),
-            ("BSWAP64", 8),
-            ("BYTEWISE", 7),
-            ("COPY_W", 2),
-            ("CPU", 130),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 2),
-            ("ECDAS_BN254", 1),
-            ("ECREC_W", 1),
-            ("EQ", 9),
-            ("FP254", 1),
-            ("FP2_254", 1),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 190),
-            ("KECCAK_W", 4),
-            ("LT", 7),
-            ("MEMW_R", 3),
-            ("MEMW_W", 4),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 28),
-            ("MEM_LOADW", 6),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 23),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 8),
-        ],
-        110,
-        19,
-        61.4,
-    ),
-    // a mainnet block of 189 M cycles
-    (
+        "mainnet 26682213",
+        true,
         1887,
-        &[
-            ("ARITH256", 1),
-            ("ARITH256_DIV", 1),
-            ("BN254", 1),
-            ("BRANCH", 6),
-            ("BSWAP64", 6),
-            ("BYTEWISE", 6),
-            ("COPY_W", 2),
-            ("CPU", 90),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 2),
-            ("ECDAS_BN254", 1),
-            ("ECREC_W", 1),
-            ("EQ", 6),
-            ("FP254", 1),
-            ("FP2_254", 1),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 146),
-            ("KECCAK_W", 4),
-            ("LT", 6),
-            ("MEMW_R", 3),
-            ("MEMW_W", 4),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 18),
-            ("MEM_LOADW", 4),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 14),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 6),
-        ],
+        "ARITH256 1, ARITH256_DIV 1, BN254 1, BRANCH 6, BSWAP64 6, BYTEWISE 6, COPY_W 2, CPU 90, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, ECREC_W 1, EQ 6, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 146, KECCAK_W 4, LT 6, MEMW_R 3, MEMW_W 4, MEM_LOAD2W 1, MEM_LOAD8 18, MEM_LOADW 4, MEM_STORE2W 1, MEM_STORE8 14, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 6",
         136,
         16,
         46.1,
+        15.20,
+        35.57,
     ),
-    // a mainnet block of 111 M cycles
     (
-        1111,
-        &[
-            ("ARITH256", 1),
-            ("ARITH256_DIV", 1),
-            ("BRANCH", 5),
-            ("BSWAP64", 2),
-            ("BYTEWISE", 5),
-            ("COPY_W", 3),
-            ("CPU", 53),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 4),
-            ("ECREC_W", 1),
-            ("EQ", 4),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 58),
-            ("KECCAK_W", 2),
-            ("LT", 4),
-            ("MEMW_R", 2),
-            ("MEMW_W", 5),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 11),
-            ("MEM_LOADW", 3),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 7),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 5),
-        ],
-        187,
-        11,
-        26.9,
+        "mainnet 26691670",
+        true,
+        2716,
+        "ARITH256 1, ARITH256_DIV 1, BN254 1, BRANCH 9, BSWAP64 8, BYTEWISE 7, COPY_W 2, CPU 130, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, ECREC_W 1, EQ 9, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 190, KECCAK_W 4, LT 7, MEMW_R 3, MEMW_W 4, MEM_LOAD2W 1, MEM_LOAD8 28, MEM_LOADW 6, MEM_STORE2W 1, MEM_STORE8 23, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 8",
+        110,
+        19,
+        61.4,
+        21.34,
+        47.69,
     ),
-    // 32-bit multiplies
     (
-        2506,
-        &[
-            ("BRANCH", 15),
-            ("COPY_W", 1),
-            ("CPU", 120),
-            ("CPU32", 30),
-            ("EQ", 15),
-            ("MEMW_R", 90),
-            ("MEMW_W", 1),
-            ("MEM_STORE8", 1),
-            ("MUL", 30),
-        ],
-        2,
-        21,
-        59.0,
+        "mainnet 26617688",
+        true,
+        241,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 183, BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 12, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 12, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 2, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
+        99,
+        22,
+        72.5,
+        36.71,
+        46.16,
     ),
-    // 32-bit divisions
     (
-        2003,
-        &[
-            ("BRANCH", 12),
-            ("COPY_W", 1),
-            ("CPU", 96),
-            ("CPU32", 24),
-            ("DVRM", 24),
-            ("EQ", 12),
-            ("LT", 24),
-            ("MEMW_R", 72),
-            ("MEMW_W", 1),
-            ("MEM_STORE8", 1),
-            ("MUL", 48),
-        ],
-        2,
-        21,
-        63.5,
-    ),
-    // 64-bit multiplies
-    (
-        4006,
-        &[
-            ("BRANCH", 24),
-            ("BYTEWISE", 24),
-            ("COPY_W", 1),
-            ("CPU", 191),
-            ("CPU32", 1),
-            ("EQ", 24),
-            ("MEMW_R", 1),
-            ("MEMW_W", 1),
-            ("MEM_STORE8", 1),
-            ("MUL", 96),
-        ],
-        2,
-        23,
-        71.8,
-    ),
-    // EXP, 15 M gas
-    (
-        2244,
-        &[
-            ("BRANCH", 2),
-            ("BSWAP64", 1),
-            ("BYTEWISE", 8),
-            ("COPY_W", 1),
-            ("CPU", 107),
-            ("CPU32", 3),
-            ("DVRM", 1),
-            ("ECDAS", 1),
-            ("ECREC_W", 1),
-            ("EQ", 3),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 1),
-            ("KECCAK_W", 1),
-            ("LT", 15),
-            ("MEMW_R", 5),
-            ("MEMW_W", 1),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 2),
-            ("MEM_LOADW", 1),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 1),
-            ("MEM_STOREW", 1),
-            ("MUL", 30),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 5),
-        ],
-        63,
-        14,
-        32.8,
-    ),
-    // KECCAK256 of 4 KB, 30 M gas
-    (
-        84,
-        &[
-            ("BRANCH", 1),
-            ("BSWAP64", 1),
-            ("BYTEWISE", 1),
-            ("COPY_W", 1),
-            ("CPU", 4),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 1),
-            ("ECREC_W", 1),
-            ("EQ", 1),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 421),
-            ("KECCAK_W", 9),
-            ("LT", 1),
-            ("MEMW_R", 1),
-            ("MEMW_W", 10),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 1),
-            ("MEM_LOADW", 1),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 1),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 1),
-        ],
-        66,
-        21,
-        68.2,
-    ),
-    // BLS12-381 pairings, 60 M gas
-    (
+        "blspair, 60 M gas",
+        true,
         1783,
-        &[
-            ("BRANCH", 3),
-            ("BSWAP64", 1),
-            ("BYTEWISE", 1),
-            ("COPY_W", 21),
-            ("CPU", 85),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 1),
-            ("ECREC_W", 1),
-            ("EQ", 3),
-            ("FP2_381", 59),
-            ("FP381", 5),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 1),
-            ("KECCAK_W", 1),
-            ("LT", 2),
-            ("MEMW_R", 34),
-            ("MEMW_W", 294),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 3),
-            ("MEM_LOADW", 1),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 3),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 2),
-        ],
+        "BRANCH 3, BSWAP64 1, BYTEWISE 1, COPY_W 21, CPU 85, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, FP2_381 59, FP381 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 2, MEMW_R 34, MEMW_W 294, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         80,
         23,
         79.4,
+        46.14,
+        38.84,
     ),
-    // BLS12-381 G2 products, 60 M gas
     (
+        "blsg2msm, 60 M gas",
+        true,
         1804,
-        &[
-            ("BRANCH", 7),
-            ("BSWAP64", 1),
-            ("BYTEWISE", 2),
-            ("COPY_W", 66),
-            ("CPU", 86),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 1),
-            ("ECREC_W", 1),
-            ("EQ", 6),
-            ("FP2_381", 41),
-            ("FP381", 1),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 1),
-            ("KECCAK_W", 1),
-            ("LT", 2),
-            ("MEMW_R", 27),
-            ("MEMW_W", 246),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 2),
-            ("MEM_LOADW", 2),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 2),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 1),
-        ],
+        "BRANCH 7, BSWAP64 1, BYTEWISE 2, COPY_W 66, CPU 86, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, FP2_381 41, FP381 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 2, MEMW_R 27, MEMW_W 246, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         74,
         23,
         78.4,
+        43.20,
+        38.59,
     ),
-    // ECRECOVER, 60 M gas
     (
+        "keccak4k, 30 M gas",
+        true,
+        84,
+        "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 4, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 421, KECCAK_W 9, LT 1, MEMW_R 1, MEMW_W 10, MEM_LOAD2W 1, MEM_LOAD8 1, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 1, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
+        66,
+        21,
+        68.2,
+        2.97,
+        66.85,
+    ),
+    (
+        "ecrecover, 60 M gas",
+        true,
         283,
-        &[
-            ("BRANCH", 1),
-            ("BSWAP64", 1),
-            ("BYTEWISE", 1),
-            ("COPY_W", 1),
-            ("CPU", 14),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 121),
-            ("ECREC_W", 1),
-            ("EQ", 1),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 1),
-            ("KECCAK_W", 1),
-            ("LT", 1),
-            ("MEMW_R", 1),
-            ("MEMW_W", 1),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 3),
-            ("MEM_LOADW", 1),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 3),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 1),
-        ],
+        "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 14, CPU32 1, DVRM 1, ECDAS 121, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 1, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         65,
         14,
         43.5,
+        11.72,
+        12.94,
     ),
-    // MCOPY of 4 KB, 60 M gas
     (
+        "bnpair, 30 M gas",
+        true,
+        1667,
+        "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 17, CPU 80, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, FP254 1, FP2_254 36, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 1, MEMW_R 19, MEMW_W 124, MEM_LOAD2W 1, MEM_LOAD8 13, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 13, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
+        68,
+        16,
+        47.9,
+        26.55,
+        24.43,
+    ),
+    (
+        "loop: mul",
+        true,
+        4006,
+        "BRANCH 24, BYTEWISE 24, COPY_W 1, CPU 191, CPU32 1, EQ 24, MEMW_R 1, MEMW_W 1, MEM_STORE8 1, MUL 96",
+        2,
+        23,
+        71.8,
+        37.44,
+        47.85,
+    ),
+    (
+        "loop: div2",
+        true,
+        2506,
+        "BRANCH 15, BYTEWISE 15, COPY_W 1, CPU 120, CPU32 1, DVRM 30, EQ 15, LT 30, MEMW_R 1, MEMW_W 1, MEM_STORE8 1, MUL 60",
+        2,
+        19,
+        52.1,
+        20.20,
+        41.50,
+    ),
+    (
+        "mcopy, 60 M gas",
+        true,
         461,
-        &[
-            ("BRANCH", 4),
-            ("BSWAP64", 1),
-            ("BYTEWISE", 1),
-            ("COPY_W", 74),
-            ("CPU", 22),
-            ("CPU32", 1),
-            ("DVRM", 1),
-            ("ECDAS", 1),
-            ("ECREC_W", 1),
-            ("EQ", 3),
-            ("JUMPDEST", 1),
-            ("KECCAK_RND", 1),
-            ("KECCAK_W", 1),
-            ("LT", 3),
-            ("MEMW_R", 4),
-            ("MEMW_W", 74),
-            ("MEM_LOAD2W", 1),
-            ("MEM_LOAD8", 2),
-            ("MEM_LOADW", 1),
-            ("MEM_STORE2W", 1),
-            ("MEM_STORE8", 2),
-            ("MEM_STOREW", 1),
-            ("MUL", 1),
-            ("SHA256", 1),
-            ("SHA256_ROUND", 1),
-            ("SHA256_SCHEDULE", 1),
-            ("SHIFT", 2),
-        ],
+        "BRANCH 4, BSWAP64 1, BYTEWISE 1, COPY_W 74, CPU 22, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 4, MEMW_W 74, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         66,
         14,
         39.5,
+        14.60,
+        16.63,
+    ),
+    (
+        "mainnet 26622169",
+        false,
+        2391,
+        "ARITH256 1, ARITH256_DIV 1, BRANCH 6, BSWAP64 9, BYTEWISE 5, COPY_W 3, CPU 114, CPU32 1, DVRM 1, ECDAS 3, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 23, KECCAK_W 1, LT 9, MEMW_R 3, MEMW_W 4, MEM_LOAD2W 2, MEM_LOAD8 22, MEM_LOADW 4, MEM_STORE2W 1, MEM_STORE8 18, MEM_STOREW 1, MUL 7, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 6",
+        120,
+        14,
+        38.2,
+        18.95,
+        22.56,
+    ),
+    (
+        "mainnet 26617686",
+        false,
+        377,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 122, BN254 1, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 2, CPU 18, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, EQ 2, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 19, LT 2, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 4, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
+        111,
+        18,
+        54.0,
+        26.79,
+        34.53,
+    ),
+    (
+        "mainnet 26692015",
+        false,
+        3272,
+        "ARITH256 1, ARITH256_DIV 1, BRANCH 11, BSWAP64 11, BYTEWISE 8, COPY_W 1, CPU 156, CPU32 1, DVRM 1, ECDAS 1, EQ 10, JUMPDEST 1, KECCAK_RND 244, LT 8, MEMW_R 4, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 34, MEM_LOADW 7, MEM_STORE2W 1, MEM_STORE8 29, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
+        67,
+        22,
+        70.0,
+        25.32,
+        59.58,
+    ),
+    (
+        "loop: divld",
+        false,
+        2401,
+        "BRANCH 10, COPY_W 1, CPU 115, CPU32 10, DVRM 10, EQ 10, LT 10, MEMW_R 29, MEMW_W 1, MEM_LOAD8 10, MEM_LOADW 10, MEM_STORE8 10, MEM_STOREW 10, MUL 29",
+        2,
+        17,
+        48.6,
+        21.26,
+        33.89,
+    ),
+    (
+        "loop: low",
+        false,
+        126,
+        "BRANCH 1, BYTEWISE 1, COPY_W 1, CPU 6, CPU32 2, DVRM 1, EQ 1, LT 2, MEMW_R 4, MEMW_W 1, MEM_LOADW 1, MEM_STORE8 1, MEM_STOREW 1, MUL 3, SHIFT 1",
+        2,
+        6,
+        10.0,
+        1.42,
+        2.71,
+    ),
+    (
+        "loop: mixed",
+        false,
+        1510,
+        "BRANCH 5, BYTEWISE 5, COPY_W 1, CPU 72, CPU32 13, DVRM 9, EQ 5, LT 13, MEMW_R 38, MEMW_W 1, MEM_LOADW 5, MEM_STORE8 5, MEM_STOREW 5, MUL 26, SHIFT 5",
+        2,
+        15,
+        38.6,
+        14.30,
+        30.80,
+    ),
+    (
+        "loop: r2low",
+        false,
+        304,
+        "BRANCH 2, COPY_W 1, CPU 15, CPU32 2, DVRM 2, EQ 2, LT 2, MEMW_R 5, MEMW_W 1, MEM_LOADW 2, MEM_STORE8 2, MUL 5",
+        2,
+        7,
+        13.0,
+        2.98,
+        4.58,
+    ),
+    (
+        "loop: r2mix",
+        false,
+        3303,
+        "BRANCH 12, COPY_W 1, CPU 158, CPU32 12, EQ 12, LT 12, MEMW_R 34, MEMW_W 1, MEM_LOADW 12, MEM_STORE8 1, MEM_STOREW 12, MUL 12, SHIFT 12",
+        2,
+        18,
+        50.6,
+        26.32,
+        32.12,
+    ),
+    (
+        "loop: word",
+        false,
+        2055,
+        "BRANCH 11, COPY_W 1, CPU 98, CPU32 34, EQ 9, LT 9, MEMW_R 101, MEMW_W 1, MEM_LOAD8 9, MEM_STORE8 1, MUL 9, SHIFT 9",
+        2,
+        19,
+        56.7,
+        23.24,
+        49.44,
+    ),
+    (
+        "exp + keccak4k + bnpair + ecrecover, 60 M gas",
+        false,
+        3188,
+        "BRANCH 3, BSWAP64 1, BYTEWISE 9, COPY_W 9, CPU 152, CPU32 3, DVRM 1, ECDAS 31, ECREC_W 1, EQ 4, FP254 1, FP2_254 18, JUMPDEST 1, KECCAK_RND 211, KECCAK_W 5, LT 16, MEMW_R 15, MEMW_W 67, MEM_LOAD2W 1, MEM_LOAD8 9, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 8, MEM_STOREW 1, MUL 30, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 6",
+        67,
+        26,
+        85.1,
+        31.38,
+        68.49,
+    ),
+    (
+        "sdiv + ecrecover + bnmul + blsadd, 60 M gas",
+        false,
+        2422,
+        "BN254 1, BRANCH 8, BSWAP64 1, BYTEWISE 16, COPY_W 6, CPU 116, CPU32 1, DVRM 1, ECDAS 31, ECDAS_BN254 8, ECREC_W 1, EQ 5, FP254 1, FP381 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 7, MEMW_R 3, MEMW_W 11, MEM_LOAD2W 1, MEM_LOAD8 23, MEM_LOADW 4, MEM_STORE2W 1, MEM_STORE8 22, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 8",
+        65,
+        14,
+        40.4,
+        21.96,
+        19.60,
+    ),
+    (
+        "blsg2msm + div + identity + modexp256, 60 M gas",
+        false,
+        2653,
+        "ARITH256_DIV 3, ARITH256_WIDE 4, BRANCH 10, BSWAP64 1, BYTEWISE 6, COPY_W 31, CPU 127, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, FP2_381 11, FP381 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 7, MEMW_R 14, MEMW_W 96, MEM_LOAD2W 1, MEM_LOAD8 24, MEM_LOADW 3, MEM_STORE2W 1, MEM_STORE8 22, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 8",
+        68,
+        18,
+        55.0,
+        31.47,
+        28.20,
+    ),
+    (
+        "blsmsm + mulmod + keccak4k + mcopy, 60 M gas",
+        false,
+        2286,
+        "ARITH256 2, BRANCH 6, BSWAP64 1, BYTEWISE 5, COPY_W 29, CPU 109, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, FP381 23, JUMPDEST 1, KECCAK_RND 211, KECCAK_W 5, LT 4, MEMW_R 15, MEMW_W 87, MEM_LOAD2W 1, MEM_LOAD8 26, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 21, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 3",
+        68,
+        22,
+        71.8,
+        28.53,
+        57.98,
+    ),
+    (
+        "keccak4k + ecrecover + mcopy, 45 M gas",
+        false,
+        231,
+        "BRANCH 2, BSWAP64 1, BYTEWISE 1, COPY_W 19, CPU 11, CPU32 1, DVRM 1, ECDAS 31, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 211, KECCAK_W 5, LT 1, MEMW_R 1, MEMW_W 24, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
+        66,
+        14,
+        47.2,
+        8.24,
+        40.10,
+    ),
+    (
+        "kzg + bnadd + keccak32 + bnmul, 60 M gas",
+        false,
+        1856,
+        "BN254 1, BRANCH 5, BSWAP64 3, BYTEWISE 13, COPY_W 3, CPU 89, CPU32 1, DVRM 1, ECDAS 1, ECDAS_BN254 8, ECREC_W 1, EQ 5, FP254 4, FP381 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 4, MEMW_R 5, MEMW_W 8, MEM_LOAD2W 1, MEM_LOAD8 18, MEM_LOADW 3, MEM_STORE2W 2, MEM_STORE8 13, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
+        65,
+        12,
+        30.4,
+        15.32,
+        14.63,
     ),
 ];
 
-/// ★ The forecast is 3 GiB or more above every peak of [`TABLE_PEAKS`], those the
-/// cycles and KECCAK_RND's tables do not explain among them.
-#[test]
-fn the_tables_cover_every_measured_peak() {
-    let gib = 1u64 << 30;
-    let mut missed = 0;
-    for (cycles, tables, pages, pool, peak) in TABLE_PEAKS {
-        let count = |kind| {
-            let of = tables.iter().find(|table| table.0 == kind);
-            of.map_or(0, |table| table.1)
-        };
-        let without = Workload {
-            keccak_rnd: count("KECCAK_RND"),
-            ..Workload::cycles(cycles * 100_000)
-        };
-        let mut work = without;
-        for &(kind, tables) in tables {
-            work.tables.add(kind, tables);
-        }
-        work.tables.finish += pages * PAGE_FINISH;
-        let plan = |work| MemoryPlan::new(work, pool * gib, pool * gib, 0, 0, 0).hold as f64 / GIB;
-        let above = plan(work) - peak;
-        assert!(above >= 3.0, "{tables:?}: {above:.1} above {peak}");
-        missed += usize::from(plan(without) < peak);
+/// [`PROVES`]' tables as their cost.
+#[cfg(test)]
+fn cost_of(tables: &str, pages: u64) -> TableCost {
+    let mut cost = TableCost::default();
+    for table in tables.split(", ") {
+        let (kind, tables) = table.split_once(' ').expect("a kind and its count");
+        cost.add(kind, tables.parse().expect("a count"));
     }
-    assert!(missed >= 8, "the other figures alone miss {missed}");
+    cost.finish += pages * PAGE_FINISH;
+    cost
 }
 
-/// ★ The tables only ever raise a forecast, whatever they are, and a block whose
-/// tables are known keeps the margin above what it has already taken.
+/// ★ Each prove's forecast is above its peak and not far above, whether or not the
+/// costs were fitted to it, and so are its held columns and level 1's program: a
+/// price that is wrong either way fails here.
 #[test]
-fn the_tables_only_raise_the_forecast() {
+fn the_costs_match_every_measured_prove() {
+    let gib = 1u64 << 30;
+    let mut outside = 0;
+    for (name, fitted, _, tables, pages, pool, peak, held, level1) in PROVES {
+        let cost = cost_of(tables, pages);
+        let over = tables_hold(cost, pool * gib, pool * gib) as f64 / GIB - peak;
+        assert!(
+            (0.0..14.0).contains(&over),
+            "{name}: {over:.1} over the peak"
+        );
+        // The fit never reads under a prove it was fitted to.
+        let least = if fitted { -0.05 } else { -1.0 };
+        let over = cost.held as f64 / 1024.0 - held;
+        assert!((least..5.5).contains(&over), "{name}: held {over:.1}");
+        let over = cost.level1 as f64 / 1000.0 - level1;
+        assert!((least..5.5).contains(&over), "{name}: level 1 {over:.1}");
+        outside += usize::from(!fitted);
+    }
+    assert!(
+        outside >= 12,
+        "{outside} proves the costs were not fitted to"
+    );
+}
+
+/// ★ What a host admits and refuses, at its own pool and target: blocks that fit it,
+/// and one that takes 79.6 GiB on a host with 72 though its cycles alone pass.
+#[test]
+fn a_host_admits_the_blocks_that_fit_it() {
+    let gib = 1u64 << 30;
+    let plan = |name: &str, limit: u64, alone: bool| {
+        let prove = PROVES.iter().find(|prove| prove.0 == name).expect("proved");
+        let tables = if alone {
+            TableCost::default()
+        } else {
+            cost_of(prove.3, prove.4)
+        };
+        let work = Workload {
+            cycles: prove.2 * 100_000,
+            tables,
+            ..Workload::default()
+        };
+        let pool = limit / 4 * gib;
+        let target = (limit - 10) * gib;
+        MemoryPlan::new(work, pool, pool, 0, 0, target)
+            .held()
+            .check_target(target)
+    };
+    for (name, limit) in [
+        ("mainnet 26682213", 64),
+        ("mainnet 26691670", 80),
+        ("blspair, 60 M gas", 96),
+        ("blsg2msm, 60 M gas", 96),
+    ] {
+        plan(name, limit, false).unwrap_or_else(|why| panic!("{name} at {limit}: {why:?}"));
+    }
+    for name in ["blspair, 60 M gas", "blsg2msm, 60 M gas"] {
+        plan(name, 72, true).expect("its cycles alone pass");
+        let why = format!("{:?}", plan(name, 72, false).unwrap_err());
+        assert!(why.contains("is past the host's target"), "{why}");
+    }
+}
+
+/// ★ More tables never forecast less, no table takes a forecast under the cycles'
+/// fit, and a block whose tables are known keeps the margin above what it has
+/// already taken.
+#[test]
+fn more_tables_never_forecast_less() {
     let gib = 1u64 << 30;
     let plan = |work, observed| MemoryPlan::new(work, 16 * gib, 16 * gib, observed, 0, 0).hold;
     for cycles in [1 << 20, 100_000_000, 600_000_000] {
-        let without = Workload::cycles(cycles);
         for kind in TABLE_COSTS.iter().map(|cost| cost.0) {
+            let mut last = (16 * gib).saturating_add(cycles * 74);
             for tables in [1, 40, 400] {
-                let mut with = without;
-                with.tables.add(kind, tables);
-                assert!(plan(with, 0) >= plan(without, 0), "{kind} {tables}");
-                assert!(plan(with, 500 * gib) >= 503 * gib, "{kind} {tables}");
+                let mut work = Workload::cycles(cycles);
+                work.tables.add(kind, tables);
+                assert!(plan(work, 0) >= last, "{kind} {tables}");
+                assert!(plan(work, 500 * gib) >= 503 * gib, "{kind} {tables}");
+                last = plan(work, 0);
             }
         }
-        assert_eq!(plan(without, 500 * gib), 500 * gib, "no table counted yet");
+        let walk = Workload::cycles(cycles);
+        assert_eq!(plan(walk, 500 * gib), 500 * gib, "no table counted yet");
     }
 }
 
