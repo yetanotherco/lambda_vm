@@ -127,6 +127,10 @@ pub enum ProgramCommand {
         /// The command line program of the build the package's verifier is (default: this one)
         #[arg(long, value_hint = ValueHint::FilePath)]
         verifier: Option<PathBuf>,
+        /// The chain configuration hash the verifier is given: needed for an ethrex guest's run on a chain
+        /// it does not know, whose proof `verify-program` takes with it alone
+        #[arg(long, value_name = "HEX")]
+        chain_config_hash: Option<ChainConfigHash>,
         /// The verifier also derives level 1 whole and compares it with what it took from the files
         #[arg(long)]
         full: bool,
@@ -134,8 +138,8 @@ pub enum ProgramCommand {
         /// level-1 program are left out, so a difference between the count and the prove is not seen
         #[arg(long)]
         counted: bool,
-        /// Keep each input's planned file here, `<input>.plan`: a published file with no last proof, which
-        /// `verify-program` refuses. It holds the statement a proof of the input would make
+        /// Keep each input's planned file in this directory, under the input's name without its extension and
+        /// with `.plan`: a published file with no last proof, which `verify-program` refuses. It holds the statement a proof of the input would make
         #[arg(long, value_hint = ValueHint::DirPath)]
         files: Option<PathBuf>,
     },
@@ -346,6 +350,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             package,
             input,
             verifier,
+            chain_config_hash,
             full,
             counted,
             files,
@@ -353,6 +358,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             &package,
             &input,
             verifier,
+            chain_config_hash,
             (full, counted),
             files.as_deref(),
         ),

@@ -261,6 +261,8 @@ impl Planner {
             }
         }
         release_tiers()?.ok_or("the package's tier file was not taken")?;
+        // The file is read a second time there: held to the key's pin as a verifier holds it.
+        crate::lfm::designb_tier::check_tiers_pin(Some(&key))?;
         Ok(Self {
             program,
             key,
@@ -268,6 +270,11 @@ impl Planner {
             parsed,
             held,
         })
+    }
+
+    /// The application the package is made for: what a verify of its proofs has to be told.
+    pub fn app(&self) -> App {
+        self.program.app
     }
 
     /// The program key's digest ([`ProgramKey::digest`]).
