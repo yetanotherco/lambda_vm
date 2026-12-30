@@ -175,7 +175,8 @@ It ends with `PASS`: here 7 of 7 records visited by 51 proofs, 523 groups equal,
 
 ## What comes out, and what two people can compare
 
-The release made this way from commit `6b468a6e2` (every digest is BLAKE3):
+The release made this way from commit `6b468a6e2` (every digest is BLAKE3). Its tier file and recordings were
+made by builds a few commits older, of the same proof format:
 
 | Output | Bytes | What the key pins, or the file's digest | The same for a second person? |
 |---|---:|---|---|
