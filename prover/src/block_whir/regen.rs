@@ -407,7 +407,8 @@ pub(super) struct TableCost {
 /// BLAKE2B's finish holds what its few runs took beyond the other kinds.
 /// BLAKE2B_ROUND's was read right after a long block in the same process, where
 /// the pool has least room: mainnet block 26617688 took 86.2 GiB there and 72.6
-/// in a process of its own.
+/// in a process of its own. Read it again, lower, once the pool takes back its
+/// room between blocks.
 /// A KECCAK_RND table's cost holds its share of its group's LOCAL_BYTES table.
 ///
 /// Priced by analogy, not measured: the two P-256 kinds ([`UNPRICED`]), which the
@@ -459,9 +460,10 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
 /// A page table's part of the finish, MiB.
 const PAGE_FINISH: u64 = 2;
 
-/// The kinds whose first table is in the other kinds' costs: every block of the fit
-/// has one of each, and the fit charged what it takes to them. Only a kind's further
-/// tables are charged.
+/// The kinds whose first table costs nothing. The fit had no cost of their own for
+/// them, and it covers every prove that has one such table all the same: all 45
+/// blocks of the fit have a KECCAK_W, an ECREC_W and a JUMPDEST table, and 6 of them
+/// a BN254 table. Only a kind's further tables are charged.
 const FIRST_HELD: [&str; 4] = ["BN254", "ECREC_W", "JUMPDEST", "KECCAK_W"];
 
 /// The cost of a kind no run measured, or without a line in [`TABLE_COSTS`]
@@ -1301,6 +1303,26 @@ fn long_sha256_is_priced_above_its_peak() {
         );
         let over = cost.level1 as f64 / 1000.0 - level1;
         assert!((-0.05..5.5).contains(&over), "{tables}: level 1 {over:.1}");
+    }
+}
+
+/// ★ The first table of [`FIRST_HELD`]'s kinds is not charged on top of the costs
+/// that already cover it: proves the fit read hold one of each, and
+/// [`the_costs_match_every_measured_prove`] holds their costs over their readings.
+/// The next ones cost.
+#[test]
+fn a_first_table_the_fit_covers_is_not_charged_again() {
+    let ones = FIRST_HELD.map(|kind| format!("{kind} 1")).join(", ");
+    assert_eq!(cost_of(&ones, 0), TableCost::default());
+    for kind in FIRST_HELD {
+        let one = format!("{kind} 1");
+        let read = |prove: &&(_, bool, _, &str, _, _, _, _, _)| {
+            prove.1 && prove.3.split(", ").any(|table| table == one)
+        };
+        assert!(PROVES.iter().any(|prove| read(&prove)), "{kind}: not read");
+        let price = TABLE_COSTS.iter().find(|cost| cost.0 == kind).expect(kind);
+        let cost = cost_of(&format!("{kind} 5"), 0);
+        assert_eq!(cost.level1, 4 * price.2, "{kind}");
     }
 }
 
