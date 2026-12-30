@@ -145,7 +145,7 @@ fn each_alone(name: &str, cases: impl IntoIterator<Item = (usize, bool, u32)>) {
         let orders = 1 + usize::from(instructions > 32_767);
         let stacks = key.stack_count();
         assert!(
-            stacks % orders == 0 && (stacks > orders) == sparse,
+            stacks.is_multiple_of(orders) && (stacks > orders) == sparse,
             "{stacks}"
         );
         let derived = derived(&elf, &key, word().parse().unwrap());
