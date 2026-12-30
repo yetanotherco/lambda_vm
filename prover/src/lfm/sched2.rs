@@ -6673,7 +6673,7 @@ mod tests {
         };
         let (first, again) = of("a", &|_| {});
         assert!(!again);
-        let edits: [&dyn Fn(&mut GroupRec); 11] = [
+        let edits: [&dyn Fn(&mut GroupRec); 13] = [
             &|r| r.runs[0].body ^= 1,
             &|r| r.runs[0].count += 1,
             &|r| r.runs[0].stride[0] ^= 1,
@@ -6681,6 +6681,8 @@ mod tests {
             &|r| r.runs.truncate(1),
             &|r| r.addrs += 1,
             &|r| r.b3 += 1,
+            &|r| r.b2 += 1,
+            &|r| r.label_fixed ^= true,
             &|r| r.outputs.push((1, 2)),
             &|r| r.unread.push(u64::MAX),
             &|r| r.front_reads.push(Rc::Answer(9)),
