@@ -282,7 +282,10 @@ fn here() -> Setting {
 impl std::fmt::Display for Setting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { bits, hash, degree } = self;
-        write!(f, "{bits} bits with {hash} over an extension of degree {degree}")
+        write!(
+            f,
+            "{bits} bits with {hash} over an extension of degree {degree}"
+        )
     }
 }
 
@@ -365,8 +368,15 @@ fn every_tier_file_has_its_digest() {
 #[test]
 fn a_build_of_another_chain_setting_gets_no_tier_file() {
     // In a build with none of the features that move it, the setting is the files'.
-    if !cfg!(any(feature = "security-160", feature = "blake2b-256", feature = "ext4")) {
-        let production = Setting { bits: crate::multilinear_prove::CHAIN_SECURITY_BITS, ..here() };
+    if !cfg!(any(
+        feature = "security-160",
+        feature = "blake2b-256",
+        feature = "ext4"
+    )) {
+        let production = Setting {
+            bits: crate::multilinear_prove::CHAIN_SECURITY_BITS,
+            ..here()
+        };
         assert_eq!(production, MADE_FOR);
     }
     let of = |change: fn(&mut Setting)| {
@@ -428,7 +438,11 @@ fn the_vms_tier_files_are_this_sources() {
                 there.len()
             );
             let mut built = 0;
-            let most = if *compression == ProofCompression::Four { 5 } else { 4 };
+            let most = if *compression == ProofCompression::Four {
+                5
+            } else {
+                4
+            };
             for levels in 2..=most {
                 let of_levels = held
                     .entries

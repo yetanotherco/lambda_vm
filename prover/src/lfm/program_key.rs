@@ -786,7 +786,7 @@ fn counted(program: &Elf, elf: &[u8], input: Vec<u8>) -> Result<OwnedBlockStatem
              the run may well be provable. Give the input to the build without a card: refused"
         ));
     }
-    eprintln!("PROGRAM KEY: {e}; packing the run as a prove does");
+    eprintln!("RUN COUNT: {e}; packing the run as a prove does");
     let (format, opts, options) = super::levels::default_block_base()?;
     packed_statement(elf.into(), &input, &opts, &format, &options)
         .map(|(statement, _)| statement)
@@ -1852,19 +1852,37 @@ mod tests {
         };
         let four = without_the_top(ProofCompression::Four);
         let at = |name: &str| dir.join(name);
-        let made = create(&vm, &new(ProofCompression::Four, Some(&four), &[]), &at("no"));
+        let made = create(
+            &vm,
+            &new(ProofCompression::Four, Some(&four), &[]),
+            &at("no"),
+        );
         let e = made.err().expect("no largest entry");
-        assert!(e.contains("no entry of the tier file holds the most rows"), "{e}");
+        assert!(
+            e.contains("no entry of the tier file holds the most rows"),
+            "{e}"
+        );
         assert!(!at("no").exists());
         // The same file in a package whose key pins it.
         create(&vm, &new(ProofCompression::Four, None, &[]), &at("vms")).expect("the VM's");
-        let mut key = ProgramKey::from_bytes(&read(&at("vms").join("program.key")).unwrap()).unwrap();
+        let mut key =
+            ProgramKey::from_bytes(&read(&at("vms").join("program.key")).unwrap()).unwrap();
         key.key = key.key.with_designb_tiers(TierFile::digest(&four));
-        let e = key.check(&elf, (&four, None), &[], None, false).unwrap_err();
-        assert!(e.contains("no entry of the tier file holds the most rows"), "{e}");
+        let e = key
+            .check(&elf, (&four, None), &[], None, false)
+            .unwrap_err();
+        assert!(
+            e.contains("no entry of the tier file holds the most rows"),
+            "{e}"
+        );
         let one = without_the_top(ProofCompression::One);
         let input = [b"an output".to_vec()];
-        create(&vm, &new(ProofCompression::One, Some(&one), &input), &at("one")).expect("taken");
+        create(
+            &vm,
+            &new(ProofCompression::One, Some(&one), &input),
+            &at("one"),
+        )
+        .expect("taken");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

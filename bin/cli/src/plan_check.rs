@@ -99,7 +99,7 @@ fn verify(verifier: &Verifier<'_>, file: &[u8]) -> Result<Said, String> {
             said.rows = Some(rows.into());
         } else if line.starts_with("DBV WALK: ") {
             all = before(line, " groups: ").unwrap_or(0);
-            emitted = before(line, " emitted, ").unwrap_or(0);
+            emitted = before(line, " emitted (").unwrap_or(0);
             captured = before(line, " captured by the").unwrap_or(0);
         } else if line.starts_with("DBV KC REPLAY: ") {
             replayed = before(line, " K / C groups taken").unwrap_or(0);
@@ -227,7 +227,8 @@ fn line(
          \"rows\":{},\"tier\":{},\"needs\":{},\"over\":{{{}}},\"bodies\":{},\"id\":{{\"count\":{},\"prove\":{},\"key\":{}}},\
          \"verifier\":{verifier},\"count_refused\":{},\"refused\":{},\"differ\":{},\"s\":{{{}}}}}",
         text(name),
-        or_null(plan.count_refused.is_none().then_some(plan.cycles), |c| c.to_string()),
+        or_null(plan.count_refused.is_none().then_some(plan.cycles), |c| c
+            .to_string()),
         plan.tables,
         plan.groups,
         plan.runtime_pages,

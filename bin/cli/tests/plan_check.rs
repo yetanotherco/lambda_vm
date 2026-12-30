@@ -72,6 +72,13 @@ fn a_raw_output_is_planned() {
     let kept = case.dir.path().to_str().unwrap();
     let line = plan(&case, &["--full", "--files", kept], true);
     assert!(line.contains("\"derived\":true"), "{line}");
+    // The verifier's report is still read: with the VM's empty files every group is emitted.
+    let count = |name: &str| {
+        let at = line.find(&format!("\"{name}\":")).expect(name) + name.len() + 3;
+        let digits = line[at..].split(|c: char| !c.is_ascii_digit()).next();
+        digits.unwrap().parse::<u64>().expect(name)
+    };
+    assert_eq!(count("all"), count("emitted"), "{line}");
     let file = case.dir.path().join("in.plan");
     let file = file.to_str().unwrap();
     let (ok, said) = cli(&["verify-program", &case.package, file]);

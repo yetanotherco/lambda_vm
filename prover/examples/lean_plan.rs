@@ -1001,7 +1001,9 @@ fn main() {
             // refuses at this compression ends with its refusal and no file. A tier file named in the
             // environment would give the sizes its shapes, so none may be.
             if std::env::var_os("LAMBDA_DESIGNB_TIERS").is_some() {
-                eprintln!("LADDER: unset LAMBDA_DESIGNB_TIERS: the sizes are this source's: refused");
+                eprintln!(
+                    "LADDER: unset LAMBDA_DESIGNB_TIERS: the sizes are this source's: refused"
+                );
                 std::process::exit(2);
             }
             let elf = std::fs::read(&args[2]).expect("the ELF reads");
