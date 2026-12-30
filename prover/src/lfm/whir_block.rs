@@ -2168,7 +2168,7 @@ impl WhirBlockPlan {
     }
 
     /// The block's groups, their polynomials and its tables.
-    #[cfg(feature = "designb-v3")]
+    #[cfg(any(test, feature = "designb-v3"))]
     pub(crate) fn size(&self) -> (usize, usize, usize) {
         let groups = self.groups.len();
         let polynomials = (0..groups).map(|g| self.answer_slots(g)).sum();

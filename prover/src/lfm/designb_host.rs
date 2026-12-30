@@ -3901,6 +3901,7 @@ pub(crate) mod tests {
 
     /// A statement no prover makes and the format admits: `tables` tables of every kind at heights up to
     /// `most`, dealt at random into `groups` groups, so that hardly two groups are alike.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
     pub(crate) fn mixed_statement(
         elf: &[u8],
         (groups, tables, most): (usize, usize, usize),

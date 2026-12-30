@@ -992,6 +992,7 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        #[cfg(feature = "designb-v3")]
         Some("ladder") => {
             // `lean_plan ladder <elf> <compression> <index|count> <out file>`: entry <index> of the VM's
             // own tier file (`lfm/ladder.rs`), a tier file of that one entry; `count` prints how many
