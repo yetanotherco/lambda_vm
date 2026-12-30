@@ -102,10 +102,16 @@ impl Red {
 
 /// [`reductions`] but for the templates `made` gives with their reduction (their items' reduced
 /// lanes held already).
+///
+/// `free`: nothing reads the items' words again, so each item's vectors that the evaluation
+/// ([`eval_rel`]) does not read are freed as soon as its template's reduction is made: its lanes and
+/// their kinds, and its deltas where the reduction holds them for every item ([`Red::dfold`]). An
+/// evaluation that read one would stop at its bounds, never give another value.
 fn reductions_but(
     items: &mut [It],
     tmpls: &[impl AsRef<Tmpl>],
     made: &[(usize, &Red)],
+    free: bool,
 ) -> Vec<Red> {
     let mut held: Vec<Option<&Red>> = vec![None; tmpls.len()];
     for &(ti, r) in made {
@@ -198,6 +204,14 @@ fn reductions_but(
                     Some(d) => dfold &= it.delta == *d,
                 }
             }
+            if free {
+                (it.lanes, it.kinds) = Default::default();
+            }
+        }
+        if free && dfold {
+            for &i in its {
+                items[i].delta = Vec::new();
+            }
         }
         let (nred, delta) = (expl.len(), delta.unwrap_or_else(|| vec![0; nl]));
         reds.push(Red {
@@ -206,6 +220,15 @@ fn reductions_but(
             dfold,
             delta,
         });
+    }
+    if free {
+        // The templates given with their reduction.
+        for it in items.iter_mut().filter(|it| held[it.tmpl].is_some()) {
+            (it.lanes, it.kinds) = Default::default();
+            if reds[it.tmpl].dfold {
+                it.delta = Vec::new();
+            }
+        }
     }
     reds
 }
@@ -1866,7 +1889,7 @@ pub(crate) fn verifier_v3(
         .iter()
         .map(|&(ti, x)| (ti, reds.red_of(x)))
         .collect();
-    v.reds = reductions_but(&mut v.items, &v.tmpls, &made);
+    v.reds = reductions_but(&mut v.items, &v.tmpls, &made, true);
     let red_ms = t.elapsed().as_secs_f64() * 1e3;
     let line = format!(
         "walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
@@ -2097,8 +2120,9 @@ pub(crate) mod tests {
 
     /// The case's items as [`verifier_v3`] makes them, each group by one of its four ways: its
     /// record's closed items from the class reductions, the same over its expanded leaves, a cut
-    /// (calls of one length, or hint calls), glue. Returns how many groups took each.
-    pub(crate) fn v3_of_case(k: &Case, g: &mut Rng) -> (V3, [usize; 4]) {
+    /// (calls of one length, or hint calls), glue; `free` as [`reductions_but`]'s. Returns how many groups
+    /// took each.
+    pub(crate) fn v3_of_case(k: &Case, g: &mut Rng, free: bool) -> (V3, [usize; 4]) {
         let parts = k.v.parts.as_ref().expect("the walk");
         let mut recs: Vec<Arc<GroupRec>> = Vec::new();
         let mut ways = Vec::new();
@@ -2196,7 +2220,7 @@ pub(crate) mod tests {
             .iter()
             .map(|&(ti, x)| (ti, reds.red_of(x)))
             .collect();
-        v.reds = reductions_but(&mut v.items, &v.tmpls, &made);
+        v.reds = reductions_but(&mut v.items, &v.tmpls, &made, free);
         (v, took)
     }
 
@@ -2541,7 +2565,7 @@ pub(crate) mod tests {
         for seed in 0..300u64 {
             let g = &mut Rng::new(seed ^ 0x2ED5);
             let k: Case = case(seed);
-            for v in [v3_of_case(&k, g).0, shared_lanes(&k.rom, g).0] {
+            for v in [v3_of_case(&k, g, false).0, shared_lanes(&k.rom, g).0] {
                 let mut items: Vec<It> = v.items.iter().map(clone_it).collect();
                 // Values that meet or miss an anchor's gap or a constant in one item alone.
                 for it in &mut items {
@@ -2562,7 +2586,20 @@ pub(crate) mod tests {
                     .collect();
                 held += made.len();
                 let mut theirs: Vec<It> = items.iter().map(clone_it).collect();
-                let got = reductions_but(&mut items, &v.tmpls, &made);
+                let mut freed: Vec<It> = items.iter().map(clone_it).collect();
+                let got = reductions_but(&mut items, &v.tmpls, &made, false);
+                // Freed or not, the reductions and the reduced lanes are the same; what is left of an item is
+                // what the evaluation reads.
+                let same = reductions_but(&mut freed, &v.tmpls, &made, true);
+                for (a, b) in got.iter().zip(&same) {
+                    let of = |r: &Red| (r.map.clone(), r.nred, r.dfold, r.delta.clone());
+                    assert_eq!(of(a), of(b), "seed {seed}");
+                }
+                for (a, b) in items.iter().zip(&freed) {
+                    let left: &[i64] = if got[a.tmpl].dfold { &[] } else { &a.delta };
+                    assert_eq!((&a.red, left), (&b.red, &b.delta[..]), "seed {seed}");
+                    assert!(b.lanes.is_empty() && b.kinds.is_empty(), "seed {seed}");
+                }
                 let want = reductions_by_lane(&mut theirs, &v.tmpls, &made);
                 assert_eq!(got.len(), want.len(), "seed {seed}");
                 for (t, (a, b)) in got.iter().zip(&want).enumerate() {

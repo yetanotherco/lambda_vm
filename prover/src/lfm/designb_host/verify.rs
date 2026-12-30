@@ -3727,7 +3727,8 @@ pub(crate) mod tests {
             let order2 = page_order_v2(&k.leaves, |p| p.0, |p| &p.1[..], &seg_rows, &k.units)
                 .expect("order 2");
             let flat = layout_v2_entries(&k.entries, &k.units, &k.rom).expect("the flat pages");
-            let (v3, t) = it::v3_of_case(&k, g);
+            // As the verifier evaluates them: what the evaluation does not read is freed.
+            let (v3, t) = it::v3_of_case(&k, g, true);
             for (a, b) in took.iter_mut().zip(t) {
                 *a += b;
             }
