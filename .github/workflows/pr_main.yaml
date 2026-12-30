@@ -459,14 +459,15 @@ jobs:
                 | test(a_groups_own_lanes_reach_its_calls_templates)
                 | test(a_level_whose_fixed_columns_spill_does_not_end_a_chain)'
 
-  # The VM's own tier files, which exist only at the production posture, so no other job sees them: their digests, the
-  # smallest entry of 2, 3 and 4 levels built again (a file older than the upper levels' programs is caught there; those
-  # of 5 levels are too large, and compression 1 has 2 levels alone), level 1's rows against the bound of the largest
-  # entry, and packages made with them.
+  # The VM's own tier files at the production posture, the only one whose builds take them: the smallest entry of each
+  # level count built again (a file older than the upper levels' programs is caught there; the 5-level entries of
+  # compressions 2 and 3 are too large, and compression 1 has 2 levels alone), level 1's rows against the bound of the
+  # largest entry, packages made with them, and plan-check on a package of each form.
   test-tier-files:
     name: Tier files (production posture)
     needs: guest-elfs
-    # The 4-level entries of compressions 2 and 3 take about 13 GB each.
+    # The 5-level entry of compression 4 takes 25 GB, and the packing of a digest package a few beside it; the runner
+    # has 62.8 GiB.
     runs-on: lambda-vm-16core
     timeout-minutes: 20
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
@@ -500,6 +501,9 @@ jobs:
             --features lambda-vm-prover/designb-v3 \
             -E 'test(ladder::) | test(program_key::) | test(level_1_stays_under_the_bound_of_its_parts)
                 | test(one_entry_holds_the_most_rows_of_every_chip)'
+
+      - name: Run plan-check on a package of each form
+        run: cargo test --release -p cli --test plan_check -- --ignored --test-threads=1
 
   test-prover-comprehensive:
     name: Prover comprehensive tests

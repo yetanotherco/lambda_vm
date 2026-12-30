@@ -997,7 +997,13 @@ fn main() {
             // `lean_plan ladder <elf> <compression> <index|count> <out file>`: entry <index> of the VM's
             // own tier file (`lfm/ladder.rs`), a tier file of that one entry; `count` prints how many
             // there are, the smallest first. A process an entry, then `tiermerge <file> new <entries>`.
-            // Any program that runs on no input serves as <elf>: no entry depends on it.
+            // Any program that runs on no input serves as <elf>: no entry depends on it. A size the format
+            // refuses at this compression ends with its refusal and no file. A tier file named in the
+            // environment would give the sizes its shapes, so none may be.
+            if std::env::var_os("LAMBDA_DESIGNB_TIERS").is_some() {
+                eprintln!("LADDER: unset LAMBDA_DESIGNB_TIERS: the sizes are this source's: refused");
+                std::process::exit(2);
+            }
             let elf = std::fs::read(&args[2]).expect("the ELF reads");
             let code: u8 = args[3].parse().expect("a compression code");
             let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
@@ -1009,10 +1015,13 @@ fn main() {
             }
             let (rows, size) = sizes[args[4].parse::<usize>().expect("an index")];
             let t = std::time::Instant::now();
-            let (built, file) = builder
-                .build_one(size)
-                .expect("the tier builds")
-                .expect("the first entry");
+            let (built, file) = match builder.build_one(size) {
+                Ok(entry) => entry.expect("the first entry"),
+                Err(e) => {
+                    eprintln!("LADDER {}: no entry of {rows} rows: {e}", args[4]);
+                    std::process::exit(1);
+                }
+            };
             assert_eq!(built, rows);
             std::fs::write(&args[5], &file).expect("the entry writes");
             println!(

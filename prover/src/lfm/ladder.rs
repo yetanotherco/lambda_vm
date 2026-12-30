@@ -394,9 +394,10 @@ fn a_build_of_another_chain_setting_gets_no_tier_file() {
 }
 
 /// ★ The files are the ones this source makes: every size has its entry and no other is there, one entry
-/// holds the most rows of every chip, and the smallest entry of 2, of 3 and of 4 levels, built again, is
-/// the file's. Each level count has programs of its own, so a file made before a change of the upper
-/// levels is caught here: make the files again. An entry of 5 levels is too large to build here.
+/// holds the most rows of every chip, and the smallest entry of each level count, built again, is the
+/// file's. Each level count has programs of its own, so a file made before a change of the upper
+/// levels is caught here: make the files again. Of the entries of 5 levels the smallest at compression 4 is
+/// built too, 263 M rows and 25 GB; at 2 and 3 the smallest has 667 M rows, too large for a test.
 #[cfg(all(test, not(feature = "test-security")))]
 #[test]
 fn the_vms_tier_files_are_this_sources() {
@@ -427,7 +428,8 @@ fn the_vms_tier_files_are_this_sources() {
                 there.len()
             );
             let mut built = 0;
-            for levels in 2..=4 {
+            let most = if *compression == ProofCompression::Four { 5 } else { 4 };
+            for levels in 2..=most {
                 let of_levels = held
                     .entries
                     .iter()
@@ -446,7 +448,7 @@ fn the_vms_tier_files_are_this_sources() {
                 );
                 built += 1;
             }
-            assert_eq!(built, if whole { 3 } else { 1 }, "{compression:?}");
+            assert_eq!(built, if whole { most - 1 } else { 1 }, "{compression:?}");
             Ok::<_, String>(())
         })
         .unwrap();
