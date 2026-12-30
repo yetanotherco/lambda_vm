@@ -182,8 +182,8 @@ tunnel to keep inputs confidential.
 `prove` sizes its host memory to a target: by default the smaller of the cgroup's memory limit and the
 machine's `MemTotal`, less 10 GiB. Every table stays in memory until it is opened, so the target does not lower what a
 block takes: a block whose forecast passes it is refused by name, with the forecast, the target and the host's memory,
-and a series goes on with the next block. The forecast grows with the guest's cycles and with the tables of its keccak
-and accelerator calls. Its cycles are checked while the block executes, its tables when the execution has ended and
+and a series goes on with the next block. The forecast grows with the guest's cycles and with every kind of table its
+execution fills, each at a measured cost. Its cycles are checked while the block executes, its tables when the execution has ended and
 before the last of them are built. Later still, if the card has no room for part of a proof, that part is built in host
 memory, tens of GiB at a time; it is refused first when it would pass the target, which can be tens of seconds into the
 block. To leave room for other processes, set the target yourself:
