@@ -45,7 +45,7 @@ prover's source.
 | Synthetic statements | 424 (one card), listed in the source: `release_specs` and `release_blocks` in `prover/src/lfm/designb_host.rs` | people: the list's heights, table counts and mixes |
 | Release constants | the words in `prover/src/lfm/l1_release.rs`, taken from the three blocks above when the list was made | a recorded list |
 | Recorded blocks | 151 mainnet blocks: 25475471, 25481021, 26427147, 26605583 to 26605630, and 100 of 26609735 to 26610068 | people: any blocks do |
-| Tier file | The VM's own, from the program itself (step 2) | people: how its entries are placed, in `prover/src/lfm/ladder.rs` |
+| Tier file | The VM's own, from its source (step 2) | people: how its entries are placed, in `prover/src/lfm/ladder.rs` |
 
 No file is written or edited by hand: every file is a program's output from these inputs. The numbers people
 chose that are part of the format, not of a release, are in the source: above all the ladder of table sizes
@@ -88,8 +88,8 @@ A tool that is an ignored test is run as `ut --ignored --nocapture --exact <name
 cli-v vm-key -o vm.key --prover-stamp $(cli-c build-stamp)
 ```
 
-**2. The tier file.** The VM's own, which `program-key` takes from the program itself: the same for every
-guest, with an entry for the largest run the prover can state (README, Release files). No block is run.
+**2. The tier file.** The VM's own, which `program-key` takes from its own source: the same for every
+guest, with an entry for the largest run the prover is known to make (README, Release files). No block is run.
 
 ```sh
 cli-v program-key vm.key $G --ethrex -o tiers.pkg
@@ -101,33 +101,57 @@ The release below was made one step earlier, with a ladder of 161 entries that t
 blocks). **The release has not been made again with the VM's file.** Made now, its tier
 file, bundles, keys and package have other digests; nothing that goes into the ROM or the macro library changed.
 
-The VM's file is made by `lean_plan ladder`, one entry a process, and `lean_plan tiermerge` joins them. Any program that
-runs on no input will do for `<elf>`: no entry depends on it.
+### Making the VM's tier files again
+
+This is for whoever changes the programs of the recursion's upper levels, or wants to check the files. A release does not
+need it. The files are `prover/src/lfm/ladder/compression-<1 to 4>.tiers`, pinned in `prover/src/lfm/ladder.rs`:
+
+| Compression | Entries | Bytes | BLAKE3 |
+|---|---:|---:|---|
+| 1 | 725 | 285,123 | `ecfb7cb2188aec99f93c84f46c309fd787a2ba655e7b8c29a4050d749fbeeaa5` |
+| 2 | 992 | 507,626 | `177aef3e281d1dcaccf5f4799cedd0fa5894777c448aa8bdc7436c6f8a90f495` |
+| 3 | 992 | 507,656 | `e7e9e67da1eecf408055c1770b5aeacab14b83ff421acf3e700d4c6db4fc2586` |
+| 4 | 992 | 522,465 | `dc3671efe067e5b9d73b8893faba6fd4357f065abab1ec9c1f54a8539793e0e5` |
+
+`lean_plan ladder` makes one entry a process and `lean_plan tiermerge` joins them, in any order. `<elf>` is any program that
+runs on no input, for example one of `make compile-programs-asm`: no entry depends on it. Do it in a shell with no
+`LAMBDA_DESIGNB_*` word set (step 7 sets some; the tool refuses `LAMBDA_DESIGNB_TIERS`).
 
 ```sh
-lp-v ladder <elf> 4 count                                  # how many entries: 992
-lp-v ladder <elf> 4 <index> entries/<index>.tiers          # each index from 0
-lp-v tiermerge one-card.tiers new entries/*.tiers
+mkdir entries
+lp-v ladder <elf> 4 count                                  # how many sizes: 992, the smallest first
+lp-v ladder <elf> 4 <index> entries/<index>.tiers          # each index from 0 to 991
+lp-v tiermerge one-card.tiers new entries/*.tiers          # prints the file's BLAKE3
+cmp one-card.tiers prover/src/lfm/ladder/compression-4.tiers
 ```
 
-It took 76 minutes for compression 2 on 32 cores, and 77 GB of memory for the largest entry. For compressions 2, 3
-and 4 the ten largest entries and three others were made on a second build too, with the same bytes; two for compression
-1. Of the 992 sizes, compression 1 refuses the 267 that one chain does not close; each was tried.
+An entry needs at most about 6 GB of memory and 66 MB more for each million rows of its size: 5 to 10 GB for most, 25 GB at index 962
+(263 M rows), 40 GB at 984 (667 M) and 78 GB for the last one (1,216 M, about 135 seconds on 32 threads). So run several at
+once, as many as the memory holds, the large ones alone. On a machine with 16 cores, 32 threads and 125 GB, compressions
+4, 3, 2 and 1 took 36.7, 32.1, 24.3 and 11.1 hours of processor time; compression 2 took 73 minutes and 3 took 89.
+
+Of the 992 sizes, compression 1 refuses the 267 that one chain does not close. By index: 669, 689, 691,
+698-699, 702, 704, 710-711, 716-717, 719, 721-723, 725-726, 728, 730, 734-735, 738, 741, 743, 745-761, 763, 765, 767 and
+769-991. The tool says so, writes no file and ends with code 1, after up to 43 GB of memory for the largest. The
+other 725 are merged.
 
 **Every change of a pinned tier-file digest gets a full derivation on another machine**: every entry of the file made
 again there from the same source, and the digest equal. A wrong entry lets a false proof verify, and nobody can see one by
-reading the file.
+reading the file. For the four files above that was done: a second machine, from a fresh clone and with another `<elf>`, gave
+the same bytes. It shows that the files are what the source makes. It does not show that the source is right, since the
+source, the toolchain and the kind of processor were the same, nor that the sizes cover every run.
 
-CI builds again only the smallest entry of 2, of 3 and of 4 levels (compression 1 has entries of 2 levels alone). The
-entries of 5 levels, 30 at compression 4 and 7 each at 2 and 3, are too large for it.
+CI builds again only the smallest entry of each number of levels: 2, 3 and 4 at compressions 2 and 3, 2 to 5 at compression
+4, and 2 at compression 1, which has no other. The smallest entries of 5 levels at compressions 2 and 3 are too large for it.
 
 **How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
 format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no
 entry is a block's own size. So the padding figures on those blocks, below, are in-sample.
 
-**What `check-package` does with it.** It compares a package's tier file with the one in its own source, byte for byte, and
-does not derive the entries. `check-package --derive-tiers` derives all of them one after the other, which takes some hours (not timed), with the
-same memory for the largest.
+**What `check-package` does with a tier file.** It compares the package's with the one in its own source, byte for byte, and
+derives the entries of any other file. `check-package --derive-tiers` derives the entries of the VM's own too, one after the
+other, which takes some hours (not timed). It needs one run of the program: give an `--input`, any that the program accepts,
+if it does not run on the empty one. The Ethereum guest does not.
 
 A tier file of an older version is refused by name, and `lean_plan tierrebuild` refuses it too: it cannot
 be converted.
@@ -178,7 +202,7 @@ S2_MEMO=memo S2_MACRO_OUT=macros-again.bin S2_MACRO_CLASSES=KCE S2_KEY_IN=k2.key
 minutes each. They differ in the 32 bytes of the build's stamp.
 
 ```sh
-export LAMBDA_DESIGNB_KEY=rom.bin LAMBDA_DESIGNB_MACROS=macros.bin LAMBDA_DESIGNB_TIERS=one-card.tiers
+export LAMBDA_DESIGNB_KEY=rom.bin LAMBDA_DESIGNB_MACROS=macros.bin LAMBDA_DESIGNB_TIERS=one-card.tiers   # not for step 2
 lp-v kcbundle none.key $G bundle-verifier.bin rec/*.proof
 lp-c kcbundle none.key $G bundle-prover.bin rec/*.proof
 lp-v kcpin none.key bundle-verifier.bin verifier.key
