@@ -358,9 +358,9 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
 pub(crate) enum MemoState {
     /// A lean memo's first recording: its digest (label aside) and label, nothing held.
     Seen(u128, u64),
-    /// A confirmed record written to the release memo file ([`Disk::Write`]), nothing held.
+    /// A confirmed record written to the release memo file ([`Disk::Write`]): its digest alone.
     #[cfg(test)]
-    Stored,
+    Stored(u128),
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
     Inconsistent,
@@ -3026,7 +3026,7 @@ fn walk_parts(
                                         #[cfg(test)]
                                         Disk::Write(store) => {
                                             store.append(key, &norm).map_err(|e| e.to_string())?;
-                                            m.insert(key.clone(), MemoState::Stored);
+                                            m.insert(key.clone(), MemoState::Stored(d));
                                         }
                                         _ => {
                                             m.insert(
@@ -3037,9 +3037,21 @@ fn walk_parts(
                                     }
                                     gst.confirmed_now += 1;
                                 }
+                                // One recording that differs undoes a record that two confirmed: a
+                                // key is written when all its recordings agree, so which came first
+                                // decides nothing.
                                 #[cfg(test)]
-                                Some(MemoState::Stored) => {
-                                    m.insert(key.clone(), MemoState::Stored);
+                                Some(MemoState::Stored(d0)) => {
+                                    let state = if d0 == d {
+                                        MemoState::Stored(d0)
+                                    } else {
+                                        if let Disk::Write(store) = ctx.disk {
+                                            store.forget(key);
+                                        }
+                                        gst.inconsistent += 1;
+                                        MemoState::Inconsistent
+                                    };
+                                    m.insert(key.clone(), state);
                                 }
                                 Some(MemoState::Confirmed(c)) => {
                                     let c = if c.label_fixed
@@ -3108,8 +3120,8 @@ fn walk_parts(
                                 gst.inconsistent += 1;
                             }
                             #[cfg(test)]
-                            Some(MemoState::Stored) => {
-                                m.insert(key.clone(), MemoState::Stored);
+                            Some(MemoState::Stored(d)) => {
+                                m.insert(key.clone(), MemoState::Stored(d));
                             }
                             Some(MemoState::Confirmed(c)) => {
                                 // A label-fixed record met another label: fit from the two.
@@ -6101,7 +6113,7 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -6876,7 +6888,7 @@ mod tests {
         for v in m.values() {
             match v {
                 MemoState::One(_) | MemoState::Seen(..) => one += 1,
-                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
+                MemoState::Confirmed(_) | MemoState::Stored(_) => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -6898,17 +6910,17 @@ mod tests {
         let back = MemoIndex::open(&out).expect("read the memo index back");
         let stored = m
             .iter()
-            .filter(|(_, v)| matches!(v, MemoState::Stored))
+            .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
             .count();
         let first = m
             .iter()
-            .find(|(_, v)| matches!(v, MemoState::Stored))
+            .find(|(_, v)| matches!(v, MemoState::Stored(_)))
             .map(|(k, _)| k.clone());
         let same = back.len() == saved
             && stored == all_records
             && m.iter()
-                .filter(|(_, v)| matches!(v, MemoState::Stored))
-                .filter(|(k, _)| store.only.as_ref().is_none_or(|o| o.contains(*k)))
+                .filter(|(_, v)| matches!(v, MemoState::Stored(_)))
+                .filter(|(k, _)| store.writes(k))
                 .all(|(k, _)| back.has(k))
             && first
                 .filter(|k| back.has(k))

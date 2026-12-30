@@ -4197,18 +4197,50 @@ pub(crate) mod tests {
         )
     }
 
-    /// Writes `rom` to `path` as the release ROM file (`DBROM005`, [`verify::rom_file`]), after the
+    /// The release ROM file of `rom` (`DBROM005`): each body with no label and no instruction count, as
+    /// in a program's own file. Those two are of the statement that met the body first, which depends on
+    /// the order the workers ended in, and the key's pin covers a body's bytes: so one statement list
+    /// gives one file and one pin, whoever makes it.
+    fn rom_file_unnamed(rom: &HashMap<u128, Option<Arc<Body>>>) -> Vec<u8> {
+        let held = rom.iter().filter_map(|(h, b)| Some((*h, b.as_deref()?)));
+        let bytes = held.map(|(h, b)| (h, verify::named_body_bytes(b, ("", 0))));
+        verify::rom_file_of_bodies(bytes.collect())
+    }
+
+    /// Writes `rom` to `path` as the release ROM file ([`rom_file_unnamed`]), after the
     /// whole-ROM checks a verifier no longer runs: `order` must be the positional order of
     /// [`rom_digest`] (the release build's), and every body is stored under its own id.
     pub(crate) fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
         assert_eq!(rom_digest(rom).1, order, "the positional order");
-        let held = rom
-            .iter()
-            .filter_map(|(h, b)| b.as_deref().map(|b| (*h, b)));
-        for (h, b) in held.clone() {
+        for (h, b) in rom.iter().filter_map(|(h, b)| Some((*h, b.as_deref()?))) {
             assert_eq!(body_id(b), h, "a body under its own id");
         }
-        std::fs::write(path, verify::rom_file(held)).expect("write the ROM");
+        std::fs::write(path, rom_file_unnamed(rom)).expect("write the ROM");
+    }
+
+    /// ★ The release ROM's file is a function of its bodies' templates alone: the labels and the
+    /// instruction counts they were met under, and the map's order, change no byte of it.
+    #[test]
+    fn a_rom_file_depends_on_its_templates_alone() {
+        let named = |labels: [&'static str; 3], n_instrs: u32| {
+            let bodies = [3u64, 1, 2].map(|n| verify::tests::body(&[(n, 0)], 3));
+            let named = bodies.into_iter().zip(labels).map(|(mut b, label)| {
+                (b.label, b.n_instrs) = (label, n_instrs);
+                (body_id(&b), Some(Arc::new(b)))
+            });
+            named.collect::<HashMap<_, _>>()
+        };
+        let one = rom_file_unnamed(&named(["a", "b", "c"], 1));
+        assert_eq!(one, rom_file_unnamed(&named(["longer", "", "a"], 7)));
+        let read = verify::parse_rom(&one).expect("a ROM");
+        assert_eq!(read.len(), 3);
+        let other = verify::tests::body(&[(4, 0)], 3);
+        let mut more = named(["a", "b", "c"], 1);
+        more.insert(body_id(&other), Some(Arc::new(other)));
+        assert_ne!(
+            verify::index_pin(&one),
+            verify::index_pin(&rom_file_unnamed(&more))
+        );
     }
 
     /// Reads a release ROM file: `DBROM005` by the verifier's reader ([`verify::parse_rom`]), and
@@ -4545,6 +4577,17 @@ pub(crate) mod tests {
         if let Ok(path) = std::env::var("DBH_ROM_OUT") {
             save_rom(&path, &frozen, &order);
             println!("DBH RELEASE ROM written to {path}");
+        }
+        // `DBH_ROM_IS`: a ROM file whose pin this build's own sweep must give. The check of a verifier
+        // build: a build that derives another body for some statement of the list fails it.
+        if let Ok(path) = std::env::var("DBH_ROM_IS") {
+            let pin = |bytes: &[u8]| hex(&verify::index_pin(bytes).expect("a ROM file"));
+            let (file, mine) = (
+                pin(&std::fs::read(&path).expect("DBH_ROM_IS")),
+                pin(&rom_file_unnamed(&frozen)),
+            );
+            println!("DBH ROM CHECK: {path} is pinned {file}, this build's sweep gives {mine}");
+            assert_eq!(file, mine, "this build does not reproduce the ROM");
         }
         let t1 = Instant::now();
         let table = super::super::whir_block::lean_plan::ShapeTable::from_release(&elf)
