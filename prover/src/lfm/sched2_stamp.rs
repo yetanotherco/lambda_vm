@@ -13,6 +13,7 @@
 //! checked at the group's end ([`StampCall::selects_hold`]); a group that differs is emitted in full.
 //! The whole form is pinned by the verifier key (section (d) of the K / C bundle).
 
+use super::super::super::builder::WordMap;
 use super::super::super::builder::kc_piece::TemplateReads;
 use super::super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
 use super::*;
@@ -240,6 +241,12 @@ impl StampCall {
 }
 
 impl Stamp {
+    /// Whether a leaf of the template holds a literal lane.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(super) fn has_lanes(&self) -> bool {
+        !self.lits.is_empty()
+    }
+
     /// Whether a call with these port addresses has this form's leaves (`abs`: a release constant
     /// or the zero cell).
     pub(crate) fn fits(&self, ports: &[u64], abs: impl Fn(u64) -> bool) -> bool {
@@ -731,8 +738,11 @@ impl StampInfo {
             }
         }
         let leaves = kcclose::recipe_leaves(&rec);
+        // Each base and each constant takes its place at its first use, found again by value.
         let mut comps: Vec<Comp> = Vec::new();
         let mut consts: Vec<u64> = Vec::new();
+        let mut comp_at: WordMap<Comp, u32> = WordMap::default();
+        let mut const_at: WordMap<u64, u32> = WordMap::default();
         let (mut bodies, mut woff) = (Vec::new(), vec![0u32]);
         // Per word: a base (its index) and an offset, or a constant (its index).
         let mut words: Vec<(bool, u32, i64)> = Vec::new();
@@ -750,17 +760,16 @@ impl StampInfo {
                     _ => return Err("a recipe of another kind".into()),
                 };
                 let o = i64::try_from(o).map_err(|_| "an offset past 2^63")?;
-                let ix = |n: Option<usize>, len: usize| n.unwrap_or(len) as u32;
                 words.push(match c {
                     Ok(c) => {
-                        let i = ix(comps.iter().position(|x| *x == c), comps.len());
+                        let i = *comp_at.entry(c).or_insert(comps.len() as u32);
                         if i as usize == comps.len() {
                             comps.push(c);
                         }
                         (true, i, o)
                     }
                     Err(v) => {
-                        let i = ix(consts.iter().position(|x| *x == v), consts.len());
+                        let i = *const_at.entry(v).or_insert(consts.len() as u32);
                         if i as usize == consts.len() {
                             consts.push(v);
                         }
@@ -901,9 +910,11 @@ pub(super) struct Emission<'a> {
     pub(super) first: u64,
     /// Its leaves (instruction ranges).
     pub(super) leaves: &'a [(usize, usize)],
-    /// The walk's record of the group, its leaves in recipe form and each leaf's first literal
-    /// lane.
+    /// The walk's record of the group, the group's literal lanes (its record may be without them:
+    /// [`GroupPart::slots`]), its leaves in recipe form and each leaf's first literal lane (the lanes
+    /// as many as the leaves take).
     pub(super) rec: &'a GroupRec,
+    pub(super) slots: &'a [u64],
     pub(super) recipes: &'a [(u128, Vec<Rc>)],
     pub(super) lane0: &'a [usize],
     /// An argument recipe's address.
@@ -965,7 +976,7 @@ pub(super) fn of_call(
                 Rc::Val(0) if x == 0 => Rc::Val(0),
                 Rc::Slot(_) => {
                     lane += 1;
-                    Rc::Slot(*e.rec.slots.get(lane - 1).ok_or("a missing literal lane")?)
+                    Rc::Slot(e.slots[lane - 1])
                 }
                 _ => return Err("a recipe of another kind"),
             });
@@ -1195,6 +1206,53 @@ mod tests {
         w
     }
 
+    /// ★ Groups of one record keep what is their own: a walk's templates hold those of every group's
+    /// stamped calls, whichever group came first, and each group with calls has its own structure.
+    #[test]
+    fn groups_of_one_record_keep_their_own_calls() {
+        let k = key2();
+        // A template of the WB leaf alone: the other group's calls read RB, which this one lacks.
+        let wb = Stamp {
+            runs: vec![run(
+                WB,
+                1,
+                vec![Rc::Own(0), Rc::B3(0), Rc::B2(0)],
+                vec![0; 3],
+            )],
+            leaves: 1,
+            reads: Vec::new(),
+            ..stamp()
+        };
+        let none = TemplateReads {
+            consts: &[],
+            ports: &[1],
+        };
+        let i = StampInfo::of(([6; 32], 3, none), &wb, &k.rom, &k.facts).expect("the template");
+        let i: &'static StampInfo = Box::leak(Box::new(i));
+        let only_wb = |g: &mut GroupPart| {
+            g.calls.truncate(1);
+            g.calls[0].info = i;
+            g.cut = None;
+        };
+        for wb_first in [true, false] {
+            let (mut w, other) = (parts(|_| {}), parts(only_wb));
+            let mut g = other.groups.into_iter().next().expect("a group");
+            g.rec = Arc::clone(&w.groups[0].rec);
+            g.f = 100;
+            w.groups.insert(usize::from(!wb_first), g);
+            let mut ids = std::collections::BTreeSet::new();
+            units::bodies_of(&w, |h| {
+                ids.insert(h);
+            });
+            assert_eq!(ids, [WB, RB].into(), "wb_first {wb_first}");
+            let cache = Mutex::new(HashMap::new());
+            let v = units::v2_of(&w, &k.rom, &k.facts, &cache, false).expect("the units");
+            let (a, b) = (&v.preps[0], &v.preps[1]);
+            assert!(!Arc::ptr_eq(a, b) && a.leaves != b.leaves, "{wb_first}");
+            assert_eq!(v.unit_totals().1, a.leaves + b.leaves);
+        }
+    }
+
     fn premises(w: WalkParts) -> Result<usize, String> {
         let k = key2();
         let cache = Mutex::new(HashMap::new());
@@ -1399,7 +1457,7 @@ mod tests {
             }
             p
         };
-        let v = merge_parts(vec![part(0, 0), part(1, 1), part(2, 3)]);
+        let v = merge_parts(vec![part(0, 0), part(1, 1), part(2, 3)]).unwrap();
         assert_eq!(v.items.len(), 3);
         assert_eq!(first_item_difference(&want, &v), None);
         assert_ne!(v.items[1].tmpl, v.items[2].tmpl);

@@ -214,6 +214,8 @@ impl EntrySchedule {
             #[cfg(feature = "canon-tiers")]
             v3: None,
             #[cfg(feature = "canon-tiers")]
+            shipped: None,
+            #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
             local: None,
         })

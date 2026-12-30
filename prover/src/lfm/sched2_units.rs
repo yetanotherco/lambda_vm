@@ -857,6 +857,7 @@ impl V2 {
                         hinted_end: 0,
                     },
                     cap: None,
+                    lanes: None,
                     f: 0,
                     b3: 0,
                     b2: 0,
@@ -926,22 +927,21 @@ pub(crate) fn leaves_of(parts: &WalkParts) -> usize {
     parts.front.len() + parts.groups.iter().map(GroupPart::leaves).sum::<usize>() + parts.tail.len()
 }
 
-/// Every template a walk uses (each record's once).
+/// Every template a walk uses: each record's once, and each stamped template's once. A group's calls
+/// are its own, not its record's: groups of one record may hold different ones.
 pub(crate) fn bodies_of(parts: &WalkParts, mut f: impl FnMut(u128)) {
     for h in parts.front.bodies.iter().chain(&parts.tail.bodies) {
         f(*h);
     }
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut called = std::collections::HashSet::new();
     for g in &parts.groups {
         if seen.insert(Arc::as_ptr(&g.rec) as usize) {
-            for r in &g.rec.runs {
-                f(r.body);
-            }
-            let mut called = std::collections::HashSet::new();
-            for c in &g.calls {
-                if called.insert(c.info.digest) {
-                    c.info.rec.runs.iter().for_each(|r| f(r.body));
-                }
+            g.rec.runs.iter().for_each(|r| f(r.body));
+        }
+        for c in &g.calls {
+            if called.insert(c.info.digest) {
+                c.info.rec.runs.iter().for_each(|r| f(r.body));
             }
         }
     }
@@ -984,8 +984,9 @@ pub(crate) fn check_macros(
 
 /// [`V2`] of a walk: no group's leaves expanded. `cache` keeps the structure of each record a
 /// group took from the release macros (a captured group: its record is the memo's or the macro
-/// file's, shared by every instance), made and checked the first time a block uses it; an emitted
-/// group's record is its own and is not cached. `paged`: level 1 is paged by the units (order 2),
+/// file's, shared by every instance), made and checked the first time a block uses it. An emitted
+/// group's record is this walk's: its structure is made once for the groups that hold it, and is not
+/// kept in `cache`. `paged`: level 1 is paged by the units (order 2),
 /// whose evaluation reads each unit's interface; layout v3 reads none. Refused when `paged` and a
 /// group holds stamped calls: their rows are in the unit's total and in none of its inner pages.
 pub(crate) fn v2_of(
@@ -995,6 +996,8 @@ pub(crate) fn v2_of(
     cache: &PrepCache,
     paged: bool,
 ) -> Result<V2, String> {
+    // By the record's address: `parts` holds every record, so none is another's.
+    let emitted = PrepCache::default();
     let preps: Vec<Arc<Prep>> = parts
         .groups
         .par_iter()
@@ -1007,10 +1010,11 @@ pub(crate) fn v2_of(
             }
             // Sequential, so it may run under the cell's lock on a pool thread.
             let made = || Prep::of(&g.rec, rom, facts).map(Arc::new);
-            // Its own record, or one with stamped calls (a captured group has none).
-            if g.cap.is_none() || !g.calls.is_empty() {
+            // With stamped calls (a captured group has none) it is the group's own.
+            if !g.calls.is_empty() {
                 return Prep::of_group(g, rom, facts).map(Arc::new);
             }
+            let cache = if g.cap.is_some() { cache } else { &emitted };
             let cell = {
                 let mut held = cache.lock().unwrap();
                 let (_, cell) = held
@@ -1640,6 +1644,7 @@ pub(crate) mod tests {
                     hinted_end: 0,
                 },
                 cap: None,
+                lanes: None,
                 f,
                 b3: 0,
                 b2: 0,
@@ -2174,6 +2179,7 @@ pub(crate) mod tests {
                     hinted_end: 0,
                 },
                 cap: Some((0..lanes).map(|_| g.word()).collect()),
+                lanes: None,
                 f: if g.below(2) == 0 {
                     g.below(1 << 30)
                 } else {
