@@ -1661,7 +1661,7 @@ fn walk_on(
             );
             match pass {
                 Pass::First => first,
-                Pass::Second => first.emitted(state.macros.map(|(_, file)| file))?,
+                Pass::Second => first.emitting_all(state.macros.map(|(_, file)| file))?,
             }
         }
         None => sched2::KcWalk::Off,

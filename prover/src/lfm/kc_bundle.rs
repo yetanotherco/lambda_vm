@@ -2186,7 +2186,7 @@ mod tests {
                 ("lfm/levels.rs", "verify_blake3_block_compression_using"),
             ),
             (
-                concat!(".emitted", "("),
+                concat!(".emitting_all", "("),
                 ("lfm/designb_host/verify.rs", "walk_on"),
             ),
         ] {
@@ -2247,10 +2247,13 @@ mod tests {
         for (v, by) in [
             (
                 concat!("Self", "::Replay("),
-                &["of", "bundle", "emitted"][..],
+                &["of", "bundle", "emitting_all"][..],
             ),
             (concat!("Self", "::Shadow("), &["of", "bundle"][..]),
-            (concat!("Self", "::Emitted("), &["emitted", "bundle"][..]),
+            (
+                concat!("Self", "::Emitted("),
+                &["emitting_all", "bundle"][..],
+            ),
         ] {
             let made = sites(v, concat!("fn ", "x"));
             assert!(!made.is_empty());
@@ -2337,7 +2340,7 @@ mod tests {
         assert_eq!(
             walkers.into_iter().collect::<Vec<_>>(),
             vec![
-                ("lfm/sched2.rs".to_string(), "emit_all".to_string()),
+                ("lfm/sched2.rs".to_string(), "walk_emitting_all".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
                 (
@@ -2357,7 +2360,7 @@ mod tests {
             let at = text.find(&format!("fn {name}(")).unwrap();
             &text[at..at + text[at..].find("\n}\n").unwrap()]
         };
-        let all = body("emit_all");
+        let all = body("walk_emitting_all");
         for x in ["disk: Disk::None,", "capture: false,", "memo: &memo,"] {
             assert!(all.contains(x), "{x}");
         }
@@ -2365,13 +2368,18 @@ mod tests {
         assert!(all.contains(concat!("walk_parts", "(&full, ")));
         assert!(all.contains("nothing_taken(st, calls, 0)?;"));
         assert_eq!(
-            non_test(concat!("emit_all", "("), concat!("fn ", "emit_all"))
-                .into_iter()
-                .collect::<Vec<_>>(),
+            non_test(
+                concat!("walk_emitting_all", "("),
+                concat!("fn ", "walk_emitting_all")
+            )
+            .into_iter()
+            .collect::<Vec<_>>(),
             ["full_emission", "schedule_entries"]
                 .map(|f| ("lfm/sched2.rs".to_string(), f.to_string()))
         );
-        assert!(body("full_emission").contains(concat!("emit_all", "(ctx, KcWalk::Off, ")));
+        assert!(
+            body("full_emission").contains(concat!("walk_emitting_all", "(ctx, KcWalk::Off, "))
+        );
         // The release's recording walks on a context of its own, with no bundle.
         let text = std::fs::read_to_string(root.join("lfm/sched2_prec.rs")).unwrap();
         let at = text.find(concat!("fn ", "closed_walk(")).unwrap();

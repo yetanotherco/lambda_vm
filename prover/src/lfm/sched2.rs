@@ -1195,7 +1195,7 @@ pub(crate) enum KcWalk {
     /// and the replay must equal it, else the proof is refused.
     #[cfg(feature = "parallel")]
     Shadow(&'static super::super::kc_bundle::KcBundle),
-    /// A verify's second pass ([`emit_all`]): every group emitted, as under [`Self::Off`]. The bundle
+    /// A verify's second pass ([`walk_emitting_all`]): every group emitted, as under [`Self::Off`]. The bundle
     /// gives the pieces' cuts, and with the release macros it says what the first pass took by key
     /// alone, which each group's own emission is compared with ([`Misfit`]). Nothing here is used from
     /// them in place of an emission.
@@ -1210,7 +1210,7 @@ impl KcWalk {
     /// [`Self::Replay`]'s second pass under the release macros `file`; no other mode has one: what a
     /// walk without a replayed record takes by key alone, no key pins.
     #[cfg(feature = "parallel")]
-    pub(crate) fn emitted(self, file: Option<&'static MacroFile>) -> Result<Self, String> {
+    pub(crate) fn emitting_all(self, file: Option<&'static MacroFile>) -> Result<Self, String> {
         match (self, file) {
             (Self::Replay(b), Some(file)) => Ok(Self::Emitted(b, file)),
             _ => Err("design B verify: a second pass of a walk that replays nothing".into()),
@@ -3995,7 +3995,7 @@ fn full_emission(
     let _alone = kcclose::full_walk_alone();
     let before = closed()?;
     let mut st = Stats::default();
-    let parts = emit_all(ctx, KcWalk::Off, plan, of, workers, &mut st)?;
+    let parts = walk_emitting_all(ctx, KcWalk::Off, plan, of, workers, &mut st)?;
     let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
     let taken = nothing_taken(&st, calls, closed()? - before)?;
     Ok((parts, taken))
@@ -4005,7 +4005,7 @@ fn full_emission(
 /// pass ([`KcWalk::Emitted`], which adds a comparison that only reports). It is refused if it took a
 /// macro record, a replay or a stamped piece call. The release gives it its ROM, which every emitted
 /// leaf's own derivation is compared with, its shape table and its pieces' cuts.
-fn emit_all(
+fn walk_emitting_all(
     ctx: &Ctx<'_>,
     kc: KcWalk,
     plan: &WhirBlockPlan,
@@ -4238,7 +4238,7 @@ pub(crate) fn schedule_entries(
     let t_all = Instant::now();
     let parts = match ctx.kc {
         #[cfg(feature = "parallel")]
-        KcWalk::Emitted(..) => emit_all(ctx, ctx.kc, plan, of, workers, st)?,
+        KcWalk::Emitted(..) => walk_emitting_all(ctx, ctx.kc, plan, of, workers, st)?,
         _ => walk_parts(ctx, plan, of, workers, st)?,
     };
     // Under the units (page order v2 evaluated from the records) the entries are not on the
