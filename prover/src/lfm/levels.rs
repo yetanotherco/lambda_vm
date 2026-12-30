@@ -4340,7 +4340,7 @@ impl From<&str> for Refused {
 /// second pass has none after it, and any other refusal has none.
 fn with_second_pass(
     kc: Option<KcPin>,
-    statement: &[u8; 32],
+    statement: &[u8],
     pass: impl Fn(Option<KcPin>) -> Result<(), Refused>,
 ) -> Result<(), String> {
     let refused = match pass(kc) {
@@ -4356,7 +4356,7 @@ fn with_second_pass(
     if second.is_none() {
         return Err(refused.why);
     }
-    let name = &super::kc_bundle::hex(statement)[..16];
+    let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
     eprintln!(
         "DBV SECOND PASS: statement {name}: the last proof is refused after a walk that took {} K / C \
          groups and piece leaves by key alone: once more with every group emitted ({})",
