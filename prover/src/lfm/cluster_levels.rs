@@ -5254,22 +5254,37 @@ pub(crate) fn w_release_leaf_of_rows(
     Ok(leaf_child(plan, &build))
 }
 
-/// Measurement only: the leaf of rows by chip `rows` (its public words the leaf's own count), under
-/// the format's plan bits and a fixed bound (no upper level's shape reads either).
+/// Measurement only: [`census_leaf`]'s program rows.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
-pub(crate) fn census_leaf(
+pub(crate) fn census_leaf_rows(
     mut rows: [usize; super::compiler::NUM_CHIPS],
-) -> Result<WlfmChild, String> {
+) -> super::wlfm::ProgramRows {
     let bits = WPlanBits::of_format();
     rows[super::compiler::chip::PUBLIC] = bits.child_layout.total();
-    let leaf_rows = super::wlfm::ProgramRows {
+    super::wlfm::ProgramRows {
         greedy_lean_tail: bits.greedy_lean_tail,
         lean_tail: levels::level_lean_tail(1),
         real: rows,
         width: super::compiler::emit_rows(&[], 0, 0)
             .into_array()
             .map(|b| b.width),
-    };
+    }
+}
+
+/// Measurement only: [`WPlanBits::of_format`]'s round form.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn census_rounds() -> Option<u8> {
+    WPlanBits::of_format().rounds
+}
+
+/// Measurement only: the leaf of rows by chip `rows` (its public words the leaf's own count), under
+/// the format's plan bits and a fixed bound (no upper level's shape reads either).
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn census_leaf(
+    rows: [usize; super::compiler::NUM_CHIPS],
+) -> Result<WlfmChild, String> {
+    let bits = WPlanBits::of_format();
+    let leaf_rows = census_leaf_rows(rows);
     let build = levels::build_level_shape(
         &leaf_rows,
         bits.rounds,
@@ -5321,6 +5336,25 @@ pub(crate) fn census_wrap(
     Ok((rows.real, shape, secs))
 }
 
+/// Measurement only: a closing level's artifacts of a stated shape, with as many made-up roots as its
+/// closing stack has.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn census_closing(
+    shape: &super::l1_key::LastShape,
+    profile: ProofCompression,
+    level: usize,
+) -> Result<WlfmArtifacts, String> {
+    let roots = |n: u8| {
+        (0..n)
+            .map(|i| *blake3::hash(&[level as u8, i]).as_bytes())
+            .collect()
+    };
+    (1..=16)
+        .map(|n| levels::tier_closing_artifacts(shape, roots(n), profile.last(), level))
+        .find(|a| !matches!(a, Err(e) if e.contains("closing roots; the closing stack has")))
+        .ok_or("no root count is taken")?
+}
+
 /// Measurement only: the level at which the chain over a pair of wraps of shapes `pair` ends under
 /// compression 3, and whether that is past level 4, the last [`w_release_join`] builds. Each level's
 /// tables from its program, made-up closing roots, nothing committed.
@@ -5331,14 +5365,7 @@ pub(crate) fn census_pair_levels(
 ) -> Result<usize, String> {
     let bits = WPlanBits::of_format();
     let (stop, last) = (ProofCompression::Three.stop(), ProofCompression::Three.last());
-    let closing = |shape: &super::l1_key::LastShape, profile: ProofCompression, level: usize| {
-        // As many roots as the shape's closing stack has: the count that is taken.
-        let roots = |n: u8| (0..n).map(|i| *blake3::hash(&[level as u8, i]).as_bytes()).collect();
-        (1..=16)
-            .map(|n| levels::tier_closing_artifacts(shape, roots(n), profile.last(), level))
-            .find(|a| !matches!(a, Err(e) if e.contains("closing roots; the closing stack has")))
-            .ok_or("no root count is taken")?
-    };
+    let closing = census_closing;
     let wraps = pair
         .into_iter()
         .map(|s| Ok(w_wrap_child(&bits, &closing(s, W_WRAP_PROFILE, 2)?)))

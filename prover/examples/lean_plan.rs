@@ -1045,7 +1045,7 @@ fn main() {
         Some("leafrows") => {
             // `lean_plan leafrows <elf> <planned file>...`: measurement only.
             let elf = std::fs::read(&args[2]).expect("the ELF reads");
-            lean_plan::leaf_rows_of_plans(&elf, &args[3..]);
+            lean_plan::leaf_rows_of_plans(&elf, &args[3..], false);
         }
         #[cfg(feature = "designb-v3")]
         Some("rangerun") => {
@@ -1054,6 +1054,30 @@ fn main() {
             let input = std::fs::read(&args[3]).expect("the input reads");
             let parts: Vec<usize> = args[4..].iter().map(|x| x.parse().expect("%")).collect();
             lean_plan::leaf_rows_of_run(&args[3], &elf, &input, &parts).expect("the run");
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("halfrows") => {
+            // As `leafrows`, each run split at half its groups only.
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            lean_plan::leaf_rows_of_plans(&elf, &args[3..], true);
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("leafcovers") => {
+            // `lean_plan leafcovers <file of names and rows by chip>`: measurement only.
+            let lines = std::fs::read_to_string(&args[2]).expect("reads");
+            lean_plan::leaf_covers(&lines).expect("the covers");
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("joinone") => {
+            // `lean_plan joinone <shapes> <a> <b>`: measurement only.
+            let shapes = std::fs::read_to_string(&args[2]).expect("reads");
+            let n = |i: usize| args[i].parse::<usize>().expect("a number");
+            lean_plan::join_alone(&shapes, n(3), n(4), 992).expect("the join");
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("wrapone") => {
+            // `lean_plan wrapone <size>`: measurement only.
+            lean_plan::wrap_alone(args[2].parse().expect("a number")).expect("the wrap");
         }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <old file|new> <in>...`: one tier file of shards' files. Of

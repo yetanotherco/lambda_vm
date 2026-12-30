@@ -3180,6 +3180,28 @@ pub(crate) fn build_level_shape(
     .commit(StackPlace::Host)
 }
 
+/// Measurement only: for a range leaf of rows `rows`, the entry of `tiers` that covers it (the least
+/// by [`cover_in`]'s rule; its own when it is there), and whether the last of `tiers` has room for it.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn census_cover(
+    rows: &super::wlfm::ProgramRows,
+    rounds: Option<u8>,
+    own: &super::l1_key::LastShape,
+    tiers: &[super::l1_key::LastShape],
+) -> Result<(Option<usize>, bool), String> {
+    use super::designb_tier::{tier_bytes, tier_rows};
+    let kind = ChainKind::Bound([0; 32]);
+    let known = known_last(LevelStop::DEFAULT, 1);
+    let (_, levers) = level_format(1, LastLevel::pinned(), kind, known);
+    let needs = tier_needs("range leaf", rows, &levers, rounds)?;
+    let covers = tiers.iter().position(|t| t == own).or_else(|| {
+        (0..tiers.len())
+            .filter(|&i| needs.fits(&tiers[i]))
+            .min_by_key(|&i| (tier_rows(&tiers[i]), tier_bytes(&tiers[i])))
+    });
+    Ok((covers, tiers.last().is_some_and(|t| needs.fits(t))))
+}
+
 /// Measurement only: the tables of a level that is not the last, from its program's rows alone. The
 /// same choice of tier and the same cuts as [`build_level_admitting`]'s, with no column built and
 /// nothing committed.

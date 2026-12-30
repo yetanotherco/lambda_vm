@@ -3140,12 +3140,21 @@ pub(crate) fn print_splits(
 
 /// Measurement only: [`print_splits`] over planned files.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
-pub fn leaf_rows_of_plans(elf: &[u8], files: &[String]) {
+pub fn leaf_rows_of_plans(elf: &[u8], files: &[String], halves_only: bool) {
     for f in files {
+        let name = f.rsplit('/').next().unwrap_or(f);
         let r = std::fs::read(f)
             .map_err(|e| e.to_string())
             .and_then(|b| statement_of_published(&b))
-            .and_then(|st| print_splits(f.rsplit('/').next().unwrap_or(f), elf, st.view()));
+            .and_then(|st| {
+                if !halves_only {
+                    return print_splits(name, elf, st.view());
+                }
+                let n = st.view().groups.len();
+                let bytes: Vec<u8> = (0..n).map(|g| u8::from(g >= n / 2)).collect();
+                let map = crate::lfm::cluster_levels::LeafMap::decode(&bytes, n)?;
+                print_leaf_rows(&format!("{name}@{}", n / 2), elf, st.view(), Some(&map))
+            });
         if let Err(e) = r {
             println!("NOLEAF {f} {e}");
         }
@@ -3203,17 +3212,13 @@ pub fn leaf_rows_of_run(
     Ok(())
 }
 
-/// Measurement only: the levels of the chain over pairs of wrap shapes. `shapes`: a shape a line, as
-/// [`wrap_shape_census`] prints it; `pairs`: two line numbers a line.
+/// Measurement only: the shapes [`wrap_shape_census`] prints, a line each.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
-pub fn wrap_pair_levels(shapes: &str, pairs: &str, workers: usize) -> Result<(), String> {
-    use crate::lfm::cluster_levels as cl;
-    use crate::lfm::l1_key::LastShape;
-    w_release_reads_no_list()?;
-    cl::set_w_release();
-    let (_, one, _) = cl::census_wrap(&cl::census_leaf(crate::lfm::ladder::sizes()[0])?, false)?;
-    let shapes = shapes
-        .lines()
+fn shapes_of_text(
+    text: &str,
+    rounds: Option<u8>,
+) -> Result<Vec<crate::lfm::l1_key::LastShape>, String> {
+    text.lines()
         .map(|line| {
             let mut l = line.split(',').map(|f| {
                 f.split('+')
@@ -3224,13 +3229,137 @@ pub fn wrap_pair_levels(shapes: &str, pairs: &str, workers: usize) -> Result<(),
             let lfm_chunks = l.by_ref().take(9).collect::<Result<_, _>>()?;
             let b3l: Vec<_> = l.collect::<Result<_, _>>()?;
             let b3l = b3l.try_into().map_err(|_| "not 7 lean families")?;
-            Ok(LastShape {
+            Ok(crate::lfm::l1_key::LastShape {
                 lfm_chunks,
                 b3l,
-                rounds: one.rounds,
+                rounds,
             })
         })
-        .collect::<Result<Vec<LastShape>, String>>()?;
+        .collect()
+}
+
+/// Measurement only: a line of `lines` is a name and rows by chip, comma-separated. For each leaf: the
+/// tables of its own tier, the entry of the tier list that covers it, that entry's tables, and whether
+/// the top entry has room.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn leaf_covers(lines: &str) -> Result<(), String> {
+    use crate::lfm::cluster_levels as cl;
+    use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
+    use crate::lfm::l1_key::LastShape;
+    w_release_reads_no_list()?;
+    cl::set_w_release();
+    let tier = |rows| -> Result<(LastShape, usize), String> {
+        let leaf = cl::census_leaf(rows)?;
+        Ok((level1_tier(&leaf.artifacts), leaf.artifacts.table_num_vars.len()))
+    };
+    let key_of = |t: &LastShape| blake3::hash(&tier_bytes(t)).to_hex()[..12].to_string();
+    let mut list: Vec<LastShape> = Vec::new();
+    let mut counts = Vec::new();
+    // The top is the last size, and stays last.
+    for rows in crate::lfm::ladder::sizes() {
+        let (t, n) = tier(rows)?;
+        if !list.contains(&t) {
+            let chunks: usize = t.lfm_chunks.iter().chain(&t.b3l).map(Vec::len).sum();
+            println!("ENTRY {} tables {n} chunks {chunks}", key_of(&t));
+            list.push(t);
+            counts.push(n);
+        }
+    }
+    for line in lines.lines() {
+        let (name, rows) = line.split_once(' ').ok_or("a name and rows")?;
+        let rows: Vec<usize> = rows
+            .split(',')
+            .map(|x| x.trim().parse().map_err(|e| format!("{x}: {e}")))
+            .collect::<Result<_, _>>()?;
+        let rows = <[usize; 13]>::try_from(rows).map_err(|_| "not 13 chips")?;
+        let (own, n) = tier(rows)?;
+        let (cover, top) = crate::lfm::levels::census_cover(
+            &cl::census_leaf_rows(rows),
+            cl::census_rounds(),
+            &own,
+            &list,
+        )?;
+        let said = cover.map(|i| {
+            format!("{} {} {}", key_of(&list[i]), counts[i], tier_rows(&list[i]))
+        });
+        println!(
+            "COVER {name} own {n} {} entry {} top {top}",
+            tier_rows(&own),
+            said.unwrap_or("none 0 0".into())
+        );
+    }
+    Ok(())
+}
+
+/// Measurement only: one join over the wrap shapes `a` and `b` (line numbers of `shapes`) and the
+/// levels above it, built whole under compression 3; the wraps are stated, not built.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn join_alone(shapes: &str, a: usize, b: usize, depth_of: u32) -> Result<(), String> {
+    use crate::lfm::cluster_levels as cl;
+    use crate::lfm::last_level::ProofCompression;
+    w_release_reads_no_list()?;
+    cl::set_w_release();
+    let shapes = shapes_of_text(shapes, cl::census_rounds())?;
+    let wraps = [a, b]
+        .map(|i| cl::census_closing(&shapes[i], ProofCompression::Four, 2))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let leaf = cl::census_leaf(crate::lfm::ladder::sizes()[0])?;
+    let l1 = crate::lfm::designb_tier::level1_tier(&leaf.artifacts);
+    let entries = (0..depth_of)
+        .map(|i| {
+            let mut e = cl::WList::entry_of_wrap(l1.clone(), &wraps[0]);
+            e.l1.lfm_chunks[0].push(1 << (i % 20));
+            e.l1.lfm_chunks[1].push(1 << (i / 20 % 20));
+            e.l1.lfm_chunks[2].push(1 << (i / 400));
+            e.upper_ids[0] = *blake3::hash(&i.to_le_bytes()).as_bytes();
+            e
+        })
+        .collect();
+    let list = cl::WList::new(entries)?;
+    let t = Instant::now();
+    let r = cl::w_release_join(
+        &cl::WPlanBits::of_format(),
+        &wraps,
+        &list,
+        ProofCompression::Three,
+        None,
+    );
+    println!(
+        "JOIN {a} {b} {:?} {:.1}s",
+        r.map(|e| e.levels),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Measurement only: the wrap of size `i` of the tier list, built whole.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn wrap_alone(i: usize) -> Result<(), String> {
+    use crate::lfm::cluster_levels as cl;
+    w_release_reads_no_list()?;
+    cl::set_w_release();
+    let leaf = cl::census_leaf(crate::lfm::ladder::sizes()[i])?;
+    let t = Instant::now();
+    let (e, _) = cl::w_release_wrap(&cl::WPlanBits::of_format(), &leaf)?;
+    println!(
+        "WRAPONE {i} rows {} {:.1}s",
+        crate::lfm::designb_tier::tier_rows(&e.last),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Measurement only: the levels of the chain over pairs of wrap shapes. `shapes`: a shape a line, as
+/// [`wrap_shape_census`] prints it; `pairs`: two line numbers a line.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn wrap_pair_levels(shapes: &str, pairs: &str, workers: usize) -> Result<(), String> {
+    use crate::lfm::cluster_levels as cl;
+    use crate::lfm::l1_key::LastShape;
+    w_release_reads_no_list()?;
+    cl::set_w_release();
+    let (_, one, _) = cl::census_wrap(&cl::census_leaf(crate::lfm::ladder::sizes()[0])?, false)?;
+    let shapes = shapes_of_text(shapes, one.rounds)?;
     let pairs: Vec<Vec<usize>> = pairs
         .lines()
         .map(|l| l.split(' ').map(|x| x.parse().expect("a line number")).collect())
