@@ -403,9 +403,9 @@ pub(super) struct TableCost {
 
 /// [`TableCost`] of one table of each kind: `(kind, held, level 1, finish)`.
 ///
-/// Fitted to 65 proves on one card, each in a process of its own: 20 mainnet
-/// blocks, full-gas blocks of one opcode or precompile, and loops of one
-/// instruction family, of 2.5 to 647 M cycles. Each column is fitted to its own
+/// Fitted to 65 proves on one card, each in a process of its own: 16 mainnet
+/// blocks, 28 full blocks of one opcode or precompile, and 21 loops of one or a
+/// few instruction families, of 3 to 647 M cycles. Each column is fitted to its own
 /// reading (the held columns, level 1's instructions, the resident set at phase
 /// A's end), never under a run's, with a floor for a kind few runs hold.
 /// The two P-256 kinds, which the block guest does not call, have no run: they
