@@ -911,7 +911,8 @@ pub(super) struct Emission<'a> {
     /// Its leaves (instruction ranges).
     pub(super) leaves: &'a [(usize, usize)],
     /// The walk's record of the group, the group's literal lanes (its record may be without them:
-    /// [`GroupPart::slots`]), its leaves in recipe form and each leaf's first literal lane.
+    /// [`GroupPart::slots`]), its leaves in recipe form and each leaf's first literal lane (the lanes
+    /// as many as the leaves take).
     pub(super) rec: &'a GroupRec,
     pub(super) slots: &'a [u64],
     pub(super) recipes: &'a [(u128, Vec<Rc>)],
@@ -975,7 +976,7 @@ pub(super) fn of_call(
                 Rc::Val(0) if x == 0 => Rc::Val(0),
                 Rc::Slot(_) => {
                     lane += 1;
-                    Rc::Slot(*e.slots.get(lane - 1).ok_or("a missing literal lane")?)
+                    Rc::Slot(e.slots[lane - 1])
                 }
                 _ => return Err("a recipe of another kind"),
             });
