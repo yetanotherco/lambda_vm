@@ -1716,7 +1716,7 @@ fn walk_on(
     eprintln!(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
          {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
-         leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted, {} captured by the \
+         leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted ({} hold an earlier one's record), {} captured by the \
          release macros ({} misfits, {} by structure), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
          {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0}) | {} of {} \
          piece calls stamped ({} not in the release: {} instrs; {} held, their body run: {} instrs), {} \
@@ -1733,6 +1733,7 @@ fn walk_on(
         st.units_ms,
         st.groups,
         st.groups - st.captured,
+        st.shared,
         st.captured,
         st.capture_mismatch,
         st.stream_mismatch,
@@ -2586,11 +2587,19 @@ pub(crate) mod tests {
     /// The plan of a synthetic statement of `elf` that has K, C and E groups, the classes a macro takes.
     #[cfg(feature = "designb-v3")]
     pub(crate) fn plan_with_macro_groups(elf: &[u8]) -> crate::lfm::whir_block::WhirBlockPlan {
-        use crate::lfm::designb_host::tests::{Spec, spec_statement};
+        plan_of_spec(elf, &crate::lfm::designb_host::tests::Spec::Gov { h: 0 })
+    }
+
+    /// The plan of the synthetic statement `spec` of `elf`.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn plan_of_spec(
+        elf: &[u8],
+        spec: &crate::lfm::designb_host::tests::Spec,
+    ) -> crate::lfm::whir_block::WhirBlockPlan {
+        use crate::lfm::designb_host::tests::spec_statement;
         use crate::lfm::verifier_key::{KeyMode, VerifierKey};
         use crate::lfm::whir_block::PreparedRootsFrom;
-        let spec = Spec::Gov { h: 0 };
-        let statement = spec_statement(elf, &spec).expect("a statement");
+        let statement = spec_statement(elf, spec).expect("a statement");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let key = std::sync::Mutex::new(VerifierKey::from_elf(elf).expect("the key"));

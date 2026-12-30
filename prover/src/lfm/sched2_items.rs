@@ -2690,6 +2690,7 @@ pub(crate) mod tests {
                     hinted_end: 0,
                 },
                 cap: None,
+                lanes: None,
                 f,
                 b3: 0,
                 b2: 0,
@@ -2698,7 +2699,7 @@ pub(crate) mod tests {
                 ports: Vec::new(),
             };
             let mut fl = Flat::default();
-            expand(&g.rec, g.f, g.b3, g.b2, &g.args, 0, None, &mut fl);
+            expand(&g.rec, g.f, g.b3, g.b2, &g.args, 0, g.slots(), &mut fl);
             let want = closed_fit(&fl, &c);
             let got = super::super::kcclose::direct_fit(&c, &g, 0).map(|d| {
                 d.into_iter()
@@ -2733,6 +2734,7 @@ pub(crate) mod tests {
                 hinted_end: 0,
             },
             cap: None,
+            lanes: None,
             f: u64::MAX - 20,
             b3: 0,
             b2: 0,

@@ -1251,6 +1251,10 @@ pub(crate) struct Stats {
     calls: Vec<stamp::CallPart>,
     ports: Vec<u64>,
     whole: Option<GroupRec>,
+    /// An emitted group's own literal lanes ([`GroupPart::lanes`]).
+    lanes: Option<Vec<u64>>,
+    /// Emitted groups whose record is an earlier group's of their key ([`one_record`]).
+    pub(crate) shared: usize,
     pub(crate) stamped_leaves: usize,
     pub(crate) stamp_fallback: usize,
     /// Piece calls that ran their body (calls, instructions): of a key the release does not hold (or
@@ -1930,16 +1934,7 @@ fn record_group(
 /// out.
 fn expand_group(g: &GroupPart, front_end: u64, calls: bool, out: &mut Flat) {
     if g.calls.is_empty() || !calls {
-        expand(
-            &g.rec,
-            g.f,
-            g.b3,
-            g.b2,
-            &g.args,
-            front_end,
-            g.cap.as_deref(),
-            out,
-        );
+        expand(&g.rec, g.f, g.b3, g.b2, &g.args, front_end, g.slots(), out);
         return;
     }
     out.off.push(0);
@@ -1984,14 +1979,13 @@ fn expand(
     b2: u64,
     args: &Args,
     front_end: u64,
-    captured: Option<&[u64]>,
+    slots: &[u64],
     out: &mut Flat,
 ) {
     out.bodies.reserve(rec.leaves());
     if out.off.is_empty() {
         out.off.push(0);
     }
-    let slots = captured.unwrap_or(&rec.slots);
     let args = (&args.carried[..], &args.answers[..], args.label);
     expand_runs(&rec.runs, slots, &mut 0, (f, b3, b2), args, front_end, out);
 }
@@ -2466,6 +2460,27 @@ fn capture_fits(
     Ok(())
 }
 
+/// `rec`, or the first record this walk made for `key` when the two are equal in every field: equal
+/// groups hold one record. An emitted group's literal lanes and its label are taken out first; both
+/// stay the group's. A key's later groups are compared with its first alone, so a statement costs one
+/// comparison a group whatever it holds; a record that differs stays the group's own. Whether it is an
+/// earlier group's.
+fn one_record<'k>(
+    firsts: &Mutex<HashMap<&'k str, Arc<GroupRec>>>,
+    key: &'k str,
+    rec: GroupRec,
+) -> (Arc<GroupRec>, bool) {
+    let rec = Arc::new(rec);
+    let first = {
+        let mut held = firsts.lock().unwrap();
+        Arc::clone(held.entry(key).or_insert_with(|| Arc::clone(&rec)))
+    };
+    if Arc::ptr_eq(&first, &rec) || *first != *rec {
+        return (rec, false);
+    }
+    (first, true)
+}
+
 enum GroupOut {
     /// The record, its arguments, whether it was a hit, the captured literal lanes.
     Rec(Arc<GroupRec>, Args, bool, Option<Vec<u64>>),
@@ -2499,6 +2514,10 @@ pub(crate) struct GroupPart {
     rec: Arc<GroupRec>,
     args: Args,
     cap: Option<Vec<u64>>,
+    /// The literal lanes of a group this walk emitted, whose record is without them, so that equal
+    /// groups hold one ([`one_record`]). Apart from `cap`, which says that the record came from a
+    /// file: such a record's templates are never taken from the walk ([`local_bodies`]).
+    lanes: Option<Vec<u64>>,
     f: u64,
     b3: u64,
     b2: u64,
@@ -2529,7 +2548,8 @@ impl GroupPart {
 
     /// The literal lanes its `Slot` words take, in expansion order.
     fn slots(&self) -> &[u64] {
-        self.cap.as_deref().unwrap_or(&self.rec.slots)
+        let own = self.cap.as_deref().or(self.lanes.as_deref());
+        own.unwrap_or(&self.rec.slots)
     }
 }
 
@@ -2675,6 +2695,8 @@ fn walk_parts(
     let results: Mutex<Vec<Option<Result<(GroupOut, Stats, f64), String>>>> =
         Mutex::new((0..groups.len()).map(|_| None).collect());
     let absolute_ref = &absolute;
+    // Each key's first emitted record ([`one_record`]).
+    let firsts: Mutex<HashMap<&str, Arc<GroupRec>>> = Default::default();
     std::thread::scope(|sc| {
         for _ in 0..workers.min(groups.len()).max(1) {
             sc.spawn(|| {
@@ -3051,7 +3073,7 @@ fn walk_parts(
                         // ones is emitted in full.
                         let stamping =
                             v3_collect.is_some() && !ctx.learn && ctx.capture && stamp::infos().is_some();
-                        let rec = match run(stamping, &mut gst) {
+                        let mut rec = match run(stamping, &mut gst) {
                             Err(e) if e == stamp::SELECTS => {
                                 gst.stamp_fallback += 1;
                                 run(false, &mut gst)?
@@ -3077,10 +3099,14 @@ fn walk_parts(
                             gst.v3_cut = cut;
                             gst.stamp_checked += 1;
                         }
-                        let rec = Arc::new(rec);
                         if !ctx.learn {
+                            gst.lanes = Some(std::mem::take(&mut rec.slots));
+                            rec.label = 0;
+                            let (rec, again) = one_record(&firsts, key, rec);
+                            gst.shared = usize::from(again);
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
+                        let rec = Arc::new(rec);
                         if ctx.lean {
                             let mut norm = (*rec).clone();
                             // A K, C or E group's stored macro is its structure only (its literal
@@ -3194,6 +3220,7 @@ fn walk_parts(
         st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
         st.kc_replayed += gst.kc_replayed;
         st.kc_hits.extend(gst.kc_hits.iter().copied());
+        st.shared += gst.shared;
         st.v3_calls += gst.v3_calls;
         st.stamped += gst.stamped;
         st.stamped_leaves += gst.stamped_leaves;
@@ -3322,6 +3349,7 @@ fn walk_parts(
                 rec,
                 args,
                 cap,
+                lanes: gst.lanes,
                 f,
                 b3,
                 b2,
@@ -4788,6 +4816,7 @@ mod tests {
                 hinted_end: 0,
             },
             cap: captured.then(Vec::new),
+            lanes: None,
             f: 1,
             b3: 0,
             b2: 0,
@@ -6630,6 +6659,116 @@ mod tests {
         let runs = recs.iter().flat_map(|(_, r)| &r.runs);
         let named = runs.map(|r| r.body).collect();
         (macros_bytes(&recs), named)
+    }
+
+    /// ★ A record is shared only when it is the first of its key in every field: one that differs
+    /// anywhere stays its group's own, and the first stays the first.
+    #[test]
+    fn only_an_equal_record_is_shared() {
+        let firsts = Mutex::new(HashMap::new());
+        let of = |key: &'static str, edit: &dyn Fn(&mut GroupRec)| {
+            let mut r = kcclose::test_rec(3);
+            edit(&mut r);
+            one_record(&firsts, key, r)
+        };
+        let (first, again) = of("a", &|_| {});
+        assert!(!again);
+        let edits: [&dyn Fn(&mut GroupRec); 11] = [
+            &|r| r.runs[0].body ^= 1,
+            &|r| r.runs[0].count += 1,
+            &|r| r.runs[0].stride[0] ^= 1,
+            &|r| r.runs[0].base[0] = Rc::Val(1 << 40),
+            &|r| r.runs.truncate(1),
+            &|r| r.addrs += 1,
+            &|r| r.b3 += 1,
+            &|r| r.outputs.push((1, 2)),
+            &|r| r.unread.push(u64::MAX),
+            &|r| r.front_reads.push(Rc::Answer(9)),
+            &|r| r.stream[31] ^= 1,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let (r, again) = of("a", edit);
+            assert!(!again && !Arc::ptr_eq(&r, &first), "edit {i}");
+        }
+        let (r, again) = of("a", &|_| {});
+        assert!(again && Arc::ptr_eq(&r, &first));
+        assert!(!of("another key", &|_| {}).1);
+    }
+
+    /// ★ Equal groups of a verifier's walk hold one record and one structure, each group its own literal
+    /// lanes, and the walk's leaves are those of a walk whose groups hold a record each. With no body
+    /// in any file every template is still taken from the walk: a shared record is an emitted one.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn equal_groups_hold_one_record() {
+        use super::super::tests::Spec;
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        let spec = Spec::Slot {
+            cpu: 24,
+            krnd: 0,
+            ecdas: 0,
+            h: 0,
+            runtime: &[],
+            private: 0,
+        };
+        let plan = super::super::verify::tests::plan_of_spec(&elf, &spec);
+        let (rom, dmap, mask) = (Rom::default(), DMap::default(), mult_mask());
+        let table = super::super::super::whir_block::lean_plan::release_table(plan.elf_bytes())
+            .expect("a shape table");
+        // `learn`: each group keeps the record it made.
+        let walk = |learn: bool| {
+            let (memo, scratch) = Default::default();
+            let ctx = Ctx {
+                rom: &rom,
+                dmap: &dmap,
+                memo: &memo,
+                mask: &mask,
+                table,
+                scratch: &scratch,
+                learn,
+                lean: false,
+                disk: Disk::None,
+                capture: false,
+                kc: KcWalk::Apart,
+            };
+            let mut st = Stats::default();
+            let (held, facts, preps) = Default::default();
+            let with = Some((&held, &facts, &preps));
+            let of = PartsOf::Closed;
+            let w = schedule_entries(&ctx, &plan, of, &Default::default(), 4, &mut st, with)
+                .expect("a walk");
+            assert!(
+                preps.lock().unwrap().is_empty(),
+                "nothing kept for a later walk"
+            );
+            assert!(
+                w.missing.is_empty() && w.local.is_some(),
+                "every body is taken"
+            );
+            (w.v2.expect("the units"), st)
+        };
+        let ((one, st), (apart, own)) = (walk(false), walk(true));
+        assert!(own.shared == 0 && own.hits == 0, "a record a group");
+        let (parts, theirs) = (one.parts.as_ref().unwrap(), apart.parts.as_ref().unwrap());
+        let by_rec: std::collections::HashSet<_> =
+            parts.groups.iter().map(|g| Arc::as_ptr(&g.rec)).collect();
+        assert_eq!(by_rec.len() + st.shared, parts.groups.len());
+        assert!(st.shared >= 2, "three equal groups of CPU tables");
+        let mut lanes_differ = false;
+        for (i, a) in parts.groups.iter().enumerate() {
+            assert!(a.cap.is_none() && a.rec.slots.is_empty());
+            assert_eq!(a.slots(), theirs.groups[i].slots());
+            for (j, b) in parts.groups.iter().enumerate().skip(i + 1) {
+                if Arc::ptr_eq(&a.rec, &b.rec) {
+                    assert!(Arc::ptr_eq(&one.preps[i], &one.preps[j]));
+                    lanes_differ |= a.slots() != b.slots();
+                }
+            }
+        }
+        assert!(lanes_differ, "groups of one record with lanes of their own");
+        let leaves = |p: &WalkParts| expand_parts(p, 4, &mut Stats::default());
+        let n = same_leaves(&leaves(parts), &leaves(theirs)).expect("the same leaves");
+        assert!(n > 0 && one.totals() == apart.totals());
     }
 
     /// Change L: the release macros of K and C groups from a release memo (`S2_MEMO`, the release
