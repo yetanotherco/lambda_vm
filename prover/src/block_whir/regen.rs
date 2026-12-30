@@ -1266,6 +1266,38 @@ fn a_resident_process_passes_the_forecast_by_little() {
     }
 }
 
+/// ★ SHA-256 over long inputs, 8 and 12 M gas of 4 KB hashes with a 30 GiB pool:
+/// level 1's program is as priced, and the forecast is above the peak, by up to
+/// 25 GiB: such a program takes less memory an instruction than the others.
+#[test]
+fn long_sha256_is_priced_above_its_peak() {
+    let gib = 1u64 << 30;
+    let ones = "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU32 1, DVRM 1, \
+                ECDAS 1, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 1, MEMW_R 1, \
+                MEM_LOAD2W 1, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 1, MEM_STOREW 1, MUL 1, SHIFT 1";
+    for (tables, peak, level1) in [
+        (
+            "CPU 5, MEM_LOAD8 1, MEMW_W 2, SHA256 3, SHA256_ROUND 145, SHA256_SCHEDULE 109",
+            67.1,
+            68.12,
+        ),
+        (
+            "CPU 8, MEM_LOAD8 2, MEMW_W 3, SHA256 4, SHA256_ROUND 218, SHA256_SCHEDULE 164",
+            82.3,
+            101.99,
+        ),
+    ] {
+        let cost = cost_of(&format!("{ones}, {tables}"), 66);
+        let over = tables_hold(cost, 30 * gib, 30 * gib) as f64 / GIB - peak;
+        assert!(
+            (0.0..26.0).contains(&over),
+            "{tables}: {over:.1} over the peak"
+        );
+        let over = cost.level1 as f64 / 1000.0 - level1;
+        assert!((-0.05..5.5).contains(&over), "{tables}: level 1 {over:.1}");
+    }
+}
+
 /// ★ More tables never forecast less, no table takes a forecast under the cycles'
 /// fit, and a block whose tables are known keeps the margin above what it has
 /// already taken.
