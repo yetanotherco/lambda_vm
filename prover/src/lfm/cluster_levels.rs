@@ -5321,6 +5321,57 @@ pub(crate) fn census_wrap(
     Ok((rows.real, shape, secs))
 }
 
+/// Measurement only: the level at which the chain over a pair of wraps of shapes `pair` ends under
+/// compression 3, and whether that is past level 4, the last [`w_release_join`] builds. Each level's
+/// tables from its program, made-up closing roots, nothing committed.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn census_pair_levels(
+    pair: [&super::l1_key::LastShape; 2],
+    depth: usize,
+) -> Result<usize, String> {
+    let bits = WPlanBits::of_format();
+    let (stop, last) = (ProofCompression::Three.stop(), ProofCompression::Three.last());
+    let closing = |shape: &super::l1_key::LastShape, profile: ProofCompression, level: usize| {
+        // As many roots as the shape's closing stack has: the count that is taken.
+        let roots = |n: u8| (0..n).map(|i| *blake3::hash(&[level as u8, i]).as_bytes()).collect();
+        (1..=16)
+            .map(|n| levels::tier_closing_artifacts(shape, roots(n), profile.last(), level))
+            .find(|a| !matches!(a, Err(e) if e.contains("closing roots; the closing stack has")))
+            .ok_or("no root count is taken")?
+    };
+    let wraps = pair
+        .into_iter()
+        .map(|s| Ok(w_wrap_child(&bits, &closing(s, W_WRAP_PROFILE, 2)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let catalog = super::wlfm_leg::LegCatalog {
+        class_tag: W_LIST_CLASS_TAG,
+        r1: None,
+        depth,
+    };
+    let mut program = w_join_program(&bits, &wraps, &catalog)?;
+    for level in 3..levels::MAX_LEVELS {
+        let pre = levels::prepare_level_program(
+            &program,
+            bits.rounds,
+            (stop, level),
+            last,
+            levels::ChainKind::TierClosing,
+        )?;
+        if pre.artifacts().prep == WlfmPrep::ClosingHost {
+            return Ok(level);
+        }
+        let shape = super::l1_key::LastShape::of(pre.artifacts());
+        drop(pre);
+        let child = WlfmChild {
+            artifacts: closing(&shape, ProofCompression::Three, level)?,
+            num_public_words: bits.join_words(2),
+            cap_mux: bits.cap_mux,
+        };
+        program = levels::next_program(&child, level + 1, false)?.0;
+    }
+    Err("no level ends the chain".into())
+}
+
 /// Design W's release from rows: the plan of block `input` (two or more ranges under
 /// `topology`), its leaf count, and its W plan bits (the release holds them equal to its range
 /// files').

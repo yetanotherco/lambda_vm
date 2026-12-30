@@ -3974,6 +3974,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// A tool, no assertion: level 1's rows for the statements of `LRT_SPECS`, whole and split in two.
+    #[cfg(all(feature = "designb-v3", not(feature = "test-security")))]
+    #[test]
+    #[ignore = "a tool: prints a table"]
+    fn leaf_rows_of_specs() {
+        let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+        for spec in std::env::var("LRT_SPECS").expect("LRT_SPECS").split(';') {
+            let made = listed_statement(elf, spec).and_then(|st| {
+                super::super::whir_block::lean_plan::print_splits(spec, elf, st.view())
+            });
+            if let Err(e) = made {
+                println!("NOSPEC {spec} {}", &e[..e.len().min(300)]);
+            }
+        }
+    }
+
     /// Planned runs, of the 1,647 counted when the parts of [`super::super::ladder`] were measured the
     /// ones nearest their bound in each chip, and the largest in each: groups, polynomials, tables, and
     /// level 1's rows by chip.

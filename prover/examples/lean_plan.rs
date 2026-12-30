@@ -1028,6 +1028,33 @@ fn main() {
             lean_plan::wrap_shape_census((n(2), n(3)), n(4) as usize, n(5) as usize)
                 .expect("the census");
         }
+        #[cfg(feature = "designb-v3")]
+        Some("wrappair") => {
+            // `lean_plan wrappair <size a> <size b> <list entries>`: measurement only.
+            let n = |i: usize| args[i].parse::<usize>().expect("a number");
+            lean_plan::wrap_pair_time(n(2), n(3), n(4)).expect("the pair");
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("wraplevels") => {
+            // `lean_plan wraplevels <shapes> <pairs> <workers>`: measurement only.
+            let f = |i: usize| std::fs::read_to_string(&args[i]).expect("reads");
+            lean_plan::wrap_pair_levels(&f(2), &f(3), args[4].parse().expect("a number"))
+                .expect("the levels");
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("leafrows") => {
+            // `lean_plan leafrows <elf> <planned file>...`: measurement only.
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            lean_plan::leaf_rows_of_plans(&elf, &args[3..]);
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("rangerun") => {
+            // `lean_plan rangerun <elf> <input> <percents of the rule's cut>...`: measurement only.
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            let input = std::fs::read(&args[3]).expect("the input reads");
+            let parts: Vec<usize> = args[4..].iter().map(|x| x.parse().expect("%")).collect();
+            lean_plan::leaf_rows_of_run(&args[3], &elf, &input, &parts).expect("the run");
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <old file|new> <in>...`: one tier file of shards' files. Of
             // a rebuild (`tierrebuild`): the old file, whose keys the merged one must have, every

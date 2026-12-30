@@ -866,7 +866,7 @@ impl JobStart {
 
 // These are local ceilings for the streamed production posture. In
 // particular, peer-supplied sizes never authorize a larger worker allocation.
-pub(in crate::block_whir) fn validate_options(options: &BlockOptions) -> WireResult<usize> {
+pub(crate) fn validate_options(options: &BlockOptions) -> WireResult<usize> {
     let window = options
         .window_log2
         .filter(|&log| log <= BLOCK_WINDOW_LOG2)

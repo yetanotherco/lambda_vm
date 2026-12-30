@@ -128,6 +128,21 @@ pub(crate) fn excess(
     ))
 }
 
+/// Measurement only: the largest share, over the chips but the public words, of `rows` in what the
+/// parts allow a run of this size, and in [`MOST_ROWS`].
+pub(crate) fn shares(
+    rows: &Rows,
+    (groups, polynomials, tables): (usize, usize, usize),
+) -> (f64, f64) {
+    let share = |most: &Rows| {
+        (0..NUM_CHIPS)
+            .filter(|&c| c != PUBLIC && rows[c] > 0)
+            .map(|c| rows[c] as f64 / most[c] as f64)
+            .fold(0.0, f64::max)
+    };
+    (share(&at_most(groups, polynomials, tables)), share(&MOST_ROWS))
+}
+
 /// 2^(k/8) in thousandths.
 const EIGHTHS: [usize; 8] = [1000, 1091, 1189, 1297, 1414, 1542, 1682, 1834];
 

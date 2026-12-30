@@ -3056,6 +3056,249 @@ pub fn wrap_shape_census(
     Ok(())
 }
 
+/// Measurement only: under leaf map `map` (none: the whole run in one program), the rows by chip of
+/// each level-1 program of `statement`, over what the parts allow the whole run and over the most
+/// rows of the tier list. A `LEAF` line a program, and a `PREP` line a prepared stack.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn print_leaf_rows(
+    name: &str,
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    map: Option<&crate::lfm::cluster_levels::LeafMap>,
+) -> Result<(), String> {
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let plan = crate::lfm::cluster_levels::cluster_plan_from(
+        elf.into(),
+        &opts,
+        &format,
+        statement,
+        None.into(),
+        map,
+    )?;
+    let _ = take_plan_split();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let names = plan.table_names();
+    let owner = |g: usize| map.map_or(0, |m| m.as_bytes()[g]);
+    for p in plan.prepared() {
+        let slots: Vec<usize> = p.tables.iter().map(|t| t.0).collect();
+        let one_run = slots.windows(2).all(|w| w[1] == w[0] + 1);
+        let kinds: Vec<&str> = p.tables.iter().map(|t| names[t.1].as_str()).collect();
+        println!(
+            "PREP {name} stacks {} group {} of {} leaf {} tables {} slots {slots:?} one run {one_run} \
+             {}..{}",
+            plan.prepared().len(),
+            p.group,
+            plan.num_groups(),
+            owner(p.group),
+            slots.len(),
+            kinds[0],
+            kinds[kinds.len() - 1]
+        );
+    }
+    let size = plan.size();
+    let parts: Vec<PartsOf> = match map {
+        None => vec![PartsOf::Closed],
+        Some(m) => (0..m.num_leaves()).map(PartsOf::Leaf).collect(),
+    };
+    for (k, part) in parts.into_iter().enumerate() {
+        let counts = plan.count_parts(part, workers)?;
+        let lean = plan.closed_block_builder().b3_lean();
+        let rows = super::super::pieces::plan_pieces(&counts, lean)?.totals;
+        let own = match map {
+            None => plan.num_groups(),
+            Some(m) => m.as_bytes().iter().filter(|&&l| usize::from(l) == k).count(),
+        };
+        let (of_run, of_most) = crate::lfm::ladder::shares(&rows, size);
+        println!(
+            "LEAF {name} {k} own {own} size {size:?} of run's bound {of_run:.4} of most {of_most:.4} \
+             {rows:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Measurement only: [`print_leaf_rows`] for the whole run and for splits of its groups in two.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn print_splits(
+    name: &str,
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+) -> Result<(), String> {
+    let groups = statement.groups.len();
+    print_leaf_rows(name, elf, statement, None)?;
+    let mut at = vec![1, groups / 4, groups / 2, 3 * groups / 4, groups.saturating_sub(1)];
+    at.sort_unstable();
+    at.dedup();
+    for first in at.into_iter().filter(|&f| f > 0 && f < groups) {
+        let bytes: Vec<u8> = (0..groups).map(|g| u8::from(g >= first)).collect();
+        let map = crate::lfm::cluster_levels::LeafMap::decode(&bytes, groups)?;
+        print_leaf_rows(&format!("{name}@{first}"), elf, statement, Some(&map))?;
+    }
+    Ok(())
+}
+
+/// Measurement only: [`print_splits`] over planned files.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn leaf_rows_of_plans(elf: &[u8], files: &[String]) {
+    for f in files {
+        let r = std::fs::read(f)
+            .map_err(|e| e.to_string())
+            .and_then(|b| statement_of_published(&b))
+            .and_then(|st| print_splits(f.rsplit('/').next().unwrap_or(f), elf, st.view()));
+        if let Err(e) = r {
+            println!("NOLEAF {f} {e}");
+        }
+    }
+}
+
+/// Measurement only: the two-card statement of `input` cut by the coordinator's rule and at `parts`
+/// (percents of the rule's cut), nothing committed: [`print_leaf_rows`] of each.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn leaf_rows_of_run(
+    name: &str,
+    elf: &[u8],
+    input: &[u8],
+    parts: &[usize],
+) -> Result<(), String> {
+    use crate::block_whir::{BlockOptions, BlockProgram, cluster::cut};
+    let format = BlockFormat::DEFAULT;
+    crate::zf_format::ZfFormat::install(format.zf)?;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let options = BlockOptions::production();
+    let window = crate::block_whir::cluster::tcp::validate_options(&options)
+        .map_err(|e| e.to_string())?;
+    let parsed = executor::elf::Elf::load(elf).map_err(|e| e.to_string())?;
+    let rule = cut::rule_cuts(
+        &parsed,
+        input,
+        window,
+        1,
+        &Default::default(),
+        &cut::Stop::UNBOUNDED,
+    )
+    .map_err(|e| e.to_string())?;
+    println!("CUTS {name} {rule:?}");
+    for &percent in parts {
+        let cuts: Vec<usize> = rule.iter().map(|c| (c * percent / 100).max(1)).collect();
+        let t = Instant::now();
+        let program: BlockProgram<'_> = elf.into();
+        let made = crate::block_whir::range_statement_program(
+            program, input, &opts, &format, &options, &cuts,
+        );
+        let said = format!("{name}%{percent}");
+        match made {
+            Ok((st, (map, _), cycles)) => {
+                let map = map.as_ref();
+                println!(
+                    "RANGE {said} cuts {cuts:?} cycles {cycles} map {:?} in {:.1}s",
+                    map.map(|m| m.as_bytes().to_vec()),
+                    t.elapsed().as_secs_f64()
+                );
+                print_leaf_rows(&said, elf, st.view(), map)?;
+            }
+            Err(e) => println!("NORANGE {said} cuts {cuts:?} {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// Measurement only: the levels of the chain over pairs of wrap shapes. `shapes`: a shape a line, as
+/// [`wrap_shape_census`] prints it; `pairs`: two line numbers a line.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn wrap_pair_levels(shapes: &str, pairs: &str, workers: usize) -> Result<(), String> {
+    use crate::lfm::cluster_levels as cl;
+    use crate::lfm::l1_key::LastShape;
+    w_release_reads_no_list()?;
+    cl::set_w_release();
+    let (_, one, _) = cl::census_wrap(&cl::census_leaf(crate::lfm::ladder::sizes()[0])?, false)?;
+    let shapes = shapes
+        .lines()
+        .map(|line| {
+            let mut l = line.split(',').map(|f| {
+                f.split('+')
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.parse::<u32>().map_err(|e| format!("{x}: {e}")))
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            let lfm_chunks = l.by_ref().take(9).collect::<Result<_, _>>()?;
+            let b3l: Vec<_> = l.collect::<Result<_, _>>()?;
+            let b3l = b3l.try_into().map_err(|_| "not 7 lean families")?;
+            Ok(LastShape {
+                lfm_chunks,
+                b3l,
+                rounds: one.rounds,
+            })
+        })
+        .collect::<Result<Vec<LastShape>, String>>()?;
+    let pairs: Vec<Vec<usize>> = pairs
+        .lines()
+        .map(|l| l.split(' ').map(|x| x.parse().expect("a line number")).collect())
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(p) = pairs.get(k) else { break };
+                    let t = Instant::now();
+                    let r = cl::census_pair_levels([&shapes[p[0]], &shapes[p[1]]], 10);
+                    println!("LV {} {} {r:?} {:.2}", p[0], p[1], t.elapsed().as_secs_f64());
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+/// Measurement only: the pair entry over the wraps of sizes `a` and `b` of the VM's own tier list,
+/// built whole under compression 3, timed. The list its join walks is filled up to `depth_of` entries
+/// with made-up ones, so the walk has the full list's depth.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub fn wrap_pair_time(a: usize, b: usize, depth_of: usize) -> Result<(), String> {
+    use crate::lfm::cluster_levels as cl;
+    use crate::lfm::designb_tier::tier_rows;
+    w_release_reads_no_list()?;
+    cl::set_w_release();
+    let sizes = crate::lfm::ladder::sizes();
+    let bits = cl::WPlanBits::of_format();
+    let (mut entries, mut wraps) = (Vec::new(), Vec::new());
+    let t = Instant::now();
+    for i in [a, b] {
+        let leaf = cl::census_leaf(sizes[i])?;
+        let (entry, wrap) = cl::w_release_wrap(&bits, &leaf)?;
+        println!("PAIR wrap of size {i} rows {}", tier_rows(&entry.last));
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+        wraps.push(wrap);
+    }
+    let wraps_s = t.elapsed().as_secs_f64();
+    for i in 0..depth_of.saturating_sub(entries.len()) as u32 {
+        let mut e = entries[0].clone();
+        e.l1.lfm_chunks[0].push(1 << (i % 20));
+        e.l1.lfm_chunks[1].push(1 << (i / 20 % 20));
+        e.l1.lfm_chunks[2].push(1 << (i / 400));
+        e.upper_ids[0] = *blake3::hash(&i.to_le_bytes()).as_bytes();
+        entries.push(e);
+    }
+    let list = cl::WList::new(entries)?;
+    let t = Instant::now();
+    let three = crate::lfm::last_level::ProofCompression::Three;
+    let entry = cl::w_release_join(&bits, &wraps, &list, three, None);
+    let join_s = t.elapsed().as_secs_f64();
+    match entry {
+        Ok(e) => println!(
+            "PAIR {a} {b} wraps {wraps_s:.1}s join and above {join_s:.1}s levels {} last rows {}",
+            e.levels,
+            tier_rows(&e.last)
+        ),
+        Err(e) => println!("PAIR {a} {b} wraps {wraps_s:.1}s ERROR after {join_s:.1}s {e}"),
+    }
+    Ok(())
+}
+
 /// Design W's leaf tiers of rows (the coverage census's ceilings, nothing built above them): each
 /// rows line of `lines` ([`WRows`]' format) on the anchor's plan, its tier hex or its error.
 #[cfg(not(feature = "blake2b-320"))]
