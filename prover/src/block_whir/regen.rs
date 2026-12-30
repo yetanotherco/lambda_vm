@@ -682,12 +682,13 @@ fn grown(work: Workload) -> u64 {
 }
 
 /// What [`tables_hold`] keeps above its parts. With the host's target near what the
-/// program needs, 62 of the calibration's proves, read again alone, stayed 3.7 GiB or
-/// more under the forecast, and of the mixes and short blocks outside it the closest
-/// stayed 1.7. A process that has proved a long block takes no more: the pool takes back
-/// the room the block's arenas had. Of 22 programs proved right after one, none passed
-/// its forecast: the closest block stayed 2.6 GiB under it, an almost empty one 1.0. With
-/// a target far above the need a block keeps freed pages, and can take what is forecast
+/// program needs, 63 of the calibration's proves, read again alone, stayed 2.9 GiB or
+/// more under the forecast (the closest KZG at 15 M gas, 2.97, and BN254 multiplication
+/// at 15 M gas, 3.06), and of the mixes and short blocks outside it the closest stayed
+/// 1.7. A process that has proved a long block takes no more: the pool takes back the
+/// room the block's arenas had. Of 22 programs proved right after one, none passed its
+/// forecast: the closest block stayed 2.6 GiB under it, an almost empty one 1.0. With a
+/// target far above the need a block keeps freed pages, and can take what is forecast
 /// and a little more.
 const TABLES_MARGIN: u64 = 3 << 30;
 
@@ -900,12 +901,12 @@ impl MemoryPlan {
     }
 }
 
-/// Proves on one card, each on the smallest host its forecast admitted it to and in
-/// a process of its own: what was proved, whether the costs were fitted to it, cycles in
-/// units of 0.1 M, the tables the header stated, its page tables, the pool in GiB, and the
-/// readings: the process's high-water mark and the held columns in GiB, level 1's program in M instructions,
-/// and the resident set at phase A's end in GiB. Read with the pool's room given back
-/// between arenas.
+/// Proves on one card, each in a process of its own on the smallest host its forecast
+/// admitted it to when it was read, or one near it: what was proved, whether the costs
+/// were fitted to it, cycles in units of 0.1 M, the tables the header stated, its page
+/// tables, the pool in GiB, and the readings: the process's high-water mark and the held
+/// columns in GiB, level 1's program in M instructions, and the resident set at phase
+/// A's end in GiB. Read with the pool's room given back between arenas.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
 const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 40] = [
