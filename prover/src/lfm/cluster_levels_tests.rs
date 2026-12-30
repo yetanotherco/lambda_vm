@@ -1520,13 +1520,21 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     let leaves = "for d in derived { let (words, child) = d?; digests.extend(words); \
                   children.push(child); }";
     let to_w = "if w_on() { return check_w_range( &mut plan, &children, digests, &points, wire, \
-                compression, tier_build, &mut lap, ); }";
+                compression, tier_build.as_mut().map(|(out, chain)| (&mut **out, *chain)), &mut lap, ); }";
+    // A second pass takes nothing of the first: each starts with no digest and no child.
+    // (The call's name apart from its parenthesis: `kc_replay_is_verifier_only` counts those.)
+    let pass = concat!(
+        "levels::with_second_pass",
+        "(kc, &statement, |kc| { let mut digests = Vec::new(); \
+         let mut children = Vec::with_capacity(map.num_leaves());"
+    );
     for anchor in [
         "words.extend( range_leaf_from_keyed(&plan, key, leaf, &keyed) .map_err(|error| \
          format!(\"range leaf {leaf}: {error}\"))?, );",
         "words.extend(paged_leaf_digest( &plan, leaf, bounds.leaves[leaf], &expanded, )?);",
         leaves,
         to_w,
+        pass,
     ] {
         assert_eq!(
             flat.matches(anchor).count(),
@@ -1575,16 +1583,19 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         for (&call, artifacts) in calls.iter().zip(artifacts) {
             let words = format!(
                 "let (words, state) = tight_public_words({plan}, &digests); let proof = \
-                 decode_tight(wire, &TightShape::of({artifacts})?, words, state)?; \
+                 decode_tight(wire, &TightShape::of({artifacts})?, words, state) \
+                 .map_err(Refused::at_last_proof)?; \
                  lap.stamp(\"range decode final proof\"); "
             );
             assert!(
                 from < call && text[from..call].ends_with(&words),
                 "{function}: `verify_wlfm({artifacts}, ..)` reads no words of the derived digests"
             );
+            // The shorter of the calls is on one line.
+            let line = if function == "check_w_range" { "" } else { " " };
             let verdict = format!(
-                "verify_wlfm({artifacts}, &proof, &proof.public_words) .map_err(|error| \
-                 format!(\"the range wrap does not verify: {{error}}\"))?; \
+                "verify_wlfm({artifacts}, &proof, &proof.public_words){line}\
+                 .map_err(range_wrap_refused)?; \
                  lap.stamp(\"range check final proof\"); if !top_claims({plan}, \
                  &proof.public_words[..plan.top_layout().total()]) {{ return Err("
             );

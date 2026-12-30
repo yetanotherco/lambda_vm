@@ -4415,11 +4415,13 @@ pub(super) fn with_second_pass(
         "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {leaves} leaves of \
          pieces were taken by key alone: {}",
         refused.at,
-        if second.is_some() {
-            "a second pass decides, with every group emitted"
-        } else {
-            "a wrong file, or a record that does not fit its group; the same command with DBV_CROSS=1 \
-             holds each record to its group and tells which"
+        match (refused.at, second) {
+            (_, Some(_)) => "a second pass decides, with every group emitted",
+            (At::LastProof, None) =>
+                "a wrong file: a record that does not fit its group is refused before this check",
+            _ =>
+                "a wrong file, or a record that does not fit its group; the same command with \
+                 DBV_CROSS=1 holds each record to its group and tells which",
         }
     );
     if second.is_none() {

@@ -1892,7 +1892,10 @@ fn walk_on(
     let shipped = kc.bundle();
     #[cfg(not(feature = "parallel"))]
     let shipped = None;
-    if let Some(pin) = pin {
+    // Under the full check each group was held to its emission: nothing was taken by key alone.
+    if let Some(pin) = pin
+        && !super::full_check()
+    {
         pin.took().add(st.kc_replayed, st.stamped_leaves);
     }
     Ok(EntrySchedule {
