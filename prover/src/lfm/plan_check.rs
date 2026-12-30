@@ -599,7 +599,11 @@ mod tests {
                     .values()
                     .map(|b| host::named_body_bytes(b, ("", 0)).len())
                     .sum();
-                let (_, build) = level1_shape_for_tiers(&plan, rows, ProofCompression::Four)?;
+                // Above every entry, the file has the points of the largest: the verifier refuses the
+                // statement for its tier, after what it does before that.
+                let level = ProofCompression::Four;
+                let (_, build) = level1_shape_for_tiers(&plan, rows, level)
+                    .or_else(|_| level1_shape_for_tiers(&plan, ladder::MOST_ROWS, level))?;
                 let file = unproved_file(&statement, &build.artifacts, ProofCompression::Four)?;
                 write(&out.join(format!("{i}.proof")), &file)?;
                 let tier = tier_rows(&level1_tier(&build.artifacts));
