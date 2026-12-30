@@ -3,8 +3,9 @@
 //!
 //! A proof is refused unless ONE entry has room for its level 1 in EVERY chip, so the file must end in an
 //! entry that holds the most rows each chip can have ([`MOST_ROWS`]). The entries below it only save the
-//! prover padding. Both come from the same few numbers ([`PARTS`]), measured on synthetic statements: no
-//! program and no block is behind an entry.
+//! prover padding: a coarse set for any mix of tables ([`coarse_sizes`]) and a dense one where Ethereum
+//! blocks lie ([`block_sizes`]). No entry is a block's own size: the dense ones are the format's rungs
+//! ([`super::wlfm::canon_tiers`]), and blocks only told which of them to take.
 //!
 //! An entry holds the closing roots of the upper levels' programs, so the files are made again after a
 //! change of those programs (`lean_plan ladder`, one process an entry, then `lean_plan tiermerge`). The
@@ -13,6 +14,7 @@
 use super::compiler::NUM_CHIPS;
 use super::designb_tier::TierFile;
 use super::last_level::ProofCompression;
+use super::wlfm::canon_tiers::level1_rung;
 use crate::block_whir::{B3_BASE_GROUP_POLYS, BLOCK_MAX_GROUPS};
 
 type Rows = [usize; NUM_CHIPS];
@@ -111,10 +113,10 @@ pub(crate) fn holds(
 /// 2^(k/8) in thousandths.
 const EIGHTHS: [usize; 8] = [1000, 1091, 1189, 1297, 1414, 1542, 1682, 1834];
 
-/// The sizes entries are made for, by rows a chip: a run of so many groups with 3 or 4 polynomials each
-/// and 2/8 or 5/8 of the tables' part that goes with that many groups. The groups go up in steps of
-/// 2^(1/8) to 256, then of 2^(1/4) to the cap. The last is [`MOST_ROWS`].
-pub(crate) fn sizes() -> Vec<Rows> {
+/// Sizes for any mix of tables, by rows a chip: a run of so many groups with 3 or 4 polynomials each and
+/// 2/8 or 5/8 of the tables' part that goes with that many groups. The groups go up in steps of 2^(1/8)
+/// to 256, then of 2^(1/4) to the cap.
+fn coarse_sizes() -> Vec<Rows> {
     let mut out = Vec::new();
     for step in (0..=8 * BLOCK_MAX_GROUPS.ilog2() as usize).filter(|s| *s <= 64 || s % 2 == 0) {
         let groups = EIGHTHS[step % 8] << (step / 8);
@@ -128,6 +130,52 @@ pub(crate) fn sizes() -> Vec<Rows> {
             }
         }
     }
+    out
+}
+
+/// Sizes where Ethereum blocks lie, on the rungs the format cuts a level's tables to
+/// ([`level1_rung`]), so that a block's own tier is most often one of them: the instruction chips on a
+/// rung, the hash heads and the muxes on it or on one beside it, and the hash rounds, which the format
+/// cuts in steps of 2^17, from 3/4 of what that rung's heads can have up to all of it.
+///
+/// Where to be dense was read off 2,226 mainnet blocks of December 2026: their rungs, how far apart
+/// the two lie, the least share of the rounds and the height of the constants' table.
+fn block_sizes() -> Vec<Rows> {
+    use super::{b3l::ROUNDS, compiler::chip};
+    const ROUNDS_STEP: usize = 1 << 17;
+    let mut out = Vec::new();
+    for rung in 4..=46usize {
+        for lean in rung - 1..=rung + 1 {
+            let heads = level1_rung(chip::B3L, lean);
+            let most = (ROUNDS * heads).div_ceil(ROUNDS_STEP);
+            for rounds in (1..=most).rev().step_by((most / 16).max(1)) {
+                if 4 * rounds < 3 * most {
+                    break;
+                }
+                for (constants, rungs) in [(16, 4..=30), (17, 22..=42), (18, 38..=46)] {
+                    if !rungs.contains(&rung) {
+                        continue;
+                    }
+                    let mut rows = [0; NUM_CHIPS];
+                    for c in chip::BALU..=chip::HINT {
+                        rows[c] = level1_rung(c, rung);
+                    }
+                    rows[chip::CONST] = 1 << constants;
+                    rows[PUBLIC] = PARTS.once[PUBLIC];
+                    rows[chip::B3L] = heads.min(rounds * ROUNDS_STEP / ROUNDS);
+                    rows[chip::MUX] = level1_rung(chip::MUX, lean);
+                    out.push(rows);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The sizes entries are made for, by rows a chip: the last is [`MOST_ROWS`].
+pub(crate) fn sizes() -> Vec<Rows> {
+    let mut out = coarse_sizes();
+    out.extend(block_sizes());
     out.push(MOST_ROWS);
     out
 }
@@ -147,9 +195,9 @@ const FILES: [(ProofCompression, &[u8], [u8; 32]); 2] = [
         ProofCompression::Four,
         include_bytes!("ladder/compression-4.tiers"),
         [
-            0x98, 0x25, 0x98, 0x4e, 0x03, 0x38, 0xc4, 0xbb, 0x74, 0x21, 0x5b, 0xdc, 0xfc, 0x63,
-            0x3d, 0xe1, 0x4e, 0x60, 0x00, 0x86, 0xa0, 0x62, 0x45, 0xb1, 0x89, 0x81, 0xaa, 0x66,
-            0x2a, 0xb6, 0xb2, 0x12,
+            0xdc, 0x36, 0x71, 0xef, 0xe0, 0x67, 0xe5, 0xb9, 0xd7, 0x3b, 0x88, 0x93, 0xfa, 0xba,
+            0x6f, 0xd4, 0x35, 0x7f, 0x06, 0x5a, 0xba, 0xb1, 0xec, 0x9c, 0x1f, 0x54, 0xa8, 0x53,
+            0x97, 0x93, 0xe0, 0xe5,
         ],
     ),
 ];
