@@ -239,22 +239,55 @@ const FILES: [(ProofCompression, &[u8], [u8; 32]); 4] = [
     ),
 ];
 
-/// The chain target ([`crate::security_posture::chain_security_bits`]) the files were made at. An entry's
-/// identity holds the target and the query counts it gives, so a verifier of another target refuses every
-/// proof made with these entries.
-const MADE_AT: u8 = 128;
-
-/// The VM's tier file for `compression` in this build; `None` for one it has none for, and where chains
-/// have another target: under the tests' posture and with `security-160`.
-pub(crate) fn file(compression: ProofCompression) -> Result<Option<&'static [u8]>, String> {
-    file_at(crate::security_posture::chain_security_bits(), compression)
+/// What an entry's identity takes from the build's chains besides their schedule. A verifier of another
+/// setting refuses every proof made with these entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Setting {
+    /// The target the query counts are sized for.
+    bits: u8,
+    hash: &'static str,
+    /// The degree of the challenges' field.
+    degree: usize,
 }
 
-fn file_at(bits: u8, compression: ProofCompression) -> Result<Option<&'static [u8]>, String> {
+/// The setting the files were made for: the release's.
+const MADE_FOR: Setting = Setting {
+    bits: 128,
+    hash: "blake3-std",
+    degree: 3,
+};
+
+/// This build's setting. The tests' posture has its own target, `security-160` too; `blake2b-256` and
+/// `ext4` have another hash and another field.
+fn here() -> Setting {
+    Setting {
+        bits: crate::security_posture::chain_security_bits(),
+        hash: multilinear::whir_hash::WHIR_HASH_NAME,
+        degree: crate::tables::types::EXT_DEGREE,
+    }
+}
+
+impl std::fmt::Display for Setting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { bits, hash, degree } = self;
+        write!(f, "{bits} bits with {hash} over an extension of degree {degree}")
+    }
+}
+
+/// The VM's tier file for `compression` in this build; `None` for one it has none for, and where the
+/// chains have another setting than the one the files were made for.
+pub(crate) fn file(compression: ProofCompression) -> Result<Option<&'static [u8]>, String> {
+    file_for(here(), compression)
+}
+
+fn file_for(
+    build: Setting,
+    compression: ProofCompression,
+) -> Result<Option<&'static [u8]>, String> {
     let Some((_, bytes, pin)) = FILES.iter().find(|f| f.0 == compression) else {
         return Ok(None);
     };
-    if bits != MADE_AT {
+    if build != MADE_FOR {
         return Ok(None);
     }
     match TierFile::digest(bytes) == *pin {
@@ -265,32 +298,32 @@ fn file_at(bits: u8, compression: ProofCompression) -> Result<Option<&'static [u
 
 /// The refusal where a package needs a tier file and [`file`] has none.
 pub(crate) fn no_file(compression: ProofCompression) -> String {
-    no_file_at(crate::security_posture::chain_security_bits(), compression)
+    no_file_for(here(), compression)
 }
 
-/// Where to get a file with the largest entry, said of one without it.
-pub(crate) fn whole_file() -> &'static str {
-    whole_file_at(crate::security_posture::chain_security_bits())
-}
-
-fn whole_file_at(bits: u8) -> &'static str {
-    match bits == MADE_AT {
-        true => "Leave --tiers out for the VM's own file",
-        false => "Add the last entry of `lean_plan ladder`, made by this build, to the file",
-    }
-}
-
-fn no_file_at(bits: u8, compression: ProofCompression) -> String {
+fn no_file_for(build: Setting, compression: ProofCompression) -> String {
     let code = compression.code();
-    match bits == MADE_AT {
+    match build == MADE_FOR {
         true => format!(
             "the VM has no tier file for compression {code}: give one with --tiers: refused"
         ),
         false => format!(
-            "the VM's tier files are for chains of {MADE_AT} bits, and this build's chains have a \
-             target of {bits} bits: give a file made by this build for compression {code} \
-             (`lean_plan ladder`, its last entry among them) with --tiers: refused"
+            "the VM's tier files are for chains of {MADE_FOR}, and this build's chains have a target of \
+             {build}: give a file made by this build for compression {code} (`lean_plan ladder`, its last \
+             entry among them) with --tiers: refused"
         ),
+    }
+}
+
+/// Where to get a file with the largest entry, said of one without it.
+pub(crate) fn whole_file() -> &'static str {
+    whole_file_for(here())
+}
+
+fn whole_file_for(build: Setting) -> &'static str {
+    match build == MADE_FOR {
+        true => "Leave --tiers out for the VM's own file",
+        false => "Add the last entry of `lean_plan ladder`, made by this build, to the file",
     }
 }
 
@@ -314,23 +347,38 @@ fn every_tier_file_has_its_digest() {
     }
 }
 
-/// ★ The files go only to a build whose chains have the target they were made at; any other is told so, by
-/// the target, before a package is made. In every posture.
+/// ★ The files go only to a build whose chains have the setting they were made for, which the default build
+/// has; any other is told so before a package is made. In every posture.
 #[cfg(test)]
 #[test]
-fn a_build_of_another_chain_target_gets_no_tier_file() {
+fn a_build_of_another_chain_setting_gets_no_tier_file() {
+    // In a build with none of the features that move it, the setting is the files'.
+    if !cfg!(any(feature = "security-160", feature = "blake2b-256", feature = "ext4")) {
+        let production = Setting { bits: crate::multilinear_prove::CHAIN_SECURITY_BITS, ..here() };
+        assert_eq!(production, MADE_FOR);
+    }
+    let of = |change: fn(&mut Setting)| {
+        let mut setting = MADE_FOR;
+        change(&mut setting);
+        setting
+    };
+    let others = [
+        of(|s| s.bits = crate::security_posture::TEST_CHAIN_SECURITY_BITS),
+        of(|s| s.bits = 160),
+        of(|s| s.hash = "blake2b-256"),
+        of(|s| s.degree = 4),
+    ];
     for (compression, bytes, _) in &FILES {
-        assert_eq!(file_at(MADE_AT, *compression), Ok(Some(*bytes)));
-        for bits in [crate::security_posture::TEST_CHAIN_SECURITY_BITS, 100, 160] {
-            assert_eq!(file_at(bits, *compression), Ok(None), "{bits}");
-            let said = no_file_at(bits, *compression);
-            assert!(said.contains(&format!("target of {bits} bits")), "{said}");
-            assert!(!whole_file_at(bits).contains("Leave --tiers out"));
+        assert_eq!(file_for(MADE_FOR, *compression), Ok(Some(*bytes)));
+        for other in others {
+            assert_eq!(file_for(other, *compression), Ok(None), "{other}");
+            let said = no_file_for(other, *compression);
+            assert!(said.contains(&other.to_string()), "{said}");
+            assert!(!whole_file_for(other).contains("Leave --tiers out"));
         }
     }
-    let here = crate::security_posture::chain_security_bits();
     let given = file(ProofCompression::Four).unwrap().is_some();
-    assert_eq!(given, here == MADE_AT, "{here}");
+    assert_eq!(given, here() == MADE_FOR, "{}", here());
 }
 
 /// ★ The files are the ones this source makes: every size has its entry and no other is there, one entry
