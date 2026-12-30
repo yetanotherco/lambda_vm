@@ -405,6 +405,9 @@ pub(super) struct TableCost {
 /// allocator gives freed pages back ([`super::PRESSURE_SHARE`]): with a target
 /// far above it, a block keeps them and can peak several GiB higher.
 /// BLAKE2B's finish holds what its few runs took beyond the other kinds.
+/// BLAKE2B_ROUND's was read right after a long block in the same process, where
+/// the pool has least room: mainnet block 26617688 took 86.2 GiB there and 72.6
+/// in a process of its own.
 /// A KECCAK_RND table's cost holds its share of its group's LOCAL_BYTES table.
 ///
 /// Priced by analogy, not measured: the two P-256 kinds ([`UNPRICED`]), which the
@@ -415,7 +418,7 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
     ("ARITH256_DIV", 71, 128, 18),
     ("ARITH256_WIDE", 31, 127, 18),
     ("BLAKE2B", 31, 127, 5832),
-    ("BLAKE2B_ROUND", 189, 216, 107),
+    ("BLAKE2B_ROUND", 189, 216, 160),
     ("BN254", 31, 120, 20),
     ("BRANCH", 121, 32, 18),
     ("BSWAP64", 31, 127, 18),
@@ -1021,7 +1024,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 29] = [
         "mainnet 26692015",
         false,
         3272,
-        "ARITH256 1, ARITH256_DIV 1, BRANCH 11, BSWAP64 11, BYTEWISE 8, COPY_W 1, CPU 156, CPU32 1, DVRM 1, ECDAS 1, EQ 10, JUMPDEST 1, KECCAK_RND 244, LT 8, MEMW_R 4, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 34, MEM_LOADW 7, MEM_STORE2W 1, MEM_STORE8 29, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
+        "ARITH256 1, BRANCH 11, BSWAP64 11, BYTEWISE 8, COPY_W 1, CPU 156, CPU32 1, DVRM 1, ECDAS 1, EQ 10, JUMPDEST 1, KECCAK_RND 244, LT 8, MEMW_R 4, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 34, MEM_LOADW 7, MEM_STORE2W 1, MEM_STORE8 29, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
         67,
         22,
         70.0,
@@ -1240,9 +1243,9 @@ fn a_host_admits_the_blocks_that_fit_it() {
     }
 }
 
-/// ★ In a process that has just proved a long mainnet block, the four proves of
-/// fifteen that passed their forecast: by less than 4 GiB, and 6 GiB or more under
-/// the host's limit. The room the pool's arenas keep is not in the forecast.
+/// ★ Proves right after a long mainnet block in the same process that passed their
+/// forecast: by less than 4 GiB, and 6 GiB or more under the host's limit. The
+/// room the pool's arenas keep is not in the forecast.
 #[test]
 fn a_resident_process_passes_the_forecast_by_little() {
     let gib = 1u64 << 30;
@@ -1251,6 +1254,7 @@ fn a_resident_process_passes_the_forecast_by_little() {
         ("keccak4k + ecrecover + mcopy, 45 M gas", 59, 52.3),
         ("ecrecover, 60 M gas", 59, 50.2),
         ("mcopy, 60 M gas", 57, 45.3),
+        ("mainnet 26617688", 94, 86.2),
     ] {
         let prove = PROVES.iter().find(|prove| prove.0 == name).expect(name);
         let pool = limit / 4 * gib;
