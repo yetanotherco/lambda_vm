@@ -125,9 +125,19 @@ lp-v tiermerge one-card.tiers new entries/*.tiers          # prints the file's B
 cmp one-card.tiers prover/src/lfm/ladder/compression-4.tiers
 ```
 
-An entry needs at most about 6 GB of memory and 66 MB more for each million rows of its size: 5 to 10 GB for most, 25 GB at index 962
-(263 M rows), 40 GB at 984 (667 M) and 78 GB for the last one (1,216 M, about 135 seconds on 32 threads). So run several at
-once, as many as the memory holds, the large ones alone. On a machine with 16 cores, 32 threads and 125 GB, compressions
+The most memory an entry took, by the size it is made for:
+
+| Level-1 rows | Index at compressions 2 to 4 | Memory |
+|---|---|---:|
+| Under 20 M | 0 to 525 | 10.8 GB |
+| 20 to 100 M | 526 to 922 | 12.4 GB |
+| 100 to 300 M | 923 to 965 | 26.1 GB |
+| 300 to 700 M | 966 to 985 | 41.1 GB |
+| 700 M to 1,000 M | 986 to 990 | 59.5 GB |
+| 1,216 M | 991 | 78.3 GB |
+
+So run several at once, as many as the memory holds by this table, and the last one alone (about 135 seconds on 32 threads).
+On a machine with 16 cores, 32 threads and 125 GB, compressions
 4, 3, 2 and 1 took 36.7, 32.1, 24.3 and 11.1 hours of processor time; compression 2 took 73 minutes and 3 took 89.
 
 Of the 992 sizes, compression 1 refuses the 267 that one chain does not close. By index: 669, 689, 691,
@@ -350,12 +360,12 @@ the second is for.
 - The program's decoded code and dense pages must fit one proof group; the README gives the bound. The
   Ethereum guest is far below it.
 - One card only in this version. The range tier file and design W's list for two cards: **not run**.
-- The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof. Every opening chain targets 128 bits and has the same size and query counts under every tier entry; what grows with the proof is the number of chains, M. With proven bounds only the sum is about 129.3 - log2 M bits (DKT26 Theorem 4.4), or 122.4 - log2 M under BCHKS25 Theorem 4.6 as printed. The largest of 2,224 mainnet blocks planned under these files has 130 chains: 122.3 bits (115.4). A proof under the largest entry has up to 1,367 chains: 118.9 bits (112.0). No proof has been made above a level 1 of about 306 million rows (about 980 chains: 119.4 bits, 112.5).
+- The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof. Every opening chain targets 128 bits and has the same size and query counts under every tier entry; what grows with the proof is the number of chains, M. With proven bounds only the sum is about 129.3 - log2 M bits (DKT26 Theorem 4.4), or 122.4 - log2 M under BCHKS25 Theorem 4.6 as printed. The largest of 2,224 mainnet blocks planned under these files has 130 chains: 122.3 bits (115.4). For statements our prover makes, a proof under the largest entry has up to 1,367 chains: 118.9 bits (112.0). The format allows more. No proof has been made above a level 1 of about 306 million rows (about 980 chains: 119.4 bits, 112.5).
 - **Long SHA-256 runs are not provable today.** One of 160 million cycles (inputs of 1,024 bytes) passes the cap of 1,024
   groups as planned first, and the prove packs it again into 56 or 58 groups, which the tier file covers. But the prover
   refuses it before it starts: its memory forecast prices each table by its kind, whatever the packing, and comes to 341.6
   GiB, so no host of less than about 350 GiB takes it. An earlier build without that forecast (`5c105eca7`) took the run and
-  was killed at 60.9 GB on a host of 60 GiB. No such run has been proved and verified end to end.
+  was killed at 58.0 GiB, the memory limit of its host. No such run has been proved and verified end to end.
 - A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
   with BLAKE3 and the cubic extension, and a build with `security-160`, `blake2b-256` or `ext4` does not take them: it needs
   `--tiers` with entries made in that build.
