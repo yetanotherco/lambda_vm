@@ -82,15 +82,19 @@ fn derived(elf: &[u8], key: &VerifierKey, n: u32) -> Result<(), String> {
 }
 
 /// ★ For a DECODE table shorter than a page, as tall and taller, and for 0, 1 and every 2^k and 2^k + 1
-/// runtime pages up to the most a statement may list: the run's prepared stack is in the key.
+/// runtime pages up to the most a statement may list: the run's prepared stack is in the key. So are the
+/// counts about 3,900, where the page group passes its budget: there a cut by height alone parts DECODE
+/// from the dense pages, for a few counts when no table is between the two in height and for every count
+/// above when DECODE is as tall as the runs of 16 pages (2^19 rows).
 #[test]
 fn every_runs_prepared_stack_is_in_the_key() {
     let mut counts = vec![0u32, 1];
     counts.extend((1..14).flat_map(|k| [1 << k, (1 << k) + 1]));
     counts.push(1 << 14);
+    counts.extend((3_896..=3_936).step_by(2));
     let mut failed = Vec::new();
-    // DECODE: 2^14, 2^15 (its two ends) and 2^16 rows; a page table has 2^15.
-    for instructions in [16_383usize, 16_384, 32_767, 32_768] {
+    // DECODE: 2^14, 2^15 (its two ends), 2^16 and 2^19 rows; a page table has 2^15.
+    for instructions in [16_383usize, 16_384, 32_767, 32_768, 262_144] {
         let elf = page_guest(instructions);
         let key = VerifierKey::from_elf(&elf).expect("a key");
         for &n in &counts {
