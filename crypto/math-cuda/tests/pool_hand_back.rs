@@ -1,6 +1,6 @@
 //! The page-locked pool between two blocks of a resident prover: what one block
 //! frees serves the next, whichever arenas either uses. No card: a stand-in
-//! locks the pool. One test, in a process of its own, so that nothing else
+//! locks the pool. One test of it, in a process of its own, so that nothing else
 //! takes from the pool.
 #![cfg(target_os = "linux")]
 
@@ -55,6 +55,29 @@ fn in_pool(got: &[usize], bytes: usize) -> usize {
     got.iter()
         .filter(|&&at| pinned::is_pinned(at as *const u8, bytes))
         .count()
+}
+
+/// The pool's hooks rest on how jemalloc 5.3.0 asks for a step and joins free
+/// extents (`hook_alloc` and `Ranges::take` in the pool). Neither is in its
+/// documentation, and only its debug assertions see a broken rule of the second:
+/// read both again before raising this version.
+#[test]
+fn the_hooks_were_written_for_this_jemalloc() {
+    let mut version: *const std::ffi::c_char = std::ptr::null();
+    let mut len = std::mem::size_of_val(&version);
+    // SAFETY: `version` gives back a pointer to a static NUL-terminated string.
+    let version = unsafe {
+        let rc = jem::mallctl(
+            c"version".as_ptr(),
+            (&raw mut version).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert_eq!(rc, 0, "version");
+        std::ffi::CStr::from_ptr(version).to_string_lossy()
+    };
+    assert!(version.starts_with("5.3.0-"), "{version}");
 }
 
 #[test]
