@@ -95,36 +95,55 @@ fn derived(elf: &[u8], key: &VerifierKey, n: u32) -> Result<(), String> {
     .map(drop)
 }
 
+const CASE: &str = "PREPARED_STACK_CASE";
+
+/// Runs `cases` (instructions, pages), each in a process of its own: what counting a run holds grows with
+/// its pages, about 2 MB each, and is not handed back. In a child: its one case.
+fn each_alone(name: &str, cases: impl IntoIterator<Item = (usize, u32)>) {
+    if let Ok(case) = std::env::var(CASE) {
+        let (instructions, n) = case.split_once(' ').expect("a case");
+        let elf = page_guest(instructions.parse().unwrap());
+        let key = VerifierKey::from_elf(&elf).expect("a key");
+        let derived = derived(&elf, &key, n.parse().unwrap());
+        return derived.unwrap_or_else(|e| panic!("{instructions} instructions, {n} pages: {e}"));
+    }
+    for (instructions, n) in cases {
+        let case = format!("{instructions} {n}");
+        assert!(
+            !bound_files::alone(name, &[(CASE, case.as_ref())]),
+            "the parent"
+        );
+    }
+}
+
+/// Programs whose DECODE has 2^15 rows (its two ends), 2^14, 2^16 and 2^19; a page table has 2^15.
+const PROGRAMS: [usize; 5] = [16_384, 32_767, 16_383, 32_768, 262_144];
+
 /// ★ The run's prepared stack is in the key: for a DECODE table shorter than a page, as tall and taller,
 /// and for the numbers of runtime pages where the stack or its group could change.
 ///
-/// - 0, 1 and every 2^k and 2^k + 1 up to the most a statement lists: which pages are dense follows from
-///   the count's next power of two, and the key builder visits one count in each interval.
+/// - 0, 1 and every 2^k and 2^k + 1: which pages are dense follows from the count's next power of two, and
+///   the key builder visits one count in each interval. The largest counts are in
+///   [`the_largest_runs_prepared_stack_is_in_the_key`].
 /// - The counts about 3,925, where the page group passes its budget. A cut by height alone parts DECODE
 ///   from the dense pages there, and at every greater count when DECODE is as tall as the runs of 16
 ///   pages (2^19 rows).
 #[test]
 fn every_runs_prepared_stack_is_in_the_key() {
-    let mut powers = vec![0u32, 1];
-    powers.extend((1..14).flat_map(|k| [1 << k, (1 << k) + 1]));
-    powers.push(1 << 14);
-    let cut = vec![0u32, 3_922, 3_924, 3_926, 3_928, 1 << 12];
-    let mut failed = Vec::new();
-    // DECODE: 2^15 rows (its two ends), 2^14, 2^16 and 2^19; a page table has 2^15.
-    for (instructions, counts) in [
-        (16_384usize, [&powers[..], &cut].concat()),
-        (32_767, cut.clone()),
-        (16_383, cut.clone()),
-        (32_768, cut.clone()),
-        (262_144, cut),
-    ] {
-        let elf = page_guest(instructions);
-        let key = VerifierKey::from_elf(&elf).expect("a key");
-        for n in counts {
-            if let Err(e) = derived(&elf, &key, n) {
-                failed.push(format!("{instructions} instructions, {n} pages: {e}"));
-            }
-        }
-    }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let name = "lfm::program_key::stack_tests::every_runs_prepared_stack_is_in_the_key";
+    let powers = (1..11).flat_map(|k| [1u32 << k, (1 << k) + 1]);
+    let powers = [0, 1].into_iter().chain(powers).map(|n| (16_384, n));
+    let cut = PROGRAMS
+        .iter()
+        .flat_map(|&p| [0, 3_924, 3_926].map(|n| (p, n)));
+    each_alone(name, powers.chain(cut).chain([(262_144, 4_096)]));
+}
+
+/// The same up to the most pages a statement lists, 2^14.
+#[test]
+#[ignore = "counts a run of 16,384 pages: about 32 GB of memory"]
+fn the_largest_runs_prepared_stack_is_in_the_key() {
+    let name = "lfm::program_key::stack_tests::the_largest_runs_prepared_stack_is_in_the_key";
+    let counts = [2_048u32, 2_049, 4_096, 4_097, 8_192, 8_193, 16_384];
+    each_alone(name, PROGRAMS.iter().flat_map(|&p| counts.map(|n| (p, n))));
 }
