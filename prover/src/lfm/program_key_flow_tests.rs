@@ -121,13 +121,6 @@ fn make(dir: &Path) {
         };
         create(&vm, &new, &elsewhere).err().unwrap()
     };
-    // An input that would not be read.
-    let unread = NewProgram {
-        tiers: Some(&file),
-        ..new
-    };
-    let e = create(&vm, &unread, &elsewhere).err().unwrap();
-    assert!(e.contains("the program is not run"), "{e}");
     let e = with(&none, App::Digest, None);
     assert!(e.contains("no entry"), "{e}");
     // The file serves a program with another output.

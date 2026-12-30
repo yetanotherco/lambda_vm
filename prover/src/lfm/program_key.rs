@@ -1,7 +1,7 @@
 //! The two halves of a verifying key, and the verifier made from them.
 //!
-//! * [`VmKey`]: the generic half. The format, the pins of the VM's own files (an empty level-1 ROM
-//!   and an empty macro library) and the stamps of the verifier's and the prover's builds. It names
+//! * [`VmKey`]: the generic half. The format, the pins of the VM's own files (an empty level-1 ROM,
+//!   an empty macro library and the tier files) and the stamps of the verifier's and the prover's builds. It names
 //!   no program.
 //! * [`ProgramKey`]: a program's half, with the whole VM key it was made for inside. The digest of its
 //!   ELF, the roots of its prepared stacks, the length of its public output, and the pins of the
@@ -11,7 +11,8 @@
 //!   and gives back the program key they were checked against ([`Verified::key`]). Whoever takes a
 //!   package from someone else compares that digest: the ELF's alone covers neither the prepared
 //!   roots nor the tier file, and a wrong one of either can let another program's proof pass.
-//!   [`check`] derives both again from the ELF.
+//!   [`check`] derives the roots again from the ELF. It holds a tier file to the VM's own, byte for
+//!   byte, and derives the entries of any other; of the VM's own if asked.
 //!
 //! A program package is a directory, `program.key`, `guest.elf` and `files/`, and all that a prover
 //! or a verifier of the program reads. A program with no recordings has an EMPTY bundle: valid, pinned
@@ -505,6 +506,7 @@ impl ProgramKey {
             return Err("the tier file is not the one the program key pins: refused".into());
         }
         let file = one_card_tiers(tiers, self.compression)?;
+        holds_the_top(&file, self.compression)?;
         let own = match (shared, own, self.own_bodies) {
             (None, None, None) => None,
             (Some(shared), Some(own), Some(pin)) if host::index_pin(own)? == pin => {
@@ -883,13 +885,6 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     absent(dst)?;
     vm.made_here()?;
     verifiable(new.compression)?;
-    if new.tiers.is_some() && new.shared.is_none() && !new.inputs.is_empty() {
-        return Err(
-            "an input beside a tier file made before: with no shared ROM the program is not run, so \
-             the input would not be read: refused"
-                .into(),
-        );
-    }
     let t = std::time::Instant::now();
     let key = VerifierKey::from_elf(new.elf)?;
     let roots_s = t.elapsed().as_secs_f64();
@@ -1819,6 +1814,57 @@ mod tests {
         write(&package.join("program.key"), &raw.to_bytes()).unwrap();
         let e = Verifier::bind(&package).err().expect("another key");
         assert!(e.contains("bound to another program"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ★ A tier file without its largest entry is refused where a package is made and where one is checked,
+    /// whatever program it is for; at compression 1, whose files can hold none, it is taken. Beside a tier
+    /// file given, an input is run.
+    #[cfg(not(feature = "test-security"))]
+    #[test]
+    fn a_tier_file_without_the_largest_entry_makes_and_passes_no_package() {
+        let name = "lfm::program_key::tests::a_tier_file_without_the_largest_entry_makes_and_passes_no_package";
+        if !bound_files::alone(name, &[]) {
+            return;
+        }
+        let elf = output_slot::tests::digest_guest();
+        let dir = std::env::temp_dir().join(format!("no-top-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vm = VmKey::of_this_build(None).unwrap();
+        let without_the_top = |level: ProofCompression| {
+            let whole = ladder::file(level).unwrap().expect("the VM's");
+            let mut file = TierFile::from_bytes(whole).unwrap();
+            let rows = |e: &super::super::designb_tier::TierEntry| {
+                super::super::designb_tier::tier_rows(&e.l1)
+            };
+            let top = file.entries.iter().map(rows).max().unwrap();
+            file.entries.retain(|e| rows(e) < top);
+            file.to_bytes()
+        };
+        let new = |level, tiers, inputs| NewProgram {
+            elf: &elf,
+            app: App::Digest,
+            output_len: None,
+            compression: level,
+            inputs,
+            tiers,
+            shared: None,
+        };
+        let four = without_the_top(ProofCompression::Four);
+        let at = |name: &str| dir.join(name);
+        let made = create(&vm, &new(ProofCompression::Four, Some(&four), &[]), &at("no"));
+        let e = made.err().expect("no largest entry");
+        assert!(e.contains("no entry of the tier file holds the most rows"), "{e}");
+        assert!(!at("no").exists());
+        // The same file in a package whose key pins it.
+        create(&vm, &new(ProofCompression::Four, None, &[]), &at("vms")).expect("the VM's");
+        let mut key = ProgramKey::from_bytes(&read(&at("vms").join("program.key")).unwrap()).unwrap();
+        key.key = key.key.with_designb_tiers(TierFile::digest(&four));
+        let e = key.check(&elf, (&four, None), &[], None, false).unwrap_err();
+        assert!(e.contains("no entry of the tier file holds the most rows"), "{e}");
+        let one = without_the_top(ProofCompression::One);
+        let input = [b"an output".to_vec()];
+        create(&vm, &new(ProofCompression::One, Some(&one), &input), &at("one")).expect("taken");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

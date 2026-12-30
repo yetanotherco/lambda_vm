@@ -60,8 +60,8 @@ pub enum ProgramCommand {
         /// with `--rom` the bodies the run needs that the ROM lacks go in the package
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Vec<PathBuf>,
-        /// Take this tier file in place of the VM's own, and do not run the program (with `--rom` it is
-        /// still run, for its own bodies). A file with no entry that holds the largest run is refused.
+        /// Take this tier file in place of the VM's own. A file with no entry that holds the largest run is
+        /// refused, and an `--input` that no entry covers.
         /// Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
         /// Take only a file you made, or build its entries again with `check-package`
         #[arg(long, value_hint = ValueHint::FilePath)]
@@ -82,18 +82,20 @@ pub enum ProgramCommand {
         output: PathBuf,
     },
 
-    /// Derive a package's prepared roots, tier entries and own level-1 bodies again, and compare
+    /// Derive a package's prepared roots and own level-1 bodies again, and hold its tier file
     ///
     /// A verify trusts them. Run it on a package someone else made, or on one made with someone
-    /// else's `--tiers` file: a difference is refused by name. A package over a shared ROM needs every
-    /// input it was made with: a body that no run given here derives is refused. Nothing is proved; an
-    /// entry takes some seconds. The package of a tuned release is refused: its files are not made
+    /// else's `--tiers` file: a difference is refused by name. The VM's own tier file is compared with the
+    /// one in this program's source, byte for byte; the entries of any other are derived again. A package over a shared ROM needs every
+    /// input it was made with: a body that no run given here derives is refused. Nothing is proved. The package of a tuned release is refused: its files are not made
     /// from the ELF.
     CheckPackage {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
         package: PathBuf,
-        /// An input the program is run on (repeatable; default: the empty one)
+        /// An input the program is run on (repeatable). Without one the program is run on the empty input
+        /// where a run is needed: beside a shared ROM, for a tier file that is not the VM's, and with
+        /// `--derive-tiers`
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Vec<PathBuf>,
         /// Your own copy of the shared ROM the package was made with
@@ -103,8 +105,9 @@ pub enum ProgramCommand {
         #[arg(long, requires = "rom", value_hint = ValueHint::FilePath)]
         macros: Option<PathBuf>,
         /// Derive the entries of the VM's own tier file too, in place of comparing the file with the one
-        /// in this program's source: some hours, one entry after the other, and 77 GB of memory for the
-        /// largest
+        /// in this program's source: some hours, one entry after the other, and 78 GB of memory for the
+        /// largest. A program that can not run on the empty input needs one `--input`, any it accepts; the
+        /// ethrex guest is one
         #[arg(long)]
         derive_tiers: bool,
     },
@@ -510,7 +513,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// What a verify takes from the package without deriving it again, and what settles it: the key pins it
-/// all, `check-package` derives the roots and the entries. The advice to run it is left out for an ethrex package: it may be a tuned release's, whose files
+/// all, `check-package` derives the roots and holds the tier file. The advice to run it is left out for an ethrex package: it may be a tuned release's, whose files
 /// `check-package` refuses because the ELF alone does not give them.
 fn trusted(app: App) -> String {
     let said = "The package's prepared roots, its tier entries and any ROM, macro library or bundle it \
@@ -519,8 +522,8 @@ fn trusted(app: App) -> String {
     match app {
         App::Ethrex => said.into(),
         App::Raw | App::Digest => format!(
-            "{said}, or derive the roots and the entries with `check-package`, which holds a shared \
-             ROM and macro library to your copies"
+            "{said}, or run `check-package`, which derives the roots, holds the tier file to the VM's own \
+             (`--derive-tiers` derives its entries too) and a shared ROM and macro library to your copies"
         ),
     }
 }
