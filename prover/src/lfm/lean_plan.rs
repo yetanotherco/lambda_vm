@@ -1972,56 +1972,6 @@ impl TierBuilder {
         out
     }
 
-    /// The most steps [`Self::climb`] takes, so the most entries it can add: 2^16 times the largest
-    /// statement's rows.
-    pub(crate) const MOST_RUNGS: u32 = 64;
-
-    /// `rungs` new tiers above the largest of the statements added, or an error: the shape that holds
-    /// each of the statements first, then steps of 2^(1/4) more rows on every chip but PUBLIC, whose
-    /// rows are the words level 1 publishes, the same in every run; a step whose tier is built already
-    /// is passed over.
-    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
-    pub(crate) fn climb(&mut self, rungs: u32) -> Result<(), String> {
-        let plan = self
-            .anchor
-            .take()
-            .ok_or("no statement added: no plan for the ceilings")?;
-        let climbed = self.climb_over(&plan, rungs);
-        self.anchor = Some(plan);
-        climbed
-    }
-
-    /// [`Self::climb`] over the plan `plan`.
-    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
-    fn climb_over(&mut self, plan: &WhirBlockPlan, rungs: u32) -> Result<(), String> {
-        use crate::lfm::compiler::chip;
-        let maxima = self.prefix_maxima();
-        for &m in &maxima {
-            self.add_totals(plan, m)?;
-        }
-        let m = maxima.last().copied().unwrap_or_default();
-        let mut made = 0;
-        for k in 1..=Self::MOST_RUNGS {
-            if made == rungs {
-                break;
-            }
-            let f = 2f64.powf(f64::from(k) / 4.0);
-            let mut rows = m.map(|x| (x as f64 * f).ceil() as usize);
-            rows[chip::PUBLIC] = m[chip::PUBLIC];
-            let (new, _) = self
-                .add_totals(plan, rows)
-                .map_err(|e| format!("tier entry {} above the runs: {e}", made + 1))?;
-            made += u32::from(new);
-        }
-        if made < rungs {
-            return Err(format!(
-                "{rungs} tier entries above the runs were asked for, and 2^(1/4) steps to 2^16 times \
-                 the largest give {made}: refused"
-            ));
-        }
-        Ok(())
-    }
-
     /// Every template of the last statement's level 1, derived
     /// ([`derived_bodies`](crate::lfm::designb_host::verify::derived_bodies)).
     #[cfg(feature = "designb-v3")]
@@ -2038,9 +1988,56 @@ impl TierBuilder {
         statement: BlockStatement<'_>,
         key: &crate::lfm::verifier_key::VerifierKey,
     ) -> Result<(), String> {
-        let (plan, _) = level1_totals(elf, statement, key)?;
+        let (plan, _rows) = level1_totals(elf, statement, key)?;
+        #[cfg(feature = "designb-v3")]
+        crate::lfm::ladder::holds(&_rows, plan.size())?;
         self.anchor = Some(plan);
         Ok(())
+    }
+
+    /// The builder anchored on the run of `elf` on no input ([`Self::anchor_on`]): which program it is
+    /// changes no entry.
+    #[cfg(feature = "designb-v3")]
+    pub fn anchor_on_run(&mut self, elf: &[u8]) -> Result<(), String> {
+        let program = executor::elf::Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
+        let statement =
+            crate::tables::trace_builder::estimate::counted_statement(&program, Vec::new())
+                .map_err(|e| e.to_string())?;
+        let key = crate::lfm::verifier_key::VerifierKey::from_elf(elf)?;
+        self.anchor_on(elf, statement.view(), &key)
+    }
+
+    /// The sizes of the VM's own tier file ([`crate::lfm::ladder`]) that have a tier of their own, each
+    /// with the rows of that tier, the smallest first.
+    #[cfg(feature = "designb-v3")]
+    pub fn ladder(&self) -> Result<Vec<(u64, [usize; crate::lfm::compiler::NUM_CHIPS])>, String> {
+        let sizes = self.ladder_tiers()?;
+        Ok(sizes
+            .into_iter()
+            .map(|(rows, size, _)| (rows, size))
+            .collect())
+    }
+
+    /// [`Self::ladder`], each size with its tier's key.
+    #[cfg(feature = "designb-v3")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn ladder_tiers(
+        &self,
+    ) -> Result<Vec<(u64, [usize; crate::lfm::compiler::NUM_CHIPS], Vec<u8>)>, String> {
+        let plan = self.anchor.as_ref().ok_or("no anchor: no plan")?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for size in crate::lfm::ladder::sizes() {
+            let (_, build) =
+                super::super::levels::level1_shape_for_tiers(plan, size, self.compression)?;
+            let tier = crate::lfm::designb_tier::level1_tier(&build.artifacts);
+            let key = crate::lfm::designb_tier::tier_bytes(&tier);
+            if seen.insert(key.clone()) {
+                out.push((crate::lfm::designb_tier::tier_rows(&tier), size, key));
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     /// Every tier of tier file `bytes` marked as built (none entered here): the tiers a resumed

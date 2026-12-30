@@ -44,8 +44,7 @@ prover's source.
 | Guest | `ethrex_gp2.elf`, 13,817,024 bytes, BLAKE3 `aad5a928d1d2cb69d7349ad7854b4a627e055432986954a32355a0aca16fba7a`, built by this repository's CI. The ELF holds the path it was built under, so a build elsewhere has other bytes, and with them other files and another key | |
 | Synthetic statements | 424 (one card), listed in the source: `release_specs` and `release_blocks` in `prover/src/lfm/designb_host.rs` | people: the list's heights, table counts and mixes |
 | Release constants | the words in `prover/src/lfm/l1_release.rs`, taken from the three blocks above when the list was made | a recorded list |
-| Recorded blocks | 51 mainnet blocks: 25475471, 25481021, 26427147, and 26605583 to 26605630 | people: any blocks do, but see the tier file's coverage below |
-| Tier rungs | 4 entries above the largest block (`--tier-rungs 4`) | people |
+| Recorded blocks | 51 mainnet blocks: 25475471, 25481021, 26427147, and 26605583 to 26605630 | people: any blocks do |
 
 No file is written or edited by hand: every file is a program's output from these inputs. The numbers people
 chose that are part of the format, not of a release, are in the source: above all the ladder of table sizes
@@ -57,9 +56,8 @@ block-like: 7 page layouts, 15 at one height each, 16 with many pages, 114 with 
 heights, 50 mixes of CPU, Keccak and elliptic-curve tables, 48 that end in a partial Keccak group, 96 with
 a short Keccak group, and 12 whole blocks.
 
-**Blocks to record from.** The recordings give the bundle its pieces and the tier file its sizes. More and
-more varied blocks give the verifier fewer pieces to derive, the prover less padding, and fewer blocks that
-are refused for their size. They cannot make a wrong proof pass.
+**Blocks to record from.** The recordings give the bundle its pieces. More and more varied blocks give
+the verifier fewer pieces to derive. They cannot make a wrong proof pass.
 
 ## The steps
 
@@ -89,16 +87,13 @@ A tool that is an ignored test is run as `ut --ignored --nocapture --exact <name
 cli-v vm-key -o vm.key --prover-stamp $(cli-c build-stamp)
 ```
 
-**2. The tier file.** Runs the guest on every block to size level 1, then builds the upper levels' roots
-for each size. 35 entries, 15 KB, about 7 minutes for 51 blocks (3 s a run, 7 s an entry).
+**2. The tier file.** The VM's own, which `program-key` takes from the program itself: the same for every
+guest, with an entry for the largest run the prover can state (README, Release files). No block is run.
 
 ```sh
-cli-v program-key vm.key $G --ethrex --input <block 1> --input <block 2> ... --tier-rungs 4 -o tiers.pkg
+cli-v program-key vm.key $G --ethrex -o tiers.pkg
 cp tiers.pkg/files/one-card.tiers .
 ```
-
-A tier file of an older version is refused by name, and `lean_plan tierrebuild` refuses it too: it cannot
-be converted.
 
 **3. The ROM** of level-1 bodies, from the synthetic statements. 698 bodies, 85.8 MB, about 7 minutes. 5 workers were run on a machine
 with 60 GiB of memory; use fewer on a smaller one. The job file is one line, `<block>` TAB `<guest>` TAB `<a proof of this format>`; the proof
@@ -210,7 +205,7 @@ pin, the bundles, the keys and the package are others:
 |---|---:|---|---|
 | ROM | 85,790,552 | index digest `241d24e6ef8bb8c810fbccc0ba06458b973a7b8fae4c064e6c1db007b6ac2c55` | Yes: the same bytes with 4 workers as with 5 |
 | Macro library | 33,484,611 | header digest `b52d83591482b7cadb6342ae581c89ec3442fc0559acefc48409387f57f5b30b` | Yes: the same bytes with 1, 4 and 6 statements at once |
-| Tier file | 15,304 | `3f0def0a70caddd034780ece8880fa89095d659ae56f23ba3091dcc70851b8fc` | Yes from the same blocks in the same order (shown on a package of one block, made twice) |
+| Tier file, 35 entries made from the 51 blocks: `import-release` now refuses it, and a release takes the VM's own | 15,304 | `3f0def0a70caddd034780ece8880fa89095d659ae56f23ba3091dcc70851b8fc` | Yes from the same blocks in the same order (shown on a package of one block, made twice) |
 | Recordings | about 264,000 each | not pinned | No: a proof's bytes vary from run to run |
 | Bundles | 38,894,296 each | verifier `2368525d4656c150eb3274d3cf14a94c8026f49a4e87262ea5e365864a9f1932`, prover `1db0fb8a0802d0576fdc12b4707ceede91391083bfbe7be52e6c00bcf5b416e0` | Yes, but for the 32 bytes of the stamp: two recordings of the same 51 blocks, made by two builds, gave the same bundle |
 | Keys | 337 each | they hold the pins above and the guest's prepared roots | As the files they pin |
@@ -227,7 +222,7 @@ file, the toolchain file and the features, so another person's builds of the sam
 | ROM | Step 10 with `DBH_ROM_IS` naming their file, which it reads: your build's own sweep must give its pin. A verify compares every body it derives with the ROM's in full | A body that only a record names is held to its id and to the key's pin |
 | Macro library, bundle | `kc-release-gate`: every macro record's structure, and every bundle record and piece that some given proof uses, against the full derivation | Records no given proof uses. The gate says which records it visited |
 | Prepared roots | `cli-v verifier-key $G` derives them again from the ELF | |
-| Tier file | `check-package` derives every entry again, on a package made by `program-key` with this file as `--tiers` | |
+| Tier file | It is the VM's own, byte for byte (`cmp`). `lean_plan ladder` and `tiermerge` make it again from the source | |
 | Package | Each file is held to the pin in the program key; compare that key's digest with the publisher's | The key itself, as the ELF is |
 
 `check-package` refuses the package of a tuned release by name, because its files are not made from the ELF
@@ -245,12 +240,8 @@ months away were not tried.
 | Level-1 bodies the ROM lacks | 0 of 170 |
 | Proved and verified | 158 of 170 |
 | Not proved: their memory forecast, 49 GiB, is past what a 60 GiB machine allows | 12 |
-| A shape no entry of this 35-entry tier file covers | 4 of 170, all among those 12 |
+| A shape no entry of the 35-entry tier file it was made with covers (the VM's own covers them) | 4 of 170, all among those 12 |
 | Exact tier entry / a larger one, of the 158 | 83 / 75, with 6.6 % more rows on average and 33 % at most |
-
-So a release sizes its tier file from many more blocks than these 51, with the largest among them (a ladder
-that reaches a stated bound without any block is being worked on): `program-key`
-runs a block to size its entry and proves nothing, and it did so for all 12 on that machine.
 
 The list of statements is not proved complete: that every body a block can need is in the ROM is measured,
 not derived. An earlier version of the list missed one body in 38 of 989 unseen blocks, and statements were
@@ -258,7 +249,7 @@ added. What a miss does:
 
 | Missing | Effect | What to do |
 |---|---|---|
-| A shape no tier entry covers | The prover refuses the block by name and writes no proof, about a minute after level 1's size is known. A verifier would refuse it too | Make the tier file again with that block as one more `--input`, then steps 6 to 8 with the old bundles |
+| A shape no tier entry covers: none is known, since the last entry holds the most rows of every chip that a run can have (a bound from measured parts, not a proof) | The prover refuses the block by name and writes no proof. A verifier would refuse it too | Report it: the VM's tier file has to be made again (`prover/src/lfm/ladder.rs`) |
 | A body the ROM lacks | Nothing is refused: the verifier derives it itself, and prints how many it took (`DBV LOCAL BODIES`). With 3 missing, no time difference was measured; with 35, about 6 ms on a first verify at 1 thread. The release gate fails on one | Add a statement that has it for the next release |
 | A macro record or a recorded piece | Nothing is refused: that part is derived in full, and the verify is slower | Record more blocks |
 
@@ -287,7 +278,6 @@ the second is for.
 | Any file under the `src` of the prover, of a crate it depends on or of the cli, a manifest, the lock file, the toolchain or a feature: the build's stamp moves | The VM key, both bundles, their two keys and the package. The recordings can be kept if the proof format did not change, the macro library and the tier file if the step that made them gives the same bytes, and the ROM if the new build passes `DBH_ROM_IS` |
 | A change of level 1's program or of the bodies' ids | Everything |
 | Another guest ELF | Everything but the tier file, whose entries hold for any program of this version |
-| A block of a larger shape than any entry | The tier file and what pins it: the keys and the package |
 
 ## Limits
 

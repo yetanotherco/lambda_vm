@@ -88,7 +88,6 @@ fn make(dir: &Path) {
         output_len: None,
         compression: ProofCompression::Four,
         inputs: &[INPUT.to_vec()],
-        rungs: 0,
         tiers: None,
         shared: None,
     };
@@ -122,20 +121,13 @@ fn make(dir: &Path) {
         };
         create(&vm, &new, &elsewhere).err().unwrap()
     };
-    // Asks that can't be met.
-    for (rungs, tiers, word) in [
-        (65, None, "at most 64"),
-        (1, Some(&file[..]), "entries to make above the runs"),
-        (0, Some(&file[..]), "the program is not run"),
-    ] {
-        let new = NewProgram {
-            rungs,
-            tiers,
-            ..new
-        };
-        let e = create(&vm, &new, &elsewhere).err().unwrap();
-        assert!(e.contains(word), "{word}: {e}");
-    }
+    // An input that would not be read.
+    let unread = NewProgram {
+        tiers: Some(&file),
+        ..new
+    };
+    let e = create(&vm, &unread, &elsewhere).err().unwrap();
+    assert!(e.contains("the program is not run"), "{e}");
     let e = with(&none, App::Digest, None);
     assert!(e.contains("no entry"), "{e}");
     // The file serves a program with another output.
@@ -165,7 +157,6 @@ fn make_shared(dir: &Path) {
         output_len: None,
         compression: ProofCompression::Four,
         inputs: &[INPUT.to_vec()],
-        rungs: 0,
         tiers: None,
         shared: Some(&shared),
     };

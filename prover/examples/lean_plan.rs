@@ -992,6 +992,34 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
+        Some("ladder") => {
+            // `lean_plan ladder <elf> <compression> <index|count> <out file>`: entry <index> of the VM's
+            // own tier file (`lfm/ladder.rs`), a tier file of that one entry; `count` prints how many
+            // there are, the smallest first. A process an entry, then `tiermerge <file> new <entries>`.
+            // Any program that runs on no input serves as <elf>: no entry depends on it.
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            let code: u8 = args[3].parse().expect("a compression code");
+            let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
+            builder.anchor_on_run(&elf).expect("the program runs");
+            let sizes = builder.ladder().expect("the sizes");
+            if args[4] == "count" {
+                println!("LADDER {}", sizes.len());
+                return;
+            }
+            let (rows, size) = sizes[args[4].parse::<usize>().expect("an index")];
+            let t = std::time::Instant::now();
+            let (built, file) = builder
+                .build_one(size)
+                .expect("the tier builds")
+                .expect("the first entry");
+            assert_eq!(built, rows);
+            std::fs::write(&args[5], &file).expect("the entry writes");
+            println!(
+                "LADDER {} rows {rows} in {:.1}s of level-1 rows {size:?}",
+                args[4],
+                t.elapsed().as_secs_f64()
+            );
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <old file|new> <in>...`: one tier file of shards' files. Of
             // a rebuild (`tierrebuild`): the old file, whose keys the merged one must have, every

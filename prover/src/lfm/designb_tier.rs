@@ -807,7 +807,7 @@ mod tests {
     #[cfg(all(feature = "designb-v3", not(feature = "test-security")))]
     #[test]
     fn one_entry_holds_the_most_rows_of_every_chip() {
-        use super::super::levels::{LEVEL1_MOST_ROWS as MOST, holds_most_rows};
+        use super::super::{ladder::MOST_ROWS as MOST, levels::holds_most_rows};
         use crate::lfm::last_level::ProofCompression;
         let level = ProofCompression::Four;
         let with = |change: &dyn Fn(&mut LastShape)| {

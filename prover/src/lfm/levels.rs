@@ -713,57 +713,39 @@ fn tier_needs(
     })
 }
 
-/// The most rows by chip level 1 has over any statement the prover makes of a run: at most
-/// [`crate::block_whir::BLOCK_MAX_GROUPS`] groups of [`crate::block_whir::B3_BASE_GROUP_POLYS`]
-/// polynomials, each kind of table under its cap and cut where the prover cuts it. An upper bound of
-/// each chip on its own, which no one statement reaches in all of them.
-///
-/// From a model of the rows: a part a group, a part a polynomial and a part a table by kind and height,
-/// each measured by the count pass on synthetic statements, 5 % added. It holds on every statement
-/// counted, those at the caps included (`level1_rows_of_specs`); that no statement passes it is not
-/// proved. It is the production posture's: another query count has other rows.
-#[cfg(not(feature = "test-security"))]
-#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
-pub(crate) const LEVEL1_MOST_ROWS: [usize; super::compiler::NUM_CHIPS] = [
-    10159931, 126096438, 361680258, 11019723, 83805507, 124316649, 98652456, 4, 30169527,
-    108903413, 0, 0, 0,
-];
-
-/// Refuses a one-card tier file with no entry that holds [`LEVEL1_MOST_ROWS`] in every chip at once: a
+/// Refuses a one-card tier file with no entry that holds the most rows of a run's level 1
+/// ([`super::ladder::MOST_ROWS`]) in every chip at once: a
 /// run could need more of one chip than each entry has, and no proof of it would verify. Under the
 /// tests' posture, whose rows are others, nothing is asked.
-#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+#[cfg(feature = "designb-v3")]
 pub(crate) fn holds_most_rows(
     file: &super::designb_tier::TierFile,
     last: LastLevel,
     stop: LevelStop,
 ) -> Result<(), String> {
-    #[cfg(feature = "test-security")]
-    let _ = (file, last, stop);
-    #[cfg(not(feature = "test-security"))]
-    {
-        let width = super::compiler::emit_rows(&[], 0, 0).into_array();
-        let rows = super::wlfm::ProgramRows {
-            greedy_lean_tail: false,
-            lean_tail: level_lean_tail(1),
-            real: LEVEL1_MOST_ROWS,
-            width: width.map(|group| group.width),
-        };
-        let kind =
-            ChainKind::Bound([0; std::mem::size_of::<multilinear::whir_commit::Commitment>()]);
-        let (_, levers) = level_format(1, last, kind, known_last(stop, 1));
-        // The round form is an entry's own: a run's, one for every statement, is the entries'.
-        let forms: std::collections::BTreeSet<_> =
-            file.entries.iter().map(|e| e.l1.rounds).collect();
-        for rounds in forms {
-            let needs = tier_needs("level 1", &rows, &levers, rounds)?;
-            if file.cover(&needs).is_none() {
-                return Err(format!(
-                    "no entry of the tier file holds the most rows a run's level 1 can have in every \
-                     chip ({LEVEL1_MOST_ROWS:?}): a run above it would be proved and refused. Give the \
-                     whole ladder (--tiers): refused"
-                ));
-            }
+    if crate::security_posture::TEST_POSTURE {
+        return Ok(());
+    }
+    let width = super::compiler::emit_rows(&[], 0, 0).into_array();
+    let rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: false,
+        lean_tail: level_lean_tail(1),
+        real: super::ladder::MOST_ROWS,
+        width: width.map(|group| group.width),
+    };
+    let kind = ChainKind::Bound([0; std::mem::size_of::<multilinear::whir_commit::Commitment>()]);
+    let (_, levers) = level_format(1, last, kind, known_last(stop, 1));
+    // The round form is an entry's own: a run's, one for every statement, is the entries'.
+    let forms: std::collections::BTreeSet<_> = file.entries.iter().map(|e| e.l1.rounds).collect();
+    for rounds in forms {
+        let needs = tier_needs("level 1", &rows, &levers, rounds)?;
+        if file.cover(&needs).is_none() {
+            return Err(format!(
+                "no entry of the tier file holds the most rows a run's level 1 can have in every chip \
+                 ({:?}): a run above it would be proved and refused. Leave --tiers out for the VM's own \
+                 file: refused",
+                super::ladder::MOST_ROWS
+            ));
         }
     }
     Ok(())
@@ -815,8 +797,7 @@ fn cover_in(
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \
-             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it (a \
-             package of `program-key`: one more --input, or --tier-rungs)",
+             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)
         )

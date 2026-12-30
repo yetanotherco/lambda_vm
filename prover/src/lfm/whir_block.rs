@@ -2167,6 +2167,14 @@ impl WhirBlockPlan {
             .collect()
     }
 
+    /// The block's groups, their polynomials and its tables.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn size(&self) -> (usize, usize, usize) {
+        let groups = self.groups.len();
+        let polynomials = (0..groups).map(|g| self.answer_slots(g)).sum();
+        (groups, polynomials, self.group_start(groups))
+    }
+
     /// Where group `g`'s first table sits in the proof's table order.
     fn group_start(&self, g: usize) -> usize {
         self.groups[..g].iter().map(Vec::len).sum()

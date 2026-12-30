@@ -560,6 +560,62 @@ pub fn site(said: &str) -> Option<(&'static str, String)> {
 mod tests {
     use super::*;
 
+    /// Box tool, no assertion: for each statement of `PCF_SPECS`, one a `;`, a file for a package's
+    /// verifier in `PCF_OUT`, with that statement and no last proof. `mixed groups tables height seed`
+    /// ([`designb::mixed_statement`]) or a list of tables ([`designb::listed_statement`]). Its tier is
+    /// taken from the tier file the environment names. A line a file: `FILE name (groups, polynomials,
+    /// tables) [level 1's rows] tier rows bodies: number, bytes`.
+    #[test]
+    #[ignore = "box tool: writes files"]
+    fn files_of_statements() {
+        use crate::lfm::designb_host::tests as designb;
+        let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+        let key = VerifierKey::from_elf(elf).unwrap();
+        let format = BlockFormat::DEFAULT;
+        let var = |name: &str| std::env::var(name).expect("given");
+        let out = PathBuf::from(var("PCF_OUT"));
+        for (i, spec) in var("PCF_SPECS").split(';').enumerate() {
+            let made = || -> Result<String, String> {
+                let words: Vec<&str> = spec.split_whitespace().collect();
+                let n = |i: usize| words[i].parse::<usize>().expect("a number");
+                let statement = match words[0] {
+                    "mixed" => designb::mixed_statement(elf, (n(1), n(2), n(3)), n(4) as u64)?,
+                    _ => designb::listed_statement(elf, spec)?,
+                };
+                let plan = level_plan_with(
+                    elf.into(),
+                    &crate::lfm::proof::block_base_options_under(&format.zf),
+                    &format,
+                    statement.view(),
+                    PreparedRootsFrom::Verifier(KeyMode::Strict(&key)),
+                    Some(crate::lfm::merkle_cap::CapMux::Packed),
+                    false,
+                )?;
+                let counts = plan.count_parts(PartsOf::Closed, rayon::current_num_threads())?;
+                let lean = plan.closed_block_builder().b3_lean();
+                let rows = crate::lfm::pieces::plan_pieces(&counts, lean)?.totals;
+                let bodies = host::derived_bodies(&plan)?;
+                let bytes: usize = bodies
+                    .values()
+                    .map(|b| host::named_body_bytes(b, ("", 0)).len())
+                    .sum();
+                let (_, build) = level1_shape_for_tiers(&plan, rows, ProofCompression::Four)?;
+                let file = unproved_file(&statement, &build.artifacts, ProofCompression::Four)?;
+                write(&out.join(format!("{i}.proof")), &file)?;
+                let tier = tier_rows(&level1_tier(&build.artifacts));
+                let size = plan.size();
+                Ok(format!(
+                    "{size:?} {rows:?} tier {tier} bodies {} {bytes}",
+                    bodies.len()
+                ))
+            };
+            match made() {
+                Ok(line) => println!("FILE {i}.proof {line} {spec}"),
+                Err(e) => println!("NOFILE {i} {spec}: {}", &e[..e.len().min(400)]),
+            }
+        }
+    }
+
     /// Each listed refusal is still worded in its source.
     #[test]
     fn every_listed_refusal_has_a_place() {

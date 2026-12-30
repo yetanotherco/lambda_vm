@@ -53,6 +53,12 @@ pub(crate) mod l1_kind_records;
 pub(crate) mod l1_kind_rules;
 /// The release constants today's level-1 leaf interns first.
 pub(crate) mod l1_release;
+#[cfg(all(
+    feature = "parallel",
+    feature = "designb-v3",
+    not(feature = "blake2b-320")
+))]
+pub(crate) mod ladder;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;

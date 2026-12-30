@@ -37,8 +37,8 @@ pub enum ProgramCommand {
 
     /// Make a program's package from its ELF: its key, its ELF and its tier entries
     ///
-    /// The program is run on each input (the empty one if none is given) to size its entries; nothing
-    /// is proved. A proof whose shape no entry covers is refused by name.
+    /// The entries are the VM's own, the same for every program, up to the largest run it can prove.
+    /// Nothing is proved.
     ProgramKey {
         /// The VM key
         #[arg(value_hint = ValueHint::FilePath)]
@@ -56,18 +56,15 @@ pub enum ProgramCommand {
         /// The output is the ethrex guest's, verified under a chain configuration
         #[arg(long, conflicts_with = "digest")]
         ethrex: bool,
-        /// An input the program is run on (repeatable)
+        /// An input the program is run on (repeatable): its output must have the form named above, and
+        /// with `--rom` the bodies the run needs that the ROM lacks go in the package
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Vec<PathBuf>,
-        /// Tier entries above the largest run: exactly this many, at most 64, in steps of 2^(1/4) more
-        /// rows. With several inputs the shapes that hold the smaller ones together get entries too
-        #[arg(long, default_value = "0")]
-        tier_rungs: u32,
-        /// Take this tier file, made before for any program and output, and do not run the program
-        /// (with `--rom` it is still run, for its own bodies).
+        /// Take this tier file in place of the VM's own, and do not run the program (with `--rom` it is
+        /// still run, for its own bodies). A file with no entry that holds the largest run is refused.
         /// Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
         /// Take only a file you made, or build its entries again with `check-package`
-        #[arg(long, conflicts_with = "tier_rungs", value_hint = ValueHint::FilePath)]
+        #[arg(long, value_hint = ValueHint::FilePath)]
         tiers: Option<PathBuf>,
         /// Take this ROM of level-1 bodies, made once for every program, in place of the VM's empty
         /// one. The bodies the program's runs need and the ROM lacks go in a file of the package; one
@@ -239,7 +236,6 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             output_len,
             ethrex,
             input,
-            tier_rungs,
             tiers,
             rom,
             macros,
@@ -263,7 +259,6 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 output_len,
                 compression,
                 inputs: &inputs,
-                rungs: tier_rungs,
                 tiers: tiers.as_deref(),
                 shared: shared.as_ref(),
             };
@@ -307,13 +302,23 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             println!("Program key: {}", hex(&held.key));
             println!("Program: {} (BLAKE3 of the ELF)", hex(&held.program));
             println!(
-                "Package {}: its {} prepared stacks and {} tier entries were derived again from its \
-                 ELF and are equal, in {:.3}s",
+                "Package {}: its {} prepared stacks{} were derived again from its ELF and are equal, in \
+                 {:.3}s",
                 package.display(),
                 held.stacks,
-                held.tiers,
+                match held.vm_tiers {
+                    true => String::new(),
+                    false => format!(" and {} tier entries", held.tiers),
+                },
                 t.elapsed().as_secs_f64()
             );
+            if held.vm_tiers {
+                println!(
+                    "Its tier file ({} entries) is the VM's own, the one in this program's source, and was \
+                     not derived again: `lean_plan ladder` makes it",
+                    held.tiers
+                );
+            }
             if shared.is_some() {
                 println!(
                     "Its {} level-1 bodies of its own were derived again from {} run(s) of the ELF and \

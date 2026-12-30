@@ -3306,6 +3306,24 @@ pub(crate) mod tests {
                             );
                             return gs.into_iter().filter(|g| !g.is_empty()).collect();
                         }
+                        if gov == 3 {
+                            use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
+                            let (count, seed) = SHUFFLE.with(|s| s.get());
+                            let all = 0..shapes.len() as u32;
+                            let (fixed, mut rest): (Vec<u32>, Vec<u32>) = all.partition(|&i| {
+                                is_page_or_fixed(&kind_of(refs[i as usize].name()))
+                            });
+                            rest.sort_by_key(|&i| {
+                                let at = [seed, u64::from(i)].map(u64::to_le_bytes).concat();
+                                *blake3::hash(&at).as_bytes()
+                            });
+                            let mut groups = vec![Vec::new(); count];
+                            for (at, i) in rest.into_iter().enumerate() {
+                                groups[at % count].push(i);
+                            }
+                            groups.push(fixed);
+                            return groups.into_iter().filter(|g| !g.is_empty()).collect();
+                        }
                         if gov == 1 {
                             use crate::block_whir::slot_plan::{is_page_or_fixed, kind_of};
                             let n = shapes.len() as u32;
@@ -3845,11 +3863,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// Level 1's rows by chip of statement `st` on `elf`, by the count pass.
+    /// The groups, polynomials and tables of statement `st` on `elf`, and its level 1's rows by chip by
+    /// the count pass on `workers` threads.
     fn rows_of(
         elf: &[u8],
         st: &crate::block_whir::OwnedBlockStatement,
-    ) -> Result<[usize; NUM_CHIPS], String> {
+        workers: usize,
+    ) -> Result<((usize, usize, usize), [usize; NUM_CHIPS]), String> {
         use super::super::whir_block::PartsOf;
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = super::super::proof::block_base_options_under(&format.zf);
@@ -3862,9 +3882,10 @@ pub(crate) mod tests {
             Some(super::super::merkle_cap::CapMux::Packed),
             false,
         )?;
-        let counts = plan.count_parts(PartsOf::Closed, 1)?;
+        let counts = plan.count_parts(PartsOf::Closed, workers)?;
         let lean = plan.closed_block_builder().b3_lean();
-        Ok(super::super::pieces::plan_pieces(&counts, lean)?.totals)
+        let rows = super::super::pieces::plan_pieces(&counts, lean)?.totals;
+        Ok((plan.size(), rows))
     }
 
     /// A plan's stacked polynomials, over every group.
@@ -3873,58 +3894,150 @@ pub(crate) mod tests {
         stacks.iter().map(|l| l.num_polys()).sum()
     }
 
-    /// Box tool, no assertion: level 1's rows for the statements of `LRT_SPECS`, one a `;`, each a list of
-    /// `kind:height:count` beside the base mix (`PAGE1:0:n`, `n` single zero pages). A line a statement:
-    /// `SPEC groups polys [rows by chip] seconds list`.
+    thread_local! {
+        /// The groups the tables of a [`mixed_statement`] are dealt into, and the seed they are dealt by.
+        static SHUFFLE: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((1, 0)) };
+    }
+
+    /// A statement no prover makes and the format admits: `tables` tables of every kind at heights up to
+    /// `most`, dealt at random into `groups` groups, so that hardly two groups are alike.
+    pub(crate) fn mixed_statement(
+        elf: &[u8],
+        (groups, tables, most): (usize, usize, usize),
+        seed: u64,
+    ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
+        let kinds = mix_kinds();
+        let mut rows: Vec<(String, usize, usize)> = Vec::new();
+        for i in 0..tables {
+            let kind = kinds[i % kinds.len()];
+            let calls = landed().into_iter().find(|k| k.name() == kind);
+            let cap = match kind {
+                "ECREC_W" => crate::block_whir::BLOCK_MAX_ECREC,
+                // Its rows are capped over all its tables.
+                "MEMW_R" => 1,
+                _ => calls.map_or(4096, |k| k.caps().expect("landed").max_tables),
+            };
+            if i / kinds.len() < cap {
+                let bytes = blake3::hash(&[seed, i as u64].map(u64::to_le_bytes).concat());
+                let h = usize::from(bytes.as_bytes()[0]) % (most + 1);
+                rows.push((kind.to_string(), kind_height(kind, h), 1));
+            }
+        }
+        add_partners(&mut rows, 4);
+        SHUFFLE.with(|s| s.set((groups, seed)));
+        synth_full(elf, &rows, &[], &[], 0, 3)
+    }
+
+    /// The statement `spec`: a list of `kind:height:count` beside the base mix (`PAGE1:0:n`, `n` single
+    /// zero pages).
+    pub(crate) fn listed_statement(
+        elf: &[u8],
+        spec: &str,
+    ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
+        let mut rows: Vec<(String, usize, usize)> =
+            BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
+        let mut runtime = Vec::new();
+        for item in spec.split(',') {
+            let f: Vec<&str> = item.trim().split(':').collect();
+            let (h, n) = (
+                f[1].parse().expect("a height"),
+                f[2].parse().expect("a count"),
+            );
+            if f[0] == "PAGE1" {
+                runtime = vec![1; n];
+            } else {
+                rows.retain(|r| r.0 != f[0]);
+                rows.push((f[0].to_string(), h, n));
+            }
+        }
+        add_partners(&mut rows, 16);
+        synth_full(elf, &rows, &[], &runtime, 0, 0)
+    }
+
+    /// Box tool, no assertion: level 1's rows for the statements of `LRT_SPECS`, one a `;`
+    /// ([`listed_statement`]). A line a statement: `SPEC (groups, polys, tables) [rows by chip] seconds
+    /// list`.
     #[test]
     #[ignore = "box tool: prints a table"]
     fn level1_rows_of_specs() {
-        use super::super::whir_block::{PartsOf, lean_plan};
         let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
         for spec in std::env::var("LRT_SPECS").expect("LRT_SPECS").split(';') {
             let t = Instant::now();
-            let mut rows: Vec<(String, usize, usize)> =
-                BASE.iter().map(|&(f, r)| (f.to_string(), r, 1)).collect();
-            let mut runtime = Vec::new();
-            for item in spec.split(',') {
-                let f: Vec<&str> = item.trim().split(':').collect();
-                let (h, n) = (
-                    f[1].parse().expect("a height"),
-                    f[2].parse().expect("a count"),
-                );
-                if f[0] == "PAGE1" {
-                    runtime = vec![1; n];
-                } else {
-                    rows.retain(|r| r.0 != f[0]);
-                    rows.push((f[0].to_string(), h, n));
-                }
-            }
-            add_partners(&mut rows, 16);
-            let made = synth_full(elf, &rows, &[], &runtime, 0, 0).and_then(|st| {
-                let table = lean_plan::release_table(elf)?;
-                let lean = lean_plan::lean_plan(table, st.view())?;
-                let format = crate::block_whir::BlockFormat::DEFAULT;
-                let opts = super::super::proof::block_base_options_under(&format.zf);
-                let plan = super::super::levels::level_plan_with(
-                    elf.into(),
-                    &opts,
-                    &format,
-                    st.view(),
-                    None.into(),
-                    Some(super::super::merkle_cap::CapMux::Packed),
-                    false,
-                )?;
-                let counts = plan.count_parts(PartsOf::Closed, rayon::current_num_threads())?;
-                let b3 = plan.closed_block_builder().b3_lean();
-                let rows = super::super::pieces::plan_pieces(&counts, b3)?.totals;
-                Ok((st.groups.len(), polys_of(&lean), rows))
-            });
+            let made = listed_statement(elf, spec)
+                .and_then(|st| rows_of(elf, &st, rayon::current_num_threads()));
             let s = t.elapsed().as_secs_f64();
             match made {
-                Ok((g, p, r)) => println!("SPEC {g} {p} {r:?} {s:.1} {spec}"),
+                Ok((size, r)) => println!("SPEC {size:?} {r:?} {s:.1} {spec}"),
                 Err(e) => println!("NOSPEC {s:.1} {spec} {}", &e[..e.len().min(300)]),
             }
         }
+    }
+
+    /// Planned runs, of the 1,647 counted when the parts of [`super::super::ladder`] were measured the
+    /// ones nearest their bound in each chip, and the largest in each: groups, polynomials, tables, and
+    /// level 1's rows by chip.
+    #[rustfmt::skip]
+    const PLANNED: &[(usize, usize, usize, [usize; 10])] = &[
+        (2, 4, 97, [10_183, 130_808, 477_032, 27_558, 79_338, 129_187, 128_077, 4, 39_846, 256_569]),
+        (2, 3, 102, [9_992, 130_772, 465_348, 27_558, 81_420, 127_269, 113_701, 4, 38_279, 256_731]),
+        (2, 3, 94, [9_827, 122_613, 454_190, 27_558, 75_554, 118_773, 112_261, 4, 37_087, 254_837]),
+        (115, 344, 323, [121_600, 5_634_519, 19_524_109, 1_149_422, 2_343_169, 5_175_291, 7_090_966, 4, 1_802_284, 10_064_690]),
+        (115, 344, 323, [121_600, 5_634_519, 19_524_109, 1_149_422, 2_343_169, 5_175_291, 7_090_966, 4, 1_802_284, 10_064_690]),
+        (172, 662, 1083, [1_256_119, 12_393_163, 45_290_476, 1_705_244, 10_034_654, 15_499_010, 14_134_959, 4, 4_000_414, 15_514_030]),
+        (179, 535, 450, [183_374, 8_725_889, 30_241_725, 1_784_814, 3_600_294, 7_995_214, 11_006_828, 4, 2_793_020, 15_613_942]),
+        (184, 720, 1160, [1_421_483, 13_397_752, 49_685_790, 1_834_454, 11_199_286, 17_069_787, 15_391_540, 4, 4_372_160, 16_625_933]),
+        (184, 720, 1160, [1_421_483, 13_397_752, 49_685_790, 1_834_454, 11_199_286, 17_069_787, 15_391_540, 4, 4_372_160, 16_625_933]),
+        (413, 1234, 1731, [1_974_192, 24_751_372, 87_171_375, 4_107_966, 16_231_265, 27_127_183, 27_072_051, 4, 7_692_660, 36_325_874]),
+        (983, 1064, 1270, [243_403, 37_186_391, 77_160_885, 7_657_108, 5_088_074, 20_783_770, 27_434_324, 4, 8_400_839, 81_455_939]),
+    ];
+
+    /// Statements at the format's caps, or many tables of a kind, and level 1's rows by chip as counted
+    /// when the parts were measured.
+    #[rustfmt::skip]
+    const LISTED: &[(&str, [usize; 10])] = &[
+        ("KECCAK_RND:16:512", [837_612, 7_641_899, 28_419_455, 1_022_584, 6_515_340, 9_853_006, 8_771_033, 4, 2_497_608, 9_280_957]),
+        ("ECDAS:17:4096,ECREC_W:17:1", [62_733, 35_255_684, 135_357_227, 5_817_808, 20_449_347, 38_514_044, 46_657_697, 4, 11_662_263, 51_433_204]),
+        ("BLAKE2B_ROUND:18:1024,BLAKE2B:16:64", [558_771, 23_011_050, 85_325_141, 5_122_848, 9_388_714, 21_321_337, 31_820_668, 4, 7_811_114, 43_950_410]),
+        ("PAGE1:0:4096", [72_791, 86_968, 2_075_580, 18_372, 946_436, 846_323, 403_022, 4, 144_508, 168_616]),
+        ("PAGE1:0:16000", [278_201, 184_850, 7_658_474, 39_712, 3_675_381, 3_213_052, 1_429_909, 4, 526_383, 341_542]),
+        ("SHA256_ROUND:17:4096,SHA256_SCHEDULE:17:4096,SHA256:17:64", [1_527_482, 8_465_728, 49_670_634, 1_926_032, 8_026_565, 12_393_366, 15_785_152, 4, 3_843_240, 16_492_890]),
+        ("ARITH256:19:2048,BSWAP64:19:2048,ARITH256_WIDE:19:512", [523_013, 35_497_195, 102_244_879, 5_112_920, 12_733_481, 31_454_829, 40_669_169, 4, 9_843_323, 45_953_691]),
+        ("COPY_W:20:4096", [1_291_668, 47_149_255, 129_566_586, 6_780_824, 15_325_481, 40_491_207, 53_678_851, 4, 12_875_311, 60_956_553]),
+        ("LT:2:4096,MUL:2:4096,DVRM:2:4096,BRANCH:2:4096,BYTEWISE:2:4096", [683_061, 40_613, 10_094_642, 8_444, 4_700_115, 3_948_975, 1_087_027, 4, 600_225, 83_147]),
+        ("FP381:18:128,FP2_381:18:128,FP254:18:128,FP2_254:18:128,JUMPDEST:17:128,ECDAS_BN254:17:256,BN254:16:64,ECDAS:17:2000", [256_864, 25_780_375, 93_503_619, 3_921_560, 14_110_754, 27_132_950, 31_685_677, 4, 8_017_900, 35_005_041]),
+    ];
+
+    /// ★ The bound the VM's largest tier entry is made from holds: over the rows of planned runs, and over
+    /// statements at the caps, counted again here. One that has 1 % more rows of a chip than when the
+    /// bound was made says that level 1's program has changed: measure the parts again
+    /// (`level1_rows_by_table`) and make the VM's tier files again.
+    #[cfg(all(feature = "designb-v3", not(feature = "test-security")))]
+    #[test]
+    fn level_1_stays_under_the_bound_of_its_parts() {
+        use super::super::ladder;
+        let whole = |rows: &[usize; 10]| -> [usize; NUM_CHIPS] {
+            std::array::from_fn(|c| rows.get(c).copied().unwrap_or(0))
+        };
+        for (groups, polynomials, tables, rows) in PLANNED {
+            ladder::holds(&whole(rows), (*groups, *polynomials, *tables)).expect("a planned run");
+        }
+        let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+        for (spec, then) in LISTED {
+            let st = listed_statement(elf, spec).expect(spec);
+            let (size, rows) = rows_of(elf, &st, rayon::current_num_threads()).expect(spec);
+            ladder::holds(&rows, size).expect(spec);
+            for (c, (now, then)) in rows.iter().zip(whole(then)).enumerate() {
+                assert!(
+                    *now <= then + then / 100,
+                    "{spec}: chip {c}: {now} rows, {then} before"
+                );
+            }
+        }
+        // A row over is refused.
+        let (groups, polynomials, tables, rows) = PLANNED[0];
+        let mut over = whole(&rows);
+        over[1] = ladder::MOST_ROWS[1] + 1;
+        ladder::holds(&over, (groups, polynomials, tables)).expect_err("more than any run has");
     }
 
     /// Box tool, no assertion: the tables of each planned file in `LRT_PLANS` under the ELF `LRT_ELF`.
@@ -4021,7 +4134,7 @@ pub(crate) mod tests {
                             let table = super::super::whir_block::lean_plan::release_table(elf)?;
                             let plan =
                                 super::super::whir_block::lean_plan::lean_plan(table, st.view())?;
-                            Ok((st.groups.len(), polys_of(&plan), rows_of(elf, &st)?))
+                            Ok((st.groups.len(), polys_of(&plan), rows_of(elf, &st, 1)?.1))
                         });
                         match made {
                             Ok((g, t, r)) => {
