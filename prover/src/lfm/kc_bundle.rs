@@ -2182,10 +2182,6 @@ mod tests {
                 ("lfm/levels.rs", "with_second_pass"),
             ),
             (
-                concat!("with_second_pass", "(kc"),
-                ("lfm/levels.rs", "verify_blake3_block_compression_using"),
-            ),
-            (
                 concat!(".emitting_all", "("),
                 ("lfm/designb_host/verify.rs", "walk_on"),
             ),
@@ -2197,6 +2193,12 @@ mod tests {
                 "{needle}"
             );
         }
+        // The two verify entries, one card's and two cards', alone make passes.
+        let passes = sites(
+            concat!("with_second_pass", "(kc"),
+            concat!("fn ", "with_second_pass"),
+        );
+        assert_eq!(passes, pin);
         let callers = |f: &str| sites(&format!("{f}("), &format!("fn {f}"));
         let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
             v.iter()
