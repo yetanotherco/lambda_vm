@@ -1,26 +1,25 @@
 //! The prepared stack of every run is in a key made from the ELF alone: the runs are counted and packed as
 //! the prover packs them, and level 1 is derived as a verifier derives it, which looks each stack up in the
-//! key and builds none. Nothing is proved.
+//! key and builds none. Nothing is proved. A run of one range and a run of two ranges list a stack in two
+//! orders when DECODE is taller than a page.
 
 use super::*;
 use crate::lfm::verifier_key::KeyMode;
-use crate::lfm::whir_block::PreparedRootsFrom;
+use crate::lfm::whir_block::{PreparedRootsFrom, WhirBlockPlan};
 
 /// An RV64 instruction word: `imm[11:0] rs1 funct3 rd opcode`.
 fn i(op: u32, f3: u32, rd: u32, rs1: u32, imm: i32) -> u32 {
     (imm as u32) << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op
 }
 
-/// A guest of `instructions` instructions, in one loaded segment, that writes one word in each of `n`
-/// pages in a row, `n` the first word of its input, and commits nothing. What follows its end is never
-/// run: it makes DECODE as tall as asked, and its bytes make the code's page dense. With `sparse`, pages
-/// of 4 to 7 nonzero bytes are loaded too: which of them are dense depends on how many pages a run has.
+/// A guest of `instructions` instructions that writes one word in each of `n` pages in a row, `n` the
+/// first word of its input, and commits nothing ([`guest_of`]).
 fn page_guest(instructions: usize, sparse: bool) -> Vec<u8> {
     let (addi, slli) = (
         |rd, rs1, imm| i(0x13, 0, rd, rs1, imm),
         |rd, by| i(0x13, 1, rd, rd, by),
     );
-    let mut code = vec![
+    let code = vec![
         // x5 = the private input, x7 = its first word after the length.
         addi(5, 0, 255),
         slli(5, 24),
@@ -40,6 +39,28 @@ fn page_guest(instructions: usize, sparse: bool) -> Vec<u8> {
         addi(17, 0, 93), // halt
         0x0000_0073,     // ecall
     ];
+    guest_of(code, instructions, sparse)
+}
+
+/// A guest of `instructions` instructions that runs for 1.2 million cycles, more than one window of a
+/// range list, and commits nothing ([`guest_of`]).
+fn long_guest(instructions: usize, sparse: bool) -> Vec<u8> {
+    let code = vec![
+        0x0009_03b7,           // lui x7, 0x90
+        i(0x13, 0, 7, 7, -1),  // addi x7, x7, -1
+        0xfe03_9ee3,           // bne x7, x0, -4
+        i(0x13, 0, 10, 0, 0),  // exit code 0
+        i(0x13, 0, 17, 0, 93), // halt
+        0x0000_0073,           // ecall
+    ];
+    guest_of(code, instructions, sparse)
+}
+
+/// A guest that runs `code`, in one loaded segment of `instructions` instructions. What follows its end is
+/// never run: it makes DECODE as tall as asked, and its bytes make the code's page dense. With `sparse`,
+/// pages of 4 to 7 nonzero bytes are loaded too: which of them are dense depends on how many pages a run
+/// has.
+fn guest_of(mut code: Vec<u32>, instructions: usize, sparse: bool) -> Vec<u8> {
     assert!(instructions >= code.len());
     code.resize(instructions, 0x1234_52b7); // lui x5, 0x12345
     let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -119,8 +140,14 @@ fn each_alone(name: &str, cases: impl IntoIterator<Item = (usize, bool, u32)>) {
         let (instructions, sparse) = (word().parse().unwrap(), word() == "true");
         let elf = page_guest(instructions, sparse);
         let key = VerifierKey::from_elf(&elf).expect("a key");
-        // Sparse pages: more than one set of them is dense, by the count of pages.
-        assert_eq!(key.stack_count() > 1, sparse, "{}", key.stack_count());
+        // Sparse pages: more than one set of them is dense, by the count of pages. Each set has a stack
+        // for two ranges beside the one for one when DECODE is taller than a page.
+        let orders = 1 + usize::from(instructions > 32_767);
+        let stacks = key.stack_count();
+        assert!(
+            stacks % orders == 0 && (stacks > orders) == sparse,
+            "{stacks}"
+        );
         let derived = derived(&elf, &key, word().parse().unwrap());
         return derived.unwrap_or_else(|e| panic!("{case}: {e}"));
     }
@@ -166,4 +193,49 @@ fn the_largest_runs_prepared_stack_is_in_the_key() {
         name,
         PROGRAMS.iter().flat_map(|&p| counts.map(|n| (p, true, n))),
     );
+}
+
+/// Level 1's plan of the run of `elf` cut in two ranges, as the ranges' prover packs it, with the prepared
+/// roots `from` says.
+fn two_ranges(elf: &[u8], from: PreparedRootsFrom<'_>) -> Result<WhirBlockPlan, String> {
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let options = crate::block_whir::BlockOptions::production();
+    let (statement, (map, _), _) =
+        crate::block_whir::range_statement_program(elf.into(), &[], &opts, &format, &options, &[1])
+            .map_err(|e| e.to_string())?;
+    let map = map.ok_or("one range")?;
+    let statement = statement.view();
+    crate::lfm::cluster_levels::cluster_plan_from(
+        elf.into(),
+        &opts,
+        &format,
+        statement,
+        from,
+        Some(&map),
+    )
+}
+
+/// ★ The prepared stack of a run cut in two ranges is in the key, with the roots a commitment of its
+/// columns has: for a DECODE table as tall as a page, whose stack is the one of a run of one range, and for
+/// taller ones, whose stack is not.
+#[test]
+fn a_two_range_runs_prepared_stack_is_in_the_key() {
+    for (instructions, sparse) in [(32_767, false), (32_768, true), (262_144, false)] {
+        let elf = long_guest(instructions, sparse);
+        let key = VerifierKey::from_elf(&elf).expect("a key");
+        let of_key = two_ranges(&elf, PreparedRootsFrom::Verifier(KeyMode::Strict(&key)))
+            .unwrap_or_else(|e| panic!("{instructions}: {e}"));
+        let committed = two_ranges(&elf, None.into()).expect("the committed plan");
+        let stacks = |plan: &WhirBlockPlan| -> Vec<_> {
+            let stacks = plan.prepared().iter();
+            stacks
+                .map(|p| (p.group, p.tables.clone(), p.roots.clone()))
+                .collect()
+        };
+        assert_eq!(stacks(&of_key), stacks(&committed), "{instructions}");
+        assert_eq!(of_key.prepared().len(), 1, "{instructions}");
+        let tall_last = of_key.prepared()[0].vars.is_sorted_by(|a, b| a <= b);
+        assert!(tall_last, "{instructions}: DECODE is the last of the stack");
+    }
 }

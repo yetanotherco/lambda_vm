@@ -133,7 +133,9 @@ pub(crate) fn format_digest() -> [u8; 32] {
 }
 
 /// The ELF's canonical prepared stacks under `tag` and `config`: each one's
-/// inputs digest, column digest and columns.
+/// inputs digest, column digest and columns. For each set of dense pages, the
+/// stack of a proof made as one range, and the stack of a proof made as
+/// several when that is another one ([`handed_out_stack`]).
 fn canonical_stacks(
     elf: &[u8],
     tag: &[u8],
@@ -167,13 +169,15 @@ fn canonical_stacks(
         count = count.next_power_of_two() + 1;
     }
 
-    variants
-        .into_iter()
-        .map(|dense| {
-            let dense: Vec<_> = dense.iter().map(|&page| &pages[page]).collect();
-            prepared_stack(&elf_digest, tag, config, &dense, &instructions)
-        })
-        .collect()
+    let mut stacks = Vec::new();
+    for dense in variants {
+        let dense: Vec<_> = dense.iter().map(|&page| &pages[page]).collect();
+        let tables = prepared_tables(&dense, &instructions);
+        let handed_out = handed_out_stack(&elf_digest, tag, config, &tables)?;
+        stacks.push(prepared_stack(&elf_digest, tag, config, tables)?);
+        stacks.extend(handed_out);
+    }
+    Ok(stacks)
 }
 
 /// Refuses a program whose prepared tables, DECODE of 2^`decode_vars` rows and `dense` pages, pass one
@@ -197,30 +201,74 @@ fn prepared_fit(decode_vars: usize, dense: usize, config: &ChainConfig) -> Resul
     }
 }
 
-/// One prepared stack: the dense pages and DECODE in the page group's order
-/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in the order the prover hands
-/// them out, the pages in base order and then DECODE), the order the verifier lists the statement's
-/// prepared group in (N1, the key miss). DECODE ties with a page in a program of 2^14 to 2^15 - 1
-/// instructions. Only the shapes and columns enter its column digest.
-fn prepared_stack(
-    elf_digest: &multilinear::whir_commit::Commitment,
-    tag: &[u8],
-    config: &ChainConfig,
-    dense: &[&PageConfig],
+/// A prepared table: its page (none for DECODE) and its columns.
+type PreparedTable<'a> = (Option<&'a PageConfig>, Vec<Vec<crate::tables::types::FE>>);
+
+/// A table's height in variables.
+fn height((_, columns): &PreparedTable<'_>) -> usize {
+    columns
+        .first()
+        .map_or(0, |c| c.len().trailing_zeros() as usize)
+}
+
+/// The prepared tables in the order the prover hands them out: the pages in base order, then DECODE.
+fn prepared_tables<'a>(
+    dense: &[&'a PageConfig],
     instructions: &decode::Instructions,
-) -> Result<(blake3::Hash, blake3::Hash, GroupStack), String> {
-    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> = dense
+) -> Vec<PreparedTable<'a>> {
+    dense
         .iter()
         .map(|&page| (Some(page), page_w::preprocessed_columns(page)))
         .chain(std::iter::once((
             None,
             decode::preprocessed_columns(instructions),
         )))
-        .collect();
-    crate::block_whir::slot_plan::page_group_order(&mut tables, |(_, cols)| {
-        cols.first()
-            .map_or(0, |c| c.len().trailing_zeros() as usize)
-    });
+        .collect()
+}
+
+/// The prepared stack of a proof made as one range: `tables` in the page group's order
+/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties as handed out), the order the
+/// verifier lists the statement's prepared group in (N1, the key miss). DECODE ties with a page in a
+/// program of 2^14 to 2^15 - 1 instructions.
+fn prepared_stack(
+    elf_digest: &multilinear::whir_commit::Commitment,
+    tag: &[u8],
+    config: &ChainConfig,
+    mut tables: Vec<PreparedTable<'_>>,
+) -> Result<(blake3::Hash, blake3::Hash, GroupStack), String> {
+    crate::block_whir::slot_plan::page_group_order(&mut tables, height);
+    stack_as_listed(elf_digest, tag, config, tables)
+}
+
+/// The prepared stack of a proof made as several ranges, whose last range places `tables` as they are
+/// handed out. `None` when that is [`prepared_stack`]'s order too, as in every program of fewer than
+/// 2^15 instructions, whose DECODE is no taller than a page. `None` too when the tables pass one group's
+/// polynomials in this order alone, which aligns DECODE after the pages: no such proof is made.
+fn handed_out_stack(
+    elf_digest: &multilinear::whir_commit::Commitment,
+    tag: &[u8],
+    config: &ChainConfig,
+    tables: &[PreparedTable<'_>],
+) -> Result<Option<(blake3::Hash, blake3::Hash, GroupStack)>, String> {
+    if tables.is_sorted_by(|a, b| height(a) >= height(b)) {
+        return Ok(None);
+    }
+    let shapes: Vec<_> = tables.iter().map(|t| (t.1.len(), height(t))).collect();
+    let budget = BlockFormat::DEFAULT.group_polys;
+    match crate::block_whir::over_group_budget(&shapes, config.format.stack, budget) {
+        Ok(true) => Ok(None),
+        Ok(false) => stack_as_listed(elf_digest, tag, config, tables.to_vec()).map(Some),
+        Err(e) => Err(format!("the prepared tables: {e:?}")),
+    }
+}
+
+/// The stack of `tables` in their order. Only the shapes and columns enter its column digest.
+fn stack_as_listed(
+    elf_digest: &multilinear::whir_commit::Commitment,
+    tag: &[u8],
+    config: &ChainConfig,
+    tables: Vec<PreparedTable<'_>>,
+) -> Result<(blake3::Hash, blake3::Hash, GroupStack), String> {
     let pages: Vec<Option<&PageConfig>> = tables.iter().map(|(page, _)| *page).collect();
     let prepared: Vec<_> = tables
         .into_iter()
@@ -326,8 +374,7 @@ impl VerifierKey {
         for (inputs, digest, stack) in canonical_stacks(elf, &tag, &config)? {
             let prepared = commit_group_on_host(stack, &config)
                 .map_err(|e| format!("prepared stack: {e:?}"))?;
-            key.entries.insert(*digest.as_bytes(), prepared.roots);
-            key.inputs.insert(*inputs.as_bytes(), *digest.as_bytes());
+            key.insert_by_inputs(&inputs, &digest, prepared.roots)?;
         }
         Ok(key)
     }
@@ -1224,8 +1271,7 @@ mod tests {
                     &[9; multilinear::whir_hash::WHIR_DIGEST_BYTES],
                     b"pinned tag",
                     &config,
-                    &[&pages[0], &pages[1]],
-                    &instructions,
+                    prepared_tables(&[&pages[0], &pages[1]], &instructions),
                 )
                 .expect("the dense stack");
                 format!("dense pages + basic-program DECODE: {inputs} -> {digest}")
@@ -1276,7 +1322,7 @@ mod tests {
     }
 
     /// N1 (D-ROUTE2-FIXED-ADMISSION section 3, the key miss): a key built from the ELF ALONE
-    /// (`CENSUS_ELF`) holds one entry and finds each census proof's (`CENSUS_FILES`) prepared
+    /// (`CENSUS_ELF`) holds two entries, its one set of dense pages in two orders, and finds each census proof's (`CENSUS_FILES`) prepared
     /// stack by its inputs (no column built, no host commit), and the keyed verifier accepts. Prints
     /// `N1KEY` with the warm median of the plan's `plan base fixed columns` part (`N1_ITERS` runs).
     #[test]
@@ -1290,7 +1336,7 @@ mod tests {
             .unwrap_or(5);
         let key = VerifierKey::from_elf(&elf).expect("the ELF key");
         let key = VerifierKey::from_bytes(&key.to_bytes()).expect("the serialized key");
-        assert_eq!(key.stack_count(), 1, "one entry");
+        assert_eq!(key.stack_count(), 2, "one set of pages in two orders");
         println!(
             "N1KEY key: {} entries, {} inputs, {} B",
             key.stack_count(),
