@@ -2605,15 +2605,6 @@ impl TwoCardBuilder {
         self.leaves.iter().map(|l| l.0).collect()
     }
 
-    /// The tier of each leaf.
-    #[cfg(test)]
-    pub(crate) fn tiers(&self) -> Vec<crate::lfm::l1_key::LastShape> {
-        let of = |l: &(u64, crate::lfm::wlfm_leg::WlfmChild)| {
-            crate::lfm::designb_tier::level1_tier(&l.1.artifacts)
-        };
-        self.leaves.iter().map(of).collect()
-    }
-
     pub(crate) fn wrap_entry(
         &self,
         index: usize,
