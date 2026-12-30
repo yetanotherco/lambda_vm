@@ -1708,7 +1708,8 @@ mod tests {
         assert!(e.contains("public bytes"), "{e}");
     }
 
-    /// A program's package end to end but for a proof, in one process: made from the ELF alone,
+    /// A program's package end to end but for a proof, in one process, for a prover of another build, as
+    /// a verifier's build with no card makes it: made from the ELF alone,
     /// checked, and then bound, which making it must not have prevented. A key with another root and
     /// a tier file with another entry, each pinned by its key, are refused by the check alone.
     #[test]
@@ -1732,7 +1733,7 @@ mod tests {
             tiers: None,
             shared: None,
         };
-        let vm = VmKey::of_this_build(None).unwrap();
+        let vm = VmKey::of_this_build(Some([9; 32])).unwrap();
         let made = create(&vm, &new, &package).expect("made");
         assert_eq!(made.tiers, 1);
         let held = check(&package, new.inputs, None).expect("held");
@@ -1781,6 +1782,10 @@ mod tests {
             (made.key, made.program)
         );
         Verifier::bind(&package).expect("the same package again");
+        let e = Prover::bind(&package)
+            .err()
+            .expect("not the prover's build");
+        assert!(e.contains("its prover is"), "{e}");
         // The same place, files and roots under a key of another output mode: another program key.
         let mut raw = key();
         raw.app = App::Raw;

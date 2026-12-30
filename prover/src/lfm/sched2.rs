@@ -326,6 +326,85 @@ impl GroupRec {
     }
 }
 
+/// One recording `norm` of `key`, made under the commit label `label`, in a lean memo: its digest alone at
+/// first, the record when a second one agrees, nothing once one differs. A release memo's record
+/// ([`Disk::Write`]) is also undone by a later one that differs: a key is written when all its recordings
+/// agree, so the order they come in decides nothing.
+fn recorded(
+    memo: &Memo,
+    disk: Disk<'_>,
+    key: &str,
+    mut norm: GroupRec,
+    label: u64,
+    instance: bool,
+    gst: &mut Stats,
+) -> Result<(), String> {
+    let d = norm.digest_wo_label();
+    let mut m = memo.lock().unwrap();
+    match m.remove(key) {
+        None => {
+            m.insert(key.to_string(), MemoState::Seen(d, label));
+            gst.recorded += 1;
+        }
+        Some(MemoState::Seen(d0, l0)) if d0 == d => {
+            norm.label_fixed = !instance && l0 == label;
+            match disk {
+                #[cfg(test)]
+                Disk::Write(store) => {
+                    store.append(key, &norm).map_err(|e| e.to_string())?;
+                    m.insert(key.to_string(), MemoState::Stored(d));
+                }
+                _ => {
+                    m.insert(key.to_string(), MemoState::Confirmed(Arc::new(norm)));
+                }
+            }
+            gst.confirmed_now += 1;
+        }
+        #[cfg(test)]
+        Some(MemoState::Stored(d0)) => {
+            let state = if d0 == d {
+                MemoState::Stored(d0)
+            } else {
+                if let Disk::Write(store) = disk {
+                    store.forget(key);
+                }
+                gst.inconsistent += 1;
+                MemoState::Inconsistent
+            };
+            m.insert(key.to_string(), state);
+        }
+        Some(MemoState::Confirmed(c)) => {
+            let c = if c.label_fixed && c.label != label && c.digest_wo_label() == d {
+                let mut n = (*c).clone();
+                n.label_fixed = false;
+                Arc::new(n)
+            } else {
+                c
+            };
+            m.insert(key.to_string(), MemoState::Confirmed(c));
+        }
+        Some(prev) => {
+            #[cfg(test)]
+            if let MemoState::Seen(_, l0) = &prev
+                && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
+            {
+                println!(
+                    "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
+                    macro_key_class(key).unwrap_or('?'),
+                    label,
+                    norm.runs.len(),
+                    norm.addrs,
+                    key.split('|').next().unwrap_or("")
+                );
+            }
+            let _ = prev;
+            m.insert(key.to_string(), MemoState::Inconsistent);
+            gst.inconsistent += 1;
+        }
+    }
+    Ok(())
+}
+
 /// The confirmed record of `a` and `b` (one key, two recordings): equal structure and words;
 /// for a value-captured group (`slots_free`) the literal lanes may differ and are dropped (the
 /// instance's own run gives them). Literal lanes that differ otherwise do not confirm (the label
@@ -3012,78 +3091,8 @@ fn walk_parts(
                             {
                                 norm.slots.clear();
                             }
-                            let d = norm.digest_wo_label();
-                            let mut m = ctx.memo.lock().unwrap();
-                            match m.remove(key) {
-                                None => {
-                                    m.insert(key.clone(), MemoState::Seen(d, rec.label));
-                                    gst.recorded += 1;
-                                }
-                                Some(MemoState::Seen(d0, l0)) if d0 == d => {
-                                    norm.label_fixed = !instance && l0 == rec.label;
-                                    match ctx.disk {
-                                        #[cfg(test)]
-                                        Disk::Write(store) => {
-                                            store.append(key, &norm).map_err(|e| e.to_string())?;
-                                            m.insert(key.clone(), MemoState::Stored(d));
-                                        }
-                                        _ => {
-                                            m.insert(
-                                                key.clone(),
-                                                MemoState::Confirmed(Arc::new(norm)),
-                                            );
-                                        }
-                                    }
-                                    gst.confirmed_now += 1;
-                                }
-                                // One recording that differs undoes a record that two confirmed: a
-                                // key is written when all its recordings agree, so which came first
-                                // decides nothing.
-                                #[cfg(test)]
-                                Some(MemoState::Stored(d0)) => {
-                                    let state = if d0 == d {
-                                        MemoState::Stored(d0)
-                                    } else {
-                                        if let Disk::Write(store) = ctx.disk {
-                                            store.forget(key);
-                                        }
-                                        gst.inconsistent += 1;
-                                        MemoState::Inconsistent
-                                    };
-                                    m.insert(key.clone(), state);
-                                }
-                                Some(MemoState::Confirmed(c)) => {
-                                    let c = if c.label_fixed
-                                        && c.label != rec.label
-                                        && c.digest_wo_label() == d
-                                    {
-                                        let mut n = (*c).clone();
-                                        n.label_fixed = false;
-                                        Arc::new(n)
-                                    } else {
-                                        c
-                                    };
-                                    m.insert(key.clone(), MemoState::Confirmed(c));
-                                }
-                                Some(prev) => {
-                                    #[cfg(test)]
-                                    if let MemoState::Seen(_, l0) = &prev
-                                        && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
-                                    {
-                                        println!(
-                                            "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
-                                            classes_of.get(i).copied().unwrap_or('?'),
-                                            rec.label,
-                                            rec.runs.len(),
-                                            rec.addrs,
-                                            key.split('|').next().unwrap_or("")
-                                        );
-                                    }
-                                    let _ = prev;
-                                    m.insert(key.clone(), MemoState::Inconsistent);
-                                    gst.inconsistent += 1;
-                                }
-                            }
+                            let label = rec.label;
+                            recorded(ctx.memo, ctx.disk, key, norm, label, instance, &mut gst)?;
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
                         let mut m = ctx.memo.lock().unwrap();
@@ -4850,6 +4859,44 @@ mod tests {
             under(&[0xa, 0xc], false, vec![0xb, 0xc]),
             (vec![0xb], vec![])
         );
+    }
+
+    /// ★ The release memo holds a key's record when it was recorded twice or more and all agree, whatever
+    /// the order: one that differs drops it, also after two that agreed.
+    #[test]
+    fn a_memo_record_needs_all_its_recordings_to_agree() {
+        let path = std::env::temp_dir().join(format!("memo-rule-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let store = MemoStore::create(path, None).expect("the memo file");
+        let memo: Memo = Mutex::new(HashMap::new());
+        let mut gst = Stats::default();
+        let cases: [(&str, &[u32], bool); 7] = [
+            ("one", &[1], false),
+            ("two", &[1, 1], true),
+            ("three", &[1, 1, 1], true),
+            ("last differs", &[1, 1, 2], false),
+            ("second differs", &[1, 2, 1], false),
+            ("first differs", &[2, 1, 1], false),
+            ("agree again after", &[1, 1, 2, 1, 1], false),
+        ];
+        for (key, recordings, _) in &cases {
+            for (n, reps) in recordings.iter().enumerate() {
+                let (rec, disk) = (kcclose::test_rec(*reps), Disk::Write(&store));
+                recorded(&memo, disk, key, rec, n as u64, false, &mut gst).expect("recorded");
+            }
+        }
+        let held = cases.iter().filter(|c| c.2).count();
+        assert_eq!(store.finish().unwrap().0, held);
+        assert_eq!(store.counted().0, held);
+        let back = MemoIndex::open(path).expect("the index");
+        for (key, _, written) in &cases {
+            assert_eq!(back.has(key), *written, "{key}");
+        }
+        let read = back.read("two").expect("held").expect("reads");
+        assert_eq!(read.runs, kcclose::test_rec(1).runs);
+        for end in ["", ".idx"] {
+            std::fs::remove_file(format!("{path}{end}")).unwrap();
+        }
     }
 
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding

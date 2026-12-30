@@ -13,8 +13,9 @@ fn i(op: u32, f3: u32, rd: u32, rs1: u32, imm: i32) -> u32 {
 
 /// A guest of `instructions` instructions, in one loaded segment, that writes one word in each of `n`
 /// pages in a row, `n` the first word of its input, and commits nothing. What follows its end is never
-/// run: it makes DECODE as tall as asked, and its bytes make the code's page dense.
-pub(super) fn page_guest(instructions: usize) -> Vec<u8> {
+/// run: it makes DECODE as tall as asked, and its bytes make the code's page dense. With `sparse`, pages
+/// of 4 to 7 nonzero bytes are loaded too: which of them are dense depends on how many pages a run has.
+fn page_guest(instructions: usize, sparse: bool) -> Vec<u8> {
     let (addi, slli) = (
         |rd, rs1, imm| i(0x13, 0, rd, rs1, imm),
         |rd, by| i(0x13, 1, rd, rd, by),
@@ -42,34 +43,46 @@ pub(super) fn page_guest(instructions: usize) -> Vec<u8> {
     assert!(instructions >= code.len());
     code.resize(instructions, 0x1234_52b7); // lui x5, 0x12345
     let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let (at, base, len) = (0x1000u64, 0x10_0000u64, code.len() as u64);
+    // (address, bytes, flags) a segment: the code, readable and executable, then the sparse pages.
+    let mut segments = vec![(0x10_0000u64, code, 5u32)];
+    let bytes = if sparse { 4..8 } else { 0..0 };
+    segments.extend(bytes.map(|n| {
+        let mut word = vec![1u8; n];
+        word.resize(8, 0);
+        (0x4000_0000 + ((n as u64) << 18), word, 4)
+    }));
     let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
     elf.resize(16, 0);
     for half in [2u16, 243] {
         elf.extend(half.to_le_bytes());
     }
     elf.extend(1u32.to_le_bytes());
-    for word in [base, 64, 0] {
+    for word in [segments[0].0, 64, 0] {
         elf.extend(word.to_le_bytes());
     }
     elf.extend(0u32.to_le_bytes());
-    for half in [64u16, 56, 1, 64, 0, 0] {
+    for half in [64u16, 56, segments.len() as u16, 64, 0, 0] {
         elf.extend(half.to_le_bytes());
     }
-    // One PT_LOAD, readable and executable.
-    for half in [1u32, 5] {
-        elf.extend(half.to_le_bytes());
+    // A PT_LOAD each.
+    let mut at = 0x1000u64;
+    for (base, bytes, flags) in &segments {
+        for half in [1u32, *flags] {
+            elf.extend(half.to_le_bytes());
+        }
+        let len = bytes.len() as u64;
+        for word in [at, *base, *base, len, len, 0x1000] {
+            elf.extend(word.to_le_bytes());
+        }
+        at += len;
     }
-    for word in [at, base, base, len, len, 0x1000] {
-        elf.extend(word.to_le_bytes());
-    }
-    elf.resize(at as usize, 0);
-    elf.extend(code);
+    elf.resize(0x1000, 0);
+    elf.extend(segments.into_iter().flat_map(|s| s.1));
     elf
 }
 
 /// The input that makes [`page_guest`] write `n` pages.
-pub(super) fn pages(n: u32) -> Vec<u8> {
+fn pages(n: u32) -> Vec<u8> {
     n.to_le_bytes().to_vec()
 }
 
@@ -97,18 +110,22 @@ fn derived(elf: &[u8], key: &VerifierKey, n: u32) -> Result<(), String> {
 
 const CASE: &str = "PREPARED_STACK_CASE";
 
-/// Runs `cases` (instructions, pages), each in a process of its own: what counting a run holds grows with
+/// Runs `cases` (instructions, with sparse pages or not, runtime pages), each in a process of its own: what counting a run holds grows with
 /// its pages, about 2 MB each, and is not handed back. In a child: its one case.
-fn each_alone(name: &str, cases: impl IntoIterator<Item = (usize, u32)>) {
+fn each_alone(name: &str, cases: impl IntoIterator<Item = (usize, bool, u32)>) {
     if let Ok(case) = std::env::var(CASE) {
-        let (instructions, n) = case.split_once(' ').expect("a case");
-        let elf = page_guest(instructions.parse().unwrap());
+        let mut words = case.split(' ');
+        let mut word = || words.next().expect("a word");
+        let (instructions, sparse) = (word().parse().unwrap(), word() == "true");
+        let elf = page_guest(instructions, sparse);
         let key = VerifierKey::from_elf(&elf).expect("a key");
-        let derived = derived(&elf, &key, n.parse().unwrap());
-        return derived.unwrap_or_else(|e| panic!("{instructions} instructions, {n} pages: {e}"));
+        // Sparse pages: more than one set of them is dense, by the count of pages.
+        assert_eq!(key.stack_count() > 1, sparse, "{}", key.stack_count());
+        let derived = derived(&elf, &key, word().parse().unwrap());
+        return derived.unwrap_or_else(|e| panic!("{case}: {e}"));
     }
-    for (instructions, n) in cases {
-        let case = format!("{instructions} {n}");
+    for (instructions, sparse, n) in cases {
+        let case = format!("{instructions} {sparse} {n}");
         assert!(
             !bound_files::alone(name, &[(CASE, case.as_ref())]),
             "the parent"
@@ -122,9 +139,9 @@ const PROGRAMS: [usize; 5] = [16_384, 32_767, 16_383, 32_768, 262_144];
 /// ★ The run's prepared stack is in the key: for a DECODE table shorter than a page, as tall and taller,
 /// and for the numbers of runtime pages where the stack or its group could change.
 ///
-/// - 0, 1 and every 2^k and 2^k + 1: which pages are dense follows from the count's next power of two, and
-///   the key builder visits one count in each interval. The largest counts are in
-///   [`the_largest_runs_prepared_stack_is_in_the_key`].
+/// - 0, 1 and every 2^k and 2^k + 1, for a guest with sparse pages: which of them are dense follows from
+///   the count's next power of two, and the key builder visits one count in each interval. The largest
+///   counts are in [`the_largest_runs_prepared_stack_is_in_the_key`].
 /// - The counts about 3,925, where the page group passes its budget. A cut by height alone parts DECODE
 ///   from the dense pages there, and at every greater count when DECODE is as tall as the runs of 16
 ///   pages (2^19 rows).
@@ -132,11 +149,11 @@ const PROGRAMS: [usize; 5] = [16_384, 32_767, 16_383, 32_768, 262_144];
 fn every_runs_prepared_stack_is_in_the_key() {
     let name = "lfm::program_key::stack_tests::every_runs_prepared_stack_is_in_the_key";
     let powers = (1..11).flat_map(|k| [1u32 << k, (1 << k) + 1]);
-    let powers = [0, 1].into_iter().chain(powers).map(|n| (16_384, n));
+    let powers = [0, 1].into_iter().chain(powers).map(|n| (16_384, true, n));
     let cut = PROGRAMS
         .iter()
-        .flat_map(|&p| [0, 3_924, 3_926].map(|n| (p, n)));
-    each_alone(name, powers.chain(cut).chain([(262_144, 4_096)]));
+        .flat_map(|&p| [0, 3_924, 3_926].map(|n| (p, false, n)));
+    each_alone(name, powers.chain(cut).chain([(262_144, false, 4_096)]));
 }
 
 /// The same up to the most pages a statement lists, 2^14.
@@ -145,5 +162,8 @@ fn every_runs_prepared_stack_is_in_the_key() {
 fn the_largest_runs_prepared_stack_is_in_the_key() {
     let name = "lfm::program_key::stack_tests::the_largest_runs_prepared_stack_is_in_the_key";
     let counts = [2_048u32, 2_049, 4_096, 4_097, 8_192, 8_193, 16_384];
-    each_alone(name, PROGRAMS.iter().flat_map(|&p| counts.map(|n| (p, n))));
+    each_alone(
+        name,
+        PROGRAMS.iter().flat_map(|&p| counts.map(|n| (p, true, n))),
+    );
 }
