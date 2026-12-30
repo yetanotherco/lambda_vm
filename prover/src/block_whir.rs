@@ -10086,11 +10086,11 @@ fn prove_streamed_on_host<'a>(
                     eprintln!(
                         "BLOCK MEMORY PLAN: target {:.2} GiB · pool {:.2} GiB ({:.2} locked) · walked peak {:.2} GiB · \
                          hold {:.2} GiB · full regeneration {:.2} GiB · floor {:.2} GiB · \
-                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles · {} KECCAK_RND tables · {} call groups",
+                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles · tables {}",
                         g(target), g(mapped_pool), g(locked_pool), g(reading.raw_hwm), g(memory.hold), g(memory.full_regen),
                         g(floor), g(memory.regen_workspace), g(selected),
                         g(if planned_auto { memory.drop_bytes } else { 0 }),
-                        work.keccak_rnd, work.call_groups,
+                        work.tables,
                     );
                     if planned_auto {
                         memory.check_target(target)?;

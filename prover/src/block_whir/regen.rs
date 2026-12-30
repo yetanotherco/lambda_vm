@@ -372,19 +372,12 @@ pub(crate) fn regen_reserve_bytes() -> u64 {
     gib_knob("LAMBDA_VM_BLOCK_REGEN_RESERVE_GIB", 10.0)
 }
 
-/// What fixes a block's peak: its counts once the finish has stated its tables
-/// and built none. During the walk the tables are not known yet and count 0,
-/// so the forecast is then a lower bound.
+/// What fixes a block's peak: its cycles, and its tables once the finish has
+/// stated them and built none. During the walk the tables are not known yet, so
+/// the forecast is then a lower bound.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Workload {
     pub(super) cycles: u64,
-    /// KECCAK_RND tables, streamed and built at the finish.
-    pub(super) keccak_rnd: u64,
-    /// The finish groups its call tables fill at least
-    /// ([`super::slot_plan::finish_groups_floor`]): the most any one kind
-    /// needs, since kinds share groups. With BLAKE2B's rounds they can
-    /// outweigh the cycles. Kinds without slots there (P-256's) count none.
-    pub(super) call_groups: u64,
     /// What every table the header states costs ([`TABLE_COSTS`]).
     pub(super) tables: TableCost,
 }
@@ -467,7 +460,23 @@ const PAGE_FINISH: u64 = 2;
 /// (the tests refuse one): the most a measured call kind takes of each.
 const UNPRICED: (u64, u64, u64) = (189, 357, 195);
 
+impl std::fmt::Display for TableCost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "held {} MiB, level 1 {} k instructions, finish {} MiB",
+            self.held, self.level1, self.finish
+        )
+    }
+}
+
 impl TableCost {
+    /// Whether every part has a cost, as a header's tables do.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) fn priced(&self) -> bool {
+        self.held > 0 && self.level1 > 0 && self.finish > 0
+    }
+
     /// The cost of `tables` tables of `kind`.
     fn add(&mut self, kind: &str, tables: u64) {
         let (held, level1, finish) = TABLE_COSTS
@@ -558,74 +567,32 @@ impl Workload {
     /// The counts of a finish's `header`, over a run of `cycles`.
     pub(super) fn of(cycles: u64, header: &RestHeader) -> Self {
         Self {
-            tables: TableCost::of(header),
-            ..Self::counted(cycles, header.table_counts.keccak_rnd, &header.call_counts)
-        }
-    }
-
-    /// The counts [`counted_hold`] reads.
-    fn counted(cycles: u64, keccak_rnd: usize, call_counts: &[[u64; 2]]) -> Self {
-        let kinds = call_counts
-            .iter()
-            .filter_map(|&[id, tables]| {
-                let kind = crate::call_tables::CallTable::from_id(id)?;
-                Some((kind.name().to_string(), tables as usize))
-            })
-            .collect();
-        Self {
             cycles,
-            keccak_rnd: keccak_rnd as u64,
-            call_groups: super::slot_plan::finish_groups_floor(&kinds).0 as u64,
-            ..Self::default()
+            tables: TableCost::of(header),
         }
-    }
-
-    /// Peak resident bytes outside the pool if every table fitted in it: the
-    /// process's own, and level 1's program, which runs beside phase B and
-    /// grows with the base's groups (K, C and W, and the finish's). A K group
-    /// is five KECCAK_RND tables.
-    ///
-    /// Fitted to blocks of 23 to 647 M cycles on one card (the tests' `MEASURED_PEAKS`):
-    /// with [`FORECAST_MARGIN`] the forecast is 3.3 to 7.4 GiB above every peak
-    /// at a 30 GiB pool, and more with a smaller one. The runs had a target
-    /// well above their peak: under a tight one the allocator returns more
-    /// pages and a block can peak lower, so the forecast then reads high. A tree an argue builds on the
-    /// host is not in it: [`admit_host_tree`] charges that.
-    fn outside_pool(self) -> u64 {
-        const MIB: u64 = 1 << 20;
-        self.cycles
-            .saturating_mul(240)
-            .min(5468 * MIB)
-            .saturating_add(self.cycles.saturating_mul(49))
-            .saturating_add(self.keccak_rnd.div_ceil(5).saturating_mul(400 * MIB))
-            .saturating_add(self.call_groups.saturating_mul(460 * MIB))
-    }
-
-    /// Bytes of committed tables held at phase A's end, all of them held, and
-    /// the finish's buffers beside them.
-    fn held(self) -> u64 {
-        const MIB: u64 = 1 << 20;
-        (3911 * MIB)
-            .min(self.cycles.saturating_mul(160))
-            .saturating_add(self.cycles.saturating_mul(79))
-            .saturating_add(self.call_groups.saturating_mul(390 * MIB))
     }
 }
 
-/// What the forecast keeps above the fit: the fit is at most 1.7 GiB under a
-/// measured peak, and one block's peaks differed by up to 3.0 GiB from run to
-/// run.
+/// What the walk's forecast keeps above its fit.
 const FORECAST_MARGIN: u64 = 5 << 30;
 
-/// Peak RSS of a block from its counts ([`Workload`]) with every table held:
-/// the mapped pool, what grows outside it and the held tables the locked pool
-/// cannot take.
-fn counted_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
+/// Peak RSS of a block from its cycles alone, before its tables are known, every
+/// table held: the mapped pool, what grows outside it with the cycles, and the
+/// held tables the locked pool cannot take. Blocks of 23 to 647 M cycles.
+fn cycles_hold(cycles: u64, mapped_pool: u64, locked_pool: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    let outside = cycles
+        .saturating_mul(240)
+        .min(5468 * MIB)
+        .saturating_add(cycles.saturating_mul(49));
+    let held = (3911 * MIB)
+        .min(cycles.saturating_mul(160))
+        .saturating_add(cycles.saturating_mul(79));
     mapped_pool
-        .saturating_add(work.outside_pool())
+        .saturating_add(outside)
         // A short run cannot reach the margin either.
-        .saturating_add(FORECAST_MARGIN.min(work.cycles.saturating_mul(240)))
-        .saturating_add(work.held().saturating_sub(locked_pool))
+        .saturating_add(FORECAST_MARGIN.min(cycles.saturating_mul(240)))
+        .saturating_add(held.saturating_sub(locked_pool))
 }
 
 /// Peak RSS of a block from every table its header states, all of them held, on
@@ -738,8 +705,8 @@ fn a_host_tree_is_admitted_only_under_the_target() {
 /// give a pageable peak fit of 4 GiB + 74 bytes per guest cycle at a 30 GiB
 /// pool. Keep 2 GiB above the fit and allow for more pageable uploads when
 /// the locked pool is smaller. The cycles alone read too low on a block whose
-/// tables make a large level 1 program: the plan takes the largest of this fit,
-/// [`counted_hold`] and [`tables_hold`].
+/// tables make a large level 1 program: the plan takes the larger of this fit and
+/// [`tables_hold`], or [`cycles_hold`] before the tables are known.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MemoryPlan {
     pub(super) hold: u64,
@@ -783,10 +750,13 @@ impl MemoryPlan {
         let fixed = mapped_pool
             .saturating_add(fixed_pageable + pageable_spill + displaced_pool)
             .saturating_add(large_workload);
-        let modeled_hold = fixed
-            .saturating_add(cycles.saturating_mul(74))
-            .max(counted_hold(work, mapped_pool, locked_pool))
-            .max(tables_hold(work.tables, mapped_pool, locked_pool));
+        let modeled_hold = fixed.saturating_add(cycles.saturating_mul(74)).max(
+            if work.tables == TableCost::default() {
+                cycles_hold(cycles, mapped_pool, locked_pool)
+            } else {
+                tables_hold(work.tables, mapped_pool, locked_pool)
+            },
+        );
         // With its tables still to build, a block passes the peak it has: the
         // pages an earlier block of the process left are not all its to reuse.
         let to_come = if work.tables == TableCost::default() {
@@ -861,62 +831,6 @@ impl MemoryPlan {
             self.floor() as f64 / GIB,
             self.full_regen as f64 / GIB,
         )))
-    }
-}
-
-/// Peaks measured on one card with every table held (GiB, the highest of the
-/// runs that built no tree on the host, most of them on builds that also give
-/// the next group's early upload back to a refused tree), with what the plan reads: cycles in
-/// units of 0.1 M, KECCAK_RND tables, call groups; then the pool and the peak.
-#[cfg(test)]
-const MEASURED_PEAKS: [(u64, u64, u64, u64, f64); 24] = [
-    (514, 30, 1, 30, 39.6),
-    (1111, 58, 2, 30, 45.2),
-    (1070, 31, 2, 30, 42.4),
-    (1887, 146, 6, 30, 59.2),
-    (2716, 190, 8, 30, 66.5),
-    (3114, 231, 10, 30, 72.6),
-    (6470, 26, 1, 30, 87.6),
-    (3293, 246, 11, 30, 75.0),
-    (472, 27, 42, 30, 56.3),
-    (682, 30, 19, 30, 49.3),
-    (304, 18, 61, 30, 67.1),
-    (377, 19, 61, 30, 67.7),
-    (283, 17, 31, 30, 50.3),
-    (241, 12, 92, 30, 86.9),
-    (398, 21, 61, 30, 67.8),
-    (755, 23, 61, 30, 69.5),
-    (3114, 231, 10, 20, 67.2),
-    (3114, 231, 10, 12, 64.3),
-    (3114, 231, 10, 4, 61.5),
-    (514, 30, 1, 12, 21.0),
-    (514, 30, 1, 4, 14.4),
-    (1111, 58, 2, 4, 24.9),
-    (472, 27, 42, 12, 51.1),
-    (241, 12, 92, 12, 81.2),
-];
-
-/// ★ The forecast is never under a measured peak, by 3 GiB or more, and never
-/// under the cycles' own fit.
-#[test]
-fn the_forecast_covers_every_measured_peak() {
-    let gib = 1u64 << 30;
-    for (cycles, keccak_rnd, call_groups, pool, peak) in MEASURED_PEAKS {
-        let cycles = cycles * 100_000;
-        let work = Workload {
-            cycles,
-            keccak_rnd,
-            call_groups,
-            ..Workload::default()
-        };
-        let plan =
-            |work| MemoryPlan::new(work, pool * gib, pool * gib, 0, 26 * gib, 200 * gib).hold;
-        let above = plan(work) as f64 / GIB - peak;
-        assert!(
-            above >= 3.0,
-            "{work:?} at {pool} GiB: {above:.1} above {peak}"
-        );
-        assert!(plan(work) >= plan(Workload::cycles(cycles)), "{work:?}");
     }
 }
 
@@ -1270,7 +1184,6 @@ fn a_host_admits_the_blocks_that_fit_it() {
         let work = Workload {
             cycles: prove.2 * 100_000,
             tables,
-            ..Workload::default()
         };
         let pool = limit / 4 * gib;
         let target = (limit - 10) * gib;
@@ -1281,6 +1194,7 @@ fn a_host_admits_the_blocks_that_fit_it() {
     for (name, limit) in [
         ("mainnet 26682213", 64),
         ("mainnet 26691670", 80),
+        ("mainnet 26622169", 58),
         ("blspair, 60 M gas", 96),
         ("blsg2msm, 60 M gas", 96),
     ] {
@@ -1344,52 +1258,6 @@ fn every_table_kind_has_a_cost() {
     let mut unknown = TableCost::default();
     unknown.add("a kind of no list", 1);
     assert_eq!((unknown.held, unknown.level1, unknown.finish), UNPRICED);
-}
-
-/// ★ The header's counts: a call table by its id, the most groups any one kind
-/// needs (BLAKE2B's rounds two tables a group), kinds sharing groups never
-/// summed, and an id without finish slots or unknown counting none.
-#[test]
-fn a_headers_counts_make_the_workload() {
-    use crate::call_tables::CallTable;
-    let groups = |counts: &[[u64; 2]]| Workload::counted(1 << 25, 57, counts).call_groups;
-    let id = |table: CallTable| table.id();
-    let work = Workload::counted(1 << 25, 57, &[[id(CallTable::Blake2bRound), 183]]);
-    assert_eq!(
-        (work.cycles, work.keccak_rnd, work.call_groups),
-        (1 << 25, 57, 92)
-    );
-    assert_eq!(groups(&[]), 0);
-    let both = [
-        [id(CallTable::Bn254Steps), 7],
-        [id(CallTable::Blake2bRound), 4],
-    ];
-    assert_eq!(groups(&both[..1]), 3);
-    assert_eq!(groups(&both), 3, "the larger kind, not the sum");
-    assert_eq!(groups(&[[id(CallTable::P256Steps), 40]]), 0);
-    assert_eq!(groups(&[[9_999, 40]]), 0);
-}
-
-/// ★ A block heavy in calls is refused by name where its cycles alone would
-/// have passed: 23 M cycles whose BLAKE2b tables took 86.9 GiB, on a target of
-/// 80 GiB.
-#[test]
-fn a_call_heavy_block_past_the_target_is_refused() {
-    let gib = 1u64 << 30;
-    let plan = |work| MemoryPlan::new(work, 30 * gib, 30 * gib, 0, 26 * gib, 80 * gib).held();
-    assert!(
-        plan(Workload::cycles(24_117_248))
-            .check_target(80 * gib)
-            .is_ok()
-    );
-    let counted = plan(Workload {
-        cycles: 24_117_248,
-        keccak_rnd: 12,
-        call_groups: 92,
-        ..Workload::default()
-    });
-    let why = format!("{:?}", counted.check_target(80 * gib).unwrap_err());
-    assert!(why.contains("is past the host's target"), "{why}");
 }
 
 #[test]

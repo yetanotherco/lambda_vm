@@ -42,7 +42,7 @@ fn the_plan_reads_the_stated_tables_and_charges_only_its_own_prove() {
     let (work, charged) = prove(&Deviations::default());
     if options.calibrated_memory(&format) {
         let work = work.expect("the plan ran");
-        assert!(work.cycles > 0 && work.keccak_rnd > 0, "{work:?}");
+        assert!(work.cycles > 0 && work.tables.priced(), "{work:?}");
         assert!(charged);
         eprintln!("one card: planned from {work:?}");
     } else {
