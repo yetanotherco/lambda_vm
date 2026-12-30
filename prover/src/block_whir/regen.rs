@@ -855,10 +855,12 @@ impl MemoryPlan {
 /// Proves on one card, each on the smallest host its forecast admitted it to and in
 /// a process of its own: what was proved, whether the costs were fitted to it, cycles in
 /// units of 0.1 M, the tables the header stated, its page tables, the pool in GiB, and the
-/// readings: the peak and the held columns in GiB, level 1's program in M instructions.
+/// readings: the peak and the held columns in GiB, level 1's program in M instructions,
+/// and the resident set at phase A's end in GiB. Read with the pool's room given back
+/// between arenas.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
+const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 32] = [
     (
         "mainnet 26676352",
         true,
@@ -866,9 +868,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256 1, ARITH256_DIV 1, BN254 1, BRANCH 5, BSWAP64 2, BYTEWISE 5, COPY_W 3, CPU 69, CPU32 1, DVRM 1, ECDAS 3, ECDAS_BN254 1, ECREC_W 1, EQ 5, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 54, KECCAK_W 2, LT 5, MEMW_R 2, MEMW_W 5, MEM_LOAD2W 1, MEM_LOAD8 15, MEM_LOADW 3, MEM_STORE2W 1, MEM_STORE8 11, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 5",
         177,
         12,
-        30.9,
+        27.6,
         12.23,
         18.72,
+        19.7,
     ),
     (
         "mainnet 26682213",
@@ -876,10 +879,11 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         1887,
         "ARITH256 1, ARITH256_DIV 1, BN254 1, BRANCH 6, BSWAP64 6, BYTEWISE 6, COPY_W 2, CPU 90, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, ECREC_W 1, EQ 6, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 146, KECCAK_W 4, LT 6, MEMW_R 3, MEMW_W 4, MEM_LOAD2W 1, MEM_LOAD8 18, MEM_LOADW 4, MEM_STORE2W 1, MEM_STORE8 14, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 6",
         136,
-        16,
-        46.1,
+        15,
+        41.8,
         15.20,
         35.57,
+        22.0,
     ),
     (
         "mainnet 26691670",
@@ -888,9 +892,34 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256 1, ARITH256_DIV 1, BN254 1, BRANCH 9, BSWAP64 8, BYTEWISE 7, COPY_W 2, CPU 130, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, ECREC_W 1, EQ 9, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 190, KECCAK_W 4, LT 7, MEMW_R 3, MEMW_W 4, MEM_LOAD2W 1, MEM_LOAD8 28, MEM_LOADW 6, MEM_STORE2W 1, MEM_STORE8 23, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 8",
         110,
         19,
-        61.4,
+        56.5,
         21.34,
         47.69,
+        29.1,
+    ),
+    (
+        "mainnet 26617683",
+        true,
+        471,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 84, BN254 1, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 2, CPU 23, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, ECREC_W 1, EQ 2, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 27, KECCAK_W 1, LT 2, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 5, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
+        128,
+        15,
+        42.6,
+        20.29,
+        27.34,
+        43.3,
+    ),
+    (
+        "mainnet 26617684",
+        true,
+        681,
+        "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 38, BRANCH 3, BSWAP64 1, BYTEWISE 3, COPY_W 2, CPU 33, CPU32 1, DVRM 1, ECDAS 2, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 30, KECCAK_W 1, LT 3, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 7, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 5, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 3",
+        134,
+        13,
+        33.6,
+        13.14,
+        18.2,
+        29.6,
     ),
     (
         "mainnet 26617688",
@@ -899,9 +928,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 183, BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 12, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 12, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 2, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         99,
         22,
-        72.5,
+        70.7,
         36.71,
         46.16,
+        69.5,
     ),
     (
         "blspair, 60 M gas",
@@ -910,9 +940,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 3, BSWAP64 1, BYTEWISE 1, COPY_W 21, CPU 85, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, FP2_381 59, FP381 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 2, MEMW_R 34, MEMW_W 294, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         80,
         23,
-        79.4,
+        76.2,
         46.14,
         38.84,
+        76.2,
     ),
     (
         "blsg2msm, 60 M gas",
@@ -921,9 +952,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 7, BSWAP64 1, BYTEWISE 2, COPY_W 66, CPU 86, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, FP2_381 41, FP381 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 2, MEMW_R 27, MEMW_W 246, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         74,
         23,
-        78.4,
+        75.4,
         43.20,
         38.59,
+        75.3,
     ),
     (
         "keccak4k, 30 M gas",
@@ -932,9 +964,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 4, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 421, KECCAK_W 9, LT 1, MEMW_R 1, MEMW_W 10, MEM_LOAD2W 1, MEM_LOAD8 1, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 1, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         66,
         21,
-        68.2,
+        68.1,
         2.97,
         66.85,
+        27.9,
     ),
     (
         "ecrecover, 60 M gas",
@@ -943,9 +976,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 1, CPU 14, CPU32 1, DVRM 1, ECDAS 121, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 1, MEMW_R 1, MEMW_W 1, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         65,
         14,
-        43.5,
+        42.0,
         11.72,
         12.94,
+        42.1,
     ),
     (
         "bnpair, 30 M gas",
@@ -954,9 +988,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 1, BSWAP64 1, BYTEWISE 1, COPY_W 17, CPU 80, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 1, FP254 1, FP2_254 36, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 1, MEMW_R 19, MEMW_W 124, MEM_LOAD2W 1, MEM_LOAD8 13, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 13, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         68,
         16,
-        47.9,
+        44.3,
         26.55,
         24.43,
+        44.3,
     ),
     (
         "mcopy, 60 M gas",
@@ -964,10 +999,11 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         461,
         "BRANCH 4, BSWAP64 1, BYTEWISE 1, COPY_W 74, CPU 22, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 4, MEMW_W 74, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         66,
-        14,
-        39.5,
+        13,
+        36.8,
         14.60,
         16.63,
+        36.9,
     ),
     (
         "loop: div2",
@@ -975,10 +1011,11 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         2506,
         "BRANCH 15, BYTEWISE 15, COPY_W 1, CPU 120, CPU32 1, DVRM 30, EQ 15, LT 30, MEMW_R 1, MEMW_W 1, MEM_STORE8 1, MUL 60",
         2,
-        19,
-        52.1,
+        18,
+        47.5,
         20.20,
         41.50,
+        44.5,
     ),
     (
         "sha256, 15 M gas",
@@ -987,9 +1024,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 3, BSWAP64 1, BYTEWISE 4, COPY_W 2, CPU 40, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 2, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 8, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 7, MEM_STOREW 1, MUL 1, SHA256 2, SHA256_ROUND 68, SHA256_SCHEDULE 51, SHIFT 3",
         65,
         14,
-        34.7,
+        34.1,
         8.44,
         36.80,
+        24.3,
     ),
     (
         "bnadd, 60 M gas",
@@ -998,9 +1036,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 9, BSWAP64 2, BYTEWISE 42, COPY_W 5, CPU 204, CPU32 3, DVRM 1, ECDAS 1, ECREC_W 1, EQ 7, FP254 15, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 7, MEMW_R 14, MEMW_W 27, MEM_LOAD2W 3, MEM_LOAD8 37, MEM_LOADW 4, MEM_STORE2W 4, MEM_STORE8 28, MEM_STOREW 2, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 28",
         65,
         22,
-        61.2,
+        56.8,
         35.32,
         33.39,
+        46.1,
     ),
     (
         "loop: lb",
@@ -1009,9 +1048,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 15, BYTEWISE 15, COPY_W 1, CPU 120, CPU32 1, EQ 15, MEMW_R 1, MEMW_W 1, MEM_LOADW 30, MEM_STORE8 1, MEM_STOREW 15",
         2,
         14,
-        34.7,
+        30.4,
         18.02,
         21.34,
+        23.2,
     ),
     (
         "mulmod, 60 M gas",
@@ -1019,10 +1059,11 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         5107,
         "ARITH256 6, BRANCH 15, BSWAP64 1, BYTEWISE 8, COPY_W 1, CPU 244, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 12, MEMW_R 6, MEMW_W 16, MEM_LOAD2W 1, MEM_LOAD8 75, MEM_LOADW 6, MEM_STORE2W 1, MEM_STORE8 63, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 10",
         63,
-        25,
-        68.0,
+        26,
+        60.5,
         39.28,
         33.78,
+        47.2,
     ),
     (
         "mainnet 26622169",
@@ -1031,9 +1072,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256 1, ARITH256_DIV 1, BRANCH 6, BSWAP64 9, BYTEWISE 5, COPY_W 3, CPU 114, CPU32 1, DVRM 1, ECDAS 3, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 23, KECCAK_W 1, LT 9, MEMW_R 3, MEMW_W 4, MEM_LOAD2W 2, MEM_LOAD8 22, MEM_LOADW 4, MEM_STORE2W 1, MEM_STORE8 18, MEM_STOREW 1, MUL 7, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 6",
         120,
         14,
-        38.2,
+        34.4,
         18.95,
         22.56,
+        28.0,
     ),
     (
         "mainnet 26617686",
@@ -1042,9 +1084,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256 1, ARITH256_DIV 1, BLAKE2B 1, BLAKE2B_ROUND 122, BN254 1, BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 2, CPU 18, CPU32 1, DVRM 1, ECDAS 2, ECDAS_BN254 1, EQ 2, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 19, LT 2, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 4, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 3, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
         111,
         18,
-        54.0,
+        52.4,
         26.79,
         34.53,
+        52.3,
     ),
     (
         "mainnet 26692015",
@@ -1053,9 +1096,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256 1, BRANCH 11, BSWAP64 11, BYTEWISE 8, COPY_W 1, CPU 156, CPU32 1, DVRM 1, ECDAS 1, EQ 10, JUMPDEST 1, KECCAK_RND 244, LT 8, MEMW_R 4, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 34, MEM_LOADW 7, MEM_STORE2W 1, MEM_STORE8 29, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
         67,
         22,
-        70.0,
+        64.3,
         25.32,
         59.58,
+        32.8,
     ),
     (
         "loop: divld",
@@ -1064,9 +1108,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 10, COPY_W 1, CPU 115, CPU32 10, DVRM 10, EQ 10, LT 10, MEMW_R 29, MEMW_W 1, MEM_LOAD8 10, MEM_LOADW 10, MEM_STORE8 10, MEM_STOREW 10, MUL 29",
         2,
         17,
-        48.6,
+        44.3,
         21.26,
         33.89,
+        41.6,
     ),
     (
         "loop: low",
@@ -1075,9 +1120,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 1, BYTEWISE 1, COPY_W 1, CPU 6, CPU32 2, DVRM 1, EQ 1, LT 2, MEMW_R 4, MEMW_W 1, MEM_LOADW 1, MEM_STORE8 1, MEM_STOREW 1, MUL 3, SHIFT 1",
         2,
         6,
-        10.0,
+        9.8,
         1.42,
         2.71,
+        9.8,
     ),
     (
         "loop: mixed",
@@ -1086,9 +1132,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 5, BYTEWISE 5, COPY_W 1, CPU 72, CPU32 13, DVRM 9, EQ 5, LT 13, MEMW_R 38, MEMW_W 1, MEM_LOADW 5, MEM_STORE8 5, MEM_STOREW 5, MUL 26, SHIFT 5",
         2,
         15,
-        38.6,
+        35.0,
         14.30,
         30.80,
+        32.6,
     ),
     (
         "loop: r2low",
@@ -1097,9 +1144,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 2, COPY_W 1, CPU 15, CPU32 2, DVRM 2, EQ 2, LT 2, MEMW_R 5, MEMW_W 1, MEM_LOADW 2, MEM_STORE8 2, MUL 5",
         2,
         7,
-        13.0,
+        12.5,
         2.98,
         4.58,
+        12.4,
     ),
     (
         "loop: r2mix",
@@ -1108,9 +1156,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 12, COPY_W 1, CPU 158, CPU32 12, EQ 12, LT 12, MEMW_R 34, MEMW_W 1, MEM_LOADW 12, MEM_STORE8 1, MEM_STOREW 12, MUL 12, SHIFT 12",
         2,
         18,
-        50.6,
+        46.0,
         26.32,
         32.12,
+        42.1,
     ),
     (
         "loop: word",
@@ -1119,9 +1168,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 11, COPY_W 1, CPU 98, CPU32 34, EQ 9, LT 9, MEMW_R 101, MEMW_W 1, MEM_LOAD8 9, MEM_STORE8 1, MUL 9, SHIFT 9",
         2,
         19,
-        56.7,
+        52.9,
         23.24,
         49.44,
+        44.4,
     ),
     (
         "exp + keccak4k + bnpair + ecrecover, 60 M gas",
@@ -1130,9 +1180,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 3, BSWAP64 1, BYTEWISE 9, COPY_W 9, CPU 152, CPU32 3, DVRM 1, ECDAS 31, ECREC_W 1, EQ 4, FP254 1, FP2_254 18, JUMPDEST 1, KECCAK_RND 211, KECCAK_W 5, LT 16, MEMW_R 15, MEMW_W 67, MEM_LOAD2W 1, MEM_LOAD8 9, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 8, MEM_STOREW 1, MUL 30, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 6",
         67,
         26,
-        85.1,
+        79.0,
         31.38,
         68.49,
+        52.3,
     ),
     (
         "sdiv + ecrecover + bnmul + blsadd, 60 M gas",
@@ -1144,6 +1195,7 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         40.4,
         21.96,
         19.60,
+        35.9,
     ),
     (
         "blsg2msm + div + identity + modexp256, 60 M gas",
@@ -1152,9 +1204,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256_DIV 3, ARITH256_WIDE 4, BRANCH 10, BSWAP64 1, BYTEWISE 6, COPY_W 31, CPU 127, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, FP2_381 11, FP381 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 7, MEMW_R 14, MEMW_W 96, MEM_LOAD2W 1, MEM_LOAD8 24, MEM_LOADW 3, MEM_STORE2W 1, MEM_STORE8 22, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 8",
         68,
         18,
-        55.0,
+        50.8,
         31.47,
         28.20,
+        45.9,
     ),
     (
         "blsmsm + mulmod + keccak4k + mcopy, 60 M gas",
@@ -1163,9 +1216,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "ARITH256 2, BRANCH 6, BSWAP64 1, BYTEWISE 5, COPY_W 29, CPU 109, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, FP381 23, JUMPDEST 1, KECCAK_RND 211, KECCAK_W 5, LT 4, MEMW_R 15, MEMW_W 87, MEM_LOAD2W 1, MEM_LOAD8 26, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 21, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 3",
         68,
         22,
-        71.8,
+        68.4,
         28.53,
         57.98,
+        47.6,
     ),
     (
         "keccak4k + ecrecover + mcopy, 45 M gas",
@@ -1174,9 +1228,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BRANCH 2, BSWAP64 1, BYTEWISE 1, COPY_W 19, CPU 11, CPU32 1, DVRM 1, ECDAS 31, ECREC_W 1, EQ 1, JUMPDEST 1, KECCAK_RND 211, KECCAK_W 5, LT 1, MEMW_R 1, MEMW_W 24, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 1",
         66,
         14,
-        47.2,
+        46.9,
         8.24,
         40.10,
+        28.0,
     ),
     (
         "kzg + bnadd + keccak32 + bnmul, 60 M gas",
@@ -1185,9 +1240,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
         "BN254 1, BRANCH 5, BSWAP64 3, BYTEWISE 13, COPY_W 3, CPU 89, CPU32 1, DVRM 1, ECDAS 1, ECDAS_BN254 8, ECREC_W 1, EQ 5, FP254 4, FP381 1, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 4, MEMW_R 5, MEMW_W 8, MEM_LOAD2W 1, MEM_LOAD8 18, MEM_LOADW 3, MEM_STORE2W 2, MEM_STORE8 13, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 9",
         65,
         12,
-        30.4,
+        27.2,
         15.32,
         14.63,
+        24.4,
     ),
 ];
 
@@ -1204,19 +1260,28 @@ fn cost_of(tables: &str, pages: u64) -> TableCost {
 }
 
 /// ★ Each prove's forecast is above its peak and not far above, whether or not the
-/// costs were fitted to it, and so are its held columns and level 1's program: a
-/// price that is wrong either way fails here.
+/// costs were fitted to it, and so are its held columns, level 1's program and what
+/// the finish has touched by phase A's end. The finish outweighs level 1 in few proves,
+/// so its mean over all of them is held too: a finish cost halved or doubled moves it
+/// for every kind that has weight in these proves. A change of those costs has to
+/// read phase A again, and state the new mean.
 #[test]
 fn the_costs_match_every_measured_prove() {
     let gib = 1u64 << 30;
-    let mut outside = 0;
-    for (name, fitted, _, tables, pages, pool, peak, held, level1) in PROVES {
+    let (mut outside, mut finishes) = (0, 0.0);
+    for (name, fitted, _, tables, pages, pool, peak, held, level1, phase_a) in PROVES {
         let cost = cost_of(tables, pages);
         let over = tables_hold(cost, pool * gib, pool * gib) as f64 / GIB - peak;
         assert!(
-            (0.0..14.0).contains(&over),
+            (1.5..17.5).contains(&over),
             "{name}: {over:.1} over the peak"
         );
+        // Phase A's end alone: no level 1, and no margin.
+        let finish = TableCost { level1: 0, ..cost };
+        let over = (tables_hold(finish, pool * gib, pool * gib) - TABLES_MARGIN) as f64 / GIB;
+        let over = over - phase_a;
+        finishes += over;
+        assert!((-0.2..15.5).contains(&over), "{name}: the finish {over:.1}");
         // The fit never reads under a prove it was fitted to.
         let least = if fitted { -0.05 } else { -1.0 };
         let over = cost.held as f64 / 1024.0 - held;
@@ -1225,8 +1290,13 @@ fn the_costs_match_every_measured_prove() {
         assert!((least..5.5).contains(&over), "{name}: level 1 {over:.1}");
         outside += usize::from(!fitted);
     }
+    let mean = finishes / PROVES.len() as f64;
     assert!(
-        outside >= 12,
+        (4.97..5.07).contains(&mean),
+        "the finish {mean:.3} on average"
+    );
+    assert!(
+        outside >= 15,
         "{outside} proves the costs were not fitted to"
     );
 }
@@ -1342,7 +1412,7 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
     assert_eq!(cost_of(&ones, 0), TableCost::default());
     for kind in FIRST_HELD {
         let one = format!("{kind} 1");
-        let read = |prove: &&(_, bool, _, &str, _, _, _, _, _)| {
+        let read = |prove: &&(_, bool, _, &str, _, _, _, _, _, _)| {
             prove.1 && prove.3.split(", ").any(|table| table == one)
         };
         assert!(PROVES.iter().any(|prove| read(&prove)), "{kind}: not read");
