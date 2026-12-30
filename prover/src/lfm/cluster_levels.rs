@@ -4347,6 +4347,17 @@ impl WList {
         self.digest
     }
 
+    /// An entry for each distinct wrap shape, the first of the list that has it.
+    pub(crate) fn shapes(&self) -> Vec<&super::designb_tier::TierEntry> {
+        let mut shapes: Vec<&super::designb_tier::TierEntry> = Vec::new();
+        for e in self.entries() {
+            if !shapes.iter().any(|s| s.last == e.last) {
+                shapes.push(e);
+            }
+        }
+        shapes
+    }
+
     fn entry_of(e: &super::designb_tier::TierEntry) -> super::l1_catalog::Entry {
         super::l1_catalog::Entry {
             id: w_digest(&e.upper_ids[0]),
@@ -5254,6 +5265,43 @@ pub(crate) fn w_release_leaf_of_rows(
     Ok(leaf_child(plan, &build))
 }
 
+/// The range leaf of rows by chip `rows` with no block behind it, as the child a wrap is built over: the
+/// format's plan bits, and `bound` for the statement a block's leaf is bound to, which no upper level's
+/// program reads.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn leaf_of_rows(
+    bits: &WPlanBits,
+    rows: [usize; super::compiler::NUM_CHIPS],
+    bound: Commitment,
+) -> Result<WlfmChild, String> {
+    let rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: bits.greedy_lean_tail,
+        lean_tail: levels::level_lean_tail(1),
+        real: rows,
+        width: super::compiler::emit_rows(&[], 0, 0)
+            .into_array()
+            .map(|b| b.width),
+    };
+    let build = levels::build_level_shape(
+        &rows,
+        bits.rounds,
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some(bound),
+    )?;
+    Ok(WlfmChild {
+        artifacts: build.artifacts.without_columns(),
+        num_public_words: bits.child_layout.total(),
+        cap_mux: bits.cap_mux,
+    })
+}
+
+/// The public words of a range leaf.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn leaf_words() -> usize {
+    WPlanBits::of_format().child_layout.total()
+}
+
 /// Design W's release from rows: the plan of block `input` (two or more ranges under
 /// `topology`), its leaf count, and its W plan bits (the release holds them equal to its range
 /// files').
@@ -5271,14 +5319,15 @@ pub(crate) fn w_release_anchor(
 
 /// Design W's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
 /// join of catalog legs and the levels above it built on the host as the prover's, keyed by the
-/// wraps' shapes. With `old`, a rebuild of that entry: its last level is held to it.
+/// wraps' shapes. `None` for a pair whose chain goes on past level 4: no entry states one. With `old`, a
+/// rebuild of that entry: its last level is held to it.
 pub(crate) fn w_release_join(
     bits: &WPlanBits,
     wraps: &[WlfmArtifacts],
     list: &WList,
     compression: ProofCompression,
     old: Option<super::designb_tier::OldEntry<'_>>,
-) -> Result<super::designb_tier::TierEntry, String> {
+) -> Result<Option<super::designb_tier::TierEntry>, String> {
     let (stop, last) = (compression.stop(), compression.last());
     let children: Vec<WlfmChild> = wraps.iter().map(|a| w_wrap_child(bits, a)).collect();
     let key = w_wraps_key(wraps);
@@ -5318,6 +5367,9 @@ pub(crate) fn w_release_join(
             "W RELEASE level 4: {}",
             levels::chain_census(&level.build.artifacts)?
         );
+        if level.build.artifacts.prep == WlfmPrep::Closing {
+            return Ok(None);
+        }
         let kind = levels::ChainKind::after(&child.artifacts);
         holds_old(&level.program, 4, kind)?;
         upper_ids.push(level.build.artifacts.program_id);
@@ -5330,7 +5382,7 @@ pub(crate) fn w_release_join(
             top.prep
         ));
     }
-    Ok(super::designb_tier::TierEntry {
+    Ok(Some(super::designb_tier::TierEntry {
         l1: key,
         levels: levels_n,
         upper_ids,
@@ -5340,7 +5392,25 @@ pub(crate) fn w_release_join(
             .iter()
             .flat_map(|s| s.roots.iter().copied())
             .collect(),
-    })
+    }))
+}
+
+/// The wraps the list entries `entries` state, each held to its identity: from its shape and closing roots.
+pub(crate) fn w_wraps_of(
+    entries: &[&super::designb_tier::TierEntry],
+) -> Result<Vec<WlfmArtifacts>, String> {
+    entries
+        .iter()
+        .map(|e| {
+            WList::check_entry(e)?;
+            levels::tier_closing_artifacts(
+                &e.last,
+                e.last_roots.clone(),
+                ProofCompression::Four.last(),
+                2,
+            )
+        })
+        .collect()
 }
 
 /// ★ The release: design W's range entry `old` rebuilt from its key (a pair of wrap shapes) and the
@@ -5356,12 +5426,7 @@ pub(crate) fn w_range_entry_of_list(
     leaves: usize,
     compression: ProofCompression,
 ) -> Result<super::designb_tier::TierEntry, String> {
-    let mut shapes: Vec<&super::designb_tier::TierEntry> = Vec::new();
-    for e in list.entries() {
-        if !shapes.iter().any(|s| s.last == e.last) {
-            shapes.push(e);
-        }
-    }
+    let shapes = list.shapes();
     if leaves != 2 {
         return Err(format!("a W range entry is a pair of wraps, not {leaves}"));
     }
@@ -5370,19 +5435,8 @@ pub(crate) fn w_range_entry_of_list(
         .flat_map(|a| shapes.iter().map(move |b| (*a, *b)))
         .find(|(a, b)| w_pair_key(&[a.last.clone(), b.last.clone()]) == old.entry.l1)
         .ok_or("no pair of the W list's wraps has the entry's key")?;
-    let wraps = [a, b]
-        .into_iter()
-        .map(|e| {
-            WList::check_entry(e)?;
-            levels::tier_closing_artifacts(
-                &e.last,
-                e.last_roots.clone(),
-                ProofCompression::Four.last(),
-                2,
-            )
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    w_release_join(bits, &wraps, list, compression, Some(old))
+    w_release_join(bits, &w_wraps_of(&[a, b])?, list, compression, Some(old))?
+        .ok_or_else(|| "the pair's chain goes on past level 4".into())
 }
 
 /// Design W's verifier after the leaves: each leaf's identity after the leaves' digests (as the

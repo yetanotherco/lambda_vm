@@ -144,24 +144,29 @@ pub(crate) fn excess(
 /// 2^(k/8) in thousandths.
 const EIGHTHS: [usize; 8] = [1000, 1091, 1189, 1297, 1414, 1542, 1682, 1834];
 
-/// Sizes for any mix of tables, by rows a chip: a run of so many groups with 3 or 4 polynomials each and
-/// 2/8 or 5/8 of the tables' part that goes with that many groups. The groups go up in steps of 2^(1/8)
-/// to 256, then of 2^(1/4) to the cap.
-fn coarse_sizes() -> Vec<Rows> {
+/// Sizes for any mix of tables, by rows a chip: for 2^(step/8) groups, each of `steps` up to the cap, a run
+/// of that many groups with so many polynomials each and so many eighths of the tables' part that goes with
+/// them, for each of `mixes`.
+fn sizes_by_groups(steps: impl Fn(usize) -> bool, mixes: &[(usize, usize)]) -> Vec<Rows> {
     let mut out = Vec::new();
-    for step in (0..=8 * BLOCK_MAX_GROUPS.ilog2() as usize).filter(|s| *s <= 64 || s % 2 == 0) {
+    for step in (0..=8 * BLOCK_MAX_GROUPS.ilog2() as usize).filter(|s| steps(*s)) {
         let groups = EIGHTHS[step % 8] << (step / 8);
-        for polynomials in [3, 4] {
-            for eighths in [2, 5] {
-                out.push(std::array::from_fn(|c| {
-                    let group = PARTS.group[c] + polynomials * PARTS.polynomial[c];
-                    let tables = PARTS.tables[c] * eighths / 8 * groups / BLOCK_MAX_GROUPS;
-                    PARTS.once[c] + (group * groups + tables) / 1000
-                }));
-            }
+        for (polynomials, eighths) in mixes {
+            out.push(std::array::from_fn(|c| {
+                let group = PARTS.group[c] + polynomials * PARTS.polynomial[c];
+                let tables = PARTS.tables[c] * eighths / 8 * groups / BLOCK_MAX_GROUPS;
+                PARTS.once[c] + (group * groups + tables) / 1000
+            }));
         }
     }
     out
+}
+
+/// The one-card sizes for any mix of tables: 3 or 4 polynomials a group and 2/8 or 5/8 of the tables' part.
+/// The groups go up in steps of 2^(1/8) to 256, then of 2^(1/4) to the cap.
+fn coarse_sizes() -> Vec<Rows> {
+    let steps = |s| s <= 64 || s % 2 == 0;
+    sizes_by_groups(steps, &[(3, 2), (3, 5), (4, 2), (4, 5)])
 }
 
 /// Sizes where Ethereum blocks lie, on the rungs the format cuts a level's tables to
@@ -210,6 +215,42 @@ pub(crate) fn sizes() -> Vec<Rows> {
     out.push(MOST_ROWS);
     out
 }
+
+/// The [`block_sizes`], by place, that the two-card list leaves out: those whose wrap's shape at most two
+/// sizes of the list have. Each of the 14 shapes would add about 100 pairs to the pair file to spare a few
+/// halves some padding. `two_card_rare_sizes` prints them again.
+const TWO_CARD_RARE: [usize; 20] = [
+    69, 75, 248, 249, 483, 643, 644, 657, 658, 661, 662, 722, 731, 737, 738, 747, 748, 752, 753,
+    754,
+];
+
+/// The sizes the two-card list has an entry for, by rows a chip of ONE card's level 1, a range leaf, which
+/// verifies its own groups and reads the roots of all: for any mix of tables a size each time the groups
+/// double, the one-card sizes for Ethereum blocks but the rare ones, and [`MOST_ROWS`]. A leaf has a public
+/// word more than a whole run, its share of the sum.
+///
+/// That no leaf passes [`MOST_ROWS`] is not proved, as for a whole run. A leaf counted has fewer rows in
+/// every chip than the whole run it is a part of, for 12 statements at the format's caps and 61 planned runs,
+/// each split at up to 5 places, down to one group on a card.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn two_card_sizes() -> Vec<Rows> {
+    let kept = |(i, rows)| (!TWO_CARD_RARE.contains(&i)).then_some(rows);
+    let mut out = two_card_sizes_with(kept);
+    for rows in &mut out {
+        rows[PUBLIC] = LEAF_PUBLIC;
+    }
+    out
+}
+
+fn two_card_sizes_with(kept: impl Fn((usize, Rows)) -> Option<Rows>) -> Vec<Rows> {
+    let mut out = sizes_by_groups(|s| s % 8 == 0, &[(4, 5)]);
+    out.extend(block_sizes().into_iter().enumerate().filter_map(kept));
+    out.push(MOST_ROWS);
+    out
+}
+
+/// A range leaf's public words: the four of a whole run's level 1 and the leaf's share of the sum.
+const LEAF_PUBLIC: usize = PARTS.once[PUBLIC] + 1;
 
 /// The VM's files, each with its digest ([`TierFile::digest`]).
 const FILES: [(ProofCompression, &[u8], [u8; 32]); 4] = [
@@ -510,4 +551,64 @@ fn a_large_programs_run_is_under_the_bound_and_has_an_entry() {
     assert_eq!(excess(&rows, (groups, polynomials, tables)), None);
     let without = (groups - 1, polynomials, tables);
     assert!(excess(&rows, without).is_some(), "{without:?}: {rows:?}");
+}
+
+/// ★ The sizes left out of the two-card list are the ones its rule names: with every size in, at most two
+/// have their wrap's shape. Each wrap's program is made and its tables laid out, nothing committed.
+#[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
+#[test]
+#[ignore = "lays out 767 wraps: about 10 GB, minutes on a many-core machine"]
+fn two_card_rare_sizes() {
+    use super::cluster_levels::{W_WRAP_PROFILE, WPlanBits, leaf_of_rows, w_wrap_prebuild};
+    use super::designb_tier::{level1_tier, tier_bytes};
+    use super::l1_key::LastShape;
+    let sizes = two_card_sizes_with(|(_, rows)| Some(rows));
+    let (dense, bits) = (block_sizes().len(), WPlanBits::of_format());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let made = std::sync::Mutex::new(vec![(Vec::new(), Vec::new()); sizes.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(rows) = sizes.get(i) else { break };
+                    let mut rows = *rows;
+                    rows[PUBLIC] = LEAF_PUBLIC;
+                    let leaf = leaf_of_rows(&bits, rows, crate::b2h::from32([0; 32])).unwrap();
+                    let (_, pre) = w_wrap_prebuild(&leaf, &bits, W_WRAP_PROFILE).unwrap();
+                    let keys = (
+                        tier_bytes(&level1_tier(&leaf.artifacts)),
+                        tier_bytes(&LastShape::of(pre.artifacts())),
+                    );
+                    made.lock().unwrap()[i] = keys;
+                }
+            });
+        }
+    });
+    let made = made.into_inner().unwrap();
+    let mut by_shape = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    for (leaf, shape) in &made {
+        by_shape.entry(shape).or_default().insert(leaf);
+    }
+    let first = sizes.len() - 1 - dense;
+    let rare: Vec<usize> = (0..dense)
+        .filter(|i| by_shape[&made[first + i].1].len() <= 2)
+        .collect();
+    assert_eq!(rare, TWO_CARD_RARE);
+}
+
+/// ★ A wrap's entry is a function of its leaf's tables alone: the same for two statements the leaf could
+/// be bound to, and the leaf itself is not.
+#[cfg(all(test, feature = "designb-v3", not(feature = "blake2b-320")))]
+#[test]
+fn an_entry_does_not_depend_on_the_leafs_statement() {
+    use super::cluster_levels::{WPlanBits, leaf_of_rows, w_release_wrap};
+    let bits = WPlanBits::of_format();
+    let [a, b] = [1u8, 2].map(|n| {
+        let leaf = leaf_of_rows(&bits, two_card_sizes()[0], crate::b2h::from32([n; 32])).unwrap();
+        let entry = w_release_wrap(&bits, &leaf).unwrap().0;
+        (leaf.artifacts.program_id, entry)
+    });
+    assert_ne!(a.0, b.0);
+    assert!(a.1 == b.1);
 }

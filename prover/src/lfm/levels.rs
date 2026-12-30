@@ -647,6 +647,9 @@ fn w_leaf_cover(
     rounds: Option<u8>,
     i: usize,
 ) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    if OWN_TIERS.get() {
+        return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
+    }
     match super::cluster_levels::w_list_file()? {
         None => Ok(super::wlfm::canon_tiers::Mode::Tier(i)),
         Some(file) => cover_in(file, "range leaf", rows, levers, rounds, i),
