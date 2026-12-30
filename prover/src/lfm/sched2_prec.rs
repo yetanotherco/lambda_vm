@@ -209,6 +209,7 @@ fn group_stamps(
             first,
             leaves: &leaves,
             rec: &gp.rec,
+            slots: gp.slots(),
             recipes: &recipes,
             lane0: &lane0,
             arg: &arg,
@@ -486,6 +487,43 @@ mod tests {
             e.contains("address 2") && e.contains("recording only"),
             "{e}"
         );
+    }
+
+    /// ★ The literal lanes that a walked group holds beside its record reach the templates cut from its
+    /// calls. A call without one is only left out of a bundle, with a reason, and never fails.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn a_groups_own_lanes_reach_its_calls_templates() {
+        use super::super::super::super::whir_block::lean_plan::release_table;
+        use super::super::super::tests::Spec;
+        use super::{BTreeMap, Ctx, Disk, PartsOf, closed_cuts};
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        let plan = super::super::super::verify::tests::plan_of_spec(&elf, &Spec::Gov { h: 0 });
+        let (rom, dmap, memo, scratch) = Default::default();
+        let mask = super::super::super::mult_mask();
+        let ctx = Ctx {
+            rom: &rom,
+            dmap: &dmap,
+            memo: &memo,
+            mask: &mask,
+            table: release_table(plan.elf_bytes()).expect("a shape table"),
+            scratch: &scratch,
+            learn: false,
+            lean: false,
+            disk: Disk::None,
+            capture: false,
+            kc: super::super::KcWalk::Apart,
+        };
+        let cuts = closed_cuts(&ctx, &plan, PartsOf::Closed, true).expect("the cuts");
+        let (mut with, mut why) = (0usize, BTreeMap::<&str, usize>::new());
+        for (_, label, s) in cuts.into_iter().flat_map(|c| c.2) {
+            match s {
+                Ok(s) => with += usize::from(s.has_lanes()),
+                Err(e) => *why.entry(e).or_default() += usize::from(!label.is_empty()),
+            }
+        }
+        assert!(with > 0, "no template with a literal lane: {why:?}");
+        assert!(!why.contains_key("a missing literal lane"), "{why:?}");
     }
 
     /// A recorded cut is the piece cut's runs of leaves of one span: a live span its exact key, a

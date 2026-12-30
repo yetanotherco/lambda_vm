@@ -240,6 +240,12 @@ impl StampCall {
 }
 
 impl Stamp {
+    /// Whether a leaf of the template holds a literal lane.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(super) fn has_lanes(&self) -> bool {
+        !self.lits.is_empty()
+    }
+
     /// Whether a call with these port addresses has this form's leaves (`abs`: a release constant
     /// or the zero cell).
     pub(crate) fn fits(&self, ports: &[u64], abs: impl Fn(u64) -> bool) -> bool {
@@ -901,9 +907,10 @@ pub(super) struct Emission<'a> {
     pub(super) first: u64,
     /// Its leaves (instruction ranges).
     pub(super) leaves: &'a [(usize, usize)],
-    /// The walk's record of the group, its leaves in recipe form and each leaf's first literal
-    /// lane.
+    /// The walk's record of the group, the group's literal lanes (its record may be without them:
+    /// [`GroupPart::slots`]), its leaves in recipe form and each leaf's first literal lane.
     pub(super) rec: &'a GroupRec,
+    pub(super) slots: &'a [u64],
     pub(super) recipes: &'a [(u128, Vec<Rc>)],
     pub(super) lane0: &'a [usize],
     /// An argument recipe's address.
@@ -965,7 +972,7 @@ pub(super) fn of_call(
                 Rc::Val(0) if x == 0 => Rc::Val(0),
                 Rc::Slot(_) => {
                     lane += 1;
-                    Rc::Slot(*e.rec.slots.get(lane - 1).ok_or("a missing literal lane")?)
+                    Rc::Slot(*e.slots.get(lane - 1).ok_or("a missing literal lane")?)
                 }
                 _ => return Err("a recipe of another kind"),
             });
