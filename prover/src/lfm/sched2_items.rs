@@ -1650,6 +1650,16 @@ pub(crate) fn first_item_difference(a: &V3, b: &V3) -> Option<usize> {
     (a.items.len() != b.items.len()).then_some(a.items.len().min(b.items.len()))
 }
 
+/// Part `pi`'s expansion holds the leaves its record counts: the part after it starts there.
+fn held_to_record(pi: usize, leaves: usize, rec: &GroupRec) -> Result<(), String> {
+    if leaves != rec.leaves() {
+        return Err(format!(
+            "layout v3: part {pi}'s record does not expand to its leaves: refused"
+        ));
+    }
+    Ok(())
+}
+
 /// ★ The verifier's items over its walk, one part at a time on each thread: the part's leaves
 /// expanded (a group in `direct` is not), its items made from them ([`part_items`]) and checked to
 /// tile them and to expand to them exactly ([`check_tiles`]), then the leaves dropped, so no two
@@ -1697,11 +1707,7 @@ fn items_by_part(
                 }
                 Some(g) => {
                     expand_group(g, parts.front_end, false, &mut own);
-                    if own.len() != g.rec.leaves() {
-                        return Err(format!(
-                            "layout v3: part {pi}'s record does not expand to its leaves: refused"
-                        ));
-                    }
+                    held_to_record(pi, own.len(), &g.rec)?;
                     (&own, 0, super::pcut::word_kinds(&g.rec))
                 }
             };
@@ -2215,6 +2221,14 @@ pub(crate) mod tests {
             .expect("the items by part");
         assert_eq!(n, checked);
         same_items(&v, &w);
+        // Lists of another length than the groups are refused by both.
+        if let Some((_, fewer)) = cuts.split_last() {
+            let e = items_by_part(parts, fewer, &closed, direct_of(), &reds, &rows).err();
+            assert!(e.expect("refused").contains("direct ones for"));
+            let (d, gs) = (direct_of(), &parts.groups[..]);
+            let e = l1_items_v3(&flats, fewer, &closed, d, gs, Some(&reds), None, &rows).err();
+            assert!(e.expect("refused").contains("closed lists for"));
+        }
         let made: Vec<(usize, &Red)> = v
             .classes
             .iter()
@@ -2386,6 +2400,54 @@ pub(crate) mod tests {
         assert_eq!(joined(&fl[0]).unwrap().tmpls.len(), 1);
         let e = joined(&short).err().expect("refused");
         assert!(e.contains("different templates of the leaf"), "{e}");
+    }
+
+    /// ★ What the checks of one part and of the join refuse, a check over the whole program refuses too:
+    /// neither is a new reason to refuse a statement. Two parts' templates of one leaf with other word
+    /// counts: the tiling over the joined list. An expansion short of its record's count: the cut's
+    /// leaf count where the group has one, and the items' rows, which are held to the shape's.
+    #[test]
+    fn a_parts_refusals_are_the_whole_programs() {
+        let rows = |b: u128| [7, 8].contains(&b).then_some([1; NUM_CHIPS]);
+        let made = |pi: usize, fl: &Flat, at: usize| {
+            part_items((pi, false, fl, at), &[], &[], None, &[], None, None, &rows).unwrap()
+        };
+        let mut short = Flat::default();
+        short.push(7, &[100, 5]);
+        let fl = [parts(6).remove(0), short];
+        let ps = || [made(0, &fl[0], 0), made(1, &fl[1], 6)];
+        for (pi, p) in ps().iter().enumerate() {
+            let own = [(pi, &fl[pi], 0, None)];
+            check_tiles(&p.v.items, &p.tmpls, &own, 6 * pi).expect("each part is its own leaves");
+        }
+        let e = merge_parts(ps().into()).err().expect("refused");
+        assert!(e.contains("different templates of the leaf"), "{e}");
+        // The list as it was joined: the leaf's one template is the first part's.
+        let [a, b] = ps();
+        let first = a.tmpls[0].as_ref().clone();
+        let whole = V3 {
+            items: a.v.items.into_iter().chain(b.v.items).collect(),
+            tmpls: vec![Arc::new(first)],
+            ..V3::default()
+        };
+        let e = whole.check_expansion(&fl).unwrap_err();
+        assert!(e.contains("another body"), "{e}");
+
+        let rec = super::kcclose::test_rec(3);
+        let n = rec.leaves();
+        assert_eq!(held_to_record(1, n, &rec), Ok(()));
+        for leaves in [n - 1, n + 1] {
+            let e = held_to_record(1, leaves, &rec).unwrap_err();
+            assert!(e.contains("does not expand to its leaves"), "{e}");
+            let e = super::pcut::fit_cuts(&[&Some((n, Vec::new()))], &[leaves]).unwrap_err();
+            assert!(e.contains(&format!("cut has {n} leaves")), "{e}");
+        }
+        let totals = |n: usize| {
+            let fl = parts(n);
+            let v = l1_items_v3(&fl, &[], &[], Vec::new(), &[], None, None, &rows).unwrap();
+            v.totals().unwrap()
+        };
+        assert_ne!(totals(5), totals(6));
     }
 
     /// ★ M1 step 2: a held part (a K / C group built directly from its admitted record, its leaves
