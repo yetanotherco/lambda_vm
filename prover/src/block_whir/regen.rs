@@ -851,7 +851,18 @@ impl MemoryPlan {
 /// readings: the peak and the held columns in GiB, level 1's program in M instructions.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 29] = [
+const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 30] = [
+    (
+        "mainnet 26676352",
+        true,
+        1438,
+        "ARITH256 1, ARITH256_DIV 1, BN254 1, BRANCH 5, BSWAP64 2, BYTEWISE 5, COPY_W 3, CPU 69, CPU32 1, DVRM 1, ECDAS 3, ECDAS_BN254 1, ECREC_W 1, EQ 5, FP254 1, FP2_254 1, JUMPDEST 1, KECCAK_RND 54, KECCAK_W 2, LT 5, MEMW_R 2, MEMW_W 5, MEM_LOAD2W 1, MEM_LOAD8 15, MEM_LOADW 3, MEM_STORE2W 1, MEM_STORE8 11, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 5",
+        177,
+        12,
+        30.9,
+        12.23,
+        18.72,
+    ),
     (
         "mainnet 26682213",
         true,
@@ -1235,7 +1246,10 @@ fn a_host_admits_the_blocks_that_fit_it() {
             .held()
             .check_target(target)
     };
+    // 26676352 has 0.3 GiB to spare at 48: charging again a first table the fit
+    // covers ([`FIRST_HELD`]) would refuse it.
     for (name, limit) in [
+        ("mainnet 26676352", 48),
         ("mainnet 26682213", 64),
         ("mainnet 26691670", 80),
         ("mainnet 26622169", 58),
