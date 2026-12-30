@@ -14,7 +14,7 @@ pub(crate) fn leave_a_failed_check() {
 
 /// The reduction of every template from its items (in this block).
 pub(crate) fn reductions(items: &mut [It], tmpls: &[impl AsRef<Tmpl>]) -> Vec<Red> {
-    reductions_but(items, tmpls, &[])
+    reductions_but(items, tmpls, &[], false)
 }
 
 /// A template piece at its low point: the constant per column, one sum per (lane, column).

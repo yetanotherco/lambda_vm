@@ -1145,9 +1145,14 @@ pub(crate) struct EntrySchedule {
     #[cfg(feature = "canon-tiers")]
     pub(crate) v2: Option<super::sched2::units::V2>,
     /// Layout v3 ([`super::L1_ORDER_VERSION`] 3): level 1's items, made from
-    /// the walk ([`super::sched2::items::verifier_v3`]); the paged chips are evaluated from them.
+    /// the walk ([`Self::page_items`]); the paged chips are evaluated from them, and refused
+    /// without them ([`level1_values`]).
     #[cfg(feature = "canon-tiers")]
     pub(crate) v3: Option<super::sched2::items::V3>,
+    /// The K / C bundle this schedule's walk was pinned to, whose closed items [`Self::page_items`]
+    /// may take.
+    #[cfg(feature = "canon-tiers")]
+    shipped: Option<&'static super::super::kc_bundle::KcBundle>,
     #[cfg(feature = "canon-tiers")]
     pub(crate) lazy: OnceLock<Result<Vec<Entry>, String>>,
     /// The release key with the templates neither file holds that this schedule's walk derived itself
@@ -1159,6 +1164,39 @@ impl EntrySchedule {
     /// The bodies this schedule is read with: `key`'s, and the ones its own walk derived.
     fn bodies<'k>(&'k self, key: &'k ReleaseKey) -> &'k ReleaseKey {
         self.local.as_deref().unwrap_or(key)
+    }
+
+    /// Layout v3's items over the walk's leaves (each group cut by the walk), checked to expand to
+    /// them exactly ([`super::sched2::items::verifier_v3`]). They take about as much memory again as
+    /// the walk, so a verifier makes them once the statement's tier and points are accepted
+    /// (`levels::keyed_shape`); the rows by chip ([`Self::totals`]) do not need them. `plan`, `of` and
+    /// `key` are the schedule's own.
+    pub(crate) fn page_items(
+        &mut self,
+        plan: &super::super::whir_block::WhirBlockPlan,
+        of: super::super::whir_block::PartsOf,
+        key: &ReleaseKey,
+    ) -> Result<(), String> {
+        #[cfg(feature = "canon-tiers")]
+        {
+            let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
+            let v2 = self
+                .v2
+                .as_ref()
+                .ok_or("design B verify: layout v3 needs the walk's units")?;
+            let (rom, workers) = (&self.bodies(key).rom, rayon::current_num_threads());
+            let (v3, line) =
+                super::sched2::items::verifier_v3(plan, of, table, v2, rom, workers, self.shipped)
+                    .map_err(|e| format!("design B verify: {e}"))?;
+            eprintln!("DBV L1 V3: {line}");
+            self.v3 = Some(v3);
+            Ok(())
+        }
+        #[cfg(not(feature = "canon-tiers"))]
+        {
+            let _ = (plan, of, key);
+            Err("design B verify: this build has no level-1 walk: refused".into())
+        }
     }
 
     /// The schedule's entries: as made, or under the walk's units made from the walk once.
@@ -1655,7 +1693,6 @@ fn walk_on(
             path: key.path.clone(),
         })
     });
-    let bodies = local.as_deref().unwrap_or(key);
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
@@ -1679,7 +1716,7 @@ fn walk_on(
     eprintln!(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
          {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
-         leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted, {} captured by the \
+         leaves, {} leaves one by one) + ids {:.0} + units {:.0} | {} groups: {} emitted ({} hold an earlier one's record), {} captured by the \
          release macros ({} misfits, {} by structure), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
          {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0}) | {} of {} \
          piece calls stamped ({} not in the release: {} instrs; {} held, their body run: {} instrs), {} \
@@ -1696,6 +1733,7 @@ fn walk_on(
         st.units_ms,
         st.groups,
         st.groups - st.captured,
+        st.shared,
         st.captured,
         st.capture_mismatch,
         st.stream_mismatch,
@@ -1772,27 +1810,18 @@ fn walk_on(
     // The release generation's piece recording (`lean_plan kcbundle`) or cut check: on the
     // verifier's own plan and walk; nothing when neither runs.
     sched2::prec::on_walk(&ctx, plan, of)?;
-    // Layout v3: the items over the walk's leaves (each group cut by the stand-in provider),
-    // checked to expand to them exactly.
-    let v2 = ws
-        .v2
-        .as_ref()
-        .ok_or("design B verify: layout v3 needs the walk's units")?;
     // Shipped closed items only from the bundle this walk's pin put in its context.
     #[cfg(feature = "parallel")]
     let shipped = kc.bundle();
     #[cfg(not(feature = "parallel"))]
     let shipped = None;
-    let (v3, line) = sched2::items::verifier_v3(plan, of, table, v2, &bodies.rom, workers, shipped)
-        .map_err(|e| format!("design B verify: {e}"))?;
-    eprintln!("DBV L1 V3: {line}");
-    let v3 = Some(v3);
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,
         units: ws.units,
         v2: ws.v2,
-        v3,
+        v3: None,
+        shipped,
         lazy: OnceLock::new(),
         local,
     })
@@ -2558,11 +2587,19 @@ pub(crate) mod tests {
     /// The plan of a synthetic statement of `elf` that has K, C and E groups, the classes a macro takes.
     #[cfg(feature = "designb-v3")]
     pub(crate) fn plan_with_macro_groups(elf: &[u8]) -> crate::lfm::whir_block::WhirBlockPlan {
-        use crate::lfm::designb_host::tests::{Spec, spec_statement};
+        plan_of_spec(elf, &crate::lfm::designb_host::tests::Spec::Gov { h: 0 })
+    }
+
+    /// The plan of the synthetic statement `spec` of `elf`.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn plan_of_spec(
+        elf: &[u8],
+        spec: &crate::lfm::designb_host::tests::Spec,
+    ) -> crate::lfm::whir_block::WhirBlockPlan {
+        use crate::lfm::designb_host::tests::spec_statement;
         use crate::lfm::verifier_key::{KeyMode, VerifierKey};
         use crate::lfm::whir_block::PreparedRootsFrom;
-        let spec = Spec::Gov { h: 0 };
-        let statement = spec_statement(elf, &spec).expect("a statement");
+        let statement = spec_statement(elf, spec).expect("a statement");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let key = std::sync::Mutex::new(VerifierKey::from_elf(elf).expect("the key"));
@@ -2626,7 +2663,8 @@ pub(crate) mod tests {
             path: "test".into(),
         };
         let of = crate::lfm::whir_block::PartsOf::Closed;
-        let walked = level1_schedule(&plan, of, &key, None).map(drop);
+        let walked =
+            level1_schedule(&plan, of, &key, None).and_then(|mut s| s.page_items(&plan, of, &key));
         if role.starts_with("named") {
             let e = walked.expect_err("a record names it");
             let why = match absent {
@@ -2835,6 +2873,8 @@ pub(crate) mod tests {
             v2: None,
             #[cfg(feature = "canon-tiers")]
             v3: None,
+            #[cfg(feature = "canon-tiers")]
+            shipped: None,
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
             local: None,
@@ -3687,7 +3727,8 @@ pub(crate) mod tests {
             let order2 = page_order_v2(&k.leaves, |p| p.0, |p| &p.1[..], &seg_rows, &k.units)
                 .expect("order 2");
             let flat = layout_v2_entries(&k.entries, &k.units, &k.rom).expect("the flat pages");
-            let (v3, t) = it::v3_of_case(&k, g);
+            // As the verifier evaluates them: what the evaluation does not read is freed.
+            let (v3, t) = it::v3_of_case(&k, g, true);
             for (a, b) in took.iter_mut().zip(t) {
                 *a += b;
             }

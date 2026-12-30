@@ -4917,7 +4917,8 @@ fn level1_shape<'a>(
     }
 }
 
-/// [`KeyedShape`]: the walk, the shape of its rows by chip, the points checked.
+/// [`KeyedShape`]: the walk, the shape of its rows by chip, the points checked, then the items its
+/// evaluation takes ([`super::designb_host::verify::EntrySchedule::page_items`]).
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn keyed_shape<'a>(
     plan: &WhirBlockPlan,
@@ -4936,8 +4937,8 @@ pub(crate) fn keyed_shape<'a>(
         bound,
     } = level;
     let t = std::time::Instant::now();
-    let sched = super::designb_host::verify::level1_schedule(plan, of, key, kc)?;
-    let sched_s = t.elapsed().as_secs_f64();
+    let mut sched = super::designb_host::verify::level1_schedule(plan, of, key, kc)?;
+    let mut sched_s = t.elapsed().as_secs_f64();
     lap.stamp(&format!("{name} key: schedule"));
     let totals = sched.totals(key)?;
     let (rows, build) = level_shape_of_totals(plan, totals, at, last, bound)?;
@@ -4945,6 +4946,12 @@ pub(crate) fn keyed_shape<'a>(
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
     verify_stamps::census(|| format!("{name} rows by chip (the schedule's): {totals:?}"));
     lap.stamp(&format!("{name} shape"));
+    // The items last: a statement that no tier entry covers, or whose points are not its shape's, is
+    // refused before they take their memory.
+    let t = std::time::Instant::now();
+    sched.page_items(plan, of, key)?;
+    sched_s += t.elapsed().as_secs_f64();
+    lap.stamp(&format!("{name} key: items"));
     Ok(KeyedShape {
         build,
         points,

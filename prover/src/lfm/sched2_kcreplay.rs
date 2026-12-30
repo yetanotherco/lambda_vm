@@ -883,7 +883,7 @@ fn kcreplay() {
                     continue;
                 }
                 train.entry(o.keys[i].clone()).or_default().push(TInst {
-                    slots: g.rec.slots.clone(),
+                    slots: g.slots().to_vec(),
                     x: xs_of(&o, i),
                 });
             }
