@@ -3089,7 +3089,8 @@ pub(crate) fn wait_until_idle(stream: &CudaStream) {
 
 /// A wait that has to happen. `wait` is cudarc's, which first returns an error
 /// some earlier drop left in the context, and then has not waited: `raw` asks the
-/// driver itself. Where that fails too the card is gone, and nothing more can be done.
+/// driver itself. Where that fails too the card or the context is gone, and nothing
+/// more can be done.
 fn wait_whatever_is_stored(wait: impl FnOnce() -> Result<()>, raw: impl FnOnce()) {
     if wait().is_err() {
         raw();
@@ -3150,6 +3151,30 @@ mod copy_wait_tests {
         });
         assert!(idle(), "the guard waited");
         drop(std::mem::ManuallyDrop::into_inner(pending));
+    }
+
+    /// ★ Card: a read-back into ordinary host memory returns with its bytes there,
+    /// also behind a long copy. `readback::clone_dtoh` and `memcpy_dtoh` rest on it.
+    #[test]
+    fn a_read_back_into_ordinary_memory_returns_when_it_is_done() {
+        const LONG: usize = 1 << 30;
+        let ctx = CudaContext::new(backend().expect("a card").ordinal()).expect("a context");
+        let stream = ctx.new_stream().expect("a stream");
+        let long = stream.alloc_zeros::<u8>(LONG).expect("card memory");
+        let slot = Mutex::new(PinnedStaging::empty());
+        // SAFETY: a query of a live stream.
+        let idle = || unsafe { sys::cuStreamQuery(stream.cu_stream()) } == CUresult::CUDA_SUCCESS;
+        for bytes in [32, 64 << 10, (64 << 10) + 1, 1 << 20, 256 << 20] {
+            let src = stream.clone_htod(&vec![0xa5u8; bytes]).expect("uploaded");
+            stream.synchronize().expect("idle");
+            let mut dst = vec![0u8; bytes];
+            let pending = async_dtoh_via(&stream, &slot, &ctx, &long, LONG).expect("queued");
+            assert!(!idle(), "the long copy is still running");
+            crate::readback::memcpy_dtoh(&stream, &src, &mut dst).expect("read back");
+            assert!(idle(), "{bytes} bytes: returned before the copy was done");
+            assert!(dst.iter().all(|&byte| byte == 0xa5), "{bytes} bytes");
+            drop(pending);
+        }
     }
 }
 

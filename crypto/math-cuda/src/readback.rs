@@ -3,6 +3,13 @@
 //! on a completion event before copying to the caller, avoiding contention
 //! in the driver's synchronous pageable path. A thread releases its staging
 //! buffer when it exits.
+//!
+//! Every other read-back goes into ordinary host memory by the stream's own copy, and
+//! its caller may use or free that memory as soon as the call returns, also on an
+//! error. That is ASSUMED of the driver: it returns when the copy is done. Its
+//! reference says only that such a copy may be synchronous. A card test holds it to
+//! this (`a_read_back_into_ordinary_memory_returns_when_it_is_done`). The destination
+//! must not be page-locked: a copy into such memory is still running on return.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

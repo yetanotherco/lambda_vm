@@ -77,7 +77,7 @@ fn the_hooks_were_written_for_this_jemalloc() {
         assert_eq!(rc, 0, "version");
         std::ffi::CStr::from_ptr(version).to_string_lossy()
     };
-    assert!(version.starts_with("5.3.0-"), "{version}");
+    assert!(version.starts_with("5.3.0-1-"), "{version}");
 }
 
 #[test]
