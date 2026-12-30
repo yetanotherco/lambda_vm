@@ -1862,6 +1862,9 @@ pub struct TierBuilder {
     totals: Vec<[usize; crate::lfm::compiler::NUM_CHIPS]>,
     /// The last statement's plan: the synthetic ceilings' (its identity enters no upper level).
     anchor: Option<WhirBlockPlan>,
+    /// The level-1 rows of the statement last anchored on ([`Self::anchor_on`]).
+    #[cfg(feature = "designb-v3")]
+    anchor_rows: Option<[usize; crate::lfm::compiler::NUM_CHIPS]>,
 }
 
 #[cfg(not(feature = "blake2b-320"))]
@@ -1880,6 +1883,8 @@ impl TierBuilder {
             seen: Default::default(),
             totals: Vec::new(),
             anchor: None,
+            #[cfg(feature = "designb-v3")]
+            anchor_rows: None,
         })
     }
 
@@ -1989,10 +1994,44 @@ impl TierBuilder {
         key: &crate::lfm::verifier_key::VerifierKey,
     ) -> Result<(), String> {
         let (plan, _rows) = level1_totals(elf, statement, key)?;
-        #[cfg(feature = "designb-v3")]
-        crate::lfm::ladder::holds(&_rows, plan.size())?;
         self.anchor = Some(plan);
+        #[cfg(feature = "designb-v3")]
+        {
+            self.anchor_rows = Some(_rows);
+        }
         Ok(())
+    }
+
+    /// What to say of the statement anchored on if it has more level-1 rows than its size explains
+    /// ([`crate::lfm::ladder::excess`]).
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn anchor_excess(&self) -> Option<String> {
+        let (plan, rows) = (self.anchor.as_ref()?, self.anchor_rows.as_ref()?);
+        crate::lfm::ladder::excess(rows, plan.size())
+    }
+
+    /// Refuses tier file `file` if no entry has room for the statement anchored on: its proof would be
+    /// refused.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn anchor_fits(
+        &self,
+        file: &crate::lfm::designb_tier::TierFile,
+    ) -> Result<(), String> {
+        let anchored = self.anchor.as_ref().zip(self.anchor_rows);
+        let (plan, rows) = anchored.ok_or("no anchor: no plan")?;
+        let needs = super::super::levels::level1_needs(plan, rows, self.compression)?;
+        match file.cover(&needs) {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "no entry of the tier file has room for level 1's rows ({rows:?}), so no proof of this \
+                 run would verify{}: refused",
+                match self.compression {
+                    crate::lfm::last_level::ProofCompression::One =>
+                        ". Compression 1 proves small runs only: take 2, 3 or 4",
+                    _ => "",
+                }
+            )),
+        }
     }
 
     /// The builder anchored on the run of `elf` on no input ([`Self::anchor_on`]): which program it is

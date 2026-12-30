@@ -2167,12 +2167,14 @@ impl WhirBlockPlan {
             .collect()
     }
 
-    /// The block's groups, their polynomials and its tables.
+    /// The chains level 1 opens (one a group and one a prepared stack), the groups' polynomials and the
+    /// block's tables.
     #[cfg(any(test, feature = "designb-v3"))]
     pub(crate) fn size(&self) -> (usize, usize, usize) {
         let groups = self.groups.len();
         let polynomials = (0..groups).map(|g| self.answer_slots(g)).sum();
-        (groups, polynomials, self.group_start(groups))
+        let chains = groups + self.prepared.len();
+        (chains, polynomials, self.group_start(groups))
     }
 
     /// Where group `g`'s first table sits in the proof's table order.

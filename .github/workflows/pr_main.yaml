@@ -285,7 +285,7 @@ jobs:
   test:
     name: Test
     if: always()
-    needs: [lint, guest-elfs, build-prover-tests, test-prover, test-release-verifier, test-executor, test-cli]
+    needs: [lint, guest-elfs, build-prover-tests, test-prover, test-release-verifier, test-tier-files, test-executor, test-cli]
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -447,7 +447,7 @@ jobs:
                 | test(a_bundle_off_the_keys_pin_or_release_is_refused) | test(the_fixed_tables_match_the_sum_over_their_rows)
                 | test(the_evaluators_match_the_sum_over_the_rows) | test(macros_pin) | test(macro_file) | test(macro_top)
                 | test(only_a_walk_that_returns_changes_the_kept_caches) | test(only_an_emitted_template_is_taken_from_the_walk)
-                | test(program_key::) | test(output_slot::) | test(bound_files::) | test(a_template_the_rom_lacks_fails_the_gate)
+                | test(program_key::) | test(ladder::) | test(output_slot::) | test(bound_files::) | test(a_template_the_rom_lacks_fails_the_gate)
                 | test(the_w_rule_is_the_formats_text) | test(a_tier_file_for_one_output_length_is_refused)
                 | test(the_prologues_digest_holds_no_programs_root) | test(every_programs_shape_table_is_one)
                 | test(a_pieces_body_names_what_its_key_and_ports_hold) | test(a_captured_name_is_seen)
@@ -457,6 +457,47 @@ jobs:
                 | test(release_constants_are_checked_by_word) | test(rom_reader_refuses_malformed_keys)
                 | test(kc_replay_is_verifier_only)
                 | test(a_level_whose_fixed_columns_spill_does_not_end_a_chain)'
+
+  # The VM's own tier files, which exist only at the production posture, so no other job sees them: their digests, the
+  # smallest entry of 2, 3 and 4 levels built again (a file older than the upper levels' programs is caught there), level
+  # 1's rows against the bound of the largest entry, and packages made with them.
+  test-tier-files:
+    name: Tier files (production posture)
+    needs: guest-elfs
+    # The 4-level entries of compressions 2 and 3 take about 13 GB each.
+    runs-on: lambda-vm-16core
+    timeout-minutes: 20
+    if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Environment
+        uses: ./.github/actions/setup-rust
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "lambda-vm-prover-tier-files-test"
+          cache-all-crates: "true"
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Download the guest ELFs
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-elfs
+          path: executor/program_artifacts
+
+      - name: Run the tier file tests
+        run: |
+          cargo nextest run --release -p lambda-vm-prover --lib --test-threads=2 \
+            --features lambda-vm-prover/designb-v3 \
+            -E 'test(ladder::) | test(program_key::) | test(level_1_stays_under_the_bound_of_its_parts)
+                | test(one_entry_holds_the_most_rows_of_every_chip)'
 
   test-prover-comprehensive:
     name: Prover comprehensive tests

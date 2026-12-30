@@ -101,9 +101,26 @@ The release below was made one step earlier, with a ladder of 161 entries that t
 blocks). **The release has not been made again with the VM's file.** Made now, its tier
 file, bundles, keys and package have other digests; nothing that goes into the ROM or the macro library changed.
 
-`lean_plan ladder` makes the VM's file again, one entry a process, and `lean_plan tiermerge` joins them: 76 minutes
-for compression 2 on 32 cores, and 77 GB of memory for the largest entry. For compressions 2, 3 and 4 the ten largest
-entries and three others were made on a second build too, with the same bytes.
+The VM's file is made by `lean_plan ladder`, one entry a process, and `lean_plan tiermerge` joins them. Any program that
+runs on no input will do for `<elf>`: no entry depends on it.
+
+```sh
+lp-v ladder <elf> 4 count                                  # how many entries: 992
+lp-v ladder <elf> 4 <index> entries/<index>.tiers          # each index from 0
+lp-v tiermerge one-card.tiers new entries/*.tiers
+```
+
+It took 76 minutes for compression 2 on 32 cores, and 77 GB of memory for the largest entry. For compressions 2, 3
+and 4 the ten largest entries and three others were made on a second build too, with the same bytes; two for compression
+1. Of its 992 sizes, compression 1 refuses the 267 that one chain does not close.
+
+**How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
+format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no
+entry is a block's own size. So the padding figures on those blocks, below, are in-sample.
+
+**What `check-package` does with it.** It compares a package's tier file with the one in its own source, byte for byte, and
+does not derive the entries. `check-package --derive-tiers` derives all of them one after the other, which takes some hours (not timed), with the
+same memory for the largest.
 
 A tier file of an older version is refused by name, and `lean_plan tierrebuild` refuses it too: it cannot
 be converted.
@@ -233,7 +250,7 @@ file, the toolchain file and the features, so another person's builds of the sam
 | ROM | Step 10 with `DBH_ROM_IS` naming their file, which it reads: your build's own sweep must give its pin. A verify compares every body it derives with the ROM's in full | A body that only a record names is held to its id and to the key's pin |
 | Macro library, bundle | `kc-release-gate`: every macro record's structure, and every bundle record and piece that some given proof uses, against the full derivation | Records no given proof uses. The gate says which records it visited |
 | Prepared roots | `cli-v verifier-key $G` derives them again from the ELF | |
-| Tier file | It is the VM's own, byte for byte (`cmp` with step 2's). `lean_plan ladder` and `tiermerge` make it again from the source | Nothing |
+| Tier file | It is the VM's own, byte for byte (`cmp` with step 2's). `check-package --derive-tiers`, on a package made by `program-key`, derives every entry; `lean_plan ladder` makes the file again (step 2) | Nothing, once every entry was derived |
 | Package | Each file is held to the pin in the program key; compare that key's digest with the publisher's | The key itself, as the ELF is |
 
 `check-package` refuses the package of a tuned release by name, because its files are not made from the ELF

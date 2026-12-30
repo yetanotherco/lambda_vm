@@ -102,6 +102,11 @@ pub enum ProgramCommand {
         /// Your own copy of the shared macro library the package was made with
         #[arg(long, requires = "rom", value_hint = ValueHint::FilePath)]
         macros: Option<PathBuf>,
+        /// Derive the entries of the VM's own tier file too, in place of comparing the file with the one
+        /// in this program's source: some hours, one entry after the other, and 77 GB of memory for the
+        /// largest
+        #[arg(long)]
+        derive_tiers: bool,
     },
 
     /// Say whether a package's proofs of some inputs would be refused, with nothing proved
@@ -280,6 +285,13 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     made.own_bodies
                 );
             }
+            if compression == ProofCompression::One {
+                println!(
+                    "Compression 1 proves small runs only: its final proof holds one chain, and a run that \
+                     no tier entry covers is refused by name. Compressions 2, 3 and 4 have an entry for \
+                     the largest run"
+                );
+            }
             if let Some(path) = given {
                 println!(
                     "The tier entries were taken from {}, not derived: `check-package` builds them \
@@ -294,11 +306,12 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             input,
             rom,
             macros,
+            derive_tiers,
         } => {
             let t = Instant::now();
             let inputs = read_inputs(&input)?;
             let shared = shared(rom.zip(macros))?;
-            let held = program_key::check(&package, &inputs, shared.as_ref())?;
+            let held = program_key::check(&package, &inputs, shared.as_ref(), derive_tiers)?;
             println!("Program key: {}", hex(&held.key));
             println!("Program: {} (BLAKE3 of the ELF)", hex(&held.program));
             println!(
@@ -315,7 +328,7 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             if held.vm_tiers {
                 println!(
                     "Its tier file ({} entries) is the VM's own, the one in this program's source, and was \
-                     not derived again: `lean_plan ladder` makes it",
+                     not derived again: `--derive-tiers` does it",
                     held.tiers
                 );
             }

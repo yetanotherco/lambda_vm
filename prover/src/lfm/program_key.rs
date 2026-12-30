@@ -238,7 +238,11 @@ impl VmKey {
             );
         }
         if magic != VM_MAGIC {
-            return Err("not a VM key (magic or version): refused".into());
+            return Err(
+                "not a VM key of this version (magic or version): make the VM key and the package again \
+                 with this build: refused"
+                    .into(),
+            );
         }
         let key = Self {
             format: array(&mut r)?,
@@ -460,6 +464,7 @@ impl ProgramKey {
         (tiers, own): (&[u8], Option<&[u8]>),
         inputs: &[Vec<u8>],
         shared: Option<&SharedFiles>,
+        derive: bool,
     ) -> Result<(usize, (usize, bool), usize), String> {
         let ids = shared.map_or((self.vm.rom, self.vm.macros), |s| (s.rom, s.macros));
         let bundle = |stamp| -> Result<Option<[u8; 32]>, String> {
@@ -521,7 +526,7 @@ impl ProgramKey {
         let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
         let mut builder = TierBuilder::new(self.compression.code())?;
         let mut derived = RomMap::default();
-        let vms = ladder::file(self.compression)? == Some(tiers);
+        let vms = !derive && ladder::file(self.compression)? == Some(tiers);
         let runs = match own.is_none() && vms {
             true => inputs,
             false => runs_of(inputs),
@@ -532,6 +537,7 @@ impl ProgramKey {
             self.takes(&statement.public_output).map_err(named)?;
             super::levels::on_own_tiers(|| {
                 builder.anchor_on(elf, statement.view(), &fresh)?;
+                run_fits(&builder, i, &file).map_err(named)?;
                 match own {
                     Some((shared, _)) => shared.lacks(builder.anchor_bodies()?, &mut derived),
                     None => Ok(()),
@@ -729,23 +735,23 @@ fn one_card_tiers(file: &[u8], compression: ProofCompression) -> Result<TierFile
     Ok(read)
 }
 
-/// Refuses to make a package over tier file `bytes` if some run's level 1 could outgrow it in one chip
-/// ([`super::levels::holds_most_rows`]). A final proof of compression 1 holds one chain, so the format
-/// itself refuses a larger run there and no file has an entry for it: the VM's own file, every size that
-/// one chain closes, is the only one taken.
-fn holds_the_top(bytes: &[u8], compression: ProofCompression) -> Result<(), String> {
-    if compression != ProofCompression::One || crate::security_posture::TEST_POSTURE {
-        let tiers = TierFile::from_bytes(bytes)?;
-        return super::levels::holds_most_rows(&tiers, compression.last(), compression.stop());
+/// Refuses to make a package over a tier file that some run's level 1 could outgrow in one chip
+/// ([`super::levels::holds_most_rows`]). Not asked at compression 1, where no file can meet it: a final
+/// proof holds one chain there, so the format itself refuses a larger run.
+fn holds_the_top(tiers: &TierFile, compression: ProofCompression) -> Result<(), String> {
+    match compression {
+        ProofCompression::One => Ok(()),
+        _ => super::levels::holds_most_rows(tiers, compression.last(), compression.stop()),
     }
-    match ladder::file(compression)? == Some(bytes) {
-        true => Ok(()),
-        false => Err(
-            "a package of compression 1 takes the VM's own tier file alone, since no file can hold the \
-             largest run there: leave --tiers out, or use compression 3 or 4: refused"
-                .into(),
-        ),
+}
+
+/// Holds the run `builder` is anchored on to the package's tier file: refused if no entry covers it, and a
+/// line if it has more rows than its size explains, which changes nothing for the run.
+fn run_fits(builder: &TierBuilder, run: usize, tiers: &TierFile) -> Result<(), String> {
+    if let Some(excess) = builder.anchor_excess() {
+        eprintln!("WARNING: run {run} of the program: {excess}");
     }
+    builder.anchor_fits(tiers)
 }
 
 /// What [`create`] built.
@@ -817,9 +823,10 @@ fn tiers_of(new: &NewProgram<'_>, output_len: u32, key: &VerifierKey) -> Result<
         form.map_err(|e| format!("run {i} of the program: {e}"))?;
         let t = std::time::Instant::now();
         super::levels::on_own_tiers(|| {
-            if given.is_some() {
+            if let Some(tiers) = &given {
                 builder
                     .anchor_on(new.elf, statement.view(), key)
+                    .and_then(|()| run_fits(&builder, i, tiers))
                     .map_err(|e| format!("run {i} of the program: {e}"))?;
             } else {
                 let (fresh, rows, _) = builder.add(new.elf, statement.view(), key)?;
@@ -879,7 +886,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     let roots_s = t.elapsed().as_secs_f64();
 
     let tiers = tiers_of(new, output_len, &key)?;
-    holds_the_top(&tiers.file, new.compression)?;
+    holds_the_top(&TierFile::from_bytes(&tiers.file)?, new.compression)?;
     let ids = new
         .shared
         .map_or((vm.rom, vm.macros), |s| (s.rom, s.macros));
@@ -1041,8 +1048,8 @@ pub fn import(
             ROM => bodies = host::parse_rom(&bytes).map_err(named)?,
             BUNDLE => bundle_of(&bytes, &vm.verifier, &joined, elf).map_err(named)?,
             TIERS => {
-                one_card_tiers(&bytes, compression).map_err(named)?;
-                holds_the_top(&bytes, compression).map_err(named)?;
+                let read = one_card_tiers(&bytes, compression).map_err(named)?;
+                holds_the_top(&read, compression).map_err(named)?;
             }
             RANGE_TIERS => {
                 let read = TierFile::from_bytes(&bytes).map_err(named)?;
@@ -1228,7 +1235,9 @@ impl Prover {
 
 /// Derives again from the package's ELF what its key and its tier file only state, and compares:
 /// the prepared roots, the pins of the empty files, and each tier entry, under the statements of the
-/// runs on `inputs` (none: the empty input). A proof's verify trusts them. `Ok` names the program key held: a package checked
+/// runs on `inputs` (none: the empty input). The entries of the VM's own tier file are not derived unless
+/// `derive` asks for it: the file is compared with this source's, byte for byte. A run on `inputs` that no
+/// entry covers is refused. A proof's verify trusts them. `Ok` names the program key held: a package checked
 /// here is the one a verifier is bound to later only if that key's digest is the same. The files of a
 /// tuned release are not made from the ELF alone, so its package is refused here by name.
 ///
@@ -1239,6 +1248,7 @@ pub fn check(
     package: &Path,
     inputs: &[Vec<u8>],
     shared: Option<&SharedFiles>,
+    derive: bool,
 ) -> Result<Checked, String> {
     bound_files::none_yet()?;
     let program = ProgramKey::from_bytes(&read(&package.join("program.key"))?)?;
@@ -1249,7 +1259,8 @@ pub fn check(
     let own = package.join("files").join(OWN_BODIES);
     let own = program.own_bodies.map(|_| read(&own)).transpose()?;
     let files = (&tiers[..], own.as_deref());
-    let (stacks, (tiers, vm_tiers), own_bodies) = program.check(&elf, files, inputs, shared)?;
+    let (stacks, (tiers, vm_tiers), own_bodies) =
+        program.check(&elf, files, inputs, shared, derive)?;
     Ok(Checked {
         key: program.digest(),
         program: program.program(),
@@ -1269,7 +1280,7 @@ pub struct Checked {
     pub program: [u8; 32],
     pub stacks: usize,
     pub tiers: usize,
-    /// The tier file is the VM's own, byte for byte: its entries were not derived again.
+    /// The tier file is the VM's own, byte for byte, and its entries were not derived again.
     pub vm_tiers: bool,
     /// The bodies of the program's own file, each derived again from the runs.
     pub own_bodies: usize,
@@ -1601,7 +1612,11 @@ mod tests {
         let mut key = program(b"elf", |k| k.with_designb_tiers([5; 32]));
         key.vm = third;
         write(&package.join("program.key"), &key.to_bytes()).unwrap();
-        refused(check(&package, &[], None).err().expect("a third build"));
+        refused(
+            check(&package, &[], None, false)
+                .err()
+                .expect("a third build"),
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1738,7 +1753,7 @@ mod tests {
         let entries = vms.map(|file| TierFile::from_bytes(file).unwrap().entries.len());
         assert_eq!(entries.is_none(), crate::security_posture::TEST_POSTURE);
         assert_eq!(made.tiers, entries.unwrap_or(1));
-        let held = check(&package, new.inputs, None).expect("held");
+        let held = check(&package, new.inputs, None, false).expect("held");
         assert_eq!((held.stacks, held.tiers), (made.stacks, made.tiers));
         assert_eq!(held.vm_tiers, entries.is_some());
         assert_eq!((held.key, held.program), (made.key, made.program));
@@ -1752,7 +1767,7 @@ mod tests {
         assert_eq!(root.program(), made.program);
         assert_ne!(root.digest(), made.key);
         let e = root
-            .check(&elf, (&tiers, None), new.inputs, None)
+            .check(&elf, (&tiers, None), new.inputs, None, false)
             .unwrap_err();
         assert!(e.contains("prepared stacks are not the ELF's"), "{e}");
         // A file with no entry, pinned again.
@@ -1761,7 +1776,7 @@ mod tests {
         let mut empty = key();
         empty.key = empty.key.with_designb_tiers(TierFile::digest(&none));
         let e = empty
-            .check(&elf, (&none, None), new.inputs, None)
+            .check(&elf, (&none, None), new.inputs, None, false)
             .unwrap_err();
         assert!(e.contains("no entry"), "{e}");
         // An entry with another closing root and the identity it gives, as a verifier would take it.
@@ -1775,7 +1790,7 @@ mod tests {
         let mut pinned = key();
         pinned.key = pinned.key.with_designb_tiers(TierFile::digest(&tiers));
         let e = pinned
-            .check(&elf, (&tiers, None), new.inputs, None)
+            .check(&elf, (&tiers, None), new.inputs, None, false)
             .unwrap_err();
         assert!(e.contains("tier entry 0"), "{e}");
 
@@ -1873,9 +1888,9 @@ mod tests {
         let vm = VmKey::of_this_build(None).unwrap();
         let made = create(&vm, &new, &package).expect("made");
         assert_eq!(made.own_bodies, 3);
-        let held = check(&package, new.inputs, Some(&shared)).expect("held");
+        let held = check(&package, new.inputs, Some(&shared), false).expect("held");
         assert_eq!((held.key, held.own_bodies, held.runs), (made.key, 3, 1));
-        let e = check(&package, new.inputs, None)
+        let e = check(&package, new.inputs, None, false)
             .err()
             .expect("no shared files");
         assert!(e.contains("pins a ROM"), "{e}");
@@ -1887,7 +1902,7 @@ mod tests {
             let mut key = key();
             key.own_bodies = pin;
             let files = (&tiers[..], Some(own));
-            key.check(&elf, files, new.inputs, Some(&shared))
+            key.check(&elf, files, new.inputs, Some(&shared), false)
                 .unwrap_err()
         };
         let pin = |file: &[u8]| Some(host::index_pin(file).unwrap());
@@ -1910,12 +1925,12 @@ mod tests {
         let from_both = dir.join("both.pkg");
         let two_runs = create(&vm, &both, &from_both).expect("made from two runs");
         assert!(two_runs.own_bodies > 3, "{}", two_runs.own_bodies);
-        let held = check(&from_both, &inputs, Some(&shared)).expect("held to both runs");
+        let held = check(&from_both, &inputs, Some(&shared), false).expect("held to both runs");
         assert_eq!(
             (held.own_bodies, held.runs),
             (two_runs.own_bodies, inputs.len())
         );
-        let e = check(&from_both, &inputs[..1], Some(&shared)).err();
+        let e = check(&from_both, &inputs[..1], Some(&shared), false).err();
         let e = e.expect("a run is missing");
         assert!(e.contains("come from none of the runs checked"), "{e}");
         assert!(e.contains("give every --input"), "{e}");

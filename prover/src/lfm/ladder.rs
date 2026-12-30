@@ -23,8 +23,16 @@ use crate::block_whir::{B3_BASE_GROUP_POLYS, BLOCK_MAX_GROUPS};
 
 type Rows = [usize; NUM_CHIPS];
 
-/// Level 1's rows by chip as a sum of parts, each measured by the count pass on synthetic statements:
-/// a kind and height of table at a time, 1 to 4 tables, sharing a group and in groups of their own.
+/// Level 1's rows by chip as a sum of parts.
+///
+/// Where the numbers come from: `table` and `polynomial` are measured, by the count pass on synthetic
+/// statements of a kind and height of table at a time, 1 to 4 tables, sharing a group and in groups of
+/// their own (`level1_rows_by_table` prints them; `polynomial` is the middle of its measures). `tables` is
+/// the bound of a linear program over them, under the format's caps. `once` and `group` are FITTED: the
+/// most that 1,647 planned runs of the Ethereum guest leave once the other parts are taken off, 2 % added.
+/// So those runs are under the bound by construction, and are no test of it. Its tests are the statements
+/// at the caps ([`with_allowance`]) and 2,000 mainnet blocks outside the fit, which reach 9 % of the
+/// largest entry at most. The fit and the linear program were run outside this source.
 struct Parts {
     /// Once a level.
     once: Rows,
@@ -53,8 +61,8 @@ const PARTS: Parts = Parts {
 /// Level 1's public words, the same in every run.
 const PUBLIC: usize = super::compiler::chip::PUBLIC;
 
-/// `rows` and 5 % more: over the 13 statements at the format's caps that were counted, the sum of the
-/// parts was short once, by 2.1 %. The public words are exact.
+/// `rows` and 5 % more: over 12 statements at the format's caps, the sum of the parts was short once, by
+/// 2.1 %. The public words are exact.
 const fn with_allowance(rows: Rows) -> Rows {
     let mut out = rows;
     let mut c = 0;
@@ -96,22 +104,28 @@ pub(crate) const MOST_ROWS: Rows = at_most(
     usize::MAX,
 );
 
-/// Refuses level-1 rows `rows` above what the parts allow for the statement's size: the parts no longer
-/// describe level 1, and [`MOST_ROWS`], made of them, may be too small for some run.
-pub(crate) fn holds(
+/// What to say of level-1 rows `rows` above what the parts allow for a statement of so many groups (each
+/// prepared stack counted as one), polynomials and tables; `None` if they are not. Such a run is provable
+/// like any other that an entry covers. It says that the parts no longer describe level 1, so
+/// [`MOST_ROWS`], made of them, may be too small for some run.
+pub(crate) fn excess(
     rows: &Rows,
     (groups, polynomials, tables): (usize, usize, usize),
-) -> Result<(), String> {
+) -> Option<String> {
+    const NAMES: [&str; NUM_CHIPS] = [
+        "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX",
+        "CAP", "CAP_READ", "B2L",
+    ];
     let most = at_most(groups, polynomials, tables);
-    match (0..NUM_CHIPS).find(|&c| rows[c] > most[c]) {
-        None => Ok(()),
-        Some(c) => Err(format!(
-            "level 1 has {} rows of chip {c}, and at most {} were expected of a run of {groups} groups, \
-             {polynomials} polynomials and {tables} tables: the bound the largest tier entry is made \
-             from does not hold: refused",
-            rows[c], most[c]
-        )),
-    }
+    let c = (0..NUM_CHIPS).find(|&c| rows[c] > most[c])?;
+    Some(format!(
+        "level 1 has {} rows of {}, {} more than expected of a run of {groups} groups, {polynomials} \
+         polynomials and {tables} tables: the bound the largest tier entry is made from does not \
+         describe this run. Please report it",
+        rows[c],
+        NAMES[c],
+        rows[c] - most[c]
+    ))
 }
 
 /// 2^(k/8) in thousandths.
@@ -248,13 +262,25 @@ pub(crate) fn digest() -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// ★ Each file is the one its pin names, and a tier file with entries. In every posture.
+#[cfg(test)]
+#[test]
+fn every_tier_file_has_its_digest() {
+    for (compression, bytes, pin) in &FILES {
+        assert_eq!(TierFile::digest(bytes), *pin, "{compression:?}");
+        let held = TierFile::from_bytes(bytes).expect("a tier file");
+        assert!(held.entries.len() > 700, "{compression:?}");
+    }
+}
+
 /// ★ The files are the ones this source makes: every size has its entry and no other is there, one entry
-/// holds the most rows of every chip, and the smallest entry, built again, is the file's. A file made
-/// before a change of the upper levels' programs is caught by the last: make the files again.
+/// holds the most rows of every chip, and the smallest entry of 2, of 3 and of 4 levels, built again, is
+/// the file's. Each level count has programs of its own, so a file made before a change of the upper
+/// levels is caught here: make the files again. An entry of 5 levels is too large to build here.
 #[cfg(all(test, not(feature = "test-security")))]
 #[test]
 fn the_vms_tier_files_are_this_sources() {
-    use super::designb_tier::tier_bytes;
+    use super::designb_tier::{tier_bytes, tier_rows};
     use super::whir_block::lean_plan::TierBuilder;
     let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
     for (compression, ..) in &FILES {
@@ -280,11 +306,80 @@ fn the_vms_tier_files_are_this_sources() {
                 keys.len(),
                 there.len()
             );
-            let (_, one) = builder.build_one(sizes[0].1)?.ok_or("a new entry")?;
-            let one = TierFile::from_bytes(&one)?.entries.remove(0);
-            assert!(held.entries.contains(&one), "the smallest entry differs");
+            let mut built = 0;
+            for levels in 2..=4 {
+                let of_levels = held
+                    .entries
+                    .iter()
+                    .filter(|e| usize::from(e.levels) == levels);
+                let Some(entry) = of_levels.min_by_key(|e| tier_rows(&e.l1)) else {
+                    continue;
+                };
+                let key = tier_bytes(&entry.l1);
+                let size = sizes.iter().find(|s| s.2 == key).expect("its size").1;
+                let (rows, one) = builder.build_one(size)?.ok_or("a new entry")?;
+                let one = TierFile::from_bytes(&one)?.entries.remove(0);
+                assert!(
+                    one == *entry,
+                    "{compression:?}: the entry of {rows} rows and {levels} levels is not this \
+                     source's: make the tier files again"
+                );
+                built += 1;
+            }
+            assert_eq!(built, if whole { 3 } else { 1 }, "{compression:?}");
             Ok::<_, String>(())
         })
         .unwrap();
     }
+}
+
+/// ★ A program much larger than the guest the parts were fitted on: its prepared stack takes a longer chain
+/// than that guest's, and a run of few groups is still under the bound and has an entry. Counted without
+/// the prepared stack, as the parts once were, the same run is over the bound: the case is reached.
+#[cfg(all(test, not(feature = "test-security")))]
+#[test]
+fn a_large_programs_run_is_under_the_bound_and_has_an_entry() {
+    use super::designb_host::tests as designb;
+    use super::whir_block::lean_plan::TierBuilder;
+    // 5 million instructions: halt, and no-ops never run.
+    let elf = {
+        let code: Vec<u8> = [0x05d0_0893u32, 0x0000_0073]
+            .into_iter()
+            .chain(std::iter::repeat_n(0x0000_0013, 5_000_000))
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let (at, size) = (120u64, code.len() as u64);
+        let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+        elf.resize(16, 0);
+        elf.extend([2u16, 243].iter().flat_map(|x| x.to_le_bytes()));
+        elf.extend(1u32.to_le_bytes());
+        elf.extend([0x1_0000u64, 64, 0].iter().flat_map(|x| x.to_le_bytes()));
+        elf.extend(0u32.to_le_bytes());
+        elf.extend(
+            [64u16, 56, 1, 64, 0, 0]
+                .iter()
+                .flat_map(|x| x.to_le_bytes()),
+        );
+        elf.extend([1u32, 5].iter().flat_map(|x| x.to_le_bytes()));
+        elf.extend(
+            [at, 0x1_0000, 0x1_0000, size, size, 4096]
+                .iter()
+                .flat_map(|x| x.to_le_bytes()),
+        );
+        assert_eq!(elf.len() as u64, at);
+        elf.extend(code);
+        elf
+    };
+    let file = file(ProofCompression::Four).unwrap().unwrap();
+    let file = TierFile::from_bytes(file).unwrap();
+    let mut builder = TierBuilder::new(ProofCompression::Four.code()).unwrap();
+    builder.anchor_on_run(&elf).expect("the program halts");
+    assert_eq!(builder.anchor_excess(), None);
+    builder.anchor_fits(&file).expect("an entry covers it");
+    // One full group.
+    let statement = designb::listed_statement(&elf, "KECCAK_RND:16:4").expect("a statement");
+    let ((groups, polynomials, tables), rows) = designb::rows_of(&elf, &statement, 8).unwrap();
+    assert_eq!(excess(&rows, (groups, polynomials, tables)), None);
+    let without = (groups - 1, polynomials, tables);
+    assert!(excess(&rows, without).is_some(), "{without:?}: {rows:?}");
 }

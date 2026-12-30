@@ -560,13 +560,13 @@ pub fn site(said: &str) -> Option<(&'static str, String)> {
 mod tests {
     use super::*;
 
-    /// Box tool, no assertion: for each statement of `PCF_SPECS`, one a `;`, a file for a package's
+    /// A tool, no assertion: for each statement of `PCF_SPECS`, one a `;`, a file for a package's
     /// verifier in `PCF_OUT`, with that statement and no last proof. `mixed groups tables height seed`
     /// ([`designb::mixed_statement`]) or a list of tables ([`designb::listed_statement`]). Its tier is
-    /// taken from the tier file the environment names. A line a file: `FILE name (groups, polynomials,
+    /// taken from the tier file the environment names. A line a file: `FILE name (chains, polynomials,
     /// tables) [level 1's rows] tier rows bodies: number, bytes`.
     #[test]
-    #[ignore = "box tool: writes files"]
+    #[ignore = "a tool: writes files"]
     fn files_of_statements() {
         use crate::lfm::designb_host::tests as designb;
         let elf: &[u8] = include_bytes!("testdata/basic-program.elf");

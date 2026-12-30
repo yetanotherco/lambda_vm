@@ -3863,9 +3863,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The groups, polynomials and tables of statement `st` on `elf`, and its level 1's rows by chip by
+    /// The size of statement `st` on `elf` ([`WhirBlockPlan::size`]), and its level 1's rows by chip by
     /// the count pass on `workers` threads.
-    fn rows_of(
+    pub(crate) fn rows_of(
         elf: &[u8],
         st: &crate::block_whir::OwnedBlockStatement,
         workers: usize,
@@ -3955,11 +3955,11 @@ pub(crate) mod tests {
         synth_full(elf, &rows, &[], &runtime, 0, 0)
     }
 
-    /// Box tool, no assertion: level 1's rows for the statements of `LRT_SPECS`, one a `;`
+    /// A tool, no assertion: level 1's rows for the statements of `LRT_SPECS`, one a `;`
     /// ([`listed_statement`]). A line a statement: `SPEC (groups, polys, tables) [rows by chip] seconds
     /// list`.
     #[test]
-    #[ignore = "box tool: prints a table"]
+    #[ignore = "a tool: prints a table"]
     fn level1_rows_of_specs() {
         let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
         for spec in std::env::var("LRT_SPECS").expect("LRT_SPECS").split(';') {
@@ -4022,13 +4022,14 @@ pub(crate) mod tests {
             std::array::from_fn(|c| rows.get(c).copied().unwrap_or(0))
         };
         for (groups, polynomials, tables, rows) in PLANNED {
-            ladder::holds(&whole(rows), (*groups, *polynomials, *tables)).expect("a planned run");
+            let size = (*groups + 1, *polynomials, *tables);
+            assert_eq!(ladder::excess(&whole(rows), size), None);
         }
         let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
         for (spec, then) in LISTED {
             let st = listed_statement(elf, spec).expect(spec);
             let (size, rows) = rows_of(elf, &st, rayon::current_num_threads()).expect(spec);
-            ladder::holds(&rows, size).expect(spec);
+            assert_eq!(ladder::excess(&rows, size), None, "{spec}");
             for (c, (now, then)) in rows.iter().zip(whole(then)).enumerate() {
                 assert!(
                     *now <= then + then / 100,
@@ -4036,17 +4037,18 @@ pub(crate) mod tests {
                 );
             }
         }
-        // A row over is refused.
+        // More than any run has is told.
         let (groups, polynomials, tables, rows) = PLANNED[0];
         let mut over = whole(&rows);
         over[1] = ladder::MOST_ROWS[1] + 1;
-        ladder::holds(&over, (groups, polynomials, tables)).expect_err("more than any run has");
+        let said = ladder::excess(&over, (groups + 1, polynomials, tables));
+        assert!(said.is_some_and(|said| said.contains("rows of BALU")));
     }
 
-    /// Box tool, no assertion: the tables of each planned file in `LRT_PLANS` under the ELF `LRT_ELF`.
+    /// A tool, no assertion: the tables of each planned file in `LRT_PLANS` under the ELF `LRT_ELF`.
     /// A line a file: `MIX file groups kind:height:count ...`.
     #[test]
-    #[ignore = "box tool: prints a table"]
+    #[ignore = "a tool: prints a table"]
     fn level1_tables_of_plans() {
         use super::super::whir_block::lean_plan;
         let path = |name: &str| std::env::var(name).expect("a path");
@@ -4080,12 +4082,12 @@ pub(crate) mod tests {
         println!("WIDTHS {widths:?}");
     }
 
-    /// Box tool, no assertion: what one more table of each kind and height adds to level 1's rows, in
+    /// A tool, no assertion: what one more table of each kind and height adds to level 1's rows, in
     /// the group it joins and in a group of its own. A line a statement: `ROWS kind h n alone groups
     /// polys [rows by chip]`, `n` tables of the kind beside the base mix; `PAGE1` and `PAGE16` are
     /// `n` runs of 1 and of 16 zero pages. The kinds a call kind needs are counted by the line of `n` 0.
     #[test]
-    #[ignore = "box tool: prints a table"]
+    #[ignore = "a tool: prints a table"]
     fn level1_rows_by_table() {
         let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
         let heights: Vec<usize> = env_list("LRT_HEIGHTS", "0,2,4,8,12,16,17,18,19,20,21,23,25,27")

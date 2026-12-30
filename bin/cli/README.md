@@ -274,7 +274,10 @@ cli program-key <VM.key> <guest.elf> --digest|--output-len 0|32|192|--ethrex -o 
                 [--input <FILE>]... [--tiers <FILE>] [--compression 1|2|3|4]
                 [--rom <FILE> --macros <FILE>]         # shared by programs; --tiers and --input may go with them
 cli check-package <PACKAGE> [--input <FILE>]...        # derive its roots, own bodies and a given tier file again
+                [--derive-tiers]                       # and the entries of the VM's own tier file
                 [--rom <FILE> --macros <FILE>]         # your copies of the shared files it was made with
+cli plan-check <PACKAGE> --input <FILE>...             # would a proof of these be refused? nothing is proved
+                [--verifier <CLI>] [--full] [--counted] [--files <DIR>]
 cli import-release <VM.key> <guest.elf> --verifier-key <KEY> --compression 1|2|3|4 -o <PACKAGE>
                 [--prover-key <KEY> --prover-bundle <FILE>]
 cli prove-program <PACKAGE> [--input <FILE>] -o <PROOF> [--output-file <FILE>] [--time]
