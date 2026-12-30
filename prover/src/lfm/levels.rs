@@ -4356,7 +4356,7 @@ fn with_second_pass(
     if second.is_none() {
         return Err(refused.why);
     }
-    let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let name = &super::kc_bundle::hex(statement)[..16];
     eprintln!(
         "DBV SECOND PASS: statement {name}: the last proof is refused after a walk that took {} K / C \
          groups and piece leaves by key alone: once more with every group emitted ({})",

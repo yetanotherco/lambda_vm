@@ -82,7 +82,8 @@ pub(crate) static BODIES_DERIVED: std::sync::atomic::AtomicUsize =
 /// the pinned bundle's records gave for them by key alone, over all verifies since the process began. Each
 /// was found by a second pass ([`second_passes`]), which derives every group itself and whose verdict
 /// stands; the log line `DBV REPLAY MISFIT` names the group, both keys and what differed. One above 0 means
-/// that the release holds a record that does not stand for what its key says: report it.
+/// that the release holds a record that does not stand for what its key says: report it. One verify's is
+/// the difference across it, with no other verify running.
 pub fn replay_misfits() -> usize {
     REPLAY_MISFITS.load(std::sync::atomic::Ordering::Relaxed)
 }

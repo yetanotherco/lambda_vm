@@ -1829,8 +1829,11 @@ fn walk_on(
         ),
         sched2::KcWalk::Emitted(..) => {
             crate::REPLAY_MISFITS.fetch_add(st.misfits.len(), std::sync::atomic::Ordering::Relaxed);
+            let statement = &super::super::kc_bundle::hex(plan.id())[..16];
             for m in &st.misfits {
-                eprintln!("DBV REPLAY MISFIT: {m}; this pass uses the emission");
+                eprintln!(
+                    "DBV REPLAY MISFIT: statement {statement}: {m}; this pass uses the emission"
+                );
             }
         }
         sched2::KcWalk::Off | sched2::KcWalk::Apart => {}

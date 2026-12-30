@@ -278,6 +278,13 @@ added. What a miss does:
 | A body the ROM lacks | Nothing is refused: the verifier derives it itself, and prints how many it took (`DBV LOCAL BODIES`). With 3 missing, no time difference was measured; with 35, about 6 ms on a first verify at 1 thread. The release gate fails on one | Add a statement that has it for the next release |
 | A macro record or a recorded piece | Nothing is refused: that part is derived in full, and the verify is slower | Record more blocks |
 
+A bundle record or piece is taken by its key alone. If one is held but does not fit its group, nothing is
+refused either: the last proof's first check fails, and the verifier checks the file once more with every
+group of level 1 derived in full. It prints `DBV REPLAY MISFIT` with the group, both keys and what differed,
+and `cli verify` and `cli verify-program` print how many groups did not fit (`prover::replay_misfits()`). No
+block is known that does this. One is a fault of the release: report it. A wrong proof can cost a second
+pass too, and is refused by it again.
+
 ## The ROM and macro library that programs share
 
 The generic path's `--rom` and `--macros` files are made by steps 3 and 4 and then gated with two guests or

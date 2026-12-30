@@ -3148,20 +3148,13 @@ fn walk_parts(
                         if let KcWalk::Emitted(_, file) = ctx.kc {
                             let class = classes_of.get(i).copied().unwrap_or('?');
                             if matches!(class, 'K' | 'C') {
-                                let prologue = match kc_prologue {
-                                    Some(p) => p,
-                                    None => prologue_digest_of(
-                                        &b.closed_prologue().ok_or("an open pool")?,
-                                    ),
-                                };
-                                kc_prologue = Some(prologue);
                                 misfit = replay_misfit(
                                     (ctx.kc, file, key.as_str()),
                                     plan,
                                     &front,
                                     (g, class),
                                     &b,
-                                    &prologue,
+                                    &mut kc_prologue,
                                     &rec,
                                     &args,
                                     front_end,
@@ -4119,8 +4112,8 @@ fn emission_difference(
 }
 
 /// [`Misfit`]'s record and text for K / C group `g` of class `class`, emitted as `own`: `None` when the
-/// first pass did not replay it, or its replay is its emission. An error of the replay is a difference:
-/// it refuses the first pass, never this one.
+/// first pass did not replay it, or its replay is its emission. An error of the replay is reported as a
+/// difference: it refuses the first pass, never this one. `prologue`: the builder's, once made.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
 fn replay_misfit(
@@ -4129,12 +4122,12 @@ fn replay_misfit(
     front: &super::super::whir_block::LeafFront,
     (g, class): (usize, char),
     b: &LfmBuilder,
-    prologue: &[u8; 32],
+    prologue: &mut Option<[u8; 32]>,
     own: &GroupRec,
     args: &Args,
     front_end: u64,
 ) -> Option<(Option<[u8; 32]>, String)> {
-    let replayed = || -> Result<Option<_>, String> {
+    let mut replayed = || -> Result<Option<_>, String> {
         let facts = plan.kc_facts(front, g, b, Some(class))?;
         if super::super::kc_shape::kc_admit(&facts).is_err() {
             return Ok(None);
@@ -4142,7 +4135,12 @@ fn replay_misfit(
         let Some(rec) = file.get(key).transpose()? else {
             return Ok(None);
         };
-        Ok(kc_replay(kc, plan, front, g, b, prologue)?
+        let made = match *prologue {
+            Some(p) => p,
+            None => prologue_digest_of(&b.closed_prologue().ok_or("an open pool")?),
+        };
+        *prologue = Some(made);
+        Ok(kc_replay(kc, plan, front, g, b, &made)?
             .filter(|(_, kr, lanes)| replays(kr, lanes, &rec))
             .map(|(d, _, lanes)| (d, rec, lanes)))
     };
