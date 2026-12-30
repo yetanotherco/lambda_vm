@@ -927,22 +927,21 @@ pub(crate) fn leaves_of(parts: &WalkParts) -> usize {
     parts.front.len() + parts.groups.iter().map(GroupPart::leaves).sum::<usize>() + parts.tail.len()
 }
 
-/// Every template a walk uses (each record's once).
+/// Every template a walk uses: each record's once, and each stamped template's once. A group's calls
+/// are its own, not its record's: groups of one record may hold different ones.
 pub(crate) fn bodies_of(parts: &WalkParts, mut f: impl FnMut(u128)) {
     for h in parts.front.bodies.iter().chain(&parts.tail.bodies) {
         f(*h);
     }
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut called = std::collections::HashSet::new();
     for g in &parts.groups {
         if seen.insert(Arc::as_ptr(&g.rec) as usize) {
-            for r in &g.rec.runs {
-                f(r.body);
-            }
-            let mut called = std::collections::HashSet::new();
-            for c in &g.calls {
-                if called.insert(c.info.digest) {
-                    c.info.rec.runs.iter().for_each(|r| f(r.body));
-                }
+            g.rec.runs.iter().for_each(|r| f(r.body));
+        }
+        for c in &g.calls {
+            if called.insert(c.info.digest) {
+                c.info.rec.runs.iter().for_each(|r| f(r.body));
             }
         }
     }

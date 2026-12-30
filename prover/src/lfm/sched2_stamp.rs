@@ -1206,6 +1206,53 @@ mod tests {
         w
     }
 
+    /// ★ Groups of one record keep what is their own: a walk's templates hold those of every group's
+    /// stamped calls, whichever group came first, and each group with calls has its own structure.
+    #[test]
+    fn groups_of_one_record_keep_their_own_calls() {
+        let k = key2();
+        // A template of the WB leaf alone: the other group's calls read RB, which this one lacks.
+        let wb = Stamp {
+            runs: vec![run(
+                WB,
+                1,
+                vec![Rc::Own(0), Rc::B3(0), Rc::B2(0)],
+                vec![0; 3],
+            )],
+            leaves: 1,
+            reads: Vec::new(),
+            ..stamp()
+        };
+        let none = TemplateReads {
+            consts: &[],
+            ports: &[1],
+        };
+        let i = StampInfo::of(([6; 32], 3, none), &wb, &k.rom, &k.facts).expect("the template");
+        let i: &'static StampInfo = Box::leak(Box::new(i));
+        let only_wb = |g: &mut GroupPart| {
+            g.calls.truncate(1);
+            g.calls[0].info = i;
+            g.cut = None;
+        };
+        for wb_first in [true, false] {
+            let (mut w, other) = (parts(|_| {}), parts(only_wb));
+            let mut g = other.groups.into_iter().next().expect("a group");
+            g.rec = Arc::clone(&w.groups[0].rec);
+            g.f = 100;
+            w.groups.insert(usize::from(!wb_first), g);
+            let mut ids = std::collections::BTreeSet::new();
+            units::bodies_of(&w, |h| {
+                ids.insert(h);
+            });
+            assert_eq!(ids, [WB, RB].into(), "wb_first {wb_first}");
+            let cache = Mutex::new(HashMap::new());
+            let v = units::v2_of(&w, &k.rom, &k.facts, &cache, false).expect("the units");
+            let (a, b) = (&v.preps[0], &v.preps[1]);
+            assert!(!Arc::ptr_eq(a, b) && a.leaves != b.leaves, "{wb_first}");
+            assert_eq!(v.unit_totals().1, a.leaves + b.leaves);
+        }
+    }
+
     fn premises(w: WalkParts) -> Result<usize, String> {
         let k = key2();
         let cache = Mutex::new(HashMap::new());
