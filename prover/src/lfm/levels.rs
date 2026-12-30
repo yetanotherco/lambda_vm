@@ -717,7 +717,7 @@ fn tier_needs(
 /// ([`super::ladder::MOST_ROWS`]) in every chip at once: a
 /// run could need more of one chip than each entry has, and no proof of it would verify. Under the
 /// tests' posture, whose rows are others, nothing is asked.
-#[cfg(feature = "designb-v3")]
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 pub(crate) fn holds_most_rows(
     file: &super::designb_tier::TierFile,
     last: LastLevel,

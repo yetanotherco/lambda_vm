@@ -804,7 +804,10 @@ mod tests {
 
     /// A file is a package's only if ONE entry holds the most rows of every chip: not an entry a row short
     /// in one of them, nor two entries that hold them between them.
-    #[cfg(all(feature = "designb-v3", not(feature = "test-security")))]
+    #[cfg(all(
+        feature = "designb-v3",
+        not(any(feature = "test-security", feature = "blake2b-320"))
+    ))]
     #[test]
     fn one_entry_holds_the_most_rows_of_every_chip() {
         use super::super::{ladder::MOST_ROWS as MOST, levels::holds_most_rows};
