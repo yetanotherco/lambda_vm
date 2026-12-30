@@ -1390,6 +1390,10 @@ impl Verifier {
 mod flow_tests;
 
 #[cfg(test)]
+#[path = "program_key_stack_tests.rs"]
+mod stack_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

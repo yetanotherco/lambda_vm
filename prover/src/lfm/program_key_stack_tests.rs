@@ -1,0 +1,103 @@
+//! The prepared stack of every run is in a key made from the ELF alone: the runs are counted and packed as
+//! the prover packs them, and level 1 is derived as a verifier derives it, which looks each stack up in the
+//! key and builds none. Nothing is proved.
+
+use super::*;
+
+/// An RV64 instruction word: `imm[11:0] rs1 funct3 rd opcode`.
+fn i(op: u32, f3: u32, rd: u32, rs1: u32, imm: i32) -> u32 {
+    (imm as u32) << 20 | rs1 << 15 | f3 << 12 | rd << 7 | op
+}
+
+/// A guest of `instructions` instructions, in one loaded segment, that writes one word in each of `n`
+/// pages in a row, `n` the first word of its input, and commits nothing. What follows its end is never
+/// run: it makes DECODE as tall as asked, and its bytes make the code's page dense.
+pub(super) fn page_guest(instructions: usize) -> Vec<u8> {
+    let (addi, slli) = (
+        |rd, rs1, imm| i(0x13, 0, rd, rs1, imm),
+        |rd, by| i(0x13, 1, rd, rd, by),
+    );
+    let mut code = vec![
+        // x5 = the private input, x7 = its first word after the length.
+        addi(5, 0, 255),
+        slli(5, 24),
+        i(0x03, 2, 7, 5, 4),
+        // x6 = 2^33, x28 = a page's 2^18 bytes.
+        addi(6, 0, 1),
+        slli(6, 33),
+        addi(28, 0, 1),
+        slli(28, 18),
+        // while x7 != 0 { [x6] = x28; x6 += x28; x7 -= 1 }
+        0x0003_8a63,     // beq x7, x0, +20
+        0x01c3_3023,     // sd x28, 0(x6)
+        0x01c3_0333,     // add x6, x6, x28
+        addi(7, 7, -1),  // addi x7, x7, -1
+        0xff1f_f06f,     // jal x0, -16
+        addi(10, 0, 0),  // exit code 0
+        addi(17, 0, 93), // halt
+        0x0000_0073,     // ecall
+    ];
+    assert!(instructions >= code.len());
+    code.resize(instructions, 0x1234_52b7); // lui x5, 0x12345
+    let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let (at, base, len) = (0x1000u64, 0x10_0000u64, code.len() as u64);
+    let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+    elf.resize(16, 0);
+    for half in [2u16, 243] {
+        elf.extend(half.to_le_bytes());
+    }
+    elf.extend(1u32.to_le_bytes());
+    for word in [base, 64, 0] {
+        elf.extend(word.to_le_bytes());
+    }
+    elf.extend(0u32.to_le_bytes());
+    for half in [64u16, 56, 1, 64, 0, 0] {
+        elf.extend(half.to_le_bytes());
+    }
+    // One PT_LOAD, readable and executable.
+    for half in [1u32, 5] {
+        elf.extend(half.to_le_bytes());
+    }
+    for word in [at, base, base, len, len, 0x1000] {
+        elf.extend(word.to_le_bytes());
+    }
+    elf.resize(at as usize, 0);
+    elf.extend(code);
+    elf
+}
+
+/// The input that makes [`page_guest`] write `n` pages.
+pub(super) fn pages(n: u32) -> Vec<u8> {
+    n.to_le_bytes().to_vec()
+}
+
+/// What a strict derivation of level 1 says of the guest's run that writes `n` pages.
+fn derived(elf: &[u8], key: &VerifierKey, n: u32) -> Result<(), String> {
+    let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
+    let statement = counted(&program, pages(n))?;
+    let runtime: u64 = statement.runtime_page_ranges.iter().map(|r| r.count).sum();
+    assert_eq!(runtime, u64::from(n), "the pages the run touches");
+    let mut builder = TierBuilder::new(ProofCompression::Four.code())?;
+    builder.anchor_on(elf, statement.view(), key)
+}
+
+/// ★ For a DECODE table shorter than a page, as tall and taller, and for 0, 1 and every 2^k and 2^k + 1
+/// runtime pages up to the most a statement may list: the run's prepared stack is in the key.
+#[test]
+fn every_runs_prepared_stack_is_in_the_key() {
+    let mut counts = vec![0u32, 1];
+    counts.extend((1..14).flat_map(|k| [1 << k, (1 << k) + 1]));
+    counts.push(1 << 14);
+    let mut failed = Vec::new();
+    // DECODE: 2^14, 2^15 (its two ends) and 2^16 rows; a page table has 2^15.
+    for instructions in [16_383usize, 16_384, 32_767, 32_768] {
+        let elf = page_guest(instructions);
+        let key = VerifierKey::from_elf(&elf).expect("a key");
+        for &n in &counts {
+            if let Err(e) = derived(&elf, &key, n) {
+                failed.push(format!("{instructions} instructions, {n} pages: {e}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
