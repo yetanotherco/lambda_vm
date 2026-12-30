@@ -156,10 +156,10 @@ fn block_sizes() -> Vec<Rows> {
                     if !rungs.contains(&rung) {
                         continue;
                     }
-                    let mut rows = [0; NUM_CHIPS];
-                    for c in chip::BALU..=chip::HINT {
-                        rows[c] = level1_rung(c, rung);
-                    }
+                    let mut rows: Rows = std::array::from_fn(|c| match c {
+                        chip::BALU..=chip::HINT => level1_rung(c, rung),
+                        _ => 0,
+                    });
                     rows[chip::CONST] = 1 << constants;
                     rows[PUBLIC] = PARTS.once[PUBLIC];
                     rows[chip::B3L] = heads.min(rounds * ROUNDS_STEP / ROUNDS);
