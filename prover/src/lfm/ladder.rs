@@ -9,7 +9,8 @@
 //!
 //! An entry holds the closing roots of the upper levels' programs, so the files are made again after a
 //! change of those programs (`lean_plan ladder`, one process an entry, then `lean_plan tiermerge`). The
-//! same source gives the same bytes.
+//! same source gives the same bytes. Every change of a pinned digest gets a full derivation on another
+//! machine: a wrong entry lets a false proof verify.
 //!
 //! Compression 1 is the exception to the first rule. Its final proof holds one chain, so the format itself
 //! refuses a larger run, by name, and `lean_plan ladder` refuses its size: that file holds every size one

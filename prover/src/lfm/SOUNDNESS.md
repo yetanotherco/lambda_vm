@@ -182,7 +182,10 @@ opening chains and all other soundness terms of a whole proof, using proven
 bounds only (Johnson radius, DKT26 Theorem 4.4), the 324 proofs we counted give
 a median of 124.8 bits on one card and 124.5 on two cards, and the lowest gives
 123.6 (under BCHKS25 Theorem 4.6 as printed: 118.1, 118.0 and 116.8); the
-collision resistance of BLAKE3 is assumed and not part of the sum.
+collision resistance of BLAKE3 is assumed and not part of the sum. The sum grows
+with the size of the tier entry a proof uses: it was evaluated for the proof sizes
+produced so far, and not at the largest entries of the VM's tier files, which no
+proof has reached.
 
 **The general format** (a build without design B): the weakest round has 129.06 bits under
 [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
