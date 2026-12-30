@@ -223,11 +223,18 @@ fn through_pinned<T: DeviceRepr, Src: DevicePtr<T>>(
             }
             None => lent.0.insert(Staging::take(bytes, ctx)?),
         };
+        // This thread's next read-back takes the buffer again, whatever this one
+        // returns: every return waits for the copy, which writes it. Armed before
+        // the call: the driver may have queued the copy and still report an error.
+        let mut drain = crate::device::DrainOnErr {
+            stream,
+            armed: true,
+        };
         {
             let (src_ptr, _record) = src.device_ptr(stream);
             // SAFETY: `staging` is pinned and holds `bytes`; the copy is
             // ordered after the stream's earlier work on `src`, and waited for
-            // below before the buffer is read or reused.
+            // before the buffer is read or reused.
             unsafe {
                 cudarc::driver::sys::cuMemcpyDtoHAsync_v2(
                     staging.ptr as *mut _,
@@ -236,16 +243,12 @@ fn through_pinned<T: DeviceRepr, Src: DevicePtr<T>>(
                     stream.cu_stream(),
                 )
                 .result()?;
-                let recorded =
-                    cudarc::driver::sys::cuEventRecord(staging.event, stream.cu_stream()).result();
-                if let Err(e) = recorded {
-                    let _ = stream.synchronize();
-                    return Err(e);
-                }
+                cudarc::driver::sys::cuEventRecord(staging.event, stream.cu_stream()).result()?;
             }
         }
         // SAFETY: the event was recorded after the copy on its stream.
         unsafe { cudarc::driver::sys::cuEventSynchronize(staging.event) }.result()?;
+        drain.armed = false;
         // SAFETY: the copy has completed; `dst` holds at least `bytes` and
         // does not overlap the pinned buffer.
         unsafe {

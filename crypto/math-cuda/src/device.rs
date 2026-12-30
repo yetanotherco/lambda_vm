@@ -2884,7 +2884,17 @@ pub struct PendingD2H<'a> {
 // failing on these paths, and the wait is best-effort protection).
 impl Drop for PendingD2H<'_> {
     fn drop(&mut self) {
-        let _ = self.staging.sync_event();
+        if let Some(event) = self.staging.event.as_ref() {
+            wait_whatever_is_stored(
+                || event.synchronize(),
+                // SAFETY: the slot's own event, alive while the slot is, and its
+                // own context.
+                || unsafe {
+                    let _ = cudarc::driver::sys::cuCtxSetCurrent(event.context().cu_ctx());
+                    let _ = cudarc::driver::sys::cuEventSynchronize(event.cu_event());
+                },
+            );
+        }
     }
 }
 
@@ -3017,6 +3027,14 @@ pub fn async_dtoh_via<'a, T: cudarc::driver::DeviceRepr>(
     let mut staging = slot.lock().unwrap();
     staging.ensure_capacity(u64_len, ctx)?;
     ctx.bind_to_thread()?;
+    // The copy writes the slab. Until the slot's event covers it, an early return
+    // waits for it: the next holder's bytes would be under a late write.
+    // Declared after `staging`, so it drops first. Armed before the call: the
+    // driver may have queued the copy and still report an error.
+    let mut drain = DrainOnErr {
+        stream,
+        armed: true,
+    };
     // SAFETY: dst is this slot's pinned allocation — stable address (only
     // `ensure_capacity` moves it, and we hold the lock), pinned (registered
     // via cuMemHostAlloc, so the driver DMAs directly, asynchronously).
@@ -3032,13 +3050,9 @@ pub fn async_dtoh_via<'a, T: cudarc::driver::DeviceRepr>(
         .result()?;
     }
     // Re-record the slot's reusable event (created once — per-call
-    // cuEventCreate/Destroy convoys the driver lock under load). The DMA is
-    // already in flight: if the record fails, drain the stream before the
-    // guard drops, or the next locker could free the slab mid-copy.
-    if let Err(e) = staging.record_event(stream) {
-        let _ = stream.synchronize();
-        return Err(e);
-    }
+    // cuEventCreate/Destroy convoys the driver lock under load).
+    staging.record_event(stream)?;
+    drain.armed = false;
     Ok(PendingD2H { staging, n_bytes })
 }
 
@@ -3055,8 +3069,87 @@ pub(crate) struct DrainOnErr<'a> {
 impl Drop for DrainOnErr<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.stream.synchronize();
+            wait_until_idle(self.stream);
         }
+    }
+}
+
+/// Waits until nothing queued on `stream` is left to run, also when the context
+/// holds an error ([`wait_whatever_is_stored`]).
+pub(crate) fn wait_until_idle(stream: &CudaStream) {
+    wait_whatever_is_stored(
+        || stream.synchronize(),
+        // SAFETY: the stream's own handles, alive while it is borrowed.
+        || unsafe {
+            let _ = cudarc::driver::sys::cuCtxSetCurrent(stream.context().cu_ctx());
+            let _ = cudarc::driver::sys::cuStreamSynchronize(stream.cu_stream());
+        },
+    );
+}
+
+/// A wait that has to happen. `wait` is cudarc's, which first returns an error
+/// some earlier drop left in the context, and then has not waited: `raw` asks the
+/// driver itself. Where that fails too the card is gone, and nothing more can be done.
+fn wait_whatever_is_stored(wait: impl FnOnce() -> Result<()>, raw: impl FnOnce()) {
+    if wait().is_err() {
+        raw();
+    }
+}
+
+#[cfg(test)]
+mod copy_wait_tests {
+    use super::*;
+    use cudarc::driver::DriverError;
+    use cudarc::driver::sys::{self, CUresult};
+
+    const ERROR: DriverError = DriverError(CUresult::CUDA_ERROR_UNKNOWN);
+
+    /// The driver itself is asked only when cudarc's wait returned an error.
+    #[test]
+    fn the_driver_is_asked_when_the_wait_returned_an_error() {
+        for (wait, asked) in [(Ok(()), false), (Err(ERROR), true)] {
+            let raw = std::cell::Cell::new(false);
+            wait_whatever_is_stored(|| wait, || raw.set(true));
+            assert_eq!(raw.get(), asked, "{wait:?}");
+        }
+    }
+
+    /// ★ Card: with an error stored in the context, which cudarc's own wait returns
+    /// without waiting, a guard and a pending read-back still wait for the copies
+    /// queued before they drop. (A context of the test's own, so that no other
+    /// test meets the stored error.)
+    #[test]
+    fn a_guard_and_a_pending_read_back_wait_past_a_stored_error() {
+        const BYTES: usize = 1 << 30;
+        let ctx = CudaContext::new(backend().expect("a card").ordinal()).expect("a context");
+        let stream = ctx.new_stream().expect("a stream");
+        let src = stream.alloc_zeros::<u8>(BYTES).expect("card memory");
+        stream.synchronize().expect("idle");
+        let slot = Mutex::new(PinnedStaging::empty());
+        let queue = || {
+            let pending = async_dtoh_via(&stream, &slot, &ctx, &src, BYTES).expect("queued");
+            ctx.record_err::<()>(Err(ERROR));
+            pending
+        };
+        // SAFETY: a query of a live stream.
+        let idle = || unsafe { sys::cuStreamQuery(stream.cu_stream()) } == CUresult::CUDA_SUCCESS;
+
+        let pending = queue();
+        assert!(!idle(), "the copy is still running");
+        assert!(stream.synchronize().is_err(), "the stored error");
+        assert!(!idle(), "returned without waiting");
+        ctx.record_err::<()>(Err(ERROR));
+        drop(pending);
+        assert!(idle(), "the pending read-back waited");
+
+        let pending = std::mem::ManuallyDrop::new(queue());
+        assert!(!idle(), "the copy is still running");
+        drop(DrainOnErr {
+            stream: &stream,
+            armed: true,
+        });
+        assert!(idle(), "the guard waited");
+        drop(std::mem::ManuallyDrop::into_inner(pending));
     }
 }
 
