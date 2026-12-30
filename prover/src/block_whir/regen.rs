@@ -373,8 +373,9 @@ pub(crate) fn regen_reserve_bytes() -> u64 {
 }
 
 /// What fixes a block's peak: its cycles, and its tables once the finish has
-/// stated them and built none. During the walk the tables are not known yet, so
-/// the forecast is then a lower bound.
+/// stated them and built none. During the walk the tables are not known yet, and
+/// the forecast is then read from the cycles alone ([`cycles_hold`]), which can be a
+/// little over the one the tables give.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Workload {
     pub(super) cycles: u64,
@@ -397,7 +398,7 @@ pub(super) struct TableCost {
 /// [`TableCost`] of one table of each kind: `(kind, held, level 1, finish)`.
 ///
 /// Fitted to 65 proves on one card, each in a process of its own: 16 mainnet
-/// blocks, 28 full blocks of one opcode or precompile, and 21 loops of one or a
+/// blocks, 29 full blocks of one opcode or precompile, and 20 loops of one or a
 /// few instruction families, of 3 to 647 M cycles. Each column is fitted to its own
 /// reading (the held columns, level 1's instructions, the resident set at phase
 /// A's end), never under a run's, with a floor for a kind few runs hold. The
@@ -1491,8 +1492,8 @@ fn blake2b_is_charged_once_beyond_its_tables() {
     assert_eq!(finish(5) - finish(1), 4 * table);
 }
 
-/// ★ More tables never forecast less, no table takes a forecast under the cycles'
-/// fit, and a block whose tables are known keeps the margin above what it has
+/// ★ Between two headers, more tables never forecast less, no table takes a forecast
+/// under the cycles' fit, and a block whose tables are known keeps the margin above what it has
 /// already taken, or 1 GiB of it for an almost empty program.
 #[test]
 fn more_tables_never_forecast_less() {
@@ -1512,6 +1513,30 @@ fn more_tables_never_forecast_less() {
         }
         let walk = Workload::cycles(cycles);
         assert_eq!(plan(walk, 500 * gib), 500 * gib, "no table counted yet");
+    }
+}
+
+/// ★ The walk refuses no prove here that its header would admit, on hosts of 20 to
+/// 160 GiB: its forecast can be the higher one, but not where it decides.
+#[test]
+fn the_walk_admits_what_the_header_admits() {
+    let gib = 1u64 << 30;
+    for (name, _, cycles, tables, pages, ..) in PROVES {
+        for limit in 20..=160u64 {
+            let pool = if limit >= 112 { 30 } else { limit / 4 } * gib;
+            let target = (limit - 10) * gib;
+            let admits = |tables| {
+                let cycles = cycles * 100_000;
+                MemoryPlan::new(Workload { cycles, tables }, pool, pool, 0, 0, target)
+                    .held()
+                    .check_target(target)
+                    .is_ok()
+            };
+            assert!(
+                admits(TableCost::default()) || !admits(cost_of(tables, pages)),
+                "{name} at {limit}"
+            );
+        }
     }
 }
 
