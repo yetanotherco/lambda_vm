@@ -742,9 +742,9 @@ pub(crate) fn holds_most_rows(
         if file.cover(&needs).is_none() {
             return Err(format!(
                 "no entry of the tier file holds the most rows a run's level 1 can have in every chip \
-                 ({:?}): a run above it would be proved and refused. Leave --tiers out for the VM's own \
-                 file: refused",
-                super::ladder::MOST_ROWS
+                 ({:?}): a run above it would be proved and refused. {}: refused",
+                super::ladder::MOST_ROWS,
+                super::ladder::whole_file()
             ));
         }
     }

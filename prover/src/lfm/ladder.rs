@@ -239,18 +239,58 @@ const FILES: [(ProofCompression, &[u8], [u8; 32]); 4] = [
     ),
 ];
 
-/// The VM's tier file for `compression`; `None` for one it has none for, and under the tests' posture,
-/// whose programs are others.
+/// The chain target ([`crate::security_posture::chain_security_bits`]) the files were made at. An entry's
+/// identity holds the target and the query counts it gives, so a verifier of another target refuses every
+/// proof made with these entries.
+const MADE_AT: u8 = 128;
+
+/// The VM's tier file for `compression` in this build; `None` for one it has none for, and where chains
+/// have another target: under the tests' posture and with `security-160`.
 pub(crate) fn file(compression: ProofCompression) -> Result<Option<&'static [u8]>, String> {
-    if crate::security_posture::TEST_POSTURE {
-        return Ok(None);
-    }
+    file_at(crate::security_posture::chain_security_bits(), compression)
+}
+
+fn file_at(bits: u8, compression: ProofCompression) -> Result<Option<&'static [u8]>, String> {
     let Some((_, bytes, pin)) = FILES.iter().find(|f| f.0 == compression) else {
         return Ok(None);
     };
+    if bits != MADE_AT {
+        return Ok(None);
+    }
     match TierFile::digest(bytes) == *pin {
         true => Ok(Some(bytes)),
         false => Err("the VM's own tier file is not the one this source pins: refused".into()),
+    }
+}
+
+/// The refusal where a package needs a tier file and [`file`] has none.
+pub(crate) fn no_file(compression: ProofCompression) -> String {
+    no_file_at(crate::security_posture::chain_security_bits(), compression)
+}
+
+/// Where to get a file with the largest entry, said of one without it.
+pub(crate) fn whole_file() -> &'static str {
+    whole_file_at(crate::security_posture::chain_security_bits())
+}
+
+fn whole_file_at(bits: u8) -> &'static str {
+    match bits == MADE_AT {
+        true => "Leave --tiers out for the VM's own file",
+        false => "Add the last entry of `lean_plan ladder`, made by this build, to the file",
+    }
+}
+
+fn no_file_at(bits: u8, compression: ProofCompression) -> String {
+    let code = compression.code();
+    match bits == MADE_AT {
+        true => format!(
+            "the VM has no tier file for compression {code}: give one with --tiers: refused"
+        ),
+        false => format!(
+            "the VM's tier files are for chains of {MADE_AT} bits, and this build's chains have a \
+             target of {bits} bits: give a file made by this build for compression {code} \
+             (`lean_plan ladder`, its last entry among them) with --tiers: refused"
+        ),
     }
 }
 
@@ -272,6 +312,25 @@ fn every_tier_file_has_its_digest() {
         let held = TierFile::from_bytes(bytes).expect("a tier file");
         assert!(held.entries.len() > 700, "{compression:?}");
     }
+}
+
+/// ★ The files go only to a build whose chains have the target they were made at; any other is told so, by
+/// the target, before a package is made. In every posture.
+#[cfg(test)]
+#[test]
+fn a_build_of_another_chain_target_gets_no_tier_file() {
+    for (compression, bytes, _) in &FILES {
+        assert_eq!(file_at(MADE_AT, *compression), Ok(Some(*bytes)));
+        for bits in [crate::security_posture::TEST_CHAIN_SECURITY_BITS, 100, 160] {
+            assert_eq!(file_at(bits, *compression), Ok(None), "{bits}");
+            let said = no_file_at(bits, *compression);
+            assert!(said.contains(&format!("target of {bits} bits")), "{said}");
+            assert!(!whole_file_at(bits).contains("Leave --tiers out"));
+        }
+    }
+    let here = crate::security_posture::chain_security_bits();
+    let given = file(ProofCompression::Four).unwrap().is_some();
+    assert_eq!(given, here == MADE_AT, "{here}");
 }
 
 /// ★ The files are the ones this source makes: every size has its entry and no other is there, one entry

@@ -329,4 +329,5 @@ the second is for.
 - The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof,
   and that sum grows with the size of the tier entry used. It was evaluated for the proof sizes produced so far, and
   not at the largest entries of the tier file, which no proof has reached.
-- A bundle for another program: **not run**. The 160-bit build: **not run**.
+- A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits, and a
+  build with `security-160` does not take them: it needs `--tiers` with entries made in that build, the largest among them.

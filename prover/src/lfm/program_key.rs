@@ -793,10 +793,7 @@ fn tiers_of(new: &NewProgram<'_>, output_len: u32, key: &VerifierKey) -> Result<
         None => ladder::file(new.compression)?,
     };
     if file.is_none() && !crate::security_posture::TEST_POSTURE {
-        return Err(format!(
-            "the VM has no tier file for compression {}: give one with --tiers: refused",
-            new.compression.code()
-        ));
+        return Err(ladder::no_file(new.compression));
     }
     let given = file.map(|file| one_card_tiers(file, new.compression));
     let given = given.transpose()?;
