@@ -19,7 +19,7 @@ pub(crate) fn diff(a: u64, b: u64) -> Option<i64> {
 }
 
 /// A template: a unit's leaves in emission order, each word as (lane, constant offset).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Tmpl {
     pub(crate) bodies: Vec<u128>,
     /// Per leaf: its words' first index in `lane` / `cst_off`.
@@ -884,112 +884,135 @@ impl V3 {
         held: &[usize],
         groups: &[GroupPart],
     ) -> Result<usize, String> {
-        // Per segment: its part, its first leaf, its leaves, its flat and its first leaf there
-        // (none: held).
-        type Seg<'f> = (usize, usize, usize, Option<(&'f Flat, usize)>);
-        let mut segs: Vec<Seg<'_>> = Vec::with_capacity(parts.len());
-        let mut total = 0usize;
-        for (pi, fl) in parts.iter().enumerate() {
-            let h = held.get(pi).copied().unwrap_or(0);
-            if h > 0 {
-                if fl.len() != 0 {
-                    return Err(format!("layout v3: held part {pi} has leaves"));
-                }
-                segs.push((pi, total, h, None));
-                total += h;
-                continue;
+        let parts: Vec<HeldPart<'_>> = parts
+            .iter()
+            .enumerate()
+            .map(|(pi, fl)| {
+                let g = pi.checked_sub(1).and_then(|g| groups.get(g));
+                (pi, fl, held.get(pi).copied().unwrap_or(0), g)
+            })
+            .collect();
+        check_tiles(&self.items, &self.tmpls, &parts, 0)
+    }
+}
+
+/// A part of the walk for [`check_tiles`]: its index, its leaves, how many it holds instead (then its
+/// flat is empty), its group.
+type HeldPart<'a> = (usize, &'a Flat, usize, Option<&'a GroupPart>);
+
+/// ★ `items` (over the templates `tmpls`) tile `parts`, whose first leaf is `start`, in order and to the
+/// last leaf, and expand to them word for word: [`V3::check_expansion_held`]'s rule, over any run of
+/// parts. Over one part after the other, each from the leaf the one before it ends at, it is the
+/// rule over all of them. Returns the leaves checked word for word.
+fn check_tiles(
+    items: &[It],
+    tmpls: &[impl AsRef<Tmpl>],
+    parts: &[HeldPart<'_>],
+    start: usize,
+) -> Result<usize, String> {
+    // Per segment: its part, its first leaf, its leaves, its flat and its first leaf there
+    // (none: held).
+    type Seg<'f> = (usize, usize, usize, Option<(&'f Flat, usize)>);
+    let mut segs: Vec<Seg<'_>> = Vec::with_capacity(parts.len());
+    let mut total = start;
+    for &(pi, fl, h, group) in parts {
+        if h > 0 {
+            if fl.len() != 0 {
+                return Err(format!("layout v3: held part {pi} has leaves"));
             }
-            // A stamped call's leaves are its template's, tied to them at load; the leaves between
-            // the calls are checked. Calls next to each other are one held segment.
-            let (mut g0, mut shift) = (0usize, 0usize);
-            let calls = pi.checked_sub(1).and_then(|g| groups.get(g));
-            for c in calls.map_or(&[][..], |g| &g.calls[..]) {
-                let l = c
-                    .leaf
-                    .checked_sub(shift)
-                    .filter(|&l| l >= g0 && l <= fl.len())
-                    .ok_or_else(|| format!("layout v3: part {pi}: a stamped call's place"))?;
-                if l > g0 {
-                    segs.push((pi, total, l - g0, Some((fl, g0))));
-                    total += l - g0;
-                    g0 = l;
-                }
-                let h = c.leaves();
-                match segs.last_mut() {
-                    Some((_, _, n, None)) if shift > 0 => *n += h,
-                    _ => segs.push((pi, total, h, None)),
-                }
-                total += h;
-                shift += h;
-            }
-            if fl.len() > g0 {
-                segs.push((pi, total, fl.len() - g0, Some((fl, g0))));
-                total += fl.len() - g0;
-            }
+            segs.push((pi, total, h, None));
+            total += h;
+            continue;
         }
-        let mut at = 0usize;
-        let mut si = 0usize;
-        let mut checked = 0usize;
-        for (ii, it) in self.items.iter().enumerate() {
-            let t = &self.tmpls[it.tmpl];
-            if it.leaf0 != at {
-                return Err(format!(
-                    "layout v3: item {ii} starts at leaf {}, not {at}",
-                    it.leaf0
-                ));
+        // A stamped call's leaves are its template's, tied to them at load; the leaves between
+        // the calls are checked. Calls next to each other are one held segment.
+        let (mut g0, mut shift) = (0usize, 0usize);
+        for c in group.map_or(&[][..], |g| &g.calls[..]) {
+            let l = c
+                .leaf
+                .checked_sub(shift)
+                .filter(|&l| l >= g0 && l <= fl.len())
+                .ok_or_else(|| format!("layout v3: part {pi}: a stamped call's place"))?;
+            if l > g0 {
+                segs.push((pi, total, l - g0, Some((fl, g0))));
+                total += l - g0;
+                g0 = l;
             }
-            let nb = t.bodies.len();
-            let span = it.n as usize * nb;
-            let (mut k, mut part) = (0usize, None);
-            while k < span {
-                while segs.get(si).is_some_and(|g| at + k >= g.1 + g.2) {
-                    si += 1;
-                }
-                let Some(&(pi, start, len, fl)) = segs.get(si) else {
-                    return Err(format!("layout v3: item {ii} runs past the leaves"));
-                };
-                if *part.get_or_insert(pi) != pi {
-                    return Err(format!("layout v3: item {ii} runs past its part"));
-                }
-                let m = (span - k).min(start + len - (at + k));
-                let Some((fl, g0)) = fl else {
-                    k += m;
-                    continue;
-                };
-                for x in k..k + m {
-                    let (q, j, l) = (x / nb, x % nb, g0 + at + x - start);
-                    let (body, words) = (fl.bodies[l], fl.words_of(l));
-                    let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
-                    if body != t.bodies[j] || words.len() != b - a {
-                        return Err(format!(
-                            "layout v3: item {ii} repeat {q} leaf {j}: another body"
-                        ));
-                    }
-                    for (w, li) in (a..b).enumerate() {
-                        let lane = t.lane[li] as usize;
-                        let v = it.lanes[lane] as i128
-                            + q as i128 * it.delta[lane] as i128
-                            + t.cst_off[li] as i128;
-                        if v != words[w] as i128 {
-                            return Err(format!(
-                                "layout v3: item {ii} repeat {q} leaf {j} word {w}: {v} vs the walk's {}",
-                                words[w]
-                            ));
-                        }
-                    }
-                }
-                checked += m;
-                k += m;
+            let h = c.leaves();
+            match segs.last_mut() {
+                Some((_, _, n, None)) if shift > 0 => *n += h,
+                _ => segs.push((pi, total, h, None)),
             }
-            at += span;
+            total += h;
+            shift += h;
         }
-        if at != total {
+        if fl.len() > g0 {
+            segs.push((pi, total, fl.len() - g0, Some((fl, g0))));
+            total += fl.len() - g0;
+        }
+    }
+    let mut at = start;
+    let mut si = 0usize;
+    let mut checked = 0usize;
+    for (ii, it) in items.iter().enumerate() {
+        let t = tmpls[it.tmpl].as_ref();
+        if it.leaf0 != at {
             return Err(format!(
-                "layout v3: the items hold {at} leaves, the walk {total}"
+                "layout v3: item {ii} starts at leaf {}, not {at}",
+                it.leaf0
             ));
         }
-        Ok(checked)
+        let nb = t.bodies.len();
+        let span = it.n as usize * nb;
+        let (mut k, mut part) = (0usize, None);
+        while k < span {
+            while segs.get(si).is_some_and(|g| at + k >= g.1 + g.2) {
+                si += 1;
+            }
+            let Some(&(pi, start, len, fl)) = segs.get(si) else {
+                return Err(format!("layout v3: item {ii} runs past the leaves"));
+            };
+            if *part.get_or_insert(pi) != pi {
+                return Err(format!("layout v3: item {ii} runs past its part"));
+            }
+            let m = (span - k).min(start + len - (at + k));
+            let Some((fl, g0)) = fl else {
+                k += m;
+                continue;
+            };
+            for x in k..k + m {
+                let (q, j, l) = (x / nb, x % nb, g0 + at + x - start);
+                let (body, words) = (fl.bodies[l], fl.words_of(l));
+                let (a, b) = (t.woff[j] as usize, t.woff[j + 1] as usize);
+                if body != t.bodies[j] || words.len() != b - a {
+                    return Err(format!(
+                        "layout v3: item {ii} repeat {q} leaf {j}: another body"
+                    ));
+                }
+                for (w, li) in (a..b).enumerate() {
+                    let lane = t.lane[li] as usize;
+                    let v = it.lanes[lane] as i128
+                        + q as i128 * it.delta[lane] as i128
+                        + t.cst_off[li] as i128;
+                    if v != words[w] as i128 {
+                        return Err(format!(
+                            "layout v3: item {ii} repeat {q} leaf {j} word {w}: {v} vs the walk's {}",
+                            words[w]
+                        ));
+                    }
+                }
+            }
+            checked += m;
+            k += m;
+        }
+        at += span;
     }
+    if at != total {
+        return Err(format!(
+            "layout v3: the items hold {at} leaves, the walk {total}"
+        ));
+    }
+    Ok(checked)
 }
 
 /// A part's template ([`part_items`]) and where it comes from, which decides how the parts' lists are
@@ -1070,15 +1093,18 @@ pub(crate) fn l1_items_v3(
         .into_par_iter()
         .map(|(pi, inner, at, d)| {
             let part = (pi, inner, &parts[pi], at);
+            let kinds = kinds.map(|k| &k[pi][..]);
             part_items(part, cuts, closed, d, groups, reds, kinds, rom)
         })
         .collect::<Result<_, String>>()?;
-    Ok(merge_parts(made))
+    merge_parts(made)
 }
 
 /// The parts' items and templates as one list, in part order: a template of the load once (by
-/// address), a one-leaf template made in a part once (by body).
-pub(super) fn merge_parts(made: Vec<Part>) -> V3 {
+/// address), a one-leaf template made in a part once (by body). Two parts' one-leaf templates of one
+/// body that differ are refused, so what was checked of a part's items over its own templates
+/// ([`check_tiles`]) holds of the merged ones.
+pub(super) fn merge_parts(made: Vec<Part>) -> Result<V3, String> {
     let mut v = V3::default();
     v.items.reserve(made.iter().map(|m| m.v.items.len()).sum());
     let mut by_addr: IdMap<usize, usize> = IdMap::default();
@@ -1094,7 +1120,14 @@ pub(super) fn merge_parts(made: Vec<Part>) -> V3 {
                     (*by_addr.entry(at).or_insert(n), t)
                 }
                 PartTmpl::Own(t) if t.bodies.len() == 1 => {
-                    (*by_body.entry(t.bodies[0]).or_insert(n), t)
+                    let ti = *by_body.entry(t.bodies[0]).or_insert(n);
+                    if ti != n && *v.tmpls[ti] != *t {
+                        return Err(format!(
+                            "layout v3: two parts hold different templates of the leaf {:032x}: refused",
+                            t.bodies[0]
+                        ));
+                    }
+                    (ti, t)
                 }
                 PartTmpl::Own(t) => (n, t),
             };
@@ -1114,11 +1147,11 @@ pub(super) fn merge_parts(made: Vec<Part>) -> V3 {
         v.kc.1 += m.kc.1;
         v.direct += m.direct;
     }
-    v
+    Ok(v)
 }
 
 /// One part's items ([`l1_items_v3`]): part `pi` (`inner`: a group), its leaves, its first leaf in
-/// the program.
+/// the program, its own word kinds.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn part_items(
     (pi, inner, fl, mut leaf_at): (usize, bool, &Flat, usize),
@@ -1127,7 +1160,7 @@ pub(super) fn part_items(
     direct: Option<Vec<super::kcclose::DirectItem>>,
     groups: &[GroupPart],
     reds: Option<&super::kcclose::Reduced>,
-    kinds: Option<&[Vec<u8>]>,
+    kinds: Option<&[u8]>,
     rom: RowsOf<'_>,
 ) -> Result<Part, String> {
     let Part { mut v, mut tmpls } = Part::default();
@@ -1397,9 +1430,9 @@ pub(super) fn part_items(
 }
 
 /// Part `pi`'s word kinds for the reductions (a value word as an answer's; none: every word 3).
-fn part_kinds(kinds: Option<&[Vec<u8>]>, pi: usize, fl: &Flat) -> Result<Vec<u8>, String> {
+fn part_kinds(kinds: Option<&[u8]>, pi: usize, fl: &Flat) -> Result<Vec<u8>, String> {
     let k4: Vec<u8> = match kinds {
-        Some(k) => k[pi].iter().map(|&x| if x == 6 { 4 } else { x }).collect(),
+        Some(k) => k.iter().map(|&x| if x == 6 { 4 } else { x }).collect(),
         None => vec![3; fl.words.len()],
     };
     if k4.len() != fl.words.len() {
@@ -1594,11 +1627,91 @@ pub(crate) fn first_item_difference(a: &V3, b: &V3) -> Option<usize> {
     (a.items.len() != b.items.len()).then_some(a.items.len().min(b.items.len()))
 }
 
-/// ★ The verifier's layout v3 of level 1 from its walk: the walk's leaves ([`expand_parts`]),
-/// each word's recipe kind (the front and the tail: outside cells), the groups' cuts the walk
+/// ★ The verifier's items over its walk, one part at a time on each thread: the part's leaves
+/// expanded (a group in `direct` is not), its items made from them ([`part_items`]) and checked to
+/// tile them and to expand to them exactly ([`check_tiles`]), then the leaves dropped, so no two
+/// groups' leaves are held by one thread. A part starts at the leaf the one before it ends at, by the
+/// records' leaf counts, which each expansion is held to: the parts' tilings are the program's.
+/// Returns the items ([`l1_items_v3`]'s over every part's leaves) and the leaves checked word for word.
+fn items_by_part(
+    parts: &WalkParts,
+    cuts: &[Option<&[V3Call]>],
+    closed: &[Option<Arc<super::kcclose::KcClosed>>],
+    direct: Vec<Option<Vec<super::kcclose::DirectItem>>>,
+    reds: &super::kcclose::Reduced,
+    rom: RowsOf<'_>,
+) -> Result<(V3, usize), String> {
+    let n = parts.groups.len();
+    if [cuts.len(), closed.len(), direct.len()] != [n; 3] {
+        return Err(format!(
+            "layout v3: {} cuts, {} closed lists and {} direct ones for {n} groups",
+            cuts.len(),
+            closed.len(),
+            direct.len()
+        ));
+    }
+    let mut jobs = Vec::with_capacity(n + 2);
+    jobs.push((0, 0, None));
+    let mut at = parts.front.len();
+    for (gi, (g, d)) in parts.groups.iter().zip(direct).enumerate() {
+        jobs.push((gi + 1, at, d));
+        at += g.leaves();
+    }
+    jobs.push((n + 1, at, None));
+    let made: Vec<(Part, usize)> = jobs
+        .into_par_iter()
+        .map(|(pi, from, d)| {
+            let group = pi.checked_sub(1).and_then(|g| parts.groups.get(g));
+            let mut own = Flat::default();
+            // The front's and the tail's words are outside cells; a group built from its record's
+            // closed items is held, not expanded.
+            let (fl, held, kinds) = match group {
+                None if pi == 0 => (&parts.front, 0, vec![3; parts.front.words.len()]),
+                None => (&parts.tail, 0, vec![3; parts.tail.words.len()]),
+                Some(g) if d.is_some() => {
+                    own.off.push(0);
+                    (&own, g.rec.leaves(), Vec::new())
+                }
+                Some(g) => {
+                    expand_group(g, parts.front_end, false, &mut own);
+                    if own.len() != g.rec.leaves() {
+                        return Err(format!(
+                            "layout v3: part {pi}'s record does not expand to its leaves: refused"
+                        ));
+                    }
+                    (&own, 0, super::pcut::word_kinds(&g.rec))
+                }
+            };
+            if kinds.len() != fl.words.len() {
+                return Err("layout v3: a group's recipe kinds do not cover its words".into());
+            }
+            let part = part_items(
+                (pi, group.is_some(), fl, from),
+                cuts,
+                closed,
+                d,
+                &parts.groups,
+                Some(reds),
+                Some(&kinds),
+                rom,
+            )?;
+            let n = check_tiles(&part.v.items, &part.tmpls, &[(pi, fl, held, group)], from)?;
+            Ok((part, n))
+        })
+        .collect::<Result<_, String>>()?;
+    let checked = made.iter().map(|m| m.1).sum();
+    Ok((
+        merge_parts(made.into_iter().map(|m| m.0).collect())?,
+        checked,
+    ))
+}
+
+/// ★ The verifier's layout v3 of level 1 from its walk: each word's recipe kind (the front and the
+/// tail: outside cells), the groups' cuts the walk
 /// collected from its own F / W / P emissions ([`super::pcut::live_cut`]; a cut whose leaf count
-/// is not its group's is refused), the items ([`l1_items_v3`]) checked to expand to the walk's
-/// leaves exactly (refused otherwise) and their reductions. Diagnostic `DBV_CROSS=1`: the
+/// is not its group's is refused), the items checked to expand to the walk's
+/// leaves exactly (refused otherwise), a group's leaves at a time ([`items_by_part`]), and their
+/// reductions. Diagnostic `DBV_CROSS=1`: the
 /// prover's cuts ([`super::pcut::closed_cuts_v3`]) recomputed and required equal, call for call.
 /// Returns the items and a line of stage timings.
 pub(crate) fn verifier_v3(
@@ -1671,39 +1784,8 @@ pub(crate) fn verifier_v3(
         })
         .collect::<Result<_, String>>()?;
     let closed_ms = t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
-    let is_direct: Vec<bool> = direct.iter().map(Option::is_some).collect();
-    let flats = expand_parts_where(
-        parts,
-        workers,
-        &mut Stats::default(),
-        &|i| !is_direct[i],
-        false,
-    );
-    let expand_ms = t.elapsed().as_secs_f64() * 1e3;
-    let n = flats.len();
-    let mut held = vec![0usize; n];
-    let mut kinds: Vec<Vec<u8>> = Vec::with_capacity(n);
-    kinds.push(vec![3; flats[0].words.len()]);
-    for (gi, (g, fl)) in parts.groups.iter().zip(&flats[1..n - 1]).enumerate() {
-        if is_direct[gi] {
-            held[gi + 1] = g.rec.leaves();
-            kinds.push(Vec::new());
-            continue;
-        }
-        let k = super::pcut::word_kinds(&g.rec);
-        if k.len() != fl.words.len() {
-            return Err("layout v3: a group's recipe kinds do not cover its words".into());
-        }
-        kinds.push(k);
-    }
-    kinds.push(vec![3; flats[n - 1].words.len()]);
-    let leaves: Vec<usize> = flats[1..n - 1]
-        .iter()
-        .zip(&held[1..n - 1])
-        .zip(&parts.groups)
-        .map(|((f, &h), g)| f.len() + h + g.stamped_leaves())
-        .collect();
+    // Each group's leaves by its record (a group's expansion is held to them below).
+    let leaves: Vec<usize> = parts.groups.iter().map(GroupPart::leaves).collect();
     let raw: Vec<&Option<(usize, Vec<V3Call>)>> = parts.groups.iter().map(|g| &g.cut).collect();
     let cuts = super::pcut::fit_cuts(&raw, &leaves)?;
     let (cut_groups, cut_calls, cut_digest) = (
@@ -1748,20 +1830,8 @@ pub(crate) fn verifier_v3(
     };
     let t = Instant::now();
     let rows_of = rom_rows(rom);
-    let mut v = l1_items_v3(
-        &flats,
-        &cuts,
-        &closed,
-        direct,
-        &parts.groups,
-        Some(&reds),
-        Some(&kinds),
-        &rows_of,
-    )?;
+    let (mut v, checked) = items_by_part(parts, &cuts, &closed, direct, &reds, &rows_of)?;
     let items_ms = t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
-    let checked = v.check_expansion_held(&flats, &held, &parts.groups)?;
-    let check_ms = t.elapsed().as_secs_f64() * 1e3;
     // The full check (the gates' and tests' arm, [`FULL_CHECK`]; diagnostic `DBV_CROSS=1`): the
     // items built from the walk's own leaves, its records and stamped templates expanded (no direct
     // build), must be these items, template for template, and these items must expand to every leaf.
@@ -1799,12 +1869,12 @@ pub(crate) fn verifier_v3(
     v.reds = reductions_but(&mut v.items, &v.tmpls, &made);
     let red_ms = t.elapsed().as_secs_f64() * 1e3;
     let line = format!(
-        "expand {expand_ms:.1} ms | walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
+        "walk cuts ({cut_groups} groups cut, {cut_calls} calls, \
          digest {cut_digest}) | \
          kc records {closed_ms:.1} ms ({} records closed now ({} shipped) in {:.1} CPU ms; {} K / C \
          groups closed, {} of them direct, {} not fitting) | \
-         items {items_ms:.1} ms ({} items, {} templates) | expansion check {check_ms:.1} ms \
-         ({checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}{full}",
+         items {items_ms:.1} ms, a group's leaves expanded and checked with it ({} items, {} \
+         templates, {checked} leaves EQUAL) | reductions {red_ms:.1} ms{cross}{full}",
         now.records - before.records,
         now.shipped - before.shipped,
         now.ms.iter().sum::<f64>() - before.ms.iter().sum::<f64>(),
@@ -2011,6 +2081,20 @@ pub(crate) mod tests {
 
     use super::units::tests::{Case, Rng};
 
+    /// Two lists of items are one, field for field, over equal templates.
+    fn same_items(v: &V3, w: &V3) {
+        let of = |i: &It| {
+            let words = (i.lanes.clone(), i.delta.clone(), i.kinds.clone());
+            ((i.tmpl, i.n, i.leaf0, i.per), words, i.red.clone())
+        };
+        assert_eq!(v.items.len(), w.items.len());
+        assert!(v.items.iter().zip(&w.items).all(|(a, b)| of(a) == of(b)));
+        assert!(
+            v.tmpls.len() == w.tmpls.len() && v.tmpls.iter().zip(&w.tmpls).all(|(a, b)| a == b)
+        );
+        assert!(v.classes == w.classes && (v.kc, v.direct) == (w.kc, w.direct));
+    }
+
     /// The case's items as [`verifier_v3`] makes them, each group by one of its four ways: its
     /// record's closed items from the class reductions, the same over its expanded leaves, a cut
     /// (calls of one length, or hint calls), glue. Returns how many groups took each.
@@ -2037,14 +2121,16 @@ pub(crate) mod tests {
             })
             .collect();
         let reds = lib.reduced(&closed).expect("reduced");
-        let direct: Vec<Option<Vec<super::kcclose::DirectItem>>> = (0..recs.len())
-            .map(|i| {
+        let direct_of = || -> Vec<Option<Vec<super::kcclose::DirectItem>>> {
+            let of = |i: usize| {
                 let p = &parts.groups[i];
                 let c = closed[i].as_ref().filter(|_| ways[i] == 0)?;
                 assert!(c.is_of(&p.rec) && k.v.preps[i].in_range(p, parts.front_end));
                 Some(super::kcclose::direct_red(c, &reds, p, parts.front_end).expect("resolves"))
-            })
-            .collect();
+            };
+            (0..recs.len()).map(of).collect()
+        };
+        let direct = direct_of();
         let is: Vec<bool> = direct.iter().map(Option::is_some).collect();
         let flats = expand_parts_where(parts, 1, &mut Stats::default(), &|i| !is[i], false);
         let n = flats.len();
@@ -2097,8 +2183,14 @@ pub(crate) mod tests {
             &rows,
         )
         .expect("the items");
-        v.check_expansion_held(&flats, &held, &parts.groups)
+        let checked = v
+            .check_expansion_held(&flats, &held, &parts.groups)
             .expect("the tiling");
+        // One part at a time, as the verifier makes and checks them: the same items.
+        let (w, n) = items_by_part(parts, &cuts, &closed, direct_of(), &reds, &rows)
+            .expect("the items by part");
+        assert_eq!(n, checked);
+        same_items(&v, &w);
         let made: Vec<(usize, &Red)> = v
             .classes
             .iter()
@@ -2230,6 +2322,46 @@ pub(crate) mod tests {
             .err()
             .expect("refused");
         assert!(e.contains("is not in the key"), "{e}");
+    }
+
+    /// ★ A part's items are checked against its own leaves from its own first leaf: one word, one repeat
+    /// more or fewer, or another first leaf is refused with no other part in sight. And what was checked
+    /// over a part's own templates holds of the joined list: a one-leaf template that another part made
+    /// otherwise is refused, not replaced.
+    #[test]
+    fn a_changed_part_is_refused_on_its_own() {
+        let rows = |b: u128| [7, 8].contains(&b).then_some([1; NUM_CHIPS]);
+        let fl = parts(6);
+        let made = |pi: usize, fl: &Flat, at: usize| {
+            part_items((pi, false, fl, at), &[], &[], None, &[], None, None, &rows).unwrap()
+        };
+        let check = |p: &Part, pi: usize, at: usize| {
+            check_tiles(&p.v.items, &p.tmpls, &[(pi, &fl[pi], 0, None)], at)
+        };
+        assert_eq!(check(&made(0, &fl[0], 0), 0, 0), Ok(6));
+        assert_eq!(check(&made(1, &fl[1], 6), 1, 6), Ok(1));
+        let refused = |r: Result<usize, String>, why: &str| {
+            let e = r.expect_err(why);
+            assert!(e.contains(why), "{e}");
+        };
+        refused(check(&made(1, &fl[1], 6), 1, 5), "starts at leaf 6, not 5");
+        let changed = |edit: &dyn Fn(&mut It)| {
+            let mut p = made(0, &fl[0], 0);
+            assert_eq!(p.v.items.len(), 1);
+            edit(&mut p.v.items[0]);
+            check(&p, 0, 0)
+        };
+        refused(changed(&|i| i.lanes[1] += 1), "vs the walk's");
+        refused(changed(&|i| i.n += 1), "runs past the leaves");
+        refused(changed(&|i| i.n -= 1), "the items hold 5 leaves");
+
+        let mut short = Flat::default();
+        short.push(7, &[100, 5]);
+        let joined = |last: &Flat| merge_parts(vec![made(0, &fl[0], 0), made(1, last, 6)]);
+        assert_eq!(joined(&fl[1]).unwrap().tmpls.len(), 2);
+        assert_eq!(joined(&fl[0]).unwrap().tmpls.len(), 1);
+        let e = joined(&short).err().expect("refused");
+        assert!(e.contains("different templates of the leaf"), "{e}");
     }
 
     /// ★ M1 step 2: a held part (a K / C group built directly from its admitted record, its leaves

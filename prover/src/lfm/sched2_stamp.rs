@@ -1399,7 +1399,7 @@ mod tests {
             }
             p
         };
-        let v = merge_parts(vec![part(0, 0), part(1, 1), part(2, 3)]);
+        let v = merge_parts(vec![part(0, 0), part(1, 1), part(2, 3)]).unwrap();
         assert_eq!(v.items.len(), 3);
         assert_eq!(first_item_difference(&want, &v), None);
         assert_ne!(v.items[1].tmpl, v.items[2].tmpl);
