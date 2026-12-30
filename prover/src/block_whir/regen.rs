@@ -631,10 +631,10 @@ fn tables_hold(tables: TableCost, mapped_pool: u64, locked_pool: u64) -> u64 {
 
 /// What [`tables_hold`] keeps above its parts. On the smallest host each of the
 /// calibration's programs is admitted to, in a process of its own, the peak stayed
-/// 3.3 GiB or more under the forecast. In a process that has proved a long block
-/// the pool's arenas keep the room they took, and a block's columns find some
-/// 6 GiB less of it: 4 of 15 programs passed the forecast there, by 3.9 GiB at
-/// most, which the reserve between the target and the host's limit takes.
+/// 3.3 GiB or more under the forecast. A process that has proved a long block takes
+/// no more: the pool takes back the room the block's arenas had. Of 17 programs
+/// proved right after one, none passed its forecast; the closest stayed 2.6 GiB
+/// under it.
 const TABLES_MARGIN: u64 = 3 << 30;
 
 /// Whether the host has room for an argue tree the card declined, of `bytes`
@@ -1265,26 +1265,31 @@ fn a_host_admits_the_blocks_that_fit_it() {
     }
 }
 
-/// ★ Proves right after a long mainnet block in the same process that passed their
-/// forecast: by less than 4 GiB, and 6 GiB or more under the host's limit. The
-/// room the pool's arenas keep is not in the forecast.
+/// ★ Proves right after a long mainnet block in the same process stay under their
+/// forecast, as in a process of their own: the pool has its room back. The host's
+/// limit and the peak in GiB, each at or near the smallest host that admits it.
 #[test]
-fn a_resident_process_passes_the_forecast_by_little() {
+fn a_resident_process_stays_under_its_forecast() {
     let gib = 1u64 << 30;
     for (name, limit, peak) in [
-        ("blspair, 60 M gas", 96, 87.1),
-        ("keccak4k + ecrecover + mcopy, 45 M gas", 59, 52.5),
-        ("ecrecover, 60 M gas", 59, 50.2),
-        ("mcopy, 60 M gas", 57, 45.3),
-        ("mainnet 26617688", 94, 86.2),
+        ("mainnet 26676352", 48, 27.6),
+        ("mainnet 26682213", 63, 41.9),
+        ("mainnet 26691670", 80, 56.3),
+        ("mainnet 26692015", 90, 64.6),
+        ("mainnet 26617688", 94, 71.0),
+        ("blspair, 60 M gas", 94, 75.3),
+        ("blsg2msm, 60 M gas", 94, 73.9),
+        ("bnpair, 30 M gas", 64, 44.7),
+        ("ecrecover, 60 M gas", 58, 41.1),
+        ("mcopy, 60 M gas", 55, 36.8),
+        ("keccak4k + ecrecover + mcopy, 45 M gas", 59, 46.0),
     ] {
         let prove = PROVES.iter().find(|prove| prove.0 == name).expect(name);
         let pool = limit / 4 * gib;
         let forecast = tables_hold(cost_of(prove.3, prove.4), pool, pool);
         assert!(forecast <= (limit - 10) * gib, "{name}: admitted");
-        let past = peak - forecast as f64 / GIB;
-        assert!(past < 4.0, "{name}: {past:.1} past the forecast");
-        assert!(peak <= (limit - 6) as f64, "{name}: near the limit");
+        let under = forecast as f64 / GIB - peak;
+        assert!(under > 2.0, "{name}: {under:.1} under the forecast");
     }
 }
 
