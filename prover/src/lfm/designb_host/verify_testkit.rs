@@ -2,52 +2,14 @@
 
 use super::*;
 
-/// One body's bytes as [`parse_body`] reads them.
+/// One body's bytes as [`parse_body`] reads them, its label and its instruction count kept.
 pub(crate) fn body_bytes(b: &Body) -> Vec<u8> {
-    let mut v = Vec::with_capacity(b.cells() * 12 + 64 + b.label.len());
-    v.extend_from_slice(&(b.label.len() as u32).to_le_bytes());
-    v.extend_from_slice(b.label.as_bytes());
-    v.extend_from_slice(&b.n_instrs.to_le_bytes());
-    v.extend_from_slice(&b.n_words.to_le_bytes());
-    v.extend_from_slice(&b.val0.to_le_bytes());
-    for c in 0..NUM_CHIPS {
-        v.extend_from_slice(&b.rows[c].to_le_bytes());
-        v.extend_from_slice(&(b.width[c] as u32).to_le_bytes());
-        v.extend_from_slice(&(b.cst[c].len() as u64).to_le_bytes());
-        for (x, w) in b.cst[c].iter().zip(&b.word[c]) {
-            v.extend_from_slice(&super::super::canon(x).to_le_bytes());
-            v.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-    v
+    named_body_bytes(b, (b.label, b.n_instrs))
 }
 
-/// ★ The `DBROM003` file of `bodies` (each under its id; [`parse_rom`]'s inverse): the index in id
-/// order, its digest in the header ([`rom_index`]'s rule).
+/// The `DBROM005` file of `bodies`, their labels and instruction counts kept.
 pub(crate) fn rom_file<'a>(bodies: impl Iterator<Item = (u128, &'a Body)>) -> Vec<u8> {
-    let mut all: Vec<(u128, Vec<u8>)> = bodies.map(|(h, b)| (h, body_bytes(b))).collect();
-    all.sort_unstable_by_key(|x| x.0);
-    let mut index = Vec::with_capacity(all.len() * ROM_ENTRY);
-    for (h, bytes) in &all {
-        index.extend_from_slice(&h.to_le_bytes());
-        index.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        index.extend_from_slice(blake3::hash(bytes).as_bytes());
-    }
-    rom_file_of(&index, all.iter().map(|x| x.1.as_slice()))
-}
-
-/// The file of an index and its bodies, with the index's digest in the header.
-pub(super) fn rom_file_of<'a>(index: &[u8], bodies: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
-    let n = (index.len() / ROM_ENTRY) as u64;
-    let mut v = ROM_MAGIC.to_vec();
-    v.extend_from_slice(&[0; 32]);
-    v.extend_from_slice(&n.to_le_bytes());
-    v.extend_from_slice(index);
-    for b in bodies {
-        v.extend_from_slice(b);
-    }
-    v[8..40].copy_from_slice(&index_digest(n, index));
-    v
+    rom_file_of_bodies(bodies.map(|(h, b)| (h, body_bytes(b))).collect())
 }
 
 /// The premises leaf by leaf ([`check_premises`]'s reference, for its tests): with send counts as witness at every level, a cell
@@ -253,6 +215,7 @@ impl EntrySchedule {
             v3: None,
             #[cfg(feature = "canon-tiers")]
             lazy: OnceLock::new(),
+            local: None,
         })
     }
 }

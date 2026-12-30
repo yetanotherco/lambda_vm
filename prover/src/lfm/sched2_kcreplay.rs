@@ -1906,6 +1906,7 @@ fn kcreplay() {
                 };
                 let key = ReleaseKey {
                     rom: romv.clone(),
+                    own: Default::default(),
                     facts: romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
                     file_digest: [0; 32],
                     path: String::new(),

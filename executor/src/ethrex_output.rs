@@ -101,6 +101,22 @@ impl EthrexOutput {
         })
     }
 
+    /// The network of the output's chain ID in [`KNOWN_CHAINS`], if it is one: its name and its hash,
+    /// which the output must carry, whatever hash a caller trusts. A prover asks this before it hands
+    /// its proof on; the rest of [`Self::check_chain_config`] is the verifying caller's.
+    pub fn check_known_chain(&self) -> Result<Option<(&'static str, ChainConfigHash)>, String> {
+        let (actual, id) = (self.chain_config_hash, self.chain_id);
+        let Some(&(_, name, canonical)) = KNOWN_CHAINS.iter().find(|chain| chain.0 == id) else {
+            return Ok(None);
+        };
+        if actual != canonical {
+            return Err(format!(
+                "{name} (chain ID {id}) chain configuration hash mismatch: {name}'s is {canonical}, the proof's is {actual}"
+            ));
+        }
+        Ok(Some((name, canonical)))
+    }
+
     /// Check the proof's chain configuration hash: a chain ID in
     /// [`KNOWN_CHAINS`] must carry that network's hash (and `expected`, when
     /// given, must be that hash too); any other chain ID must carry
@@ -112,12 +128,7 @@ impl EthrexOutput {
     pub fn check_chain_config(&self, expected: Option<ChainConfigHash>) -> Result<(), String> {
         let actual = self.chain_config_hash;
         let id = self.chain_id;
-        if let Some(&(_, name, canonical)) = KNOWN_CHAINS.iter().find(|chain| chain.0 == id) {
-            if actual != canonical {
-                return Err(format!(
-                    "{name} (chain ID {id}) chain configuration hash mismatch: {name}'s is {canonical}, the proof's is {actual}"
-                ));
-            }
+        if let Some((name, canonical)) = self.check_known_chain()? {
             if let Some(expected) = expected
                 && expected != canonical
             {

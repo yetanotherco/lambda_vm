@@ -1,4 +1,4 @@
-//! Layout v3 (one-card file version 44, design W's 45; 23 is retired and refused by name): a K / C
+//! Layout v3 (one-card file version 56, design W's 57; 23, 44 and 45 are retired and refused by name): a K / C
 //! group's CLOSED items, read from its release macro
 //! record (design B M1 step 1). A record's items (leaves per repeat, repeats) are made the first
 //! time a group takes it, once a process for each source of them (the search, or the K / C bundle

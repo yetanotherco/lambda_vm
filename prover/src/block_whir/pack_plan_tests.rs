@@ -21,14 +21,18 @@ fn prepared_run_stays_canonical_at_every_leftover_fill() {
         (8, 15),
         (4, 26),
     ];
-    let prepared_shapes: Vec<_> = first[prepared].iter().map(|&i| shapes[i]).collect();
+    let prepared = super::PreparedRun {
+        first: first[prepared.start],
+        tables: first[prepared.clone()].to_vec(),
+        shapes: first[prepared].iter().map(|&i| shapes[i]).collect(),
+    };
     for fill in 0..=4 * 512 {
         let mut plan = PackPlan::new(cap, 4, 16, true, true);
         if fill > 0 {
             plan.place(Key::Air(10), (fill, 18), false)
                 .expect("leftover fill");
         }
-        plan.reserve_prepared(&prepared_shapes)
+        plan.reserve_prepared(&prepared)
             .expect("the prepared run fits");
         for &i in &order {
             plan.place(Key::Air(i), shapes[i], false).expect("placed");

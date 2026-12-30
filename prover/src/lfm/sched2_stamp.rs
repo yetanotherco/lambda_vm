@@ -562,9 +562,17 @@ pub(super) fn hint_info(body: u128) -> Option<&'static StampInfo> {
         .entry(body)
         .or_insert_with(|| {
             let key = super::super::verify::release_key().ok()??;
-            let i = hint_info_of(body, &key.rom, &key.facts)?;
-            Some(Box::leak(Box::new(i)))
+            Some(Box::leak(Box::new(hint_info_under(body, key)?)))
         })
+}
+
+/// [`hint_info`] under `key`. A template of the program's own file is no record's to name, as in
+/// [`load`].
+fn hint_info_under(body: u128, key: &super::super::verify::ReleaseKey) -> Option<StampInfo> {
+    if key.own.contains(&body) {
+        return None;
+    }
+    hint_info_of(body, &key.rom, &key.facts)
 }
 
 /// [`hint_info`] under a ROM.
@@ -633,19 +641,25 @@ static INFOS: std::sync::OnceLock<Infos> = std::sync::OnceLock::new();
 
 /// Makes [`infos`] from the pinned bundle's piece library under the key's ROM (once a process). A
 /// template whose own memory premises fail, or whose layout v3 template does not give its leaves,
-/// refuses the bundle.
-pub(crate) fn load(rom: &RomMap, facts: &FactsMap) -> Result<(), String> {
+/// refuses the bundle. A template with a leaf among the bound program's own bodies (`own`, which `rom`
+/// holds too) is not made: its calls run their body, which derives each leaf.
+pub(crate) fn load(
+    rom: &RomMap,
+    own: &std::collections::HashSet<u128>,
+    facts: &FactsMap,
+) -> Result<(), String> {
     INFOS
         .get_or_init(|| {
             let Some(rel) = super::super::super::kc_bundle::release_pieces()? else {
                 return Ok(None);
             };
             let t = Instant::now();
+            let shared = |h: &u128| rom.contains_key(h) && !own.contains(h);
             let all: Vec<_> = rel.stamps().collect();
             let made = all
                 .par_iter()
                 .map(|&(d, n, reads, s)| match s {
-                    Some(s) if s.runs.iter().all(|r| rom.contains_key(&r.body)) => {
+                    Some(s) if s.runs.iter().all(|r| shared(&r.body)) => {
                         StampInfo::of((*d, n, reads), s, rom, facts).map(Some).map_err(|e| {
                             format!(
                                 "design B verify: the piece library's template {}: {e}: refused",
@@ -1068,6 +1082,31 @@ pub(super) fn of_call(
 
 #[cfg(test)]
 mod tests {
+    /// ★ A hint leaf's template is made from the shared ROM's body, never from the program's own.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn a_hint_template_is_never_the_programs_own_body() {
+        use super::super::super::verify::{self, tests::plan_with_macro_groups};
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        let rom = verify::derived_bodies(&plan_with_macro_groups(&elf)).expect("the bodies");
+        let facts = rom
+            .iter()
+            .map(|(h, b)| (*h, verify::Facts::of(b)))
+            .collect();
+        let mut key = verify::ReleaseKey {
+            rom,
+            own: Default::default(),
+            facts,
+            file_digest: [0; 32],
+            path: "test".into(),
+        };
+        let hint = |key: &verify::ReleaseKey, h| super::hint_info_under(h, key).is_some();
+        let hints: Vec<u128> = key.rom.keys().copied().filter(|&h| hint(&key, h)).collect();
+        assert!(!hints.is_empty(), "level 1 has hint leaves");
+        key.own.extend(&hints);
+        assert!(hints.iter().all(|&h| !hint(&key, h)));
+    }
+
     use super::super::units::tests::{RB, WB, key2, run, walk};
     use super::items::{
         PartTmpl, V3Call, first_item_difference, l1_items_v3, merge_parts, part_items, rom_rows,

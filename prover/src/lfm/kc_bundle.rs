@@ -25,6 +25,10 @@
 //! items in their shipped form ([`super::designb_host::sched2::kcclose::encode`]); kept as bytes and
 //! decoded at a record's first use, where the verifier holds them to the record with the same check
 //! as items it searched itself. Pinned with the rest of the file by the version-7 key's bit 4.
+//! Format version 5 has version 4's layout: its keys state the prologue's layout and no program's
+//! root, and a template says which of its fresh rows answer pooled requests. Version 6 has the same
+//! layout: its templates and records name bodies by ids that cover the whole template
+//! ([`super::designb_host::body_id`]).
 //!
 //! The loader ([`KcBundle::parse`]) refuses by name: another magic, version or domain, another
 //! source digest, a truncated or overlong file, a section out of order or with a repeated digest,
@@ -58,7 +62,7 @@ type Entries<'a> = Vec<([u8; 32], &'a [u8])>;
 
 /// The bundle's magic and its format version.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
-pub(crate) const KC_BUNDLE_VERSION: u32 = 4;
+pub(crate) const KC_BUNDLE_VERSION: u32 = 6;
 
 /// The bundle file the verifier reads (pinned by the version-7 key).
 pub(crate) const KC_BUNDLE_ENV: &str = "LAMBDA_DESIGNB_KC_BUNDLE";
@@ -414,7 +418,7 @@ impl KcBundle {
     }
 
     /// [`Self::parse`] against the source digest `want` (this build's, outside the tests).
-    fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
+    pub(crate) fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
         let mut r = Rd { b: bytes, at: 0 };
         if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
             return Err("not a K / C bundle (magic)".into());
@@ -445,7 +449,11 @@ impl KcBundle {
         // and so is a closed items entry's.
         fn section<'b>(r: &mut Rd<'b>, name: &str, hashed: bool) -> Result<Entries<'b>, String> {
             let n = r.u32(name)? as usize;
-            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n.min(1 << 20));
+            // An entry takes at least its digest and its length.
+            if n > (r.b.len() - r.at) / 36 {
+                return Err(format!("the K / C bundle is truncated at its {name}"));
+            }
+            let mut out: Vec<([u8; 32], &[u8])> = Vec::with_capacity(n);
             for _ in 0..n {
                 let digest = r.d32(name)?;
                 let len = r.u32(name)? as usize;
@@ -629,11 +637,12 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
     static BUNDLE: std::sync::OnceLock<Result<Option<(String, KcBundle)>, String>> =
         std::sync::OnceLock::new();
     BUNDLE
-        .get_or_init(|| match std::env::var(KC_BUNDLE_ENV) {
-            Ok(path) => {
+        .get_or_init(|| match super::bound_files::named(KC_BUNDLE_ENV) {
+            Some(path) => {
                 let t0 = std::time::Instant::now();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
+                let read = std::fs::read(&path);
+                let path = path.display().to_string();
+                let bytes = read.map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 let b = KcBundle::parse(&bytes)
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 eprintln!(
@@ -652,7 +661,7 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
                 );
                 Ok(Some((path, b)))
             }
-            Err(_) => Ok(None),
+            None => Ok(None),
         })
         .as_ref()
         .map(Option::as_ref)
@@ -1071,6 +1080,9 @@ pub(crate) struct GateWalks {
     /// Groups that have a release macro and didn't fit it: all of them, and those whose structure
     /// differs. Such a group is emitted in full and its proof accepted, so nothing else shows it.
     pub(crate) misfits: [usize; 2],
+    /// Templates a walk took from its own derivation because the ROM holds none: a release's ROM is
+    /// to hold every one, and such a proof is accepted, so nothing else shows it.
+    pub(crate) local: std::collections::BTreeSet<u128>,
     /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     pub(crate) stamped: BTreeMap<[u8; 32], u64>,
 }
@@ -1130,6 +1142,20 @@ impl GateWalks {
             ));
         }
         Ok(lines)
+    }
+
+    /// Refuses proof `name` when a walk of it needed a template the ROM does not hold.
+    pub(crate) fn every_template_held(&self, name: &str) -> Result<(), String> {
+        if self.local.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = self.local.iter().map(|h| format!("{h:032x}")).collect();
+        Err(format!(
+            "KC RELEASE GATE: FAIL: {name}: the ROM lacks {} templates, which the walk derived \
+             itself: {}",
+            ids.len(),
+            ids.join(", ")
+        ))
     }
 
     /// Refuses proof `name` when a group of its walks has a release macro it doesn't fit.
@@ -1843,6 +1869,17 @@ mod tests {
         }
     }
 
+    /// A proof that needed a template the ROM lacks fails the release gate, which names it.
+    #[test]
+    fn a_template_the_rom_lacks_fails_the_gate() {
+        let mut w = super::GateWalks::default();
+        assert_eq!(w.every_template_held("p"), Ok(()));
+        w.local.extend([0xb, 0xa]);
+        let e = w.every_template_held("p").unwrap_err();
+        assert!(e.contains("FAIL: p: the ROM lacks 2 templates"), "{e}");
+        assert!(e.contains(&format!("{:032x}, {:032x}", 0xa, 0xb)), "{e}");
+    }
+
     /// The release gate counts the templates a full emission cross-checked and names the others.
     /// One that holds leaves and was never stamped fails it; one without leaves does not.
     #[test]
@@ -2133,6 +2170,11 @@ mod tests {
         assert_eq!(
             callers("level1_schedule"),
             pairs(&[
+                // A test's walk, with no pin.
+                (
+                    "lfm/designb_host/verify.rs",
+                    "a_macro_record_takes_no_body_of_the_programs_own"
+                ),
                 ("lfm/lean_plan.rs", "compare_key_rows"),
                 ("lfm/levels.rs", "keyed_shape"),
                 // A test-only harness, held to no pin below.
@@ -2276,11 +2318,22 @@ mod tests {
         );
         assert_eq!(
             entries.into_iter().collect::<Vec<_>>(),
-            vec![(
-                "lfm/designb_host/verify.rs".to_string(),
-                "walk_on".to_string()
-            )]
+            ["derived_bodies", "walk_on"]
+                .map(|f| ("lfm/designb_host/verify.rs".to_string(), f.to_string()))
         );
+        // The walk that derives a program's own bodies takes no record, no replay and no ROM, and
+        // asks for no release file.
+        let text = std::fs::read_to_string(root.join("lfm/designb_host/verify.rs")).unwrap();
+        let at = text.find(concat!("fn ", "derived_bodies(")).unwrap();
+        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
+        for x in [
+            "disk: sched2::Disk::None,",
+            "capture: false,",
+            "kc: sched2::KcWalk::Apart,",
+            "let (rom, dmap, memo, scratch) = Default::default();",
+        ] {
+            assert!(body.contains(x), "{x}");
+        }
     }
 
     /// The verifier walk's mode: a pinned bundle replays by default and shadows only under the

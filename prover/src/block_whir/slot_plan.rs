@@ -41,7 +41,8 @@ pub(crate) const PAGES: [&str; 3] = ["PAGE_W", "PAGE_Z", "PAGE_P"];
 
 /// N1 (D-ROUTE2-FIXED-ADMISSION section 3): the page group's table order, ONE rule for the slot
 /// packers and the key builder's prepared stack (`lfm::verifier_key`): tallest first, ties in the
-/// order given (AIR order: DECODE before the pages, the pages by base). A stable sort.
+/// order given, which on both sides is the order the prepared tables are handed out in: the dense pages
+/// by base, then DECODE (`tables::trace_builder::prepared_handout`). A stable sort.
 pub(crate) fn page_group_order<T>(tables: &mut [T], vars: impl Fn(&T) -> usize) {
     tables.sort_by_key(|t| std::cmp::Reverse(vars(t)));
 }
@@ -308,6 +309,8 @@ pub(crate) struct SlotStream {
     finish: Vec<Tab>,
     in_rest: bool,
     page: Vec<Tab>,
+    /// The caller's handles of the prepared tables (DECODE and the dense pages, [`Self::prepare`]).
+    prepared: std::collections::BTreeSet<usize>,
     /// Route 2 pair, the prefix range: KECCAK_RND tables bound for the finish class (its short last
     /// own K group, sent table by table) wait in `keccak_wait` until the open finish group holds
     /// another kind and takes one without closing. A finish group of KECCAK_RND tables alone (and
@@ -329,6 +332,7 @@ impl SlotStream {
             finish: Vec::new(),
             in_rest: false,
             page: Vec::new(),
+            prepared: Default::default(),
             hold_keccak: false,
             keccak_wait: Vec::new(),
             closed: Vec::new(),
@@ -425,6 +429,46 @@ impl SlotStream {
         closed
     }
 
+    /// Table `id`, to be placed, is a prepared one: the page group's cut keeps them in one group
+    /// ([`Self::page_groups`]).
+    pub(crate) fn prepare(&mut self, id: usize) {
+        self.prepared.insert(id);
+    }
+
+    /// The page groups: `page` in the page group's order ([`page_group_order`]), one group while it fits
+    /// the budget. One that does not is filled in that order, the prepared tables' places in the first
+    /// group kept for them: a verifier key holds their one stack, and finds none for a part of it. Where
+    /// the prepared tables alone pass the budget there is no such stack, and the cut is by the order alone.
+    fn page_groups(&self, mut page: Vec<Tab>) -> Vec<Vec<Tab>> {
+        page_group_order(&mut page, |t| t.vars);
+        let fits = |g: &[usize]| {
+            let shapes: Vec<_> = g.iter().map(|&i| (page[i].width, page[i].vars)).collect();
+            layout(&shapes, Some(self.cap)).1 <= self.maxp
+        };
+        let (mut first, mut rest): (Vec<usize>, Vec<usize>) =
+            (0..page.len()).partition(|&i| self.prepared.contains(&page[i].air));
+        if !fits(&first) {
+            (first, rest) = (Vec::new(), (0..page.len()).collect());
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        if !first.is_empty() {
+            groups.push(first);
+        }
+        for i in rest {
+            let joined = groups.last().map(|g| {
+                let mut g = g.clone();
+                g.insert(g.partition_point(|&j| j < i), i);
+                g
+            });
+            match joined.filter(|g| fits(g)) {
+                Some(g) => *groups.last_mut().expect("a page group") = g,
+                None => groups.push(vec![i]),
+            }
+        }
+        let tabs = |g: Vec<usize>| g.into_iter().map(|i| page[i].clone()).collect();
+        groups.into_iter().map(tabs).collect()
+    }
+
     /// Table `id` of `kind` and `shape` arrives (`streamed`: the walk streamed it): the groups that close now.
     pub(crate) fn place(
         &mut self,
@@ -472,7 +516,7 @@ impl SlotStream {
     }
 
     /// The finish: the walk's leftovers if the rest never began, ECDAS's leftovers, the open finish group,
-    /// then the page group (cut in canonical order only where a small stack needs it).
+    /// then the page group (cut only where it passes the budget, [`Self::page_groups`]).
     pub(crate) fn finish(&mut self) -> Vec<Vec<usize>> {
         let mut closed = self.begin_rest();
         for t in std::mem::take(&mut self.ecdas) {
@@ -487,22 +531,8 @@ impl SlotStream {
         if !last.is_empty() {
             closed.push(self.close('F', last));
         }
-        let mut page = std::mem::take(&mut self.page);
-        page_group_order(&mut page, |t| t.vars);
-        let mut groups: Vec<Vec<Tab>> = Vec::new();
-        for t in page {
-            let fits = groups.last().is_some_and(|g| {
-                let mut s: Vec<(usize, usize)> = g.iter().map(|x| (x.width, x.vars)).collect();
-                s.push((t.width, t.vars));
-                layout(&s, Some(self.cap)).1 <= self.maxp
-            });
-            if fits {
-                groups.last_mut().expect("a page group").push(t);
-            } else {
-                groups.push(vec![t]);
-            }
-        }
-        for g in groups {
+        let page = std::mem::take(&mut self.page);
+        for g in self.page_groups(page) {
             closed.push(self.close('P', g));
         }
         closed
@@ -1918,7 +1948,7 @@ mod tests {
             // at both entries and NOT GOVERNED (today's leaf), by the rule's name.
             let govern = |m: &crate::block_whir::OwnedBlockStatement| {
                 let frame = frame_of(m).expect("the frame takes it");
-                crate::lfm::whir_block::r2_governs_in(&frame, &m.view(), &format).err()
+                crate::lfm::whir_block::r2_governs_in(&frame, &format).err()
             };
             let rules = crate::lfm::whir_block::R2_GOV_RULES[3];
             if canon.iter().enumerate().any(|(i, &p)| i != p) {
@@ -4247,6 +4277,65 @@ mod tests {
             (MAXP as u128) << multilinear::whir_chain::StackVars::WIDEST,
             1u128 << 29
         );
+    }
+
+    /// The page groups of `tables` (kind, shape, whether prepared), placed in that order.
+    fn page_groups_of(tables: &[(&str, (usize, usize), bool)]) -> Vec<Vec<usize>> {
+        let mut s = SlotStream::new(CAP, MAXP);
+        for (id, &(kind, shape, prepared)) in tables.iter().enumerate() {
+            if prepared {
+                s.prepare(id);
+            }
+            assert!(s.place(id, kind, shape, false).is_empty());
+        }
+        s.finish()
+    }
+
+    /// ★ The prepared tables are in one group, in the order the key builder gives them: the dense pages
+    /// before a DECODE of their height, and together with a taller one where the page group is cut.
+    #[test]
+    fn the_prepared_tables_share_one_page_group() {
+        let (page, decode) = (("PAGE_W", (4, 15), true), |v| ("DECODE", (6, v), true));
+        // The order handed out, and the key builder's from the same order.
+        let tie = [page, page, decode(15)];
+        let mut key = [0usize, 1, 2];
+        page_group_order(&mut key, |&i| tie[i].1.1);
+        assert_eq!(page_groups_of(&tie), [key.to_vec()]);
+        assert_eq!(key, [0, 1, 2]);
+
+        // 256 runs of 16 zero pages: with BITWISE more than one group's cells.
+        let mut tables = vec![page, page, decode(21), ("BITWISE", (21, 20), false)];
+        tables.extend(vec![("PAGE_Z", (4, 19), false); 256]);
+        let groups = page_groups_of(&tables);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        let prepared: Vec<usize> = groups[0].iter().copied().filter(|&i| i < 3).collect();
+        assert_eq!(prepared, [2, 0, 1], "DECODE, then the pages by base");
+        let mut all: Vec<usize> = groups.concat();
+        all.sort_unstable();
+        assert_eq!(
+            all,
+            (0..tables.len()).collect::<Vec<_>>(),
+            "each table once"
+        );
+        for g in &groups {
+            let shapes: Vec<_> = g.iter().map(|&i| tables[i].1).collect();
+            assert!(shapes.is_sorted_by_key(|s| std::cmp::Reverse(s.1)));
+            assert!(layout(&shapes, Some(CAP)).1 <= MAXP);
+        }
+
+        // Where the prepared tables would be together anyway, naming them moves no table.
+        let unnamed = |tables: &[(&str, (usize, usize), bool)]| {
+            let tables: Vec<_> = tables.iter().map(|t| (t.0, t.1, false)).collect();
+            page_groups_of(&tables)
+        };
+        assert_ne!(groups, unnamed(&tables), "cut apart by the order alone");
+        assert_eq!(page_groups_of(&tables[..100]), unnamed(&tables[..100]));
+        let no_dense = &tables[2..];
+        assert_eq!(page_groups_of(no_dense), unnamed(no_dense));
+
+        // More prepared cells than a group holds: no one stack exists, and the order alone cuts.
+        let wide = vec![page; 5000];
+        assert_eq!(page_groups_of(&wide), unnamed(&wide));
     }
 
     /// The packer never cuts a group past its class list: a walk run of more MEM_LOAD8 than the walk

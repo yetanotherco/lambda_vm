@@ -108,6 +108,11 @@ pub fn commit(slice: &[u8]) {
     }
 }
 
+#[cfg(not(target_arch = "riscv64"))]
+pub fn commit(_slice: &[u8]) {
+    unimplemented!("syscalls are only implemented for riscv64 targets");
+}
+
 /// Read private input bytes from the memory-mapped region at
 /// `PRIVATE_INPUT_START = 0xFF000000`.
 ///
