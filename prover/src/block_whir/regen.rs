@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::call_tables::CallTable;
+use crate::tables::trace_builder::RestHeader;
 use executor::elf::Elf;
 use executor::vm::execution::Executor;
 use stark::regen::{RegenError, RegenProducer, RegenSlot, RegenWindow};
@@ -383,6 +385,157 @@ pub(super) struct Workload {
     /// needs, since kinds share groups. With BLAKE2B's rounds they can
     /// outweigh the cycles. Kinds without slots there (P-256's) count none.
     pub(super) call_groups: u64,
+    /// What every table the header states costs ([`TABLE_COSTS`]).
+    pub(super) tables: TableCost,
+}
+
+/// What a block's tables cost the host, summed over its kinds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TableCost {
+    /// MiB of packed columns held until phase B opens them.
+    held: u64,
+    /// Thousands of instructions the tables add to level 1's program.
+    level1: u64,
+    /// MiB the finish has touched beside the held columns by phase A's end:
+    /// its operation lists and the columns it builds.
+    finish: u64,
+}
+
+/// [`TableCost`] of one table of each kind: `(kind, held, level 1, finish)`.
+///
+/// Fitted to 65 proves on one card, each in a process of its own: 20 mainnet
+/// blocks, full-gas blocks of one opcode or precompile, and loops of one
+/// instruction family, of 2.5 to 647 M cycles. Each column is fitted to its own
+/// reading (the held columns, level 1's instructions, the resident set at phase
+/// A's end), never under a run's, with a floor for a kind few runs hold.
+/// The two P-256 kinds, which the block guest does not call, have no run and are
+/// priced above every other.
+const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
+    ("ARITH256", 121, 163, 31),
+    ("ARITH256_DIV", 66, 160, 31),
+    ("ARITH256_WIDE", 31, 159, 31),
+    ("BLAKE2B", 31, 159, 4681),
+    ("BLAKE2B_ROUND", 190, 215, 128),
+    ("BN254", 31, 159, 31),
+    ("BRANCH", 121, 41, 31),
+    ("BSWAP64", 31, 159, 31),
+    ("BYTEWISE", 40, 125, 238),
+    ("COPY_W", 67, 88, 273),
+    ("CPU", 116, 57, 5),
+    ("CPU32", 31, 637, 379),
+    ("DVRM", 31, 154, 134),
+    ("ECDAS", 76, 68, 207),
+    ("ECDAS_BN254", 48, 75, 44),
+    ("ECDAS_P256", 256, 400, 512),
+    ("ECREC_W", 31, 159, 31),
+    ("EQ", 31, 293, 124),
+    ("FP254", 31, 163, 31),
+    ("FP2_254", 111, 138, 216),
+    ("FP2_381", 170, 165, 204),
+    ("FP381", 65, 121, 129),
+    ("JUMPDEST", 31, 159, 31),
+    ("KECCAK_RND", 2, 149, 7),
+    ("KECCAK_W", 31, 159, 31),
+    ("LT", 31, 241, 31),
+    ("MEMW_R", 63, 153, 31),
+    ("MEMW_W", 78, 45, 31),
+    ("MEM_LOAD2W", 86, 158, 31),
+    ("MEM_LOAD8", 53, 50, 31),
+    ("MEM_LOADW", 31, 157, 31),
+    ("MEM_STORE2W", 31, 156, 31),
+    ("MEM_STORE8", 31, 56, 31),
+    ("MEM_STOREW", 35, 155, 31),
+    ("MUL", 119, 262, 279),
+    ("P256V", 256, 400, 512),
+    ("SHA256", 31, 157, 31),
+    ("SHA256_ROUND", 31, 332, 51),
+    ("SHA256_SCHEDULE", 31, 157, 31),
+    ("SHIFT", 63, 104, 31),
+];
+
+/// A page table's part of the finish, MiB.
+const PAGE_FINISH: u64 = 2;
+
+/// The cost of a kind without a line in [`TABLE_COSTS`]; the tests refuse one.
+const UNPRICED: (u64, u64, u64) = (256, 400, 512);
+
+impl TableCost {
+    /// The cost of `tables` tables of `kind`.
+    fn add(&mut self, kind: &str, tables: u64) {
+        let (held, level1, finish) = TABLE_COSTS
+            .iter()
+            .find(|cost| cost.0 == kind)
+            .map_or(UNPRICED, |cost| (cost.1, cost.2, cost.3));
+        self.held = self.held.saturating_add(tables.saturating_mul(held));
+        self.level1 = self.level1.saturating_add(tables.saturating_mul(level1));
+        self.finish = self.finish.saturating_add(tables.saturating_mul(finish));
+    }
+
+    /// The cost of every table `header` states, but the once-a-block ones,
+    /// which [`tables_hold`]'s constants hold.
+    fn of(header: &RestHeader) -> Self {
+        let crate::TableCounts {
+            cpu,
+            lt,
+            memw: _,
+            memw_aligned: _,
+            load: _,
+            mul,
+            dvrm,
+            shift,
+            branch,
+            memw_register,
+            eq,
+            bytewise,
+            store: _,
+            cpu32,
+            keccak,
+            keccak_rnd,
+            ecsm: _,
+            ecdas,
+            hint: _,
+            copy,
+            blake3: _,
+            is_wh: _,
+            ecrec,
+        } = header.table_counts;
+        let mut cost = Self::default();
+        for (kind, tables) in [
+            ("CPU", cpu),
+            ("LT", lt),
+            ("MUL", mul),
+            ("DVRM", dvrm),
+            ("SHIFT", shift),
+            ("BRANCH", branch),
+            ("MEMW_R", memw_register),
+            ("EQ", eq),
+            ("BYTEWISE", bytewise),
+            ("CPU32", cpu32),
+            ("KECCAK_W", keccak),
+            ("KECCAK_RND", keccak_rnd),
+            ("ECDAS", ecdas),
+            ("COPY_W", copy),
+            ("ECREC_W", ecrec),
+        ] {
+            cost.add(kind, tables as u64);
+        }
+        for (kind, tables) in super::WORD_TABLES.iter().zip(header.word_counts) {
+            cost.add(kind, tables as u64);
+        }
+        for &[id, tables] in &header.call_counts {
+            // The constant tables are in the constants.
+            match crate::call_tables::CallTable::from_id(id) {
+                Some(CallTable::Sha256K | CallTable::JumpdestStep) => {}
+                Some(kind) => cost.add(kind.name(), tables),
+                None => cost.add("", tables),
+            }
+        }
+        let pages = header.page_configs.len() as u64;
+        cost.finish = cost
+            .finish
+            .saturating_add(pages.saturating_mul(PAGE_FINISH));
+        cost
+    }
 }
 
 impl Workload {
@@ -394,8 +547,16 @@ impl Workload {
         }
     }
 
-    /// The counts of a finish's header, over a run of `cycles`.
-    pub(super) fn of(cycles: u64, keccak_rnd: usize, call_counts: &[[u64; 2]]) -> Self {
+    /// The counts of a finish's `header`, over a run of `cycles`.
+    pub(super) fn of(cycles: u64, header: &RestHeader) -> Self {
+        Self {
+            tables: TableCost::of(header),
+            ..Self::counted(cycles, header.table_counts.keccak_rnd, &header.call_counts)
+        }
+    }
+
+    /// The counts [`counted_hold`] reads.
+    fn counted(cycles: u64, keccak_rnd: usize, call_counts: &[[u64; 2]]) -> Self {
         let kinds = call_counts
             .iter()
             .filter_map(|&[id, tables]| {
@@ -407,6 +568,7 @@ impl Workload {
             cycles,
             keccak_rnd: keccak_rnd as u64,
             call_groups: super::slot_plan::finish_groups_floor(&kinds).0 as u64,
+            ..Self::default()
         }
     }
 
@@ -457,6 +619,35 @@ fn counted_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
         .saturating_add(FORECAST_MARGIN.min(work.cycles.saturating_mul(240)))
         .saturating_add(work.held().saturating_sub(locked_pool))
 }
+
+/// Peak RSS of a block from every table its header states, all of them held; 0
+/// before the header. Two moments set the peak, and the pages the first frees
+/// are not all taken again by the second, so part of the smaller one stays:
+/// - phase A's end, with what the finish has touched;
+/// - level 1 beside phase B, which follows its program's size.
+fn tables_hold(tables: TableCost, mapped_pool: u64, locked_pool: u64) -> u64 {
+    if tables == TableCost::default() {
+        return 0;
+    }
+    const MIB: u64 = 1 << 20;
+    let finish = tables.finish.saturating_add(1783);
+    // 0.69 GiB a million instructions, over 3.3 GiB.
+    let level1 = (tables.level1.saturating_mul(707) / 1000).saturating_add(3380);
+    let peak = finish.max(level1).saturating_add(finish.min(level1) / 5);
+    // Uploads and small buffers leave the held columns all but 4 GiB of the pool.
+    let past_pool = tables
+        .held
+        .saturating_mul(MIB)
+        .saturating_sub(locked_pool.saturating_sub(4 << 30));
+    mapped_pool
+        .saturating_add(past_pool)
+        .saturating_add(peak.saturating_mul(MIB))
+        .saturating_add(TABLES_MARGIN)
+}
+
+/// What [`tables_hold`] keeps above its parts: one block's peaks differed by up
+/// to 4 GiB from run to run.
+const TABLES_MARGIN: u64 = 4 << 30;
 
 /// Whether the host has room for an argue tree the card declined, of `bytes`
 /// at its peak: the resident set and the tree stay under the memory target,
@@ -537,8 +728,8 @@ fn a_host_tree_is_admitted_only_under_the_target() {
 /// give a pageable peak fit of 4 GiB + 74 bytes per guest cycle at a 30 GiB
 /// pool. Keep 2 GiB above the fit and allow for more pageable uploads when
 /// the locked pool is smaller. The cycles alone read too low on a block whose
-/// tables make a large level 1 program: the plan takes the larger of this fit
-/// and [`counted_hold`].
+/// tables make a large level 1 program: the plan takes the largest of this fit,
+/// [`counted_hold`] and [`tables_hold`].
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MemoryPlan {
     pub(super) hold: u64,
@@ -584,8 +775,16 @@ impl MemoryPlan {
             .saturating_add(large_workload);
         let modeled_hold = fixed
             .saturating_add(cycles.saturating_mul(74))
-            .max(counted_hold(work, mapped_pool, locked_pool));
-        let hold = modeled_hold.max(observed);
+            .max(counted_hold(work, mapped_pool, locked_pool))
+            .max(tables_hold(work.tables, mapped_pool, locked_pool));
+        // With its tables still to build, a block passes the peak it has: the
+        // pages an earlier block of the process left are not all its to reuse.
+        let to_come = if work.tables == TableCost::default() {
+            0
+        } else {
+            TABLES_MARGIN
+        };
+        let hold = modeled_hold.max(observed.saturating_add(to_come));
         // Give at most 42 bytes/cycle of credit for dropping pageable packed
         // columns. Phase A inputs, non-replayable traces, host commitments,
         // retained tops and recursion are still present in this forecast.
@@ -698,6 +897,7 @@ fn the_forecast_covers_every_measured_peak() {
             cycles,
             keccak_rnd,
             call_groups,
+            ..Workload::default()
         };
         let plan =
             |work| MemoryPlan::new(work, pool * gib, pool * gib, 0, 26 * gib, 200 * gib).hold;
@@ -710,15 +910,444 @@ fn the_forecast_covers_every_measured_peak() {
     }
 }
 
+/// Peaks measured on one card with every table held and a 30 GiB pool: cycles in
+/// units of 0.1 M, the tables the header stated, its page tables, the peak in GiB.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+const TABLE_PEAKS: [(u64, &[(&str, u64)], u64, f64); 11] = [
+    // a full-gas mainnet block
+    (
+        3114,
+        &[
+            ("ARITH256", 1),
+            ("ARITH256_DIV", 1),
+            ("BRANCH", 11),
+            ("BSWAP64", 10),
+            ("BYTEWISE", 8),
+            ("COPY_W", 1),
+            ("CPU", 149),
+            ("CPU32", 1),
+            ("DVRM", 1),
+            ("ECDAS", 1),
+            ("ECREC_W", 1),
+            ("EQ", 10),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 231),
+            ("KECCAK_W", 5),
+            ("LT", 8),
+            ("MEMW_R", 4),
+            ("MEMW_W", 3),
+            ("MEM_LOAD2W", 1),
+            ("MEM_LOAD8", 33),
+            ("MEM_LOADW", 6),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 27),
+            ("MEM_STOREW", 1),
+            ("MUL", 1),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 9),
+        ],
+        89,
+        70.4,
+    ),
+    // a mainnet block of 457 M cycles
+    (
+        4572,
+        &[
+            ("ARITH256", 1),
+            ("ARITH256_DIV", 1),
+            ("BRANCH", 11),
+            ("BSWAP64", 17),
+            ("BYTEWISE", 8),
+            ("COPY_W", 5),
+            ("CPU", 218),
+            ("CPU32", 1),
+            ("DVRM", 1),
+            ("ECDAS", 2),
+            ("ECREC_W", 1),
+            ("EQ", 8),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 17),
+            ("KECCAK_W", 1),
+            ("LT", 17),
+            ("MEMW_R", 5),
+            ("MEMW_W", 5),
+            ("MEM_LOAD2W", 4),
+            ("MEM_LOAD8", 42),
+            ("MEM_LOADW", 6),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 35),
+            ("MEM_STOREW", 1),
+            ("MUL", 15),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 10),
+        ],
+        106,
+        67.7,
+    ),
+    // 32-bit multiplies
+    (
+        2506,
+        &[
+            ("BRANCH", 15),
+            ("COPY_W", 1),
+            ("CPU", 120),
+            ("CPU32", 30),
+            ("EQ", 15),
+            ("MEMW_R", 90),
+            ("MEMW_W", 1),
+            ("MEM_STORE8", 1),
+            ("MUL", 30),
+        ],
+        2,
+        63.2,
+    ),
+    // 32-bit divisions
+    (
+        2003,
+        &[
+            ("BRANCH", 12),
+            ("COPY_W", 1),
+            ("CPU", 96),
+            ("CPU32", 24),
+            ("DVRM", 24),
+            ("EQ", 12),
+            ("LT", 24),
+            ("MEMW_R", 72),
+            ("MEMW_W", 1),
+            ("MEM_STORE8", 1),
+            ("MUL", 48),
+        ],
+        2,
+        70.9,
+    ),
+    // 64-bit divisions
+    (
+        4006,
+        &[
+            ("BRANCH", 24),
+            ("BYTEWISE", 24),
+            ("COPY_W", 1),
+            ("CPU", 191),
+            ("CPU32", 1),
+            ("DVRM", 48),
+            ("EQ", 24),
+            ("LT", 48),
+            ("MEMW_R", 1),
+            ("MEMW_W", 1),
+            ("MEM_STORE8", 1),
+            ("MUL", 96),
+        ],
+        2,
+        82.2,
+    ),
+    // EXP, 30 M gas
+    (
+        4488,
+        &[
+            ("BRANCH", 3),
+            ("BSWAP64", 1),
+            ("BYTEWISE", 16),
+            ("COPY_W", 1),
+            ("CPU", 214),
+            ("CPU32", 5),
+            ("DVRM", 1),
+            ("ECDAS", 1),
+            ("ECREC_W", 1),
+            ("EQ", 5),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 1),
+            ("KECCAK_W", 1),
+            ("LT", 30),
+            ("MEMW_R", 10),
+            ("MEMW_W", 1),
+            ("MEM_LOAD2W", 1),
+            ("MEM_LOAD8", 3),
+            ("MEM_LOADW", 1),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 1),
+            ("MEM_STOREW", 1),
+            ("MUL", 59),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 10),
+        ],
+        63,
+        61.9,
+    ),
+    // KECCAK256 of 4 KB, 30 M gas
+    (
+        84,
+        &[
+            ("BRANCH", 1),
+            ("BSWAP64", 1),
+            ("BYTEWISE", 1),
+            ("COPY_W", 1),
+            ("CPU", 4),
+            ("CPU32", 1),
+            ("DVRM", 1),
+            ("ECDAS", 1),
+            ("ECREC_W", 1),
+            ("EQ", 1),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 421),
+            ("KECCAK_W", 9),
+            ("LT", 1),
+            ("MEMW_R", 1),
+            ("MEMW_W", 10),
+            ("MEM_LOAD2W", 1),
+            ("MEM_LOAD8", 1),
+            ("MEM_LOADW", 1),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 1),
+            ("MEM_STOREW", 1),
+            ("MUL", 1),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 1),
+        ],
+        66,
+        77.2,
+    ),
+    // BLS12-381 pairings, 60 M gas
+    (
+        1783,
+        &[
+            ("BRANCH", 3),
+            ("BSWAP64", 1),
+            ("BYTEWISE", 1),
+            ("COPY_W", 21),
+            ("CPU", 85),
+            ("CPU32", 1),
+            ("DVRM", 1),
+            ("ECDAS", 1),
+            ("ECREC_W", 1),
+            ("EQ", 3),
+            ("FP2_381", 59),
+            ("FP381", 5),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 1),
+            ("KECCAK_W", 1),
+            ("LT", 2),
+            ("MEMW_R", 34),
+            ("MEMW_W", 294),
+            ("MEM_LOAD2W", 1),
+            ("MEM_LOAD8", 3),
+            ("MEM_LOADW", 1),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 3),
+            ("MEM_STOREW", 1),
+            ("MUL", 1),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 2),
+        ],
+        80,
+        87.2,
+    ),
+    // BLS12-381 G2 products, 60 M gas
+    (
+        1804,
+        &[
+            ("BRANCH", 7),
+            ("BSWAP64", 1),
+            ("BYTEWISE", 2),
+            ("COPY_W", 66),
+            ("CPU", 86),
+            ("CPU32", 1),
+            ("DVRM", 1),
+            ("ECDAS", 1),
+            ("ECREC_W", 1),
+            ("EQ", 6),
+            ("FP2_381", 41),
+            ("FP381", 1),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 1),
+            ("KECCAK_W", 1),
+            ("LT", 2),
+            ("MEMW_R", 27),
+            ("MEMW_W", 246),
+            ("MEM_LOAD2W", 1),
+            ("MEM_LOAD8", 2),
+            ("MEM_LOADW", 2),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 2),
+            ("MEM_STOREW", 1),
+            ("MUL", 1),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 1),
+        ],
+        74,
+        86.4,
+    ),
+    // ECRECOVER, 60 M gas
+    (
+        283,
+        &[
+            ("BRANCH", 1),
+            ("BSWAP64", 1),
+            ("BYTEWISE", 1),
+            ("COPY_W", 1),
+            ("CPU", 14),
+            ("CPU32", 1),
+            ("DVRM", 1),
+            ("ECDAS", 121),
+            ("ECREC_W", 1),
+            ("EQ", 1),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 1),
+            ("KECCAK_W", 1),
+            ("LT", 1),
+            ("MEMW_R", 1),
+            ("MEMW_W", 1),
+            ("MEM_LOAD2W", 1),
+            ("MEM_LOAD8", 3),
+            ("MEM_LOADW", 1),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 3),
+            ("MEM_STOREW", 1),
+            ("MUL", 1),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 1),
+        ],
+        65,
+        60.0,
+    ),
+    // MCOPY of 4 KB, 60 M gas
+    (
+        461,
+        &[
+            ("BRANCH", 4),
+            ("BSWAP64", 1),
+            ("BYTEWISE", 1),
+            ("COPY_W", 74),
+            ("CPU", 22),
+            ("CPU32", 1),
+            ("DVRM", 1),
+            ("ECDAS", 1),
+            ("ECREC_W", 1),
+            ("EQ", 3),
+            ("JUMPDEST", 1),
+            ("KECCAK_RND", 1),
+            ("KECCAK_W", 1),
+            ("LT", 3),
+            ("MEMW_R", 4),
+            ("MEMW_W", 74),
+            ("MEM_LOAD2W", 1),
+            ("MEM_LOAD8", 2),
+            ("MEM_LOADW", 1),
+            ("MEM_STORE2W", 1),
+            ("MEM_STORE8", 2),
+            ("MEM_STOREW", 1),
+            ("MUL", 1),
+            ("SHA256", 1),
+            ("SHA256_ROUND", 1),
+            ("SHA256_SCHEDULE", 1),
+            ("SHIFT", 2),
+        ],
+        66,
+        51.5,
+    ),
+];
+
+/// ★ The forecast is 3 GiB or more above every peak of [`TABLE_PEAKS`], those the
+/// cycles and KECCAK_RND's tables do not explain among them.
+#[test]
+fn the_tables_cover_every_measured_peak() {
+    let gib = 1u64 << 30;
+    let mut missed = 0;
+    for (cycles, tables, pages, peak) in TABLE_PEAKS {
+        let count = |kind| {
+            let of = tables.iter().find(|table| table.0 == kind);
+            of.map_or(0, |table| table.1)
+        };
+        let without = Workload {
+            keccak_rnd: count("KECCAK_RND"),
+            ..Workload::cycles(cycles * 100_000)
+        };
+        let mut work = without;
+        for &(kind, tables) in tables {
+            work.tables.add(kind, tables);
+        }
+        work.tables.finish += pages * PAGE_FINISH;
+        let plan = |work| MemoryPlan::new(work, 30 * gib, 30 * gib, 0, 0, 0).hold as f64 / GIB;
+        let above = plan(work) - peak;
+        assert!(above >= 3.0, "{tables:?}: {above:.1} above {peak}");
+        missed += usize::from(plan(without) < peak);
+    }
+    assert!(missed >= 8, "the other figures alone miss {missed}");
+}
+
+/// ★ The tables only ever raise a forecast, whatever they are, and a block whose
+/// tables are known keeps the margin above what it has already taken.
+#[test]
+fn the_tables_only_raise_the_forecast() {
+    let gib = 1u64 << 30;
+    let plan = |work, observed| MemoryPlan::new(work, 16 * gib, 16 * gib, observed, 0, 0).hold;
+    for cycles in [1 << 20, 100_000_000, 600_000_000] {
+        let without = Workload::cycles(cycles);
+        for kind in TABLE_COSTS.iter().map(|cost| cost.0) {
+            for tables in [1, 40, 400] {
+                let mut with = without;
+                with.tables.add(kind, tables);
+                assert!(plan(with, 0) >= plan(without, 0), "{kind} {tables}");
+                assert!(plan(with, 500 * gib) >= 504 * gib, "{kind} {tables}");
+            }
+        }
+        assert_eq!(plan(without, 500 * gib), 500 * gib, "no table counted yet");
+    }
+}
+
+/// ★ Every kind a block's groups take, and every call table, has a cost of its
+/// own but those the constants hold: a new kind without one fails here instead of
+/// going uncounted.
+#[test]
+fn every_table_kind_has_a_cost() {
+    use super::slot_plan::{FINISH_LIST, WALK_KINDS, WALK_LIST};
+    let calls = (0..=64).filter_map(CallTable::from_id).map(CallTable::name);
+    let kinds = FINISH_LIST
+        .iter()
+        .chain(&WALK_LIST)
+        .map(|kind| kind.0)
+        .chain(WALK_KINDS)
+        .chain(super::WORD_TABLES)
+        .chain(calls)
+        .filter(|kind| {
+            ![CallTable::Sha256K, CallTable::JumpdestStep]
+                .iter()
+                .any(|constant| constant.name() == *kind)
+        });
+    for kind in kinds {
+        assert!(
+            TABLE_COSTS.iter().any(|cost| cost.0 == kind),
+            "{kind} has no cost"
+        );
+    }
+    let mut unknown = TableCost::default();
+    unknown.add("a kind of no list", 1);
+    assert_eq!((unknown.held, unknown.level1, unknown.finish), UNPRICED);
+}
+
 /// ★ The header's counts: a call table by its id, the most groups any one kind
 /// needs (BLAKE2B's rounds two tables a group), kinds sharing groups never
 /// summed, and an id without finish slots or unknown counting none.
 #[test]
 fn a_headers_counts_make_the_workload() {
     use crate::call_tables::CallTable;
-    let groups = |counts: &[[u64; 2]]| Workload::of(1 << 25, 57, counts).call_groups;
+    let groups = |counts: &[[u64; 2]]| Workload::counted(1 << 25, 57, counts).call_groups;
     let id = |table: CallTable| table.id();
-    let work = Workload::of(1 << 25, 57, &[[id(CallTable::Blake2bRound), 183]]);
+    let work = Workload::counted(1 << 25, 57, &[[id(CallTable::Blake2bRound), 183]]);
     assert_eq!(
         (work.cycles, work.keccak_rnd, work.call_groups),
         (1 << 25, 57, 92)
@@ -750,6 +1379,7 @@ fn a_call_heavy_block_past_the_target_is_refused() {
         cycles: 24_117_248,
         keccak_rnd: 12,
         call_groups: 92,
+        ..Workload::default()
     });
     let why = format!("{:?}", counted.check_target(80 * gib).unwrap_err());
     assert!(why.contains("is past the host's target"), "{why}");
