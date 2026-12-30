@@ -102,8 +102,10 @@ enum Rc {
 pub(crate) struct GroupRec {
     /// The leaves as affine runs ([`Run`]), in order.
     runs: Vec<Run>,
-    /// The literal lanes (the `Rc::Slot` words), in expansion order; empty when they come from
-    /// the instance's own run (a value capture).
+    /// The literal lanes (the `Rc::Slot` words), in expansion order; empty when the group holds them:
+    /// from the instance's own run (a value capture, [`GroupPart::cap`]), or taken out of a walk's
+    /// emitted record so that equal groups share it ([`GroupPart::lanes`]). A walked group's lanes are
+    /// read through [`GroupPart::slots`].
     slots: Vec<u64>,
     addrs: u64,
     b3: u64,
@@ -114,7 +116,8 @@ pub(crate) struct GroupRec {
     unread: Vec<u64>,
     /// Every front cell the group reads (recipes), for the front's one-output selects.
     front_reads: Vec<Rc>,
-    /// The group's commit label at recording.
+    /// The group's commit label at recording, in a learning walk; 0 in a record that a walk's equal
+    /// groups may share, whose label is each group's own ([`Args::label`]).
     label: u64,
     /// No second recording with another label: a hit needs this label.
     label_fixed: bool,
@@ -125,7 +128,7 @@ pub(crate) struct GroupRec {
 
 /// A run of leaves of one body whose words are affine in the repeat: leaf `q`'s word `w` is
 /// `base[w]` with its offset or value moved by `q·stride[w]` (an `Rc::Slot` word takes the
-/// record's next literal lane instead).
+/// group's next literal lane instead).
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub(crate) struct Run {
     body: u128,
