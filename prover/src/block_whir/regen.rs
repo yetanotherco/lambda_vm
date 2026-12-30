@@ -479,6 +479,15 @@ const BLAKE2B_ONCE: u64 = 2505;
 /// a BN254 table. Only a kind's further tables are charged.
 const FIRST_HELD: [&str; 4] = ["BN254", "ECREC_W", "JUMPDEST", "KECCAK_W"];
 
+/// [`TABLE_COSTS`]' line of a kind in the ordinary packing. Level 1's cost follows the
+/// groups: a slot group takes one table of these kinds, so there each brings most of a
+/// group, and an ordinary group takes tens of them. Read on two blocks of SHA-256 calls
+/// of 1 KiB, 1,474 and 1,556 of these tables in 56 groups: 14 MiB held, 5 MiB in the
+/// finish, and 12 k instructions, or 14 k with level 1 padded to an entry of a release's
+/// tier file. The other kinds keep their line, which is a slot group's.
+const ORDINARY_COSTS: [(&str, u64, u64, u64); 2] =
+    [("SHA256_ROUND", 14, 14, 5), ("SHA256_SCHEDULE", 14, 14, 5)];
+
 /// The cost of a kind no run measured, or without a line in [`TABLE_COSTS`]
 /// (the tests refuse one): the most a measured call kind takes of each.
 const UNPRICED: (u64, u64, u64) = (189, 357, 195);
@@ -500,11 +509,14 @@ impl TableCost {
         self.held > 0 && self.level1 > 0 && self.finish > 0
     }
 
-    /// The cost of the `tables` tables of `kind`, all it has.
-    fn add(&mut self, kind: &str, tables: u64) {
+    /// The cost of the `tables` tables of `kind`, all it has, in a run packed the
+    /// `ordinary` way or in slot groups.
+    fn add(&mut self, kind: &str, tables: u64, ordinary: bool) {
         let tables = tables.saturating_sub(u64::from(FIRST_HELD.contains(&kind)));
-        let (held, level1, finish) = TABLE_COSTS
+        let (held, level1, finish) = ORDINARY_COSTS
             .iter()
+            .filter(|_| ordinary)
+            .chain(&TABLE_COSTS)
             .find(|cost| cost.0 == kind)
             .map_or(UNPRICED, |cost| (cost.1, cost.2, cost.3));
         self.held = self.held.saturating_add(tables.saturating_mul(held));
@@ -516,8 +528,8 @@ impl TableCost {
     }
 
     /// The cost of every table `header` states, but the once-a-block ones,
-    /// which [`tables_hold`]'s constants hold.
-    fn of(header: &RestHeader) -> Self {
+    /// which [`tables_hold`]'s constants hold. `ordinary`: how the run is packed.
+    fn of(header: &RestHeader, ordinary: bool) -> Self {
         let crate::TableCounts {
             cpu,
             lt,
@@ -561,17 +573,17 @@ impl TableCost {
             ("COPY_W", copy),
             ("ECREC_W", ecrec),
         ] {
-            cost.add(kind, tables as u64);
+            cost.add(kind, tables as u64, ordinary);
         }
         for (kind, tables) in super::WORD_TABLES.iter().zip(header.word_counts) {
-            cost.add(kind, tables as u64);
+            cost.add(kind, tables as u64, ordinary);
         }
         for &[id, tables] in &header.call_counts {
             // The constant tables are in the constants.
             match crate::call_tables::CallTable::from_id(id) {
                 Some(CallTable::Sha256K | CallTable::JumpdestStep) => {}
-                Some(kind) => cost.add(kind.name(), tables),
-                None => cost.add("", tables),
+                Some(kind) => cost.add(kind.name(), tables, ordinary),
+                None => cost.add("", tables, ordinary),
             }
         }
         let pages = header.page_configs.len() as u64;
@@ -591,13 +603,33 @@ impl Workload {
         }
     }
 
-    /// The counts of a finish's `header`, over a run of `cycles`.
-    pub(super) fn of(cycles: u64, header: &RestHeader) -> Self {
+    /// The counts of a finish's `header`, over a run of `cycles` packed as `packing`
+    /// says. A run whose slot plan is certain to pass `max_groups` is costed as packed
+    /// the ordinary way, since that is how it is proved in the end.
+    pub(super) fn of(
+        cycles: u64,
+        header: &RestHeader,
+        packing: super::SlotPacking,
+        max_groups: usize,
+    ) -> Self {
+        let ordinary = super::ROUTE2_SLOT_GROUPS
+            && (packing == super::SlotPacking::Ordinary
+                || calls_surely_past(max_groups, &header.call_counts));
         Self {
             cycles,
-            tables: TableCost::of(header),
+            tables: TableCost::of(header, ordinary),
         }
     }
+}
+
+/// Whether the call tables alone, `[id, tables]` a kind in AIR order, take the slot plan
+/// past `max` groups ([`super::slot_plan::surely_past`]).
+fn calls_surely_past(max: usize, calls: &[[u64; 2]]) -> bool {
+    let calls = calls.iter().filter_map(|&[id, tables]| {
+        let kind = CallTable::from_id(id)?;
+        Some((kind.name(), usize::try_from(tables).ok()?))
+    });
+    super::slot_plan::surely_past(max, calls)
 }
 
 /// What the walk's forecast keeps above its fit.
@@ -1395,10 +1427,16 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 40] = [
 /// [`PROVES`]' tables as their cost.
 #[cfg(test)]
 fn cost_of(tables: &str, pages: u64) -> TableCost {
+    cost_packed(tables, pages, false)
+}
+
+/// [`cost_of`] in a run packed the `ordinary` way or in slot groups.
+#[cfg(test)]
+fn cost_packed(tables: &str, pages: u64, ordinary: bool) -> TableCost {
     let mut cost = TableCost::default();
     for table in tables.split(", ") {
         let (kind, tables) = table.split_once(' ').expect("a kind and its count");
-        cost.add(kind, tables.parse().expect("a count"));
+        cost.add(kind, tables.parse().expect("a count"), ordinary);
     }
     cost.finish += pages * PAGE_FINISH;
     cost
@@ -1627,6 +1665,68 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
     }
 }
 
+/// Blocks of SHA-256 calls: the call tables their headers state, SHA256, SHA256_ROUND and
+/// SHA256_SCHEDULE.
+#[cfg(test)]
+fn sha256_calls(calls: u64, rounds: u64, schedules: u64) -> [[u64; 2]; 3] {
+    [
+        [CallTable::Sha256.id(), calls],
+        [CallTable::Sha256Round.id(), rounds],
+        [CallTable::Sha256Schedule.id(), schedules],
+    ]
+}
+
+/// ★ A block whose slot plan passes the group cap is proved in the ordinary packing, and
+/// is forecast so: two blocks of 1 KiB SHA-256 calls, each on the smallest host that
+/// admits it, with level 1 padded to a release's tier file. A slot plan's price refused
+/// both on any host under 350 GiB. One of 256 byte calls stays under the cap, with 891
+/// groups, and keeps the slot plan's price.
+#[test]
+fn a_run_past_the_group_cap_is_forecast_as_packed_again() {
+    let gib = 1u64 << 30;
+    let max = super::BLOCK_MAX_GROUPS;
+    for (name, cycles, calls, tables, pages, peak) in [
+        (
+            "1 KiB, uncachable",
+            160_432_128,
+            sha256_calls(14, 842, 632),
+            "BRANCH 6, BSWAP64 1, BYTEWISE 7, COPY_W 3, CPU 77, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 5, MEMW_R 3, MEMW_W 13, MEM_LOAD2W 1, MEM_LOAD8 14, MEM_LOADW 3, MEM_STORE2W 2, MEM_STORE8 11, MEM_STOREW 2, MUL 1, SHA256 14, SHA256_ROUND 842, SHA256_SCHEDULE 632, SHIFT 5",
+            63,
+            60.0,
+        ),
+        (
+            "1 KiB, fixed size",
+            144_703_488,
+            sha256_calls(14, 889, 667),
+            "BRANCH 6, BSWAP64 1, BYTEWISE 6, COPY_W 3, CPU 69, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 5, MEMW_R 3, MEMW_W 13, MEM_LOAD2W 1, MEM_LOAD8 14, MEM_LOADW 2, MEM_STORE2W 2, MEM_STORE8 10, MEM_STOREW 2, MUL 1, SHA256 14, SHA256_ROUND 889, SHA256_SCHEDULE 667, SHIFT 4",
+            64,
+            62.3,
+        ),
+    ] {
+        assert!(calls_surely_past(max, &calls), "{name}: past the cap");
+        let hold = |ordinary, pool| {
+            let tables = cost_packed(tables, pages, ordinary);
+            tables_hold(Workload { cycles, tables }, pool, pool)
+        };
+        let forecast = hold(true, 20 * gib);
+        assert!(forecast <= 70 * gib, "{name}: a host of 80 GiB admits it");
+        let over = forecast as f64 / GIB - peak;
+        assert!(
+            (2.0..10.0).contains(&over),
+            "{name}: {over:.1} over the peak"
+        );
+        assert!(hold(false, 20 * gib) > 330 * gib, "{name}: in slot groups");
+    }
+    let tables = "BRANCH 9, BSWAP64 2, BYTEWISE 11, COPY_W 5, CPU 133, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 8, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 9, MEMW_R 3, MEMW_W 11, MEM_LOAD2W 2, MEM_LOAD8 25, MEM_LOADW 5, MEM_STORE2W 3, MEM_STORE8 20, MEM_STOREW 3, MUL 1, SHA256 8, SHA256_ROUND 485, SHA256_SCHEDULE 364, SHIFT 9";
+    assert!(!calls_surely_past(max, &sha256_calls(8, 485, 364)));
+    let work = Workload {
+        cycles: 278_921_216,
+        tables: cost_of(tables, 61),
+    };
+    let forecast = tables_hold(work, 26 * gib, 26 * gib) as f64 / GIB;
+    assert!((224.0..225.5).contains(&forecast), "{forecast:.2}");
+}
+
 /// ★ What BLAKE2b takes beyond its tables is charged once a block: a block of many
 /// short calls, which fill several tables, pays for the further ones their own cost.
 #[test]
@@ -1651,7 +1751,7 @@ fn more_tables_never_forecast_less() {
             let mut last = (16 * gib).saturating_add(cycles * 74);
             for tables in [2, 40, 400] {
                 let mut work = Workload::cycles(cycles);
-                work.tables.add(kind, tables);
+                work.tables.add(kind, tables, false);
                 assert!(plan(work, 0) >= last, "{kind} {tables}");
                 let kept = if cycles == 1 << 20 { 501 } else { 503 };
                 assert!(plan(work, 500 * gib) >= kept * gib, "{kind} {tables}");
@@ -1713,7 +1813,7 @@ fn every_table_kind_has_a_cost() {
         );
     }
     let mut unknown = TableCost::default();
-    unknown.add("a kind of no list", 1);
+    unknown.add("a kind of no list", 1, false);
     assert_eq!((unknown.held, unknown.level1, unknown.finish), UNPRICED);
 }
 

@@ -10116,7 +10116,7 @@ fn prove_streamed_on_host<'a>(
                     let cycles = cycles.saturating_add(window as u64);
                     let work = header.map_or_else(
                         || regen::Workload::cycles(cycles),
-                        |header| regen::Workload::of(cycles, header),
+                        |header| regen::Workload::of(cycles, header, packing, format.max_groups),
                     );
                     #[cfg(all(test, feature = "cuda"))]
                     memory_plan_card_tests::note(work);

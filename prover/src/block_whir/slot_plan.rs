@@ -260,6 +260,43 @@ pub(crate) const SLOT_MARGINAL_ROWS: [(&str, usize); 36] = [
     ("SHIFT", 2651),
 ];
 
+/// `kind`'s slots in a finish group, where no other class takes its tables.
+fn finish_only_slots(kind: &str) -> Option<usize> {
+    let elsewhere = WALK_KINDS.contains(&kind)
+        || FULL.iter().any(|f| f.0 == kind)
+        || kind == "ECDAS"
+        || kind == "LOCAL_BYTES"
+        || is_page_or_fixed(kind);
+    let slots = FINISH_LIST.iter().find(|l| l.0 == kind).map(|l| l.1);
+    slots.filter(|_| !elsewhere)
+}
+
+/// Whether the slot plan is CERTAIN to pass `max` groups on a run that holds `tables`, each a kind
+/// and its number of tables, in the order the packer meets them. The packer's own machine is
+/// replayed on the kinds only a finish group takes, every table as small as a table gets. A finish
+/// group is a stretch of that order which keeps each kind inside its slots. The replay cuts it in
+/// the fewest such stretches, and neither real sizes nor the other tables of the run join two.
+pub(crate) fn surely_past<'a>(
+    max: usize,
+    tables: impl IntoIterator<Item = (&'a str, usize)>,
+) -> bool {
+    let mut stream = SlotStream::new(CAP, MAXP);
+    let mut closed = 0;
+    for (kind, tables) in tables {
+        if finish_only_slots(kind).is_none() {
+            continue;
+        }
+        for id in 0..tables {
+            closed += stream.place(id, kind, (1, 0), false).len();
+            // The open group is one more.
+            if closed + 1 > max {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// A floor on the slot plan's finish (F) groups from the tables' kinds alone: the most
 /// `ceil(n / c)` over the kinds only the finish class takes (`n` tables, `c` slots a group in
 /// [`FINISH_LIST`]), and that kind. A kind the walk, a full group or the page group can take is left
@@ -267,16 +304,7 @@ pub(crate) const SLOT_MARGINAL_ROWS: [(&str, usize); 36] = [
 pub(crate) fn finish_groups_floor(counts: &BTreeMap<String, usize>) -> (usize, String) {
     let mut best = (0usize, String::new());
     for (kind, &n) in counts {
-        let k = kind.as_str();
-        if WALK_KINDS.contains(&k)
-            || FULL.iter().any(|f| f.0 == k)
-            || k == "ECDAS"
-            || k == "LOCAL_BYTES"
-            || is_page_or_fixed(k)
-        {
-            continue;
-        }
-        let Some(&(_, c)) = FINISH_LIST.iter().find(|l| l.0 == k) else {
+        let Some(c) = finish_only_slots(kind) else {
             continue;
         };
         let groups = n.div_ceil(c);
@@ -4277,6 +4305,44 @@ mod tests {
             (MAXP as u128) << multilinear::whir_chain::StackVars::WIDEST,
             1u128 << 29
         );
+    }
+
+    /// ★ The slot plan is said to pass a cap only when the packer's own machine passes it on the
+    /// whole run: not below the count of the kinds only a finish group takes, and never above the
+    /// groups cut with the tables' real sizes and the run's other tables among them.
+    #[test]
+    fn a_run_surely_past_the_cap_has_more_groups_than_it() {
+        // Each kind's last group takes the next kind's first table.
+        let calls = [
+            ("SHA256", 14),
+            ("SHA256_ROUND", 842),
+            ("SHA256_SCHEDULE", 632),
+        ];
+        assert!(surely_past(1_485, calls) && !surely_past(1_486, calls));
+        // The kinds another class takes prove nothing.
+        assert!(!surely_past(
+            1,
+            [("CPU", 500), ("ECDAS", 500), ("LT", 500), ("PAGE_W", 9)]
+        ));
+        for (rounds, schedules, vars) in [(485, 364, 17), (40, 30, 21), (7, 90, 24), (1, 1, 10)] {
+            let mut run = vec![("CPU", 6, 21); 13];
+            run.extend([("LT", 24, 20); 5]);
+            run.extend([("MUL", 60, 21); 2]);
+            run.extend(vec![("SHA256_ROUND", 90, vars); rounds]);
+            run.extend(vec![("SHA256_SCHEDULE", 70, vars); schedules]);
+            let mut stream = SlotStream::new(CAP, MAXP);
+            let mut groups = 0;
+            for (id, &(kind, width, vars)) in run.iter().enumerate() {
+                groups += stream.place(id, kind, (width, vars), kind == "CPU").len();
+            }
+            groups += stream.finish().len();
+            let calls = [("SHA256_ROUND", rounds), ("SHA256_SCHEDULE", schedules)];
+            assert!(
+                !surely_past(groups, calls),
+                "{rounds} {schedules}: {groups} groups"
+            );
+            assert!(surely_past(rounds + schedules - 2, calls));
+        }
     }
 
     /// The page groups of `tables` (kind, shape, whether prepared), placed in that order.
