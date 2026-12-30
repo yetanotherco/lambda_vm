@@ -21,7 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use super::*;
-use crate::block_whir::{BlockFormat, PreparedRoots, packed_statement};
+use crate::block_whir::{BlockFormat, GROUP_CAP_REFUSAL, PreparedRoots};
 use crate::lfm::compiler::NUM_CHIPS;
 use crate::lfm::designb_tier::{TierNeeds, level1_tier, release_tiers, tier_bytes, tier_rows};
 use crate::lfm::l1_key::LastShape;
@@ -123,6 +123,9 @@ pub struct Plan {
     /// The statement ids of the count, of the prove's packing and of the plan under the package's key.
     pub ids: [Option<String>; 3],
     pub refusals: Vec<Refusal>,
+    /// What the package-time count said of a run it can not count and the prove packs: no refusal of a
+    /// proof. The run's cycles and tables by kind are the count's, and unknown then.
+    pub count_refused: Option<String>,
     /// Where two plans differ, the first place of each comparison.
     pub differ: Vec<String>,
     /// The published file with no last proof.
@@ -316,6 +319,19 @@ impl Planner {
             && let Some(what) = difference(a, b)
         {
             out.differ.push(format!("count / prove: {what}"));
+        }
+        // A run past the cap on groups as counted, which the prove packs again: no proof of it is refused
+        // for that. Every other failure of the count is one of the run.
+        let past = |r: &Refusal| r.step == "count" && r.said.contains(GROUP_CAP_REFUSAL);
+        if let Some(i) = out.refusals.iter().position(past) {
+            match &packed {
+                Some(_) => out.count_refused = Some(out.refusals.remove(i).said),
+                None if count_alone => out.refusals[i].said.push_str(
+                    ". This is the count alone, and a prove packs such a run another way: plan it \
+                     without --counted",
+                ),
+                None => {}
+            }
         }
         // The statement a proof would make; without one, what the count gives.
         let (statement, roots) = match (packed, &counted) {

@@ -150,8 +150,9 @@ fn line(
         .collect();
     let mut differ = plan.differ.clone();
     let [count, prove, key] = &plan.ids;
-    let same = key.is_some() && count == key && (counted || prove == key);
-    if !same && plan.differ.is_empty() {
+    let counts = plan.count_refused.is_some() || count == key;
+    let same = key.is_some() && counts && (counted || prove == key);
+    if !same && plan.differ.is_empty() && plan.refusals.is_empty() {
         differ.push("the statement ids".into());
     }
     let mut verifier = String::from("null");
@@ -195,9 +196,9 @@ fn line(
     let out = format!(
         "{{\"input\":{},\"ok\":{ok},\"cycles\":{},\"tables\":{},\"groups\":{},\"runtime_pages\":{},\"kinds\":{{{}}},\
          \"rows\":{},\"tier\":{},\"needs\":{},\"over\":{{{}}},\"bodies\":{},\"id\":{{\"count\":{},\"prove\":{},\"key\":{}}},\
-         \"verifier\":{verifier},\"refused\":{},\"differ\":{},\"s\":{{{}}}}}",
+         \"verifier\":{verifier},\"count_refused\":{},\"refused\":{},\"differ\":{},\"s\":{{{}}}}}",
         text(name),
-        plan.cycles,
+        or_null(plan.count_refused.is_none().then_some(plan.cycles), |c| c.to_string()),
         plan.tables,
         plan.groups,
         plan.runtime_pages,
@@ -227,6 +228,7 @@ fn line(
         or_null(count.as_deref(), text),
         or_null(prove.as_deref(), text),
         or_null(key.as_deref(), text),
+        or_null(plan.count_refused.as_deref(), text),
         list(refused.into_iter()),
         list(differ.iter().map(|d| text(d))),
         seconds.collect::<Vec<_>>().join(",")

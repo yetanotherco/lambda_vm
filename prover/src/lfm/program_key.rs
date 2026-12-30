@@ -39,7 +39,7 @@ use super::output_slot::{self, OutputDigest, SLOT_BYTES};
 use super::verifier_key::VerifierKey;
 use super::whir_block::lean_plan::{TierBuilder, release_table};
 use super::wire::Reader;
-use crate::block_whir::OwnedBlockStatement;
+use crate::block_whir::{OwnedBlockStatement, packed_statement};
 use crate::tables::trace_builder::estimate;
 
 const VM_MAGIC: &[u8; 8] = b"LVVMKEY\x02";
@@ -533,7 +533,7 @@ impl ProgramKey {
         };
         for (i, input) in runs.iter().enumerate() {
             let named = |e: String| format!("run {i} of the program: {e}");
-            let statement = counted(&program, input.clone()).map_err(named)?;
+            let statement = counted(&program, elf, input.clone()).map_err(named)?;
             self.takes(&statement.public_output).map_err(named)?;
             super::levels::on_own_tiers(|| {
                 builder.anchor_on(elf, statement.view(), &fresh)?;
@@ -766,18 +766,29 @@ pub struct Created {
     pub seconds: [f64; 3],
 }
 
-/// The statement of a run of `program` ([`counted_statement`](estimate::counted_statement)).
-fn counted(program: &Elf, input: Vec<u8>) -> Result<OwnedBlockStatement, String> {
-    estimate::counted_statement(program, input).map_err(|e| {
-        let e = e.to_string();
-        if e.contains(crate::block_whir::GROUP_CAP_REFUSAL) {
-            return format!(
-                "{e}. A prove of such a run packs its tables another way, which is not counted \
-                 here: no tier entry can be made for it: refused"
-            );
-        }
-        e
-    })
+/// The statement of a run of `program`, whose ELF is `elf`: as counted
+/// ([`counted_statement`](estimate::counted_statement)), or as the prove packs it where the count passes
+/// the block's cap on groups. A prove of such a run packs its tables again, another way, which the count
+/// does not do; the prove's own packing is run then, up to its commitments ([`packed_statement`]).
+fn counted(program: &Elf, elf: &[u8], input: Vec<u8>) -> Result<OwnedBlockStatement, String> {
+    let e = match estimate::counted_statement(program, input.clone()) {
+        Ok(statement) => return Ok(statement),
+        Err(e) => e.to_string(),
+    };
+    if !e.contains(crate::block_whir::GROUP_CAP_REFUSAL) {
+        return Err(e);
+    }
+    if cfg!(feature = "cuda") {
+        return Err(format!(
+            "{e}. A prove packs such a run another way, which this command does only in a host build: \
+             the run may well be provable. Give the input to the build without a card: refused"
+        ));
+    }
+    eprintln!("PROGRAM KEY: {e}; packing the run as a prove does");
+    let (format, opts, options) = super::levels::default_block_base()?;
+    packed_statement(elf.into(), &input, &opts, &format, &options)
+        .map(|(statement, _)| statement)
+        .map_err(|e| e.to_string())
 }
 
 /// The tier entries of a new package: those of the file given, or of the VM's own; and, beside a shared
@@ -807,7 +818,8 @@ fn tiers_of(new: &NewProgram<'_>, output_len: u32, key: &VerifierKey) -> Result<
     let (mut run_s, mut tier_s) = (0.0, 0.0);
     for (i, input) in runs.iter().enumerate() {
         let t = std::time::Instant::now();
-        let statement = counted(&program, input.clone()).map_err(|e| format!("run {i}: {e}"))?;
+        let statement =
+            counted(&program, new.elf, input.clone()).map_err(|e| format!("run {i}: {e}"))?;
         run_s += t.elapsed().as_secs_f64();
         if statement.public_output.len() != output_len as usize {
             return Err(format!(
@@ -1814,7 +1826,7 @@ mod tests {
     /// others, with the VM's empty macro library.
     pub(super) fn shared_but_three(elf: &[u8], input: &[u8]) -> (SharedFiles, RomMap, Vec<u128>) {
         let program = Elf::load(elf).unwrap();
-        let statement = counted(&program, input.to_vec()).unwrap();
+        let statement = counted(&program, elf, input.to_vec()).unwrap();
         let mut builder = TierBuilder::new(ProofCompression::Four.code()).unwrap();
         let key = VerifierKey::from_elf(elf).unwrap();
         builder.anchor_on(elf, statement.view(), &key).unwrap();
