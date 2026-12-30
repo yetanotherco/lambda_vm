@@ -157,6 +157,8 @@ verifies with `cli verify`.
 
 `cargo build --release -p cli` builds the released program: design B's proof format (the `designb-v3` feature is the cli's default; add `--features cuda` for the card). Its prove and verify read release files that are not in the repository: the K / C and piece bundle, the release macros, the ROM, the tier files and, for design W, its list. Each release's folder holds them with a README.md that names every file and the words that point at them (`LAMBDA_DESIGNB_KC_BUNDLE`, `LAMBDA_DESIGNB_MACROS`, `LAMBDA_DESIGNB_KEY`, `LAMBDA_DESIGNB_TIERS`, `LAMBDA_DESIGNB_RANGE_TIERS`, `LAMBDA_DESIGNB_W_LIST`), and the verifier keys that pin them. The release files are made for the Ethereum guest (`ethrex_gp2`): `cli prove` without them is refused by name.
 
+ROM (read-only memory, by analogy): a pre-made table of level-1 code pieces (bodies), looked up by id, pinned by the program key and only ever read. This is not the guest program's ROM in the sense other zkVMs use the word (the table of the guest's own instructions); it holds pieces of the recursion's level-1 program.
+
 **Another program** needs no release files. One command makes its package from its ELF, and the package is all its prover and its verifier read:
 
 ```sh

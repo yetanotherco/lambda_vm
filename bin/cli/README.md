@@ -245,6 +245,11 @@ at the group's point and compares the resulting digest with the one the final
 proof publishes. It then verifies the final proof and checks the statement's
 claim. An optional `--compression` requires the file to declare that level.
 
+ROM (read-only memory, by analogy): a pre-made table of level-1 code pieces (bodies), looked up by id,
+pinned by the program key and only ever read. This is not the guest program's ROM in the sense other zkVMs
+use the word (the table of the guest's own instructions); it holds pieces of the recursion's level-1
+program.
+
 The same verifier accepts tight range archives from `prove --topology`, which
 uses the same compression flag, environment word and default. The range archive
 carries its canonical leaf map and each leaf's grouped evaluation points.
