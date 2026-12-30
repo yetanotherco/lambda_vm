@@ -404,11 +404,11 @@ pub(super) struct TableCost {
 /// finish's is read with the memory target near what the block needs, where the
 /// allocator gives freed pages back ([`super::PRESSURE_SHARE`]): with a target
 /// far above it, a block keeps them and can peak several GiB higher.
-/// BLAKE2B's finish holds what its few runs took beyond the other kinds.
-/// BLAKE2B_ROUND's was read right after a long block in the same process, where
-/// the pool has least room: mainnet block 26617688 took 86.2 GiB there and 72.6
-/// in a process of its own. Read it again, lower, once the pool takes back its
-/// room between blocks.
+/// The BLAKE2B kinds' finish was read on the eight mainnet blocks with BLAKE2b calls,
+/// of 38 to 183 round tables, each alone and right after a long block in the same
+/// process: it holds all sixteen readings, with [`BLAKE2B_ONCE`]. A further BLAKE2B
+/// table is at the dearest cost of the other call kinds; a block of about 100 thousand
+/// short calls, two such tables, took 49.5 GiB with a 23 GiB pool, forecast at 80.4.
 /// A KECCAK_RND table's cost holds its share of its group's LOCAL_BYTES table.
 ///
 /// Priced by analogy, not measured: the two P-256 kinds ([`UNPRICED`]), which the
@@ -418,8 +418,8 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
     ("ARITH256", 112, 168, 18),
     ("ARITH256_DIV", 71, 128, 18),
     ("ARITH256_WIDE", 31, 127, 18),
-    ("BLAKE2B", 31, 127, 5832),
-    ("BLAKE2B_ROUND", 189, 217, 160),
+    ("BLAKE2B", 31, 127, 195),
+    ("BLAKE2B_ROUND", 189, 217, 115),
     ("BN254", 31, 120, 20),
     ("BRANCH", 121, 32, 18),
     ("BSWAP64", 31, 127, 18),
@@ -460,6 +460,10 @@ const TABLE_COSTS: [(&str, u64, u64, u64); 40] = [
 /// A page table's part of the finish, MiB.
 const PAGE_FINISH: u64 = 2;
 
+/// What the finish of a block with any BLAKE2b call takes beyond its tables' costs,
+/// MiB: once a block, however many tables the calls fill.
+const BLAKE2B_ONCE: u64 = 2805;
+
 /// The kinds whose first table costs nothing. The fit had no cost of their own for
 /// them, and it covers every prove that has one such table all the same: all 45
 /// blocks of the fit have a KECCAK_W, an ECREC_W and a JUMPDEST table, and 6 of them
@@ -497,6 +501,9 @@ impl TableCost {
         self.held = self.held.saturating_add(tables.saturating_mul(held));
         self.level1 = self.level1.saturating_add(tables.saturating_mul(level1));
         self.finish = self.finish.saturating_add(tables.saturating_mul(finish));
+        if kind == "BLAKE2B" && tables > 0 {
+            self.finish = self.finish.saturating_add(BLAKE2B_ONCE);
+        }
     }
 
     /// The cost of every table `header` states, but the once-a-block ones,
@@ -1276,7 +1283,7 @@ fn a_resident_process_stays_under_its_forecast() {
         ("mainnet 26682213", 63, 41.9),
         ("mainnet 26691670", 80, 56.3),
         ("mainnet 26692015", 90, 64.6),
-        ("mainnet 26617688", 94, 71.0),
+        ("mainnet 26617688", 89, 71.3),
         ("blspair, 60 M gas", 94, 75.3),
         ("blsg2msm, 60 M gas", 94, 73.9),
         ("bnpair, 30 M gas", 64, 44.7),
@@ -1343,6 +1350,18 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
         let cost = cost_of(&format!("{kind} 5"), 0);
         assert_eq!(cost.level1, 4 * price.2, "{kind}");
     }
+}
+
+/// ★ What BLAKE2b takes beyond its tables is charged once a block: a block of many
+/// short calls, which fill several tables, pays for the further ones their own cost.
+#[test]
+fn blake2b_is_charged_once_beyond_its_tables() {
+    let finish = |tables| cost_of(&format!("BLAKE2B {tables}"), 0).finish;
+    let table = TABLE_COSTS.iter().find(|cost| cost.0 == "BLAKE2B");
+    let table = table.expect("priced").3;
+    assert_eq!(finish(0), 0);
+    assert_eq!(finish(1), table + BLAKE2B_ONCE);
+    assert_eq!(finish(5) - finish(1), 4 * table);
 }
 
 /// ★ More tables never forecast less, no table takes a forecast under the cycles'
