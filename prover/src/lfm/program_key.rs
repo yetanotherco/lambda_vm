@@ -1534,7 +1534,7 @@ mod tests {
         }
     }
 
-    /// ★ An entry above the run has more rows of what grows with a run and the run's own PUBLIC table:
+    /// ★ An entry above the run has more rows of what grows with a run, and the run's own PUBLIC table:
     /// level 1 publishes the same few words however long the run is. The builder still answers for the
     /// run afterwards.
     #[test]
@@ -1557,18 +1557,12 @@ mod tests {
         let total = |e: &super::super::designb_tier::TierEntry| {
             super::super::designb_tier::tier_rows(&e.l1)
         };
-        let (run, above) = match total(&entries[0]) < total(&entries[1]) {
-            true => (&entries[0].l1, &entries[1].l1),
-            false => (&entries[1].l1, &entries[0].l1),
-        };
-        assert_eq!(above.lfm_chunks[PUBLIC], run.lfm_chunks[PUBLIC]);
-        let rows = |c: &[u32]| c.iter().map(|&n| u64::from(n)).sum::<u64>();
-        assert!(
-            (0..run.lfm_chunks.len())
-                .filter(|&g| g != PUBLIC)
-                .any(|g| rows(&above.lfm_chunks[g]) > rows(&run.lfm_chunks[g])),
-            "{run:?} {above:?}"
-        );
+        let above = usize::from(total(&entries[0]) < total(&entries[1]));
+        let (run, above) = (&entries[1 - above], &entries[above]);
+        assert_eq!(above.l1.lfm_chunks[PUBLIC], run.l1.lfm_chunks[PUBLIC]);
+        // So the rows it has more of are another family's: a step of a small program may move the
+        // lean families alone.
+        assert!(total(above) > total(run), "{:?} {:?}", run.l1, above.l1);
     }
 
     /// The empty bundle of each build parses under that build's stamp alone, holds nothing, and
