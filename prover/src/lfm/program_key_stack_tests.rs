@@ -3,6 +3,8 @@
 //! key and builds none. Nothing is proved.
 
 use super::*;
+use crate::lfm::verifier_key::KeyMode;
+use crate::lfm::whir_block::PreparedRootsFrom;
 
 /// An RV64 instruction word: `imm[11:0] rs1 funct3 rd opcode`.
 fn i(op: u32, f3: u32, rd: u32, rs1: u32, imm: i32) -> u32 {
@@ -71,33 +73,54 @@ pub(super) fn pages(n: u32) -> Vec<u8> {
     n.to_le_bytes().to_vec()
 }
 
-/// What a strict derivation of level 1 says of the guest's run that writes `n` pages.
+/// What the strict derivation of level 1's plan, which looks up each prepared stack, says of the guest's
+/// run that writes `n` pages.
 fn derived(elf: &[u8], key: &VerifierKey, n: u32) -> Result<(), String> {
     let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
     let statement = counted(&program, pages(n))?;
     let runtime: u64 = statement.runtime_page_ranges.iter().map(|r| r.count).sum();
     assert_eq!(runtime, u64::from(n), "the pages the run touches");
-    let mut builder = TierBuilder::new(ProofCompression::Four.code())?;
-    builder.anchor_on(elf, statement.view(), key)
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let from = PreparedRootsFrom::Verifier(KeyMode::Strict(key));
+    super::super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        statement.view(),
+        from,
+        None,
+        false,
+    )
+    .map(drop)
 }
 
-/// ★ For a DECODE table shorter than a page, as tall and taller, and for 0, 1 and every 2^k and 2^k + 1
-/// runtime pages up to the most a statement may list: the run's prepared stack is in the key. So are the
-/// counts about 3,900, where the page group passes its budget: there a cut by height alone parts DECODE
-/// from the dense pages, for a few counts when no table is between the two in height and for every count
-/// above when DECODE is as tall as the runs of 16 pages (2^19 rows).
+/// ★ The run's prepared stack is in the key: for a DECODE table shorter than a page, as tall and taller,
+/// and for the numbers of runtime pages where the stack or its group could change.
+///
+/// - 0, 1 and every 2^k and 2^k + 1 up to the most a statement lists: which pages are dense follows from
+///   the count's next power of two, and the key builder visits one count in each interval.
+/// - The counts about 3,925, where the page group passes its budget. A cut by height alone parts DECODE
+///   from the dense pages there, and at every greater count when DECODE is as tall as the runs of 16
+///   pages (2^19 rows).
 #[test]
 fn every_runs_prepared_stack_is_in_the_key() {
-    let mut counts = vec![0u32, 1];
-    counts.extend((1..14).flat_map(|k| [1 << k, (1 << k) + 1]));
-    counts.push(1 << 14);
-    counts.extend((3_896..=3_936).step_by(2));
+    let mut powers = vec![0u32, 1];
+    powers.extend((1..14).flat_map(|k| [1 << k, (1 << k) + 1]));
+    powers.push(1 << 14);
+    let cut = vec![0u32, 3_922, 3_924, 3_926, 3_928, 1 << 12];
     let mut failed = Vec::new();
-    // DECODE: 2^14, 2^15 (its two ends), 2^16 and 2^19 rows; a page table has 2^15.
-    for instructions in [16_383usize, 16_384, 32_767, 32_768, 262_144] {
+    // DECODE: 2^15 rows (its two ends), 2^14, 2^16 and 2^19; a page table has 2^15.
+    for (instructions, counts) in [
+        (16_384usize, [&powers[..], &cut].concat()),
+        (32_767, cut.clone()),
+        (16_383, cut.clone()),
+        (32_768, cut.clone()),
+        (262_144, cut),
+    ] {
         let elf = page_guest(instructions);
         let key = VerifierKey::from_elf(&elf).expect("a key");
-        for &n in &counts {
+        for n in counts {
             if let Err(e) = derived(&elf, &key, n) {
                 failed.push(format!("{instructions} instructions, {n} pages: {e}"));
             }
