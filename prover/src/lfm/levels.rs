@@ -4329,11 +4329,15 @@ impl From<&str> for Refused {
     }
 }
 
-/// `pass`, the whole check of a file against its plan, under the entry's pin; and once more, with every
+/// ★ `pass`, the whole check of a file against its plan, under the entry's pin; and once more, with every
 /// group of level 1 emitted, when it refuses as a record that does not fit its group would. The first pass
 /// takes the pinned bundle's K / C records and piece templates by their keys alone, so a record that did
-/// not fit would have a valid proof refused there, with nothing named. The second names the groups that did
-/// not fit; the verdict stays the first one's. Any other refusal has no second pass.
+/// not fit would have a valid proof refused there, with nothing named.
+///
+/// The verdict is then the second pass's own: it runs every check again, on nothing the first one derived
+/// but the kept bodies, each derived and checked by a walk. Its level 1 holds no record in place of an
+/// emission, so it accepts what a walk without records accepts. It names the groups that did not fit. A
+/// second pass has none after it, and any other refusal has none.
 fn with_second_pass(
     kc: Option<KcPin>,
     statement: &[u8; 32],
@@ -4364,13 +4368,13 @@ fn with_second_pass(
     eprintln!(
         "DBV SECOND PASS: statement {name}: {}; {} groups did not fit what was taken for them by key",
         if verdict.is_ok() {
-            "it verifies: the first pass refuses a valid proof"
+            "ACCEPTED, the first pass had refused a valid proof"
         } else {
             "refused again"
         },
         crate::replay_misfits() - before
     );
-    Err(refused.why)
+    verdict
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
@@ -4409,14 +4413,14 @@ mod second_pass_tests {
         (seen.into_inner().len(), verdict)
     }
 
-    /// Only the last proof's layer relation after a walk that took something by key alone is looked at
-    /// again, once; the verdict stays the first pass's.
+    /// Only the last proof's layer relation after a walk that took something by key alone is checked
+    /// again; the verdict is then the second pass's, and there is never a third.
     #[test]
     fn a_second_pass_follows_one_refusal_and_is_the_last() {
         let relation = "the last level does not verify: LayerRelationMismatch { layer: 1 }";
-        assert_eq!(passes(relation, 9, Ok(())), (2, Err(relation.into())));
+        assert_eq!(passes(relation, 9, Ok(())), (2, Ok(())));
         let again = "again: LayerRelationMismatch { layer: 1 }";
-        assert_eq!(passes(relation, 9, Err(again)), (2, Err(relation.into())));
+        assert_eq!(passes(relation, 9, Err(again)), (2, Err(again.into())));
         // Nothing taken by key alone: the walk was already the groups' own.
         assert_eq!(passes(relation, 0, Ok(())), (1, Err(relation.into())));
         // Every other refusal, whatever the walk took.
