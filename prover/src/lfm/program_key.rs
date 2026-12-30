@@ -734,17 +734,26 @@ fn one_card_tiers(file: &[u8], compression: ProofCompression) -> Result<TierFile
         return Err("a tier file with no entry, which covers no proof: refused".into());
     }
     read.holds_public_words()?;
+    // Each entry's identity as a verifier of this build makes it, from its last shape and roots: another
+    // chain setting gives another, and every proof under the entry would be refused. No root is derived.
+    for (i, entry) in read.entries.iter().enumerate() {
+        super::levels::tier_last_artifacts(entry, compression.last()).map_err(|e| {
+            format!("tier entry {i}: {e} (damaged, or made by a build of another chain setting)")
+        })?;
+    }
     Ok(read)
 }
 
 /// Refuses to make a package over a tier file that some run's level 1 could outgrow in one chip
-/// ([`super::levels::holds_most_rows`]). Not asked at compression 1, where no file can meet it: a final
-/// proof holds one chain there, so the format itself refuses a larger run.
-fn holds_the_top(tiers: &TierFile, compression: ProofCompression) -> Result<(), String> {
-    match compression {
-        ProofCompression::One => Ok(()),
-        _ => super::levels::holds_most_rows(tiers, compression.last(), compression.stop()),
+/// ([`super::levels::holds_most_rows`]). `false` where it is not asked. At compression 1 no file can meet it:
+/// a final proof holds one chain there, so the format itself refuses a larger run. In a build whose chains
+/// have another setting than the VM's files, the most rows are not known: they were counted for that one.
+fn holds_the_top(tiers: &TierFile, compression: ProofCompression) -> Result<bool, String> {
+    if compression == ProofCompression::One || !ladder::is_for_this_build() {
+        return Ok(false);
     }
+    super::levels::holds_most_rows(tiers, compression.last(), compression.stop())?;
+    Ok(true)
 }
 
 /// Holds the run `builder` is anchored on to the package's tier file: refused if no entry covers it, and a
@@ -762,6 +771,9 @@ pub struct Created {
     pub key: [u8; 32],
     pub stacks: usize,
     pub tiers: usize,
+    /// The tier file was held to the most rows any run can have. Where not (compression 1, a build of another
+    /// chain setting), a run may find no entry, and is refused by name.
+    pub holds_every_run: bool,
     /// The program's own bodies, beside a shared ROM.
     pub own_bodies: usize,
     /// Seconds of the prepared roots, of the runs and of the tier entries.
@@ -890,7 +902,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
     let roots_s = t.elapsed().as_secs_f64();
 
     let tiers = tiers_of(new, output_len, &key)?;
-    holds_the_top(&TierFile::from_bytes(&tiers.file)?, new.compression)?;
+    let holds_every_run = holds_the_top(&TierFile::from_bytes(&tiers.file)?, new.compression)?;
     let ids = new
         .shared
         .map_or((vm.rom, vm.macros), |s| (s.rom, s.macros));
@@ -936,6 +948,7 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
         key: key.digest(),
         stacks: key.key.stack_count(),
         tiers: tiers.entries,
+        holds_every_run,
         own_bodies: tiers.own.len(),
         seconds: [roots_s, tiers.seconds[0], tiers.seconds[1]],
     })

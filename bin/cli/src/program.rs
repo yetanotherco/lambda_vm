@@ -299,6 +299,13 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                      the largest run"
                 );
             }
+            if compression != ProofCompression::One && !made.holds_every_run {
+                println!(
+                    "This build's chains have another setting than the one the VM's tier files were made \
+                     for, so the file given was not held to the largest run: a run that no entry of it \
+                     covers is refused by name. Give an --input to check one"
+                );
+            }
             if let Some(path) = given {
                 println!(
                     "The tier entries were taken from {}, not derived: `check-package` builds them \

@@ -715,17 +715,14 @@ fn tier_needs(
 
 /// Refuses a one-card tier file with no entry that holds the most rows of a run's level 1
 /// ([`super::ladder::MOST_ROWS`]) in every chip at once: a
-/// run could need more of one chip than each entry has, and no proof of it would verify. Under the
-/// tests' posture, whose rows are others, nothing is asked.
+/// run could need more of one chip than each entry has, and no proof of it would verify. Asked
+/// only where the chains have the setting those rows were counted for.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 pub(crate) fn holds_most_rows(
     file: &super::designb_tier::TierFile,
     last: LastLevel,
     stop: LevelStop,
 ) -> Result<(), String> {
-    if crate::security_posture::TEST_POSTURE {
-        return Ok(());
-    }
     let width = super::compiler::emit_rows(&[], 0, 0).into_array();
     let rows = super::wlfm::ProgramRows {
         greedy_lean_tail: false,
@@ -742,9 +739,9 @@ pub(crate) fn holds_most_rows(
         if file.cover(&needs).is_none() {
             return Err(format!(
                 "no entry of the tier file holds the most rows a run's level 1 can have in every chip \
-                 ({:?}): a run above it would be proved and refused. {}: refused",
-                super::ladder::MOST_ROWS,
-                super::ladder::whole_file()
+                 ({:?}): a run above it would be proved and refused. Leave --tiers out for the VM's own \
+                 file: refused",
+                super::ladder::MOST_ROWS
             ));
         }
     }

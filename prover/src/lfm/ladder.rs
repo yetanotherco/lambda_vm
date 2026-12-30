@@ -324,22 +324,15 @@ fn no_file_for(build: Setting, compression: ProofCompression) -> String {
         ),
         false => format!(
             "the VM's tier files are for chains of {MADE_FOR}, and this build's chains have a target of \
-             {build}: give a file made by this build for compression {code} (`lean_plan ladder`, its last \
-             entry among them) with --tiers: refused"
+             {build}: give a file made by this build for compression {code} (`lean_plan ladder`) with \
+             --tiers: refused"
         ),
     }
 }
 
-/// Where to get a file with the largest entry, said of one without it.
-pub(crate) fn whole_file() -> &'static str {
-    whole_file_for(here())
-}
-
-fn whole_file_for(build: Setting) -> &'static str {
-    match build == MADE_FOR {
-        true => "Leave --tiers out for the VM's own file",
-        false => "Add the last entry of `lean_plan ladder`, made by this build, to the file",
-    }
+/// Whether this build's chains have the setting the files, and [`MOST_ROWS`], were made for.
+pub(crate) fn is_for_this_build() -> bool {
+    here() == MADE_FOR
 }
 
 /// The digest of the pins of all the VM's tier files, for the VM key.
@@ -396,11 +389,10 @@ fn a_build_of_another_chain_setting_gets_no_tier_file() {
             assert_eq!(file_for(other, *compression), Ok(None), "{other}");
             let said = no_file_for(other, *compression);
             assert!(said.contains(&other.to_string()), "{said}");
-            assert!(!whole_file_for(other).contains("Leave --tiers out"));
         }
     }
     let given = file(ProofCompression::Four).unwrap().is_some();
-    assert_eq!(given, here() == MADE_FOR, "{}", here());
+    assert_eq!(given, is_for_this_build(), "{}", here());
 }
 
 /// ★ The files are the ones this source makes: every size has its entry and no other is there, one entry
