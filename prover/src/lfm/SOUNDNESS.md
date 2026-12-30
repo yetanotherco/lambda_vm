@@ -338,8 +338,10 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   requires the shipped items to equal a fresh search.
 
 So a read of address 0 is refused at one of two places. A 0 fixed inside a body
-is refused when the file of bodies is made, and only there: the columns hold it
-as a constant, which no later check looks at. A 0 that reaches a leaf through a
+is refused where the body is derived, by whoever makes the file of bodies and by
+the verifier for each leaf it emits. A body that only a record names was derived
+when the file was made, and only then: the columns hold the 0 as a constant,
+which no later check looks at. A 0 that reaches a leaf through a
 word (a leaf's own words, a stored group's arguments, a template's ports, a
 range leaf's words on two cards) is refused for every proof, by the checks
 between leaves.

@@ -810,7 +810,7 @@ pub(crate) fn rom_file_of<'a>(index: &[u8], bodies: impl Iterator<Item = &'a [u8
 /// [`rom_index`]'s digest of an index of `n` bodies.
 fn index_digest(n: u64, index: &[u8]) -> [u8; 32] {
     let mut hs = blake3::Hasher::new();
-    hs.update(b"design-b release rom v4");
+    hs.update(b"design-b release rom v5");
     hs.update(&n.to_le_bytes());
     hs.update(index);
     hs.update(&super::super::wlfm::canon_tiers::rule_digest());
@@ -1640,7 +1640,7 @@ fn walk_on(
     let with_units = Some((&key.rom, &key.facts, &state.preps));
     let mut ws =
         sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
-    // The templates the walk derived itself, for a program whose ROM is empty.
+    // The templates the walk emitted that neither file holds, as it derived them.
     let local = ws.local.take().map(|(rom, facts)| {
         eprintln!(
             "DBV LOCAL BODIES: {} templates the release key does not hold, derived by this walk",

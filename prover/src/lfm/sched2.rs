@@ -1261,9 +1261,8 @@ fn derive_leaf(
     }
     let val0 = body.val0;
     // A body already held under `h` (the release ROM's on the verifier) is what every later step
-    // reads by `h`, and `h` is 128 bits: the held body must be the template derived here, in full
-    // (its rows and cells, which `h` hashes, and its widths, first value word and word count,
-    // which it does not), or a body that only shares the id would stand in for the leaf's.
+    // reads by `h`, and `h` is 128 bits: the held body must be the template derived here, in full,
+    // or a body that only shares the id would stand in for the leaf's.
     match rom.lock().unwrap().entry(h) {
         std::collections::hash_map::Entry::Occupied(held) => {
             if let Some(held) = held.get()
