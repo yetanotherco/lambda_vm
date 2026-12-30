@@ -840,7 +840,7 @@ impl MemoryPlan {
 /// readings: the peak and the held columns in GiB, level 1's program in M instructions.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
-const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 26] = [
+const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 29] = [
     (
         "mainnet 26682213",
         true,
@@ -930,15 +930,15 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 26] = [
         24.43,
     ),
     (
-        "loop: mul",
+        "mcopy, 60 M gas",
         true,
-        4006,
-        "BRANCH 24, BYTEWISE 24, COPY_W 1, CPU 191, CPU32 1, EQ 24, MEMW_R 1, MEMW_W 1, MEM_STORE8 1, MUL 96",
-        2,
-        23,
-        71.8,
-        37.44,
-        47.85,
+        461,
+        "BRANCH 4, BSWAP64 1, BYTEWISE 1, COPY_W 74, CPU 22, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 4, MEMW_W 74, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
+        66,
+        14,
+        39.5,
+        14.60,
+        16.63,
     ),
     (
         "loop: div2",
@@ -952,15 +952,48 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64); 26] = [
         41.50,
     ),
     (
-        "mcopy, 60 M gas",
+        "sha256, 15 M gas",
         true,
-        461,
-        "BRANCH 4, BSWAP64 1, BYTEWISE 1, COPY_W 74, CPU 22, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 4, MEMW_W 74, MEM_LOAD2W 1, MEM_LOAD8 2, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 2",
-        66,
+        828,
+        "BRANCH 3, BSWAP64 1, BYTEWISE 4, COPY_W 2, CPU 40, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 2, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 1, MEMW_W 3, MEM_LOAD2W 1, MEM_LOAD8 8, MEM_LOADW 2, MEM_STORE2W 1, MEM_STORE8 7, MEM_STOREW 1, MUL 1, SHA256 2, SHA256_ROUND 68, SHA256_SCHEDULE 51, SHIFT 3",
+        65,
         14,
-        39.5,
-        14.60,
-        16.63,
+        34.7,
+        8.44,
+        36.80,
+    ),
+    (
+        "bnadd, 60 M gas",
+        true,
+        4278,
+        "BRANCH 9, BSWAP64 2, BYTEWISE 42, COPY_W 5, CPU 204, CPU32 3, DVRM 1, ECDAS 1, ECREC_W 1, EQ 7, FP254 15, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 7, MEMW_R 14, MEMW_W 27, MEM_LOAD2W 3, MEM_LOAD8 37, MEM_LOADW 4, MEM_STORE2W 4, MEM_STORE8 28, MEM_STOREW 2, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 28",
+        65,
+        22,
+        61.2,
+        35.32,
+        33.39,
+    ),
+    (
+        "loop: lb",
+        true,
+        2506,
+        "BRANCH 15, BYTEWISE 15, COPY_W 1, CPU 120, CPU32 1, EQ 15, MEMW_R 1, MEMW_W 1, MEM_LOADW 30, MEM_STORE8 1, MEM_STOREW 15",
+        2,
+        14,
+        34.7,
+        18.02,
+        21.34,
+    ),
+    (
+        "mulmod, 60 M gas",
+        true,
+        5107,
+        "ARITH256 6, BRANCH 15, BSWAP64 1, BYTEWISE 8, COPY_W 1, CPU 244, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 12, MEMW_R 6, MEMW_W 16, MEM_LOAD2W 1, MEM_LOAD8 75, MEM_LOADW 6, MEM_STORE2W 1, MEM_STORE8 63, MEM_STOREW 1, MUL 1, SHA256 1, SHA256_ROUND 1, SHA256_SCHEDULE 1, SHIFT 10",
+        63,
+        25,
+        68.0,
+        39.28,
+        33.78,
     ),
     (
         "mainnet 26622169",
@@ -1204,6 +1237,28 @@ fn a_host_admits_the_blocks_that_fit_it() {
         plan(name, 72, true).expect("its cycles alone pass");
         let why = format!("{:?}", plan(name, 72, false).unwrap_err());
         assert!(why.contains("is past the host's target"), "{why}");
+    }
+}
+
+/// ★ In a process that has just proved a long mainnet block, the four proves of
+/// fifteen that passed their forecast: by less than 4 GiB, and 6 GiB or more under
+/// the host's limit. The room the pool's arenas keep is not in the forecast.
+#[test]
+fn a_resident_process_passes_the_forecast_by_little() {
+    let gib = 1u64 << 30;
+    for (name, limit, peak) in [
+        ("blspair, 60 M gas", 96, 87.1),
+        ("keccak4k + ecrecover + mcopy, 45 M gas", 59, 52.3),
+        ("ecrecover, 60 M gas", 59, 50.2),
+        ("mcopy, 60 M gas", 57, 45.3),
+    ] {
+        let prove = PROVES.iter().find(|prove| prove.0 == name).expect(name);
+        let pool = limit / 4 * gib;
+        let forecast = tables_hold(cost_of(prove.3, prove.4), pool, pool);
+        assert!(forecast <= (limit - 10) * gib, "{name}: admitted");
+        let past = peak - forecast as f64 / GIB;
+        assert!(past < 4.0, "{name}: {past:.1} past the forecast");
+        assert!(peak <= (limit - 6) as f64, "{name}: near the limit");
     }
 }
 
