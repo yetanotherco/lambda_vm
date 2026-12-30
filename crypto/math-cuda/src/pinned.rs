@@ -964,7 +964,8 @@ impl Ranges {
     ///
     /// The bytes left keep two arenas' extents from being merged. jemalloc
     /// marks the first extent of what a hook hands out, and joins a free extent
-    /// to the one before it unless it carries that mark; with `retain` on it
+    /// to the one before it, or grows an allocation in place into the one after
+    /// it, unless the later of the two carries that mark; with `retain` on it
     /// does not compare their arenas. An arena can give back the front of what
     /// it was handed and keep the rest, whose first extent has no mark. If the
     /// front then went to another arena up to its last byte, the two would
@@ -1042,6 +1043,14 @@ fn lists() -> MutexGuard<'static, Lists> {
 /// Whether two free ranges that meet at `at` can be one: inside one chunk.
 fn joins(at: usize) -> bool {
     may_merge(at - 1, at + 1)
+}
+
+/// The bytes of the largest range the pool has free, for a test.
+#[doc(hidden)]
+pub fn largest_free_range() -> usize {
+    let lists = lists();
+    let ranges = &lists.pool.at[..lists.pool.len];
+    ranges.iter().map(|(at, end)| end - at).max().unwrap_or(0)
 }
 
 /// An extent of `size` bytes at `alignment` from the pool, inside one piece,

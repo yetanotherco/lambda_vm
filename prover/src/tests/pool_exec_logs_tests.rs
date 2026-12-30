@@ -118,11 +118,15 @@ fn spend_the_pool(window_bytes: usize) -> Vec<Vec<u8>> {
             break;
         }
     }
-    // What is left lies between the buffers, in ranges too small for one more.
-    let spent = math_cuda::pinned::stats();
+    // What is left lies between the buffers, in ranges too small for one more: a
+    // buffer takes its size class and a page, and leaves some of its range.
+    // SAFETY: `nallocx` only computes a size.
+    let one_more = unsafe { tikv_jemalloc_sys::nallocx(window_bytes, 0) } + 4096;
+    let largest = math_cuda::pinned::largest_free_range();
     assert!(
-        spent.carved_bytes + (16 << 20) >= spent.pool_bytes,
-        "the pool handed out to its end: {spent:?}"
+        largest <= one_more,
+        "the pool has {largest} bytes free in one range: {:?}",
+        math_cuda::pinned::stats()
     );
     held
 }
