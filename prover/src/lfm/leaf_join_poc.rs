@@ -19,8 +19,13 @@ const LEAVES: [(RunSpec, u64); 8] = [
     (RunSpec::new('F', 3, 3), LARGE),
     (RunSpec::new('P', 0, 1), SMALL),
 ];
-const IDS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7];
-const BLOCK: &str = "25481021";
+/// The leaves each control block uses, in native group order. A leaf holds one group up to its
+/// capacity: 25475471 (6 K, 4 C, 3 F) leaves four of the two K leaves' positions empty. Each list
+/// has its own join and chain, enrolled in its own folder over the same eight leaves.
+const LAYOUTS: [(&str, &[usize]); 2] = [
+    ("25481021", &[0, 1, 2, 3, 4, 5, 6, 7]),
+    ("25475471", &[0, 1, 2, 5, 7]),
+];
 
 fn spec(id: usize) -> RunSpec {
     LEAVES[id].0
@@ -30,16 +35,25 @@ fn tags() -> Vec<u64> {
     LEAVES.iter().map(|&(_, shape)| shape).collect()
 }
 
-/// The first leaf of each slot's shape: all the join's program may depend on.
-fn slots() -> Vec<usize> {
-    slots_by(|tags, tag| tags.iter().position(|&t| t == tag))
+/// The first leaf of the shape of each of `ids`: all the join's program may depend on.
+fn slots(ids: &[usize]) -> Vec<usize> {
+    slots_by(ids, |tags, tag| tags.iter().position(|&t| t == tag))
 }
 
-fn slots_by(pick: impl Fn(&[u64], u64) -> Option<usize>) -> Vec<usize> {
+fn slots_by(ids: &[usize], pick: impl Fn(&[u64], u64) -> Option<usize>) -> Vec<usize> {
     let tags = tags();
-    tags.iter()
-        .map(|&tag| pick(&tags, tag).expect("a leaf of the shape"))
+    ids.iter()
+        .map(|&id| pick(&tags, tags[id]).expect("a leaf of the shape"))
         .collect()
+}
+
+/// The block this run is for (`SHAPE_FREE_BLOCK`) and its leaves.
+fn layout() -> Result<(&'static str, &'static [usize]), String> {
+    let block = std::env::var("SHAPE_FREE_BLOCK").map_err(|e| format!("SHAPE_FREE_BLOCK: {e}"))?;
+    LAYOUTS
+        .into_iter()
+        .find(|(name, _)| *name == block)
+        .ok_or_else(|| format!("no enrolled join for block {block}"))
 }
 
 fn pack_leaves(native: &str) -> Result<&'static [usize], String> {
@@ -53,10 +67,18 @@ fn pack_leaves(native: &str) -> Result<&'static [usize], String> {
                 .collect()
         })
         .collect();
-    if covered.iter().any(Vec::is_empty) || !covered.iter().flatten().copied().eq(0..native.len()) {
+    // A leaf with no group is not used: its run would be empty and it refuses that.
+    let used: Vec<usize> = (0..LEAVES.len())
+        .filter(|&id| !covered[id].is_empty())
+        .collect();
+    if !covered.iter().flatten().copied().eq(0..native.len()) {
         return Err("the statement does not fit the two-shape leaves".into());
     }
-    Ok(IDS)
+    LAYOUTS
+        .into_iter()
+        .map(|(_, ids)| ids)
+        .find(|ids| *ids == used)
+        .ok_or_else(|| format!("no enrolled join takes the leaves {used:?}"))
 }
 
 fn emit(plan: &WhirBlockPlan, id: usize) -> Result<(LfmProgram, Vec<u32>), String> {
@@ -101,13 +123,14 @@ fn emit_padded(
 }
 
 fn enroll_leaf_join(elf: &[u8], format: &BlockFormat) -> Result<(FixedChain, Enrollment), String> {
+    let (_, ids) = layout()?;
     let plan = ceiling_plan(elf, format)?;
     let shapes = shapes(&plan)?;
     eprintln!("B2 SHAPES {shapes:?}");
     let words = plan.child_layout().total() + 1;
     let mut leaves = Vec::with_capacity(LEAVES.len());
     let mut children = Vec::with_capacity(LEAVES.len());
-    for id in IDS.iter().copied() {
+    for id in 0..LEAVES.len() {
         let start = Instant::now();
         let (program, _) = emit_padded(&plan, &shapes, id)?;
         let shape = super::super::super::giant_leaf_poc::shape(&plan, &program, KIND)?;
@@ -125,32 +148,36 @@ fn enroll_leaf_join(elf: &[u8], format: &BlockFormat) -> Result<(FixedChain, Enr
             start.elapsed().as_secs_f64()
         );
     }
-    for (id, &slot) in slots().iter().enumerate() {
+    let all: Vec<usize> = (0..LEAVES.len()).collect();
+    for (id, &slot) in slots(&all).iter().enumerate() {
         if leaves[id].chunks != leaves[slot].chunks || leaves[id].lean != leaves[slot].lean {
             return Err(format!("leaf {id} is not of its shape"));
         }
     }
     let catalog = ChildCatalog::tagged(children, tags());
     let start = Instant::now();
-    let program = catalog.join_program(plan.child_layout(), &slots())?;
+    let program = catalog.join_program(plan.child_layout(), &slots(ids))?;
     let emitted = start.elapsed().as_secs_f64();
     // The same join from another leaf of each shape: no leaf's own facts enter its program.
-    let other = slots_by(|tags, tag| tags.iter().rposition(|&t| t == tag));
+    let other = slots_by(ids, |tags, tag| tags.iter().rposition(|&t| t == tag));
     let again = catalog.join_program(plan.child_layout(), &other)?;
     let columns = |p: &LfmProgram| {
         p.groups
             .as_array()
             .map(|g| (g.width, g.real_rows, g.data.clone()))
     };
-    if slots() == other || columns(&program) != columns(&again) {
+    if slots(ids) == other || columns(&program) != columns(&again) {
         return Err("the join's program depends on which leaf fills a slot".into());
     }
     drop(again);
-    eprintln!("B2 JOIN SAME PROGRAM slots={:?} other={other:?}", slots());
+    eprintln!(
+        "B2 JOIN SAME PROGRAM slots={:?} other={other:?}",
+        slots(ids)
+    );
     let shape = super::super::super::giant_leaf_poc::shape(&plan, &program, KIND)?;
     eprintln!(
         "B2 JOIN SHAPE children={} rows={}",
-        IDS.len(),
+        ids.len(),
         shape.tables.iter().map(|t| t.padded).sum::<usize>()
     );
     let start = Instant::now();
@@ -196,6 +223,7 @@ fn enroll_leaf_join(elf: &[u8], format: &BlockFormat) -> Result<(FixedChain, Enr
 #[cfg(feature = "cuda")]
 fn family(elf: &[u8], format: &BlockFormat, work: &Path) -> Result<FamilyProver, String> {
     let started = Instant::now();
+    let (_, ids) = layout()?;
     let bytes = std::fs::read(work.join("family.enrollment")).map_err(|e| e.to_string())?;
     let enrollment =
         rkyv::from_bytes::<Enrollment, rkyv::rancor::Error>(&bytes).map_err(|e| e.to_string())?;
@@ -211,16 +239,17 @@ fn family(elf: &[u8], format: &BlockFormat, work: &Path) -> Result<FamilyProver,
         .map(|entry| entry.child(&ceiling, 1, words))
         .collect::<Result<Vec<_>, _>>()?;
     let catalog = ChildCatalog::tagged(children, tags());
-    let mut leaves = Vec::with_capacity(LEAVES.len());
-    for &id in IDS {
+    let mut leaves: Vec<_> = (0..LEAVES.len()).map(|_| None).collect();
+    for &id in ids {
         let (program, marks) = emit_padded(&ceiling, &shapes, id)?;
-        leaves.push(Some((CachedClosing::new(&ceiling, program)?, marks)));
+        leaves[id] = Some((CachedClosing::new(&ceiling, program)?, marks));
         let _ = crate::alloc_purge::purge_now();
+        memory_gate(&format!("leaf program {id} held"), true)?;
     }
     let _ = crate::alloc_purge::purge_now();
     let live = || crate::alloc_purge::stats().map(|stats| stats.allocated);
     let (before, start) = (live(), Instant::now());
-    let program = catalog.join_program(ceiling.child_layout(), &slots())?;
+    let program = catalog.join_program(ceiling.child_layout(), &slots(ids))?;
     let emitted = start.elapsed().as_secs_f64();
     let join = CachedClosing::new(&ceiling, program)?;
     eprintln!(
@@ -241,7 +270,7 @@ fn family(elf: &[u8], format: &BlockFormat, work: &Path) -> Result<FamilyProver,
     let _ = crate::alloc_purge::purge_now();
     eprintln!(
         "B2 CACHE leaves={} upper={} live_bytes={:?} secs={:.3}",
-        leaves.len(),
+        ids.len(),
         upper.len(),
         crate::alloc_purge::stats().map(|stats| stats.allocated),
         started.elapsed().as_secs_f64()
@@ -250,7 +279,7 @@ fn family(elf: &[u8], format: &BlockFormat, work: &Path) -> Result<FamilyProver,
         ceiling,
         enrollment,
         catalog,
-        ids: IDS,
+        ids,
         spec,
         pack: pack_leaves,
         selector: false,
@@ -331,7 +360,7 @@ fn verify_block(elf: &[u8], work: &Path) -> Result<(), String> {
         authenticate_entry(&root, &key, &get("family.path")?)?,
         elf,
     )?;
-    let proof = get(&format!("{BLOCK}.proof"))?;
+    let proof = get(&format!("{}.proof", layout()?.0))?;
     for sample in 0..=5 {
         let start = Instant::now();
         verifier.verify(&proof, None)?;
@@ -352,9 +381,11 @@ fn verify_block(elf: &[u8], work: &Path) -> Result<(), String> {
 }
 
 #[test]
-fn the_leaves_cover_the_control_block_once() {
+fn the_leaves_cover_the_control_blocks_once() {
     let native = "KKKKKKKKKKKKCCCCCCCCWWFFFFFP";
-    assert_eq!(pack_leaves(native).unwrap(), IDS);
+    assert_eq!(pack_leaves(native).unwrap(), LAYOUTS[0].1);
+    // 25475471: fewer groups than its leaves hold.
+    assert_eq!(pack_leaves("KKKKKKCCCCFFFP").unwrap(), LAYOUTS[1].1);
     // A block whose groups these leaves do not hold is refused.
     assert!(pack_leaves("KKKKKKKKKKKKCCCCCCCCWWFFFFFFFP").is_err());
     assert!(pack_leaves("KKKKKKKKKKKKCCCCCCCCWWP").is_err());
@@ -385,7 +416,13 @@ fn leaf_join_box() -> Result<(), String> {
             for sample in 0..3 {
                 family.probe = (sample == 2).then_some(wrong_cases as JoinProbe);
                 let started = Instant::now();
-                prove(&family, &elf, work, BLOCK, stream::BaseFrom::Input(&input))?;
+                prove(
+                    &family,
+                    &elf,
+                    work,
+                    layout()?.0,
+                    stream::BaseFrom::Input(&input),
+                )?;
                 eprintln!(
                     "B2 REQUEST sample={sample} timed={} wall={:.3}",
                     sample < 2,
@@ -417,7 +454,7 @@ fn leaf_join_box() -> Result<(), String> {
                     roots: roots.clone(),
                 };
                 let read = started.elapsed().as_secs_f64();
-                prove(&family, &elf, work, BLOCK, BaseFrom::Saved(&saved))?;
+                prove(&family, &elf, work, layout()?.0, BaseFrom::Saved(&saved))?;
                 eprintln!(
                     "B2 SAVED sample={sample} timed={} read={read:.3} wall={:.3}",
                     sample < 3,
