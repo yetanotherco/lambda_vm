@@ -479,13 +479,22 @@ fn parse_target_gib(value: Option<String>) -> Option<u64> {
 /// sentinel far above `MemTotal`, which the minimum discards (#1013's
 /// `spill_target_from`).
 fn memory_target_from(limit: Option<u64>, mem_total: Option<u64>) -> u64 {
-    const MARGIN: u64 = 10 << 30;
     match (limit, mem_total) {
         (Some(limit), Some(total)) => limit.min(total),
         (Some(bytes), None) | (None, Some(bytes)) => bytes,
         (None, None) => return u64::MAX,
     }
-    .saturating_sub(MARGIN)
+    .saturating_sub(TARGET_RESERVE)
+}
+
+/// What the memory target leaves of the host's memory.
+const TARGET_RESERVE: u64 = 10 << 30;
+
+/// The memory that a target of `target` stands for: the reserve above it, and no more than the
+/// host has.
+pub(crate) fn memory_limit_of(target: u64) -> u64 {
+    let host = multilinear::pinned::host_memory_bytes().unwrap_or(u64::MAX);
+    target.saturating_add(TARGET_RESERVE).min(host)
 }
 
 /// Where the cgroup filesystem is mounted.
@@ -9176,6 +9185,7 @@ fn prove_streamed_on_host<'a>(
     // A tree the card declines is charged only where a plan prices the block:
     // two cards and ranges have none, and build every tree.
     multilinear::logup::set_host_tree_admission(planned_auto.then_some(regen::admit_host_tree));
+    regen::plan_level1(None);
     let regen_ahead = match deviations.regen_windows {
         Some((streamed, _)) => regen::AheadPolicy::Fixed(streamed),
         None => match (planned_auto, regen::ahead_policy()) {
@@ -10344,6 +10354,11 @@ fn prove_streamed_on_host<'a>(
                     );
                     if planned_auto {
                         memory.check_target(target)?;
+                        if header.is_some() {
+                            regen::plan_level1(Some(regen::Level1Plan::new(
+                                work, mapped_pool, locked_pool, target, memory_limit_of(target),
+                            )));
+                        }
                         if let Some(spill) = &walk_spill {
                             planned_drops_at_walk.store(memory.drop_bytes, Relaxed);
                             spill.plan_drops(memory.drop_bytes);

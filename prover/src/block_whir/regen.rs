@@ -662,16 +662,128 @@ fn tables_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
     if work.tables == TableCost::default() {
         return 0;
     }
-    // 0.69 GiB a million instructions, over 3.3 GiB.
-    let level1 = (work.tables.level1.saturating_mul(707) / 1000)
-        .saturating_add(buffers(work).min(3380))
-        .saturating_mul(1 << 20);
-    let phase_b = mapped_pool
-        .saturating_add(past_pool(work, locked_pool))
-        .saturating_add(level1);
     phase_a_end(work, mapped_pool, locked_pool)
-        .max(phase_b)
         .saturating_add(TABLES_MARGIN.min(grown(work)))
+        .max(level1_hold(work, mapped_pool, locked_pool))
+}
+
+/// [`tables_hold`]'s part beside phase B and in level 1, on the header's estimate of level
+/// 1's instructions: 0.69 GiB a million.
+fn level1_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
+    let level1 = work.tables.level1.saturating_mul(707) / 1000;
+    beside_level1(work, mapped_pool, locked_pool).saturating_add(level1.saturating_mul(1 << 20))
+}
+
+/// [`level1_hold`] but level 1's program: the pool, the held columns past it, 3.3 GiB of
+/// buffers and the margin.
+fn beside_level1(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
+    mapped_pool
+        .saturating_add(past_pool(work, locked_pool))
+        .saturating_add(buffers(work).min(3380).saturating_mul(1 << 20))
+        .saturating_add(TABLES_MARGIN.min(grown(work)))
+}
+
+/// Resident bytes a row of level 1's own takes: 0.69 GiB a million instructions, each of
+/// at least 1.24 rows.
+const LEVEL1_ROW: u64 = 598;
+
+/// Resident bytes charged for a row that pads level 1 up to an entry of a release's tier
+/// file. Four blocks proved with and without 5.0 to 10.2 M such rows, two runs each, peaked
+/// 0 to 1.2 GiB higher with them: 245 bytes a row at most, by the means. What takes it is
+/// not known: that block uploaded less with the padding than without. Two blocks in slot groups,
+/// padded by 31 and 59 M rows, peaked 24 GiB or more under the forecast made with it.
+const PADDING_ROW: u64 = 245;
+
+/// The memory plan's word on level 1, for the prove it priced last.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Level1Plan {
+    /// [`beside_level1`], with its margin.
+    beside: u64,
+    margin: u64,
+    target: u64,
+    /// What the block must not pass ([`super::memory_limit_of`]).
+    limit: u64,
+}
+
+/// `None` where no plan prices the block from its tables: two cards and ranges.
+static LEVEL1_PLAN: Mutex<Option<Level1Plan>> = Mutex::new(None);
+
+/// Sets what [`forecast_level1`] reads from now on.
+pub(super) fn plan_level1(plan: Option<Level1Plan>) {
+    *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+}
+
+/// The prover's second forecast, of a padded level 1 before it runs: of `rows` of its own and
+/// `padding` up to the tier it is proved at. The entry of a tier file is chosen from level 1's
+/// rows, which the header does not state, so the forecast made there holds no padding.
+///
+/// It prints and warns, and refuses nothing: only the header's check does
+/// ([`MemoryPlan::check_target`]). The header charges level 1 too little on some blocks and the
+/// rest too much, and the two cancel in its forecast. This one corrects the first alone, so it
+/// reads too high: 71 M gas of BLS G1 MSM is forecast here at 120.6 GiB without the margin, past
+/// a host of 120, and is proved there with a peak of 111.5. It can refuse once the header's costs
+/// are fitted again.
+pub(crate) fn forecast_level1(rows: u64, padding: u64) {
+    let plan = *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(said) = said_under(plan, rows, padding) {
+        eprintln!("{said}");
+    }
+}
+
+/// What [`forecast_level1`] prints under `plan`.
+fn said_under(plan: Option<Level1Plan>, rows: u64, padding: u64) -> Option<String> {
+    plan.filter(|_| padding > 0)
+        .map(|plan| plan.said(rows, padding))
+}
+
+impl Level1Plan {
+    pub(super) fn new(
+        work: Workload,
+        mapped_pool: u64,
+        locked_pool: u64,
+        target: u64,
+        limit: u64,
+    ) -> Self {
+        Self {
+            beside: beside_level1(work, mapped_pool, locked_pool),
+            margin: TABLES_MARGIN.min(grown(work)),
+            target,
+            limit,
+        }
+    }
+
+    fn hold(self, rows: u64, padding: u64) -> u64 {
+        self.beside
+            .saturating_add(rows.saturating_mul(LEVEL1_ROW))
+            .saturating_add(padding.saturating_mul(PADDING_ROW))
+    }
+
+    /// The forecast, and a warning where it passes the limit without its margin.
+    fn said(self, rows: u64, padding: u64) -> String {
+        let g = |bytes: u64| bytes as f64 / GIB;
+        let hold = self.hold(rows, padding);
+        let least = hold.saturating_sub(self.margin);
+        let mut said = format!(
+            "BLOCK MEMORY PLAN: level 1 of {rows} rows padded by {padding} · forecast {:.2} GiB, \
+             {:.2} without its margin · target {:.2} GiB{} · limit {:.2} GiB",
+            g(hold),
+            g(least),
+            g(self.target),
+            if hold > self.target { ", passed" } else { "" },
+            g(self.limit),
+        );
+        if least > self.limit {
+            said += &format!(
+                "\nWARNING: this block may run out of memory. Level 1's forecast, {:.2} GiB without \
+                 its margin, is past the limit of {:.2} GiB (the target and the 10 GiB it leaves, \
+                 or the host's memory if less). This forecast often reads too high, so the block \
+                 goes on",
+                g(least),
+                g(self.limit),
+            );
+        }
+        said
+    }
 }
 
 /// What phase A leaves resident at its end, no margin: the pool, the held columns it
@@ -1657,6 +1769,165 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
         let cost = cost_of(&format!("{kind} 5"), 0);
         assert_eq!(cost.level1, 4 * price.2, "{kind}");
     }
+}
+
+/// ★ The second forecast warns from the exact byte on where it passes the limit with its margin
+/// left out, and says where it passes the target. It is only for a padded level 1 of a prove the
+/// plan prices: without canonical tiers nothing pads it, and two cards have no plan.
+#[test]
+fn a_padded_level_1_past_the_limit_is_warned_of() {
+    let gib = 1u64 << 30;
+    let (rows, padding) = (50_000_000, 10_000_000);
+    let takes = rows * LEVEL1_ROW + padding * PADDING_ROW;
+    let of = |limit| Level1Plan {
+        beside: 20 * gib,
+        margin: 3 * gib,
+        target: limit - 10 * gib,
+        limit,
+    };
+    let least = 17 * gib + takes;
+    assert!(!of(least).said(rows, padding).contains("WARNING"));
+    let said = of(least - 1).said(rows, padding);
+    for part in [
+        "level 1 of 50000000 rows padded by 10000000",
+        "\nWARNING: this block may run out of memory",
+        "without its margin, is past the limit",
+        "the block goes on",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    let hold = 20 * gib + takes;
+    for (target, passed) in [(hold, false), (hold - 1, true)] {
+        let said = of(target + 10 * gib).said(rows, padding);
+        assert_eq!(said.contains("GiB, passed"), passed, "{said}");
+    }
+    assert_eq!(said_under(Some(of(10 * gib)), rows, 0), None, "no padding");
+    assert_eq!(said_under(None, rows, padding), None, "no plan");
+    // The reserve that the target leaves, and no more than the host has.
+    let host = multilinear::pinned::host_memory_bytes().unwrap_or(u64::MAX);
+    assert_eq!(super::memory_limit_of(110 * gib), (120 * gib).min(host));
+    assert_eq!(super::memory_limit_of(gib), (11 * gib).min(host));
+    assert_eq!(super::memory_limit_of(u64::MAX), host);
+}
+
+/// ★ The second forecast is over the peak of every block measured, eight padded by 8 to 28 M rows:
+/// five on the smallest host whose header admits them and three on one of 120 GiB. It warns of
+/// one, the larger block of BLS G1 MSM, which its header admits and which was proved there: a
+/// refusal here would lose it. It also warns of one whose header prices level 1 far too low.
+#[test]
+fn the_second_forecast_of_measured_blocks() {
+    let gib = 1u64 << 30;
+    let cost = |held, level1, finish| TableCost {
+        held,
+        level1,
+        finish,
+    };
+    let plan = |work, limit: u64| {
+        let pool = (limit / 4).min(30) * gib;
+        let (target, limit) = ((limit - 10) * gib, limit * gib);
+        assert!(
+            tables_hold(work, pool, pool) <= target,
+            "its header admits it"
+        );
+        Level1Plan::new(work, pool, pool, target, limit)
+    };
+    // Their headers' tables, as the plan's line gives them, level 1's rows and their
+    // padding, and the process's high-water mark in GiB.
+    for (name, cycles, tables, limit, rows, padding, peak) in [
+        (
+            "keccak4k + ecrecover + mcopy, 45 M gas",
+            23_068_672,
+            cost(8659, 41_060, 12_520),
+            59,
+            50_102_276,
+            9_404_416,
+            47.6,
+        ),
+        (
+            "witness of 5,000 codes",
+            16_777_216,
+            cost(3730, 55_634, 4270),
+            73,
+            66_028_548,
+            19_315_712,
+            63.3,
+        ),
+        (
+            "mainnet 26691858",
+            321_912_832,
+            cost(25_689, 61_431, 7063),
+            88,
+            73_156_612,
+            11_089_920,
+            65.0,
+        ),
+        (
+            "blsmapfp, 100 M gas",
+            351_272_960,
+            cost(46_913, 46_371, 25_937),
+            99,
+            60_792_836,
+            17_883_136,
+            80.1,
+        ),
+        (
+            "push32, 60 M gas",
+            606_076_928,
+            cost(48_677, 42_353, 8924),
+            120,
+            51_519_492,
+            8_544_256,
+            71.8,
+        ),
+        (
+            "bls g1 msm, 60 M gas",
+            338_690_048,
+            cost(52_802, 46_371, 29_547),
+            104,
+            68_157_444,
+            17_334_272,
+            96.6,
+        ),
+        (
+            "bls g1 msm, 71 M gas",
+            404_750_336,
+            cost(62_863, 55_079, 35_019),
+            120,
+            81_559_556,
+            28_442_624,
+            111.5,
+        ),
+        (
+            "keccak of 32 bytes, chained, 60 M gas",
+            369_098_752,
+            cost(29_477, 100_287, 7865),
+            120,
+            123_469_828,
+            17_596_416,
+            100.6,
+        ),
+    ] {
+        let plan = plan(Workload { cycles, tables }, limit);
+        let said = plan.said(rows, padding);
+        let warned = name == "bls g1 msm, 71 M gas";
+        assert_eq!(
+            said.contains("WARNING"),
+            warned,
+            "{name} at {limit}: {said}"
+        );
+        let over = plan.hold(rows, padding) as f64 / GIB - peak;
+        assert!(
+            (1.0..17.0).contains(&over),
+            "{name}: {over:.1} over the peak"
+        );
+    }
+    // 100 M gas of KECCAK over 1 MB, never proved: planned alone.
+    let work = Workload {
+        cycles: 2 << 20,
+        tables: cost(6598, 185_329, 6229),
+    };
+    let said = plan(work, 175).said(286_390_070, 50_800_846);
+    assert!(said.contains("past the limit of 175.00 GiB"), "{said}");
 }
 
 /// The header of a finish that makes `tables` and `pages` page tables.
