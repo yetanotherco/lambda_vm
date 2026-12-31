@@ -1,0 +1,1250 @@
+//! J-2 (experiment, never a format): the routine census. A program (instructions plus the emission's
+//! scope marks) is cut at a choice of scopes into calls; each call's template names every operand
+//! relative to its frame, an import by first use, a release constant by address. Std only: also built
+//! alone, on dumps.
+use std::collections::HashMap;
+use std::io::{Read, Write};
+
+pub const KINDS: [&str; 13] = [
+    "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX", "CAP", "CAP_READ", "B2L",
+];
+
+/// One program. `ops[i]`: kind in the low byte, sub-operation above. `imm[i]`: a digest of the static
+/// immediates. `val[i]`: a digest of a constant's value (else 0). `lines[i]`: table lines (a cap table has one a node).
+#[derive(Default)]
+pub struct Prog {
+    pub ops: Vec<u32>,
+    pub imm: Vec<u64>,
+    pub val: Vec<u64>,
+    pub lines: Vec<u32>,
+    pub r_at: Vec<u32>,
+    pub reads: Vec<u32>,
+    pub w_at: Vec<u32>,
+    pub writes: Vec<u32>,
+    pub release: u32,
+    /// (position, label, enter)
+    pub marks: Vec<(u32, u32, u32)>,
+    pub labels: Vec<String>,
+}
+
+fn put32(o: &mut impl Write, v: &[u32]) {
+    o.write_all(&(v.len() as u64).to_le_bytes()).unwrap();
+    let mut b = Vec::with_capacity(v.len() * 4);
+    v.iter().for_each(|x| b.extend(x.to_le_bytes()));
+    o.write_all(&b).unwrap();
+}
+fn get32(i: &mut impl Read) -> Vec<u32> {
+    let mut n = [0u8; 8];
+    i.read_exact(&mut n).unwrap();
+    let mut b = vec![0u8; u64::from_le_bytes(n) as usize * 4];
+    i.read_exact(&mut b).unwrap();
+    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+}
+fn split64(v: &[u64]) -> Vec<u32> {
+    v.iter().flat_map(|x| [*x as u32, (*x >> 32) as u32]).collect()
+}
+fn join64(v: Vec<u32>) -> Vec<u64> {
+    v.chunks_exact(2).map(|c| c[0] as u64 | (c[1] as u64) << 32).collect()
+}
+
+impl Prog {
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+    pub fn save(&self, path: &str) {
+        let mut o = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        put32(&mut o, &self.ops);
+        put32(&mut o, &split64(&self.imm));
+        put32(&mut o, &split64(&self.val));
+        put32(&mut o, &self.lines);
+        put32(&mut o, &self.r_at);
+        put32(&mut o, &self.reads);
+        put32(&mut o, &self.w_at);
+        put32(&mut o, &self.writes);
+        put32(&mut o, &[self.release]);
+        put32(&mut o, &self.marks.iter().flat_map(|m| [m.0, m.1, m.2]).collect::<Vec<_>>());
+        let l = self.labels.join("\n");
+        put32(&mut o, &l.bytes().map(u32::from).collect::<Vec<_>>());
+    }
+    pub fn load(path: &str) -> Self {
+        let mut i = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let i = &mut i;
+        let ops = get32(i);
+        let imm = join64(get32(i));
+        let val = join64(get32(i));
+        let lines = get32(i);
+        let r_at = get32(i);
+        let reads = get32(i);
+        let w_at = get32(i);
+        let writes = get32(i);
+        let release = get32(i)[0];
+        let marks = get32(i).chunks_exact(3).map(|c| (c[0], c[1], c[2])).collect();
+        let l: String = get32(i).iter().map(|x| *x as u8 as char).collect();
+        let labels = l.split('\n').map(String::from).collect();
+        Self { ops, imm, val, lines, r_at, reads, w_at, writes, release, marks, labels }
+    }
+    fn r(&self, i: usize) -> &[u32] {
+        &self.reads[self.r_at[i] as usize..self.r_at[i + 1] as usize]
+    }
+    fn w(&self, i: usize) -> &[u32] {
+        &self.writes[self.w_at[i] as usize..self.w_at[i + 1] as usize]
+    }
+}
+
+pub fn mix(h: u64, v: u64) -> u64 {
+    let m = ((h ^ v) as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835u128);
+    ((m >> 64) as u64) ^ (m as u64) ^ h.rotate_left(23)
+}
+/// Two independent 64-bit lanes.
+#[derive(Clone, Copy)]
+struct H(u64, u64);
+impl H {
+    fn u(&mut self, v: u64) {
+        self.0 = mix(self.0, v);
+        self.1 = mix(self.1.wrapping_add(0xD6E8_FEB8_6659_FD93), v ^ 0xA5A5_A5A5_5A5A_5A5A);
+    }
+    fn fin(self) -> u128 {
+        (self.0 as u128) << 64 | self.1 as u128
+    }
+}
+
+#[derive(Clone)]
+pub struct Node {
+    pub lo: u32,
+    pub hi: u32,
+    pub label: u32,
+    pub parent: u32,
+    pub kids: Vec<u32>,
+}
+
+/// The scope tree. A scope left out of order is closed where its enclosing one is and opened again after.
+pub fn tree(p: &Prog) -> Vec<Node> {
+    let mut nodes = vec![Node { lo: 0, hi: p.len() as u32, label: u32::MAX, parent: u32::MAX, kids: vec![] }];
+    let mut st = vec![0u32];
+    fn open(nodes: &mut Vec<Node>, st: &mut Vec<u32>, at: u32, label: u32) {
+        let id = nodes.len() as u32;
+        let parent = *st.last().unwrap();
+        nodes.push(Node { lo: at, hi: at, label, parent, kids: vec![] });
+        nodes[parent as usize].kids.push(id);
+        st.push(id);
+    }
+    for &(at, label, enter) in &p.marks {
+        if enter == 1 {
+            open(&mut nodes, &mut st, at, label);
+        } else {
+            let k = st.iter().rposition(|&n| nodes[n as usize].label == label).expect("a scope left that is open");
+            let over: Vec<u32> = st[k + 1..].iter().map(|&n| nodes[n as usize].label).collect();
+            while st.len() > k {
+                let n = st.pop().unwrap();
+                nodes[n as usize].hi = at;
+            }
+            for l in over {
+                open(&mut nodes, &mut st, at, l);
+            }
+        }
+    }
+    assert_eq!(st.len(), 1, "a scope left open");
+    nodes
+}
+
+/// A template of the list.
+#[derive(Clone, Default)]
+pub struct Tpl {
+    pub label: String,
+    /// Its own lines by kind; with everything beneath it inlined.
+    pub own: [u32; 13],
+    pub span: u32,
+    /// Call sites in its body, and the arguments they pass.
+    pub sites: u32,
+    pub args: u32,
+    /// The same with a run of equal calls whose arguments step evenly as one site.
+    pub rsites: u32,
+    pub rargs: u32,
+    pub imports: u32,
+    pub direct: u32,
+    pub calls: u64,
+    /// Constants in its own lines that differ between calls.
+    pub vals: Vec<u64>,
+    pub varies: Vec<bool>,
+}
+impl Tpl {
+    pub fn lines(&self) -> u64 {
+        self.own.iter().map(|x| *x as u64).sum()
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Tot {
+    pub instrs: u64,
+    pub calls: u64,
+    pub imports: u64,
+    pub direct: u64,
+    pub returns: u64,
+    /// Calls and imports of the calls outside the root's own.
+    pub new: u64,
+    pub new_lines: u64,
+}
+
+pub type List = HashMap<u128, Tpl>;
+
+/// The calls the program is cut at.
+pub enum Cut<'a> {
+    /// These labels.
+    Labels(&'a dyn Fn(&str) -> bool),
+    /// A chosen set of nodes.
+    Nodes(&'a [bool]),
+}
+
+pub struct Out {
+    pub tot: Tot,
+    /// Per node: its template (0 when dissolved), imports, returns.
+    pub id: Vec<u128>,
+    pub imports: Vec<u32>,
+    pub returns: Vec<u32>,
+}
+
+/// Cuts `p` and adds its templates to `list`.
+pub fn census(p: &Prog, nodes: &[Node], cut: Cut<'_>, list: &mut List) -> Out {
+    let n = p.len();
+    let on: Vec<bool> = (0..nodes.len())
+        .map(|i| {
+            i == 0
+                || nodes[i].hi > nodes[i].lo
+                    && match &cut {
+                        Cut::Labels(f) => f(&p.labels[nodes[i].label as usize]),
+                        Cut::Nodes(v) => v[i],
+                    }
+        })
+        .collect();
+    let n_addr = p.writes.iter().copied().max().unwrap_or(0) as usize + 1;
+    const NONE: u32 = u32::MAX;
+    let mut prod = vec![NONE; n_addr];
+    for i in 0..n {
+        for &a in p.w(i) {
+            prod[a as usize] = i as u32;
+        }
+    }
+    let absolute = |a: u32| -> bool {
+        a == 0 || {
+            let q = prod[a as usize];
+            q < p.release && p.ops[q as usize] & 0xff == 0
+        }
+    };
+    // Kids after dissolving, in order; nodes are in pre-order, so post-order is the reverse.
+    let mut kids: Vec<Vec<u32>> = vec![vec![]; nodes.len()];
+    let mut up = vec![0u32; nodes.len()];
+    for i in 1..nodes.len() {
+        let mut q = nodes[i].parent as usize;
+        while !on[q] {
+            q = nodes[q].parent as usize;
+        }
+        up[i] = q as u32;
+        if on[i] {
+            kids[q].push(i as u32);
+        }
+    }
+    // Returns: a cell read outside the call that wrote it, once per enclosing call.
+    let mut owner = vec![0u32; n];
+    for (i, k) in nodes.iter().enumerate() {
+        if on[i] {
+            owner[k.lo as usize..k.hi as usize].fill(i as u32);
+        }
+    }
+    let mut returns = vec![0u32; nodes.len()];
+    // Per cell, the outermost call already counted for it (its lo; smaller is outer).
+    let mut ret_to = vec![NONE; n_addr];
+    for i in 0..n {
+        for &a in p.r(i) {
+            if absolute(a) {
+                continue;
+            }
+            let q = prod[a as usize];
+            let mut c = owner[q as usize];
+            // Skip what an earlier reader already returned through.
+            let done = ret_to[a as usize];
+            while c != 0 && !(nodes[c as usize].lo <= i as u32 && (i as u32) < nodes[c as usize].hi) {
+                if done == NONE || c < done {
+                    returns[c as usize] += 1;
+                    ret_to[a as usize] = c;
+                }
+                c = up[c as usize];
+            }
+        }
+    }
+    let mut id = vec![0u128; nodes.len()];
+    let mut imports: Vec<Vec<u32>> = vec![vec![]; nodes.len()];
+    let mut n_imports = vec![0u32; nodes.len()];
+    let mut seen = vec![(NONE, 0u32); n_addr];
+    let mut tot = Tot { instrs: p.lines.iter().map(|x| *x as u64).sum(), ..Tot::default() };
+    for x in (0..nodes.len()).rev() {
+        if !on[x] {
+            continue;
+        }
+        let (lo, hi) = (nodes[x].lo, nodes[x].hi);
+        let mut h = H(0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321);
+        let mut t = Tpl { calls: 1, ..Tpl::default() };
+        t.label = if x == 0 { "root".into() } else { p.labels[nodes[x].label as usize].clone() };
+        let mut imp: Vec<u32> = vec![];
+        let name = |a: u32, imp: &mut Vec<u32>, seen: &mut Vec<(u32, u32)>| -> u64 {
+            if a != 0 && prod[a as usize] >= lo && prod[a as usize] < hi {
+                let q = prod[a as usize];
+                let s = p.w(q as usize).iter().position(|w| *w == a).unwrap();
+                return 1 << 60 | (q - lo) as u64 * 128 + s as u64;
+            }
+            if absolute(a) {
+                return 2 << 60 | a as u64;
+            }
+            let e = &mut seen[a as usize];
+            if e.0 != x as u32 {
+                *e = (x as u32, imp.len() as u32);
+                imp.push(a);
+            }
+            3 << 60 | e.1 as u64
+        };
+        let mut i = lo;
+        let mut direct = 0u32;
+        let mut own_seen: std::collections::HashSet<u32> = Default::default();
+        let mut last: Option<(u128, Vec<u64>, Option<Vec<i64>>, u32)> = None;
+        let ks = &kids[x];
+        let mut k = 0;
+        while i < hi || k < ks.len() {
+            if k < ks.len() && nodes[ks[k] as usize].lo == i {
+                let c = ks[k] as usize;
+                k += 1;
+                h.u(4 << 60);
+                h.u(id[c] as u64);
+                h.u((id[c] >> 64) as u64);
+                let args: Vec<u64> = imports[c].iter().map(|&a| name(a, &mut imp, &mut seen)).collect();
+                args.iter().for_each(|a| h.u(*a));
+                t.sites += 1;
+                t.args += args.len() as u32;
+                // A run: the same template, each argument stepping by its own constant.
+                let mut run = false;
+                if let Some((lid, la, ld, at)) = &mut last
+                    && *lid == id[c]
+                    && *at == i
+                {
+                    let d: Vec<i64> = args.iter().zip(la.iter()).map(|(a, b)| *a as i64 - *b as i64).collect();
+                    if ld.as_ref().is_none_or(|l| *l == d) {
+                        run = true;
+                        *ld = Some(d);
+                    }
+                }
+                if run {
+                    let l = last.as_mut().unwrap();
+                    l.1 = args;
+                    l.3 = nodes[c].hi;
+                } else {
+                    t.rsites += 1;
+                    t.rargs += args.len() as u32;
+                    last = Some((id[c], args, None, nodes[c].hi));
+                }
+                i = nodes[c].hi;
+                imports[c] = vec![];
+                continue;
+            }
+            let u = i as usize;
+            h.u(p.ops[u] as u64);
+            h.u(p.imm[u]);
+            for &a in p.r(u) {
+                let nm = name(a, &mut imp, &mut seen);
+                h.u(nm);
+                if nm >> 60 == 3 && own_seen.insert(a) {
+                    direct += 1;
+                }
+            }
+            let kind = (p.ops[u] & 0xff) as usize;
+            if kind == 0 {
+                if x == 0 {
+                    h.u(p.val[u]);
+                }
+                t.vals.push(p.val[u]);
+            }
+            t.own[kind] += p.lines[u];
+            i += 1;
+        }
+        t.span = p.lines[lo as usize..hi as usize].iter().sum();
+        t.imports = imp.len() as u32;
+        t.direct = direct;
+        id[x] = h.fin();
+        n_imports[x] = imp.len() as u32;
+        imports[x] = imp;
+        if x != 0 {
+            tot.calls += 1;
+            tot.imports += t.imports as u64;
+            tot.direct += direct as u64;
+            tot.returns += returns[x] as u64;
+        }
+        match list.get_mut(&id[x]) {
+            Some(e) => {
+                e.calls += 1;
+                if e.varies.is_empty() {
+                    e.varies = vec![false; e.vals.len()];
+                }
+                for (j, v) in t.vals.iter().enumerate() {
+                    e.varies[j] |= *v != e.vals[j];
+                }
+            }
+            None => {
+                if x != 0 {
+                    tot.new += 1;
+                    tot.new_lines += t.lines() + (t.rsites + t.rargs) as u64;
+                }
+                list.insert(id[x], t);
+            }
+        }
+    }
+    Out { tot, id, imports: n_imports, returns }
+}
+
+/// The table of a list: routines, lines by kind, sites and arguments (plain, and with runs), constants that vary.
+pub fn table(list: &List) -> String {
+    let mut by = [0u64; 13];
+    let (mut n, mut s, mut a, mut rs, mut ra, mut v) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    for t in list.values().filter(|t| t.label != "root") {
+        n += 1;
+        (0..13).for_each(|k| by[k] += t.own[k] as u64);
+        s += t.sites as u64;
+        a += t.args as u64;
+        rs += t.rsites as u64;
+        ra += t.rargs as u64;
+        v += t.varies.iter().filter(|x| **x).count() as u64 * t.calls;
+    }
+    let l: u64 = by.iter().sum();
+    let kinds: Vec<String> = KINDS.iter().zip(by).filter(|x| x.1 > 0).map(|(k, n)| format!("{k} {n}")).collect();
+    format!(
+        "routines {n} | lines {l} + calls {s} args {a} = {} (runs: {rs} + {ra} = {}) | varying constants {v} | {}",
+        l + s + a,
+        l + rs + ra,
+        kinds.join(" ")
+    )
+}
+
+pub fn by_label(list: &List, top: usize) -> String {
+    let mut m: HashMap<&str, [u64; 7]> = HashMap::new();
+    for t in list.values() {
+        let e = m.entry(&t.label).or_default();
+        e[0] += 1;
+        e[1] += t.lines();
+        e[2] += (t.rsites + t.rargs) as u64;
+        e[3] += t.span as u64;
+        e[4] += t.calls;
+        e[5] += t.calls * t.imports as u64;
+        e[6] += t.calls * t.span as u64;
+    }
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1[1] + x.1[2]));
+    let mut o = format!(
+        "{:<36}{:>8}{:>10}{:>10}{:>11}{:>10}{:>11}{:>12}{:>8}\n",
+        "label", "routines", "own lines", "run ctl", "inlined", "calls", "imports", "rows under", "ovh %"
+    );
+    for (l, e) in v.into_iter().take(top) {
+        o += &format!(
+            "{l:<36}{:>8}{:>10}{:>10}{:>11}{:>10}{:>11}{:>12}{:>8.2}\n",
+            e[0], e[1], e[2], e[3], e[4], e[5], e[6], 100.0 * (e[4] + e[5]) as f64 / e[6].max(1) as f64
+        );
+    }
+    o
+}
+
+/// `p` with every instruction of the kinds in `kinds` (bits) written inside the deepest scope that holds all
+/// its readers, just before the first: an order of the same rows (the tape's order too). What only the
+/// outermost scope holds stays.
+pub fn sink(p: &Prog, kinds: u32) -> Prog {
+    let nodes = tree(p);
+    let n = p.len();
+    let mut owner = vec![0u32; n];
+    let mut depth = vec![0u32; nodes.len()];
+    for (i, k) in nodes.iter().enumerate() {
+        if i > 0 {
+            depth[i] = depth[k.parent as usize] + 1;
+        }
+        owner[k.lo as usize..k.hi as usize].fill(i as u32);
+    }
+    let up = |mut a: u32, mut b: u32| -> u32 {
+        while a != b {
+            if depth[a as usize] >= depth[b as usize] {
+                a = nodes[a as usize].parent;
+            } else {
+                b = nodes[b as usize].parent;
+            }
+        }
+        a
+    };
+    let n_addr = p.writes.iter().copied().max().unwrap_or(0) as usize + 1;
+    let mut prod = vec![u32::MAX; n_addr];
+    for i in 0..n {
+        p.w(i).iter().for_each(|&a| prod[a as usize] = i as u32);
+    }
+    // Per movable instruction: the scope, the first reader. Readers before what they read.
+    let mut at = vec![(u32::MAX, 0u32); n];
+    for i in (0..n).rev() {
+        let own = i as u32 >= p.release && kinds >> (p.ops[i] & 0xff) & 1 == 1 && at[i].0 != u32::MAX && at[i].0 != 0;
+        if !own {
+            at[i] = (u32::MAX, 0);
+        }
+        let (x, e) = if own { at[i] } else { (owner[i], i as u32) };
+        for &a in p.r(i) {
+            let h = prod[a as usize];
+            if h != u32::MAX && kinds >> (p.ops[h as usize] & 0xff) & 1 == 1 {
+                let t = &mut at[h as usize];
+                *t = if t.0 == u32::MAX { (x, e) } else { (up(t.0, x), t.1.min(e)) };
+            }
+        }
+    }
+    // (scope, position in it) -> hints. The position: the instruction, or the child scope that holds it.
+    let mut put: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut moved = vec![false; n];
+    for h in 0..n {
+        let (x, i) = at[h];
+        if x == u32::MAX {
+            continue;
+        }
+        let mut c = owner[i as usize];
+        let pos = if c == x {
+            i
+        } else {
+            while nodes[c as usize].parent != x {
+                c = nodes[c as usize].parent;
+            }
+            1 << 31 | c
+        };
+        put.entry((x, pos)).or_default().push(h as u32);
+        moved[h] = true;
+    }
+    let mut q = Prog { release: p.release, labels: p.labels.clone(), ..Prog::default() };
+    fn push(p: &Prog, q: &mut Prog, i: usize) {
+        q.ops.push(p.ops[i]);
+        q.imm.push(p.imm[i]);
+        q.val.push(p.val[i]);
+        q.lines.push(p.lines[i]);
+        q.r_at.push(q.reads.len() as u32);
+        q.w_at.push(q.writes.len() as u32);
+        q.reads.extend_from_slice(p.r(i));
+        q.writes.extend_from_slice(p.w(i));
+    }
+    fn go(p: &Prog, nodes: &[Node], put: &HashMap<(u32, u32), Vec<u32>>, moved: &[bool], q: &mut Prog, x: u32) {
+        let k = &nodes[x as usize];
+        let mut i = k.lo;
+        let mut c = 0;
+        while i < k.hi || c < k.kids.len() {
+            if c < k.kids.len() && nodes[k.kids[c] as usize].lo == i {
+                let id = k.kids[c];
+                put.get(&(x, 1 << 31 | id)).into_iter().flatten().for_each(|&h| push(p, q, h as usize));
+                let l = nodes[id as usize].label;
+                q.marks.push((q.len() as u32, l, 1));
+                go(p, nodes, put, moved, q, id);
+                q.marks.push((q.len() as u32, l, 0));
+                i = nodes[id as usize].hi;
+                c += 1;
+                continue;
+            }
+            put.get(&(x, i)).into_iter().flatten().for_each(|&h| push(p, q, h as usize));
+            if !moved[i as usize] {
+                push(p, q, i as usize);
+            }
+            i += 1;
+        }
+    }
+    go(p, &nodes, &put, &moved, &mut q, 0);
+    q.r_at.push(q.reads.len() as u32);
+    q.w_at.push(q.writes.len() as u32);
+    assert_eq!(q.len(), n);
+    q
+}
+
+/// The scopes worth a call: at least `min` rows, and call plus imports at most `ratio` of them.
+pub fn auto(p: &Prog, nodes: &[Node], all: &Out, min: u32, ratio: f64) -> Vec<bool> {
+    let mut at = vec![0u64; p.len() + 1];
+    (0..p.len()).for_each(|i| at[i + 1] = at[i] + p.lines[i] as u64);
+    (0..nodes.len())
+        .map(|i| {
+            let span = at[nodes[i].hi as usize] - at[nodes[i].lo as usize];
+            i > 0 && span >= min as u64 && (1 + all.imports[i]) as f64 <= ratio * span as f64
+        })
+        .collect()
+}
+
+/// Imports by the label that reads and the kind and label that wrote, own reads only.
+pub fn sources(p: &Prog, nodes: &[Node], on: &dyn Fn(usize) -> bool, top: usize) -> String {
+    let mut owner = vec![0u32; p.len()];
+    for (i, k) in nodes.iter().enumerate() {
+        if on(i) {
+            owner[k.lo as usize..k.hi as usize].fill(i as u32);
+        }
+    }
+    let n_addr = p.writes.iter().copied().max().unwrap_or(0) as usize + 1;
+    let mut prod = vec![0u32; n_addr];
+    for i in 0..p.len() {
+        p.w(i).iter().for_each(|&a| prod[a as usize] = i as u32);
+    }
+    let l = |x: u32| if x == 0 { "root" } else { &p.labels[nodes[x as usize].label as usize] };
+    let mut m: HashMap<(&str, &str, &str), u64> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..p.len() {
+        let x = owner[i];
+        for &a in p.r(i) {
+            let q = prod[a as usize];
+            if x == 0 || a == 0 || q < p.release || nodes[x as usize].lo <= q && q < nodes[x as usize].hi {
+                continue;
+            }
+            if seen.insert((x, a)) {
+                *m.entry((l(x), KINDS[(p.ops[q as usize] & 0xff) as usize], l(owner[q as usize]))).or_default() += 1;
+            }
+        }
+    }
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v.iter().take(top).map(|((a, b, c), n)| format!("  {n:>9} {a} <- {b} of {c}\n")).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Bodies with loops: a run of equal stretches of a body, every operand stepping by its own constant, is one
+// stretch and a count. The count is data: it is in no template.
+
+/// A stretch of a body: one instruction, one call, or a loop over a body.
+#[derive(Clone)]
+enum It {
+    One { key: u64, pos: u32, len: u32, lines: u32, coords: Vec<i64>, call: u32 },
+    Loop { body: Vec<It>, n: u32, step: u32, key: u64, coords: Vec<i64>, pos: u32, lines: u32 },
+}
+impl It {
+    fn key(&self) -> u64 {
+        match self {
+            It::One { key, .. } | It::Loop { key, .. } => *key,
+        }
+    }
+    fn coords(&self) -> &[i64] {
+        match self {
+            It::One { coords, .. } | It::Loop { coords, .. } => coords,
+        }
+    }
+    fn pos(&self) -> u32 {
+        match self {
+            It::One { pos, .. } | It::Loop { pos, .. } => *pos,
+        }
+    }
+    /// Rows run by one pass over it.
+    fn rows(&self) -> u32 {
+        match self {
+            It::One { lines, .. } => *lines,
+            It::Loop { lines, .. } => *lines,
+        }
+    }
+}
+
+/// Folds the loops of `v` whose body runs at least `min` rows, inner ones first.
+fn fold(mut v: Vec<It>, min: u32) -> Vec<It> {
+    loop {
+        let (w, any) = fold_once(v, min);
+        v = w;
+        if !any {
+            return v;
+        }
+    }
+}
+
+fn fold_once(v: Vec<It>, min: u32) -> (Vec<It>, bool) {
+    const M: u64 = (1 << 61) - 1;
+    let mul = |a: u64, b: u64| ((a as u128 * b as u128) % M as u128) as u64;
+    let n = v.len();
+    let (mut h, mut pw) = (vec![0u64; n + 1], vec![1u64; n + 1]);
+    let mut rows = vec![0u64; n + 1];
+    for i in 0..n {
+        h[i + 1] = (mul(h[i], 0x1f3_5a7b_9d31) + v[i].key() % M) % M;
+        pw[i + 1] = mul(pw[i], 0x1f3_5a7b_9d31);
+        rows[i + 1] = rows[i] + v[i].rows() as u64;
+    }
+    let win = |a: usize, l: usize| (h[a + l] + M - mul(h[a], pw[l])) % M;
+    // The next position of the same key.
+    let mut next = vec![usize::MAX; n];
+    let mut last: HashMap<u64, usize> = HashMap::new();
+    for i in (0..n).rev() {
+        if let Some(j) = last.insert(v[i].key(), i) {
+            next[i] = j;
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut any = false;
+    let mut i = 0;
+    let mut v: Vec<Option<It>> = v.into_iter().map(Some).collect();
+    while i < n {
+        let mut j = next[i];
+        let mut tries = 0;
+        let mut hit = None;
+        while j != usize::MAX && tries < 400 {
+            tries += 1;
+            let p = j - i;
+            if i + 2 * p > n {
+                break;
+            }
+            if rows[j] - rows[i] >= min as u64 && win(i, p) == win(j, p) {
+                let at = |k: usize| v[k].as_ref().unwrap();
+                let step = at(j).pos() - at(i).pos();
+                // Stretch t steps from stretch t - 1 as that one did from t - 2 (t = 1: every step is 0 or one stretch).
+                let good = |t: usize| -> bool {
+                    if i + (t + 1) * p > n || t > 1 && win(i, p) != win(i + t * p, p) {
+                        return false;
+                    }
+                    (0..p).all(|k| {
+                        let (a, b) = (at(i + (t - 1) * p + k), at(i + t * p + k));
+                        a.pos() + step == b.pos()
+                            && if t == 1 {
+                                a.coords().iter().zip(b.coords()).all(|(x, y)| *y == *x || y - x == step as i64 * 128)
+                            } else {
+                                let z = at(i + (t - 2) * p + k).coords();
+                                z.iter().zip(a.coords()).zip(b.coords()).all(|((z, x), y)| y - x == x - z)
+                            }
+                    })
+                };
+                let mut t = if good(2) { 3 } else { 1 + good(1) as usize };
+                while t >= 3 && good(t) {
+                    t += 1;
+                }
+                let plain = true;
+                if t >= 3 || t == 2 && plain {
+                    hit = Some((p, t, step));
+                    break;
+                }
+            }
+            j = next[j];
+        }
+        if let Some((p, t, step)) = hit {
+            let body: Vec<It> = (i..i + p).map(|k| v[k].take().unwrap()).collect();
+            let second: Vec<Vec<i64>> = (i + p..i + 2 * p).map(|k| v[k].as_ref().unwrap().coords().to_vec()).collect();
+            let mut key = 0x10_0f;
+            let mut coords = vec![t as i64];
+            for (b, s) in body.iter().zip(&second) {
+                key = mix(key, b.key());
+                coords.extend(b.coords());
+                coords.extend(b.coords().iter().zip(s).map(|(x, y)| y - x));
+            }
+            let lines = (rows[i + p] - rows[i]) as u32 * t as u32;
+            out.push(It::Loop { pos: body[0].pos(), body, n: t as u32, step, key, coords, lines });
+            any = true;
+            i += t * p;
+        } else {
+            out.push(v[i].take().unwrap());
+            i += 1;
+        }
+    }
+    (out, any)
+}
+
+/// Where each position of a body is once its loops are folded: the folded place, then (loop, pass) pairs.
+type Place = (u32, Vec<(u32, u32, u32)>);
+
+#[derive(Default, Clone)]
+pub struct LTot {
+    /// Per template: its calls, and its import cells' classes (cells that keep their distance over its calls).
+    pub classes: Vec<(u128, u64, Vec<u32>)>,
+    pub instrs: u64,
+    pub calls: u64,
+    pub imports: u64,
+    /// Passes over loop bodies (a control row each), and cells of the enclosing frame they read (each pass, distinct).
+    pub passes: u64,
+    pub outer: u64,
+    pub new: u64,
+    pub new_lines: u64,
+    /// Imports left when a call hands over 1, 2, 3 or 4 further address bases: the cells that move together over a
+    /// template's calls are one base's.
+    pub left: [u64; 4],
+    pub left_by: HashMap<String, [u64; 6]>,
+}
+
+#[derive(Clone, Default)]
+pub struct LTpl {
+    pub label: String,
+    pub own: [u32; 13],
+    pub span: u64,
+    pub sites: u32,
+    pub args: u32,
+    pub loops: u32,
+    pub imports: u32,
+    pub calls: u64,
+    pub example: String,
+}
+impl LTpl {
+    pub fn lines(&self) -> u64 {
+        self.own.iter().map(|x| *x as u64).sum::<u64>() + (self.sites + self.args + self.loops) as u64
+    }
+}
+pub type LList = HashMap<u128, LTpl>;
+/// Per template, the import addresses of its first call anywhere: the classes of every file are against it.
+pub type Firsts = std::sync::Mutex<HashMap<u128, std::sync::Arc<Vec<u32>>>>;
+thread_local! { pub static FIRSTS: std::cell::RefCell<Option<std::sync::Arc<Firsts>>> = const { std::cell::RefCell::new(None) }; }
+
+/// The common refinement of two partitions.
+pub fn refine(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut m: HashMap<(u32, u32), u32> = HashMap::new();
+    a.iter().zip(b).map(|(x, y)| { let n = m.len() as u32; *m.entry((*x, *y)).or_insert(n) }).collect()
+}
+/// Cells outside the `r` largest classes.
+pub fn left_of(c: &[u32], r: usize) -> u64 {
+    let mut m: HashMap<u32, u64> = HashMap::new();
+    c.iter().for_each(|x| *m.entry(*x).or_default() += 1);
+    let mut v: Vec<u64> = m.into_values().collect();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v.iter().skip(r).sum()
+}
+
+/// [`census`] with loops folded in every body (`min`: the least rows of a loop's body).
+pub fn lcensus(p: &Prog, nodes: &[Node], on: &[bool], min: u32, tag: &str, list: &mut LList) -> (LTot, Vec<u128>) {
+    let o = lcensus_with(p, nodes, on, &Mode { min, ..Mode::default() }, tag, list);
+    (o.0, o.1)
+}
+
+/// How bodies fold and which scopes are holes.
+#[derive(Default)]
+pub struct Mode<'a> {
+    pub min: u32,
+    /// Only a run of calls folds: no instruction outside a callee reads by a stepping address.
+    pub calls_only: bool,
+    /// Scopes the body around leaves to its caller: nothing of them is in its template.
+    pub hole: Option<&'a dyn Fn(usize) -> bool>,
+    /// Scopes whose folded body is asked for, not a template of the list.
+    pub glue: Option<&'a dyn Fn(usize) -> bool>,
+}
+/// A stretch of a glue body: (first, last + 1, passes: 0 for straight rows).
+pub type Stretch = (u32, u32, u32);
+
+pub fn lcensus_with(p: &Prog, nodes: &[Node], on: &[bool], mode: &Mode<'_>, tag: &str, list: &mut LList) -> (LTot, Vec<u128>, Vec<Stretch>) {
+    let min = mode.min;
+    let hole = |x: usize| mode.hole.is_some_and(|f| f(x));
+    let mut glue: Vec<Stretch> = vec![];
+    let n = p.len();
+    let n_addr = p.writes.iter().copied().max().unwrap_or(0) as usize + 1;
+    let mut prod = vec![u32::MAX; n_addr];
+    for i in 0..n {
+        p.w(i).iter().for_each(|&a| prod[a as usize] = i as u32);
+    }
+    let absolute = |a: u32| a == 0 || prod[a as usize] < p.release && p.ops[prod[a as usize] as usize] & 0xff == 0;
+    let mut kids: Vec<Vec<u32>> = vec![vec![]; nodes.len()];
+    let mut up = vec![0usize; nodes.len()];
+    for i in 1..nodes.len() {
+        let par = nodes[i].parent as usize;
+        up[i] = if par == 0 || on[par] { par } else { up[par] };
+        if on[i] {
+            kids[up[i]].push(i as u32);
+        }
+    }
+    let mut id = vec![0u128; nodes.len()];
+    let mut imports: Vec<Vec<u32>> = vec![vec![]; nodes.len()];
+    let mut seen = vec![(u32::MAX, 0u32); n_addr];
+    let mut slots: HashMap<u128, (Vec<u32>, Vec<u64>, u64)> = HashMap::new();
+    let mut tot = LTot { instrs: p.lines.iter().map(|x| *x as u64).sum(), ..LTot::default() };
+    for x in (0..nodes.len()).rev() {
+        if x > 0 && !on[x] {
+            continue;
+        }
+        let (lo, hi) = (nodes[x].lo, nodes[x].hi);
+        let mut imp: Vec<u32> = vec![];
+        // An operand's coordinate: where it is written (its slot below), an own or an outside place alike;
+        // a release constant by its address.
+        let slot = |a: u32| -> i64 {
+            let q = prod[a as usize];
+            q as i64 * 128 + p.w(q as usize).iter().position(|w| *w == a).unwrap() as i64
+        };
+        let class = |a: u32| if absolute(a) { 2u64 } else if prod[a as usize] >= lo && prod[a as usize] < hi { 1 } else { 3 };
+        let mut items = vec![];
+        let (mut i, mut k) = (lo, 0);
+        let mut put = |a: u32, key: &mut u64, coords: &mut Vec<i64>| {
+            let c = class(a);
+            *key = mix(*key, c);
+            if c == 2 {
+                *key = mix(*key, a as u64);
+                return;
+            }
+            coords.push(slot(a));
+            if c == 3 {
+                let e = &mut seen[a as usize];
+                if e.0 != x as u32 {
+                    *e = (x as u32, imp.len() as u32);
+                    imp.push(a);
+                }
+            }
+        };
+        while i < hi || k < kids[x].len() {
+            if k < kids[x].len() && nodes[kids[x][k] as usize].lo == i {
+                let c = kids[x][k] as usize;
+                k += 1;
+                let mut key = mix(if hole(c) { 5 } else { id[c] as u64 }, 77);
+                let mut coords = vec![];
+                imports[c].iter().for_each(|&a| put(a, &mut key, &mut coords));
+                items.push(It::One { key, pos: i, len: nodes[c].hi - i, lines: 0, coords, call: if hole(c) { u32::MAX } else { imports[c].len() as u32 + 1 } });
+                i = nodes[c].hi;
+                continue;
+            }
+            let u = i as usize;
+            let mut key = mix(mix(9, p.ops[u] as u64), p.imm[u]);
+            let mut coords = vec![];
+            p.r(u).iter().for_each(|&a| put(a, &mut key, &mut coords));
+            if mode.calls_only {
+                key = mix(key, i as u64);
+            }
+            items.push(It::One { key, pos: i, len: 1, lines: p.lines[u], coords, call: 0 });
+            i += 1;
+        }
+        // A call's rows count toward a loop body's size: the callee's own.
+        for it in &mut items {
+            if let It::One { lines, call, pos, len, .. } = it
+                && *call > 0
+            {
+                *lines = p.lines[*pos as usize..(*pos + *len) as usize].iter().sum();
+            }
+        }
+        let body = fold(items, min);
+        if mode.glue.is_some_and(|f| f(x)) {
+            // Straight rows and loops with no call in them; a loop around calls is its passes, one by one.
+            fn calls(v: &[It]) -> bool {
+                v.iter().any(|i| match i {
+                    It::One { call, .. } => *call > 0,
+                    It::Loop { body, .. } => calls(body),
+                })
+            }
+            fn cut(v: &[It], shift: u32, lo: u32, glue: &mut Vec<Stretch>) {
+                for it in v {
+                    match it {
+                        It::One { call: 0, pos, .. } => {
+                            let at = pos + shift;
+                            match glue.last_mut() {
+                                Some(g) if g.1 == at && g.2 == 0 && g.0 >= lo => g.1 = at + 1,
+                                _ => glue.push((at, at + 1, 0)),
+                            }
+                        }
+                        It::One { .. } => {}
+                        It::Loop { n, step, body, .. } if calls(body) => {
+                            (0..*n).for_each(|t| cut(body, shift + t * step, lo, glue));
+                        }
+                        It::Loop { pos, n, step, .. } => glue.push((pos + shift, pos + shift + n * step, *n)),
+                    }
+                }
+            }
+            cut(&body, 0, lo, &mut glue);
+        }
+        // Places: only of this call's own span.
+        let mut place: Vec<(u32, u32)> = vec![(0, 0); (hi - lo) as usize];
+        let mut paths: Vec<Vec<(u32, u32, u32)>> = vec![vec![]];
+        let mut loops = 0u32;
+        let mut at = 0u32;
+        fn walk(v: &[It], shift: u32, lo: u32, at: &mut u32, loops: &mut u32, path: &[(u32, u32, u32)], place: &mut [(u32, u32)], paths: &mut Vec<Vec<(u32, u32, u32)>>) {
+            let me = paths.len() as u32;
+            paths.push(path.to_vec());
+            for it in v {
+                match it {
+                    It::One { pos, len, call, .. } => {
+                        let hole = *call == u32::MAX;
+                        for d in 0..*len {
+                            place[(pos + shift + d - lo) as usize] = (*at + if hole { 0 } else { d }, me);
+                        }
+                        *at += if hole { 1 } else { *len };
+                    }
+                    It::Loop { body, n, step, .. } => {
+                        let l = *loops;
+                        *loops += 1;
+                        let (at0, loops0) = (*at, *loops);
+                        for t in 0..*n {
+                            (*at, *loops) = (at0, loops0);
+                            let mut q = path.to_vec();
+                            q.push((l, t, *n));
+                            walk(body, shift + t * step, lo, at, loops, &q, place, paths);
+                        }
+                    }
+                }
+            }
+        }
+        walk(&body, 0, lo, &mut at, &mut loops, &[], &mut place, &mut paths);
+        // The template: every folded instruction's operands named by place, on the first pass and the second.
+        let mut hh = H(0x77, 0x99);
+        let mut t = LTpl { calls: 1, loops, ..LTpl::default() };
+        t.label = if x == 0 { "root".into() } else { p.labels[nodes[x].label as usize].clone() };
+        let mut iname: HashMap<u32, u64> = HashMap::new();
+        let mut name = |a: u32, from: u32, hh: &mut H| {
+            match class(a) {
+                2 => {
+                    hh.u(2);
+                    hh.u(a as u64)
+                }
+                3 => {
+                    let l = iname.len() as u64;
+                    hh.u(3);
+                    hh.u(*iname.entry(a).or_insert(l));
+                }
+                _ => {
+                    let q = prod[a as usize];
+                    let s = p.w(q as usize).iter().position(|w| *w == a).unwrap() as u64;
+                    let (c, path) = place[(q - lo) as usize];
+                    hh.u(1);
+                    hh.u(c as u64);
+                    hh.u(s);
+                    let mine = &paths[place[(from - lo) as usize].1 as usize];
+                    for (l, pass, n) in &paths[path as usize] {
+                        if let Some(m) = mine.iter().find(|m| m.0 == *l) {
+                            hh.u(5);
+                            hh.u((m.1 as i64 - *pass as i64) as u64);
+                        } else if pass + 1 == *n {
+                            hh.u(6);
+                        } else {
+                            hh.u(7);
+                            hh.u(*pass as u64);
+                        }
+                    }
+                }
+            }
+        };
+        let mut done = vec![false; at as usize];
+        let mut second: std::collections::HashSet<(u32, u32)> = Default::default();
+        let (mut i, mut k) = (lo, 0);
+        let ks = &kids[x];
+        while i < hi || k < ks.len() {
+            let is_call = k < ks.len() && nodes[ks[k] as usize].lo == i;
+            let (c, path) = place[(i - lo) as usize];
+            let ps = &paths[path as usize];
+            // First pass of every loop, or the second of exactly one.
+            let first = ps.iter().all(|q| q.1 == 0);
+            let snd = !first && ps.iter().map(|q| q.1).sum::<u32>() == 1;
+            let take = first || snd && second.insert((c, ps.iter().find(|q| q.1 == 1).unwrap().0));
+            let step = if is_call { nodes[ks[k] as usize].hi - i } else { 1 };
+            if take {
+                hh.u(if first { 10 } else { 11 });
+                hh.u(c as u64);
+                ps.iter().for_each(|q| hh.u(q.0 as u64));
+                if is_call {
+                    let kid = ks[k] as usize;
+                    let kid_id = if hole(kid) { 5 } else { id[kid] };
+                    hh.u(kid_id as u64);
+                    hh.u((kid_id >> 64) as u64);
+                    let ims = &imports[kid];
+                    ims.iter().for_each(|&a| name(a, i, &mut hh));
+                    if first {
+                        t.sites += 1;
+                        t.args += ims.len() as u32;
+                    }
+                } else {
+                    let u = i as usize;
+                    hh.u(p.ops[u] as u64);
+                    hh.u(p.imm[u]);
+                    p.r(u).iter().for_each(|&a| name(a, i, &mut hh));
+                    if first {
+                        t.own[(p.ops[u] & 0xff) as usize] += p.lines[u];
+                    }
+                }
+                done[c as usize] = true;
+            }
+            if is_call {
+                k += 1;
+            }
+            i += step;
+        }
+        // Passes and what they read of the frame around them, run by run.
+        let _ = &done;
+        fn passes(v: &[It], tot: &mut LTot, times: u64, d: &mut u64) {
+            for it in v {
+                if let It::Loop { body, n, coords: _, .. } = it {
+                    tot.passes += times * *n as u64;
+                    *d += 1;
+                    passes(body, tot, times * *n as u64, d);
+                }
+            }
+        }
+        let mut d = 0;
+        passes(&body, &mut tot, 1, &mut d);
+        fn outer(v: &[It], shift: u32, tot: &mut LTot) {
+            fn cells(v: &[It], out: &mut Vec<i64>) {
+                for it in v {
+                    match it {
+                        It::One { coords, .. } => out.extend(coords),
+                        It::Loop { body, .. } => cells(body, out),
+                    }
+                }
+            }
+            let _ = shift;
+            for it in v {
+                if let It::Loop { body, n, step, .. } = it {
+                    let mut c = vec![];
+                    cells(body, &mut c);
+                    let (a, b) = (body[0].pos() as i64 * 128, (body[0].pos() + step) as i64 * 128);
+                    c.retain(|x| *x < a || *x >= b);
+                    c.sort_unstable();
+                    c.dedup();
+                    tot.outer += c.len() as u64 * *n as u64;
+                    outer(body, 0, tot);
+                }
+            }
+        }
+        outer(&body, 0, &mut tot);
+        t.span = p.lines[lo as usize..hi as usize].iter().map(|x| *x as u64).sum();
+        t.imports = imp.len() as u32;
+        t.example = tag.into();
+        id[x] = hh.fin();
+        if x != 0 {
+            tot.calls += 1;
+            tot.imports += imp.len() as u64;
+        }
+        if x != 0 && !hole(x) {
+            let e = slots.entry(id[x]).or_insert_with(|| {
+                let first = FIRSTS.with(|f| {
+                    f.borrow().as_ref().map(|f| {
+                        f.lock().unwrap().entry(id[x]).or_insert_with(|| std::sync::Arc::new(imp.clone())).to_vec()
+                    })
+                });
+                { let f = first.unwrap_or_else(|| imp.clone()); let n = f.len(); (f, vec![0; n], 0) }
+            });
+            e.2 += 1;
+            if e.0.len() == imp.len() {
+                for j in 0..imp.len() {
+                    e.1[j] = mix(e.1[j], (imp[j] as i64 - e.0[j] as i64) as u64);
+                }
+            }
+        }
+        if hole(x) {
+            // Its caller names nothing of it: what it reads there is the glue's.
+            imp.clear();
+        }
+        kids[x].iter().for_each(|&c| imports[c as usize] = vec![]);
+        imports[x] = imp;
+        match list.get_mut(&id[x]) {
+            Some(e) => e.calls += 1,
+            None => {
+                if x != 0 {
+                    tot.new += 1;
+                    tot.new_lines += t.lines();
+                }
+                list.insert(id[x], t);
+            }
+        }
+    }
+    for (id, (_, sig, calls)) in &slots {
+        let mut names: HashMap<u64, u32> = HashMap::new();
+        let class = sig.iter().map(|s| { let n = names.len() as u32; *names.entry(*s).or_insert(n) }).collect();
+        tot.classes.push((*id, *calls, class));
+        let mut m: HashMap<u64, u64> = HashMap::new();
+        sig.iter().for_each(|s| *m.entry(*s).or_default() += 1);
+        let mut v: Vec<u64> = m.into_values().collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        let e = tot.left_by.entry(list[id].label.clone()).or_default();
+        e[0] += calls;
+        e[1] += calls * sig.len() as u64;
+        for r in 0..4 {
+            let left = calls * v.iter().skip(r + 1).sum::<u64>();
+            tot.left[r] += left;
+            e[r + 2] += left;
+        }
+    }
+    (tot, id, glue)
+}
+
+/// The tree of `keep` (scopes: first, last + 1, label) and of the rows outside them cut into units: each
+/// straight stretch, and each loop's passes by as many as hold about `size` rows (the rest by powers of two).
+/// Returns the tree and the labels it adds after `p`'s.
+pub fn with_units(p: &Prog, keep: &[(u32, u32, u32)], glue: &[Stretch], size: u32) -> (Vec<Node>, [&'static str; 2]) {
+    let l = p.labels.len() as u32;
+    let mut cuts = keep.to_vec();
+    for &(a, b, n) in glue {
+        if n == 0 {
+            cuts.push((a, b, l));
+            continue;
+        }
+        let step = (b - a) / n;
+        let u = size.div_ceil(step).next_power_of_two();
+        let (mut at, mut left) = (a, n);
+        while left > 0 {
+            let mut t = u;
+            while t > left {
+                t /= 2;
+            }
+            cuts.push((at, at + t * step, l + 1));
+            at += t * step;
+            left -= t;
+        }
+    }
+    // Outer scopes first: a unit never crosses one.
+    cuts.sort_by_key(|c| (c.0, std::cmp::Reverse(c.1)));
+    let mut nodes = vec![Node { lo: 0, hi: p.len() as u32, label: u32::MAX, parent: u32::MAX, kids: vec![] }];
+    let mut st = vec![0u32];
+    for (lo, hi, label) in cuts {
+        while nodes[*st.last().unwrap() as usize].hi <= lo {
+            st.pop();
+        }
+        let parent = *st.last().unwrap();
+        assert!(hi <= nodes[parent as usize].hi, "a unit crosses a scope");
+        let id = nodes.len() as u32;
+        nodes.push(Node { lo, hi, label, parent, kids: vec![] });
+        nodes[parent as usize].kids.push(id);
+        st.push(id);
+    }
+    (nodes, ["g:straight", "g:loop"])
+}
+
+/// A design: its routines, the scopes left to the caller, whether loops fold inside a routine.
+pub struct Design {
+    pub name: String,
+    pub routine: Vec<String>,
+    pub hole: Vec<String>,
+    /// Composite scopes whose glue is cut apart (their rows belong to no routine).
+    pub glue: Vec<String>,
+    pub unit: u32,
+    /// Loops inside routines from this many rows a pass (a second address base); `None`: only runs of calls.
+    pub fold: Option<u32>,
+}
+
+/// One program under a design.
+pub fn design(p: &mut Prog, nodes: &[Node], d: &Design, tag: &str, list: &mut LList) -> (LTot, Vec<(u128, u32)>) {
+    let is = |v: &[String], x: usize| x > 0 && nodes[x].hi > nodes[x].lo && v.iter().any(|l| *l == p.labels[nodes[x].label as usize]);
+    let every = d.routine.iter().any(|r| r == "*");
+    let kind: Vec<u8> = (0..nodes.len())
+        .map(|x| if every && x > 0 && nodes[x].hi > nodes[x].lo || is(&d.routine, x) { 1 } else if is(&d.hole, x) { 2 } else if is(&d.glue, x) { 3 } else { 0 })
+        .collect();
+    // Inside a routine (up to a hole) nothing is glue.
+    let mut inside = vec![false; nodes.len()];
+    let mut on = vec![false; nodes.len()];
+    for x in 1..nodes.len() {
+        inside[x] = kind[x] == 1 || kind[x] != 2 && inside[nodes[x].parent as usize];
+        on[x] = kind[x] == 1 || kind[x] == 2 || kind[x] == 3 && !inside[x];
+    }
+    let first = Mode { min: 2, hole: Some(&|x| kind[x] == 2), glue: Some(&|x| x == 0 || on[x] && kind[x] >= 2), ..Mode::default() };
+    let (_, _, glue) = lcensus_with(p, nodes, &on, &first, tag, &mut LList::new());
+    let keep: Vec<(u32, u32, u32)> =
+        (1..nodes.len()).filter(|&x| kind[x] == 1 || kind[x] == 2).map(|x| (nodes[x].lo, nodes[x].hi, nodes[x].label)).collect();
+    let (tree, names) = with_units(p, &keep, &glue, d.unit);
+    let own = p.labels.len();
+    p.labels.extend(names.map(String::from));
+    let holes: Vec<bool> = tree.iter().map(|n| n.label != u32::MAX && d.hole.contains(&p.labels[n.label as usize])).collect();
+    let on: Vec<bool> = tree.iter().enumerate().map(|(i, _)| i > 0).collect();
+    let mode = Mode { min: d.fold.unwrap_or(1), calls_only: d.fold.is_none(), hole: Some(&|x| holes[x]), glue: None };
+    let (t, id, _) = lcensus_with(p, &tree, &on, &mode, tag, list);
+    p.labels.truncate(own);
+    // The outer calls: what the control program runs.
+    let mut runs: HashMap<u128, u32> = HashMap::new();
+    (1..tree.len()).filter(|&x| !holes[x]).for_each(|x| *runs.entry(id[x]).or_default() += 1);
+    (t, runs.into_iter().collect())
+}
+
+pub fn ltable(list: &LList) -> String {
+    let mut by = [0u64; 13];
+    let mut s = [0u64; 5];
+    for t in list.values().filter(|t| t.label != "root" && t.label != "emit_weight_at") {
+        (0..13).for_each(|k| by[k] += t.own[k] as u64);
+        [1, t.sites as u64, t.args as u64, t.loops as u64, t.lines()].iter().zip(&mut s).for_each(|(a, b)| *b += a);
+    }
+    let kinds: Vec<String> = KINDS.iter().zip(by).filter(|x| x.1 > 0).map(|(k, n)| format!("{k} {n}")).collect();
+    format!(
+        "routines {} | instruction lines {} + sites {} args {} loops {} = {} | {}",
+        s[0], by.iter().sum::<u64>(), s[1], s[2], s[3], s[4], kinds.join(" ")
+    )
+}
+pub fn lby_label(list: &LList, top: usize) -> String {
+    let mut m: HashMap<&str, [u64; 6]> = HashMap::new();
+    for t in list.values() {
+        let e = m.entry(&t.label).or_default();
+        let own: u64 = t.own.iter().map(|x| *x as u64).sum();
+        [1, own, t.lines() - own, t.calls, t.calls * t.imports as u64, t.loops as u64].iter().zip(e).for_each(|(a, b)| *b += a);
+    }
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1[1] + x.1[2]));
+    let mut o = format!("{:<34}{:>9}{:>10}{:>10}{:>10}{:>11}{:>7}\n", "label", "routines", "instr", "control", "calls", "imports", "loops");
+    for (l, e) in v.into_iter().take(top) {
+        o += &format!("{l:<34}{:>9}{:>10}{:>10}{:>10}{:>11}{:>7}\n", e[0], e[1], e[2], e[3], e[4], e[5]);
+    }
+    o
+}

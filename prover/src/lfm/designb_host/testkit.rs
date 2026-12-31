@@ -252,7 +252,7 @@ pub(crate) struct Derived {
 
 /// Emits today's leaf of `statement` (production finish, multiplicities filled) with the census
 /// scopes on.
-pub(super) fn emit(
+pub(crate) fn emit(
     elf: &[u8],
     statement: &crate::block_whir::OwnedBlockStatement,
 ) -> Result<(Vec<Instr>, Vec<(usize, &'static str, bool)>, f64, f64), String> {
@@ -267,7 +267,7 @@ pub(super) fn emit(
         &format,
         statement.view(),
         super::super::whir_block::PreparedRootsFrom::Commit,
-        None,
+        super::super::j2_tests::cap(),
         false,
     )?;
     let plan_s = t.elapsed().as_secs_f64();

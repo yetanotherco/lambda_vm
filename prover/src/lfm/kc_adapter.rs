@@ -413,7 +413,17 @@ impl KcBuild for LfmBuilder {
             if mark {
                 super::builder::census_hook::mark(BOUNDARY_LABEL, true);
             }
+            #[cfg(test)]
+            let j2 = super::j2_tests::piece_label(key.label);
+            #[cfg(test)]
+            if let Some(l) = j2 {
+                super::builder::census_hook::mark(l, true);
+            }
             let out = self.kc_piece(key, ports, body);
+            #[cfg(test)]
+            if let Some(l) = j2 {
+                super::builder::census_hook::mark(l, false);
+            }
             if mark {
                 super::builder::census_hook::mark(BOUNDARY_LABEL, false);
             }

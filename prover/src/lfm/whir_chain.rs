@@ -1098,6 +1098,11 @@ impl kc_body::chain::ChainProbe<LfmBuilder> for ChainHooks {
             use kc_body::chain::Step as S;
             use onechain_steps::Step;
             match _step {
+                S::Sumcheck { .. } => super::j2_tests::round(true),
+                S::Final => super::j2_tests::round(false),
+                _ => {}
+            }
+            match _step {
                 S::Opening { tree: 0, .. } => {
                     qtime::start();
                     if super::builder::census_hook::ptime::ON
