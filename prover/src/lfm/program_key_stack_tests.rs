@@ -19,33 +19,47 @@ fn page_guest(instructions: usize, sparse: bool) -> Vec<u8> {
         |rd, rs1, imm| i(0x13, 0, rd, rs1, imm),
         |rd, by| i(0x13, 1, rd, rd, by),
     );
-    let code = vec![
+    let code = [
         // x5 = the private input, x7 = its first word after the length.
         addi(5, 0, 255),
         slli(5, 24),
         i(0x03, 2, 7, 5, 4),
-        // x6 = 2^33, x28 = a page's 2^18 bytes.
-        addi(6, 0, 1),
-        slli(6, 33),
-        addi(28, 0, 1),
-        slli(28, 18),
-        // while x7 != 0 { [x6] = x28; x6 += x28; x7 -= 1 }
-        0x0003_8a63,     // beq x7, x0, +20
-        0x01c3_3023,     // sd x28, 0(x6)
-        0x01c3_0333,     // add x6, x6, x28
-        addi(7, 7, -1),  // addi x7, x7, -1
-        0xff1f_f06f,     // jal x0, -16
+    ];
+    let end = [
         addi(10, 0, 0),  // exit code 0
         addi(17, 0, 93), // halt
         0x0000_0073,     // ecall
     ];
-    guest_of(code, instructions, sparse)
+    guest_of(
+        [&code[..], &WRITE_PAGES, &end].concat(),
+        instructions,
+        sparse,
+    )
 }
 
-/// A guest of `instructions` instructions that runs for 1.2 million cycles, more than one window of a
-/// range list, and commits nothing ([`guest_of`]).
-fn long_guest(instructions: usize, sparse: bool) -> Vec<u8> {
-    let code = vec![
+/// Writes one word in each of x7 pages in a row from 2^33, and leaves x7 = 0.
+const WRITE_PAGES: [u32; 9] = [
+    // x6 = 2^33, x28 = a page's 2^18 bytes.
+    0x0010_0313, // addi x6, x0, 1
+    0x0213_1313, // slli x6, x6, 33
+    0x0010_0e13, // addi x28, x0, 1
+    0x012e_1e13, // slli x28, x28, 18
+    // while x7 != 0 { [x6] = x28; x6 += x28; x7 -= 1 }
+    0x0003_8a63, // beq x7, x0, +20
+    0x01c3_3023, // sd x28, 0(x6)
+    0x01c3_0333, // add x6, x6, x28
+    0xfff3_8393, // addi x7, x7, -1
+    0xff1f_f06f, // jal x0, -16
+];
+
+/// A guest of `instructions` instructions that writes one word in each of `n` pages in a row, runs for
+/// 1.2 million cycles, more than one window of a range list, and commits nothing ([`guest_of`]).
+fn long_guest(instructions: usize, sparse: bool, n: u32) -> Vec<u8> {
+    let count = [
+        (n + 0x800) & 0xffff_f000 | 0x3b7,    // lui x7, n's upper bits
+        i(0x13, 0, 7, 7, (n & 0xfff) as i32), // addi x7, x7, n's lower bits
+    ];
+    let code = [
         0x0009_03b7,           // lui x7, 0x90
         i(0x13, 0, 7, 7, -1),  // addi x7, x7, -1
         0xfe03_9ee3,           // bne x7, x0, -4
@@ -53,7 +67,11 @@ fn long_guest(instructions: usize, sparse: bool) -> Vec<u8> {
         i(0x13, 0, 17, 0, 93), // halt
         0x0000_0073,           // ecall
     ];
-    guest_of(code, instructions, sparse)
+    guest_of(
+        [&count[..], &WRITE_PAGES, &code].concat(),
+        instructions,
+        sparse,
+    )
 }
 
 /// A guest that runs `code`, in one loaded segment of `instructions` instructions. What follows its end is
@@ -195,47 +213,61 @@ fn the_largest_runs_prepared_stack_is_in_the_key() {
     );
 }
 
-/// Level 1's plan of the run of `elf` cut in two ranges, as the ranges' prover packs it, with the prepared
-/// roots `from` says.
-fn two_ranges(elf: &[u8], from: PreparedRootsFrom<'_>) -> Result<WhirBlockPlan, String> {
+/// The run of `elf` cut in two ranges, as the ranges' prover packs it: what says level 1's plan of it,
+/// with the prepared roots a source gives. The run is counted once: it holds memory by its pages
+/// ([`each_alone`]).
+fn two_ranges(elf: &[u8]) -> impl Fn(PreparedRootsFrom<'_>) -> Result<WhirBlockPlan, String> {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let options = crate::block_whir::BlockOptions::production();
     let (statement, (map, _), _) =
         crate::block_whir::range_statement_program(elf.into(), &[], &opts, &format, &options, &[1])
-            .map_err(|e| e.to_string())?;
-    let map = map.ok_or("one range")?;
-    let statement = statement.view();
-    crate::lfm::cluster_levels::cluster_plan_from(
-        elf.into(),
-        &opts,
-        &format,
-        statement,
-        from,
-        Some(&map),
-    )
+            .expect("a run of two ranges");
+    let map = map.expect("two ranges");
+    move |from| {
+        let view = statement.view();
+        crate::lfm::cluster_levels::cluster_plan_from(
+            elf.into(),
+            &opts,
+            &format,
+            view,
+            from,
+            Some(&map),
+        )
+    }
 }
 
 /// ★ The prepared stack of a run cut in two ranges is in the key, with the roots a commitment of its
 /// columns has: for a DECODE table as tall as a page, whose stack is the one of a run of one range, and for
-/// taller ones, whose stack is not.
+/// taller ones, whose stack is not. A run of more than 4,096 pages has one stack too, of another set of
+/// dense pages: the pages it writes are no part of it.
 #[test]
 fn a_two_range_runs_prepared_stack_is_in_the_key() {
-    for (instructions, sparse) in [(32_767, false), (32_768, true), (262_144, false)] {
-        let elf = long_guest(instructions, sparse);
+    let cases = [
+        (32_767, false, 0),
+        (32_768, true, 0),
+        (32_768, true, 4_097),
+        (262_144, false, 0),
+    ];
+    let mut dense = Vec::new();
+    for (instructions, sparse, n) in cases {
+        let elf = long_guest(instructions, sparse, n);
         let key = VerifierKey::from_elf(&elf).expect("a key");
-        let of_key = two_ranges(&elf, PreparedRootsFrom::Verifier(KeyMode::Strict(&key)))
-            .unwrap_or_else(|e| panic!("{instructions}: {e}"));
-        let committed = two_ranges(&elf, None.into()).expect("the committed plan");
+        let plan = two_ranges(&elf);
+        let of_key = plan(PreparedRootsFrom::Verifier(KeyMode::Strict(&key)))
+            .unwrap_or_else(|e| panic!("{instructions} {n}: {e}"));
+        let committed = plan(None.into()).expect("the committed plan");
         let stacks = |plan: &WhirBlockPlan| -> Vec<_> {
             let stacks = plan.prepared().iter();
             stacks
                 .map(|p| (p.group, p.tables.clone(), p.roots.clone()))
                 .collect()
         };
-        assert_eq!(stacks(&of_key), stacks(&committed), "{instructions}");
+        assert_eq!(stacks(&of_key), stacks(&committed), "{instructions} {n}");
         assert_eq!(of_key.prepared().len(), 1, "{instructions}");
         let tall_last = of_key.prepared()[0].vars.is_sorted_by(|a, b| a <= b);
         assert!(tall_last, "{instructions}: DECODE is the last of the stack");
+        dense.push(of_key.prepared()[0].tables.len());
     }
+    assert_ne!(dense[1], dense[2], "the count of pages moves the dense set");
 }

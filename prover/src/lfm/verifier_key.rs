@@ -242,8 +242,9 @@ fn prepared_stack(
 
 /// The prepared stack of a proof made as several ranges, whose last range places `tables` as they are
 /// handed out. `None` when that is [`prepared_stack`]'s order too, as in every program of fewer than
-/// 2^15 instructions, whose DECODE is no taller than a page. `None` too when the tables pass one group's
-/// polynomials in this order alone, which aligns DECODE after the pages: no such proof is made.
+/// 2^15 instructions, whose DECODE is no taller than a page. Both orders take the same number of
+/// polynomials, so [`prepared_fit`] answers for this one too: DECODE is aligned after the pages to a
+/// multiple of its height, and a polynomial's size is one.
 fn handed_out_stack(
     elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
@@ -253,13 +254,7 @@ fn handed_out_stack(
     if tables.is_sorted_by(|a, b| height(a) >= height(b)) {
         return Ok(None);
     }
-    let shapes: Vec<_> = tables.iter().map(|t| (t.1.len(), height(t))).collect();
-    let budget = BlockFormat::DEFAULT.group_polys;
-    match crate::block_whir::over_group_budget(&shapes, config.format.stack, budget) {
-        Ok(true) => Ok(None),
-        Ok(false) => stack_as_listed(elf_digest, tag, config, tables.to_vec()).map(Some),
-        Err(e) => Err(format!("the prepared tables: {e:?}")),
-    }
+    stack_as_listed(elf_digest, tag, config, tables.to_vec()).map(Some)
 }
 
 /// The stack of `tables` in their order. Only the shapes and columns enter its column digest.
@@ -390,11 +385,29 @@ impl VerifierKey {
     }
 
     /// Refuses `given` unless it holds exactly this key's prepared stacks: the same inputs, each to
-    /// the same stack and the same roots ([`super::program_key::check`]: this one from the ELF).
+    /// the same stack and the same roots ([`super::program_key::check`]: this one from the ELF). One
+    /// that holds some of them, each as here, and no other is refused as an older build's.
     #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
     pub(crate) fn same_stacks(&self, given: &Self) -> Result<(), String> {
         if self.inputs == given.inputs && self.entries == given.entries {
             return Ok(());
+        }
+        let some = !given.entries.is_empty()
+            && given
+                .inputs
+                .iter()
+                .all(|i| self.inputs.get(i.0) == Some(i.1))
+            && given
+                .entries
+                .iter()
+                .all(|e| self.entries.get(e.0) == Some(e.1));
+        if some {
+            return Err(format!(
+                "the key holds {} of the ELF's {} prepared stacks, each as the ELF gives it: it was \
+                 made by an older build: make it again: refused",
+                given.entries.len(),
+                self.entries.len()
+            ));
         }
         let of_elf = |id: &[u8; 32]| self.entries.contains_key(id);
         Err(format!(
@@ -1321,9 +1334,47 @@ mod tests {
         );
     }
 
+    /// A key that holds some of the ELF's stacks, each right, is refused as an older build's; one with
+    /// another root, another inputs digest or no stack at all is refused as not the ELF's.
+    #[test]
+    fn a_key_short_of_the_elfs_stacks_is_refused_as_an_older_builds() {
+        let digest = |n: u8| blake3::Hash::from_bytes([n; 32]);
+        let key = |stacks: &[(u8, u8, u8)]| {
+            let mut key = VerifierKey::new(b"an ELF");
+            for &(inputs, stack, root) in stacks {
+                let roots: Vec<Commitment> = vec![core::array::from_fn(|_| root)];
+                key.insert_by_inputs(&digest(inputs), &digest(stack), roots)
+                    .expect("a stack of its own");
+            }
+            key
+        };
+        let elf = key(&[(1, 2, 3), (4, 5, 6)]);
+        elf.same_stacks(&key(&[(4, 5, 6), (1, 2, 3)]))
+            .expect("its own");
+        let said = |given: &[(u8, u8, u8)]| elf.same_stacks(&key(given)).unwrap_err();
+        for one in [(1, 2, 3), (4, 5, 6)] {
+            let e = said(&[one]);
+            assert!(
+                e.contains("1 of the ELF's 2") && e.contains("older build: make it again"),
+                "{e}"
+            );
+        }
+        let others: [&[_]; 4] = [
+            &[(1, 2, 7)],
+            &[(7, 2, 3)],
+            &[(1, 2, 3), (4, 5, 6), (7, 8, 9)],
+            &[],
+        ];
+        for given in others {
+            let e = said(given);
+            assert!(e.contains("are not the ELF's"), "{given:?}: {e}");
+        }
+    }
+
     /// N1 (D-ROUTE2-FIXED-ADMISSION section 3, the key miss): a key built from the ELF ALONE
-    /// (`CENSUS_ELF`) holds two entries, its one set of dense pages in two orders, and finds each census proof's (`CENSUS_FILES`) prepared
-    /// stack by its inputs (no column built, no host commit), and the keyed verifier accepts. Prints
+    /// (`CENSUS_ELF`) holds two entries, its one set of dense pages in two orders, and finds each
+    /// census proof's (`CENSUS_FILES`) prepared stack by its inputs (no column built, no host commit),
+    /// and the keyed verifier accepts. Prints
     /// `N1KEY` with the warm median of the plan's `plan base fixed columns` part (`N1_ITERS` runs).
     #[test]
     #[ignore = "N1: needs CENSUS_ELF + CENSUS_FILES; verifies census proofs; box CPU"]
