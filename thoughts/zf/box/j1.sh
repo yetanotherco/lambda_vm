@@ -28,14 +28,14 @@ build)
   touch crypto/math-cuda/build.rs
   cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-2.log" 2>&1 || { tail -30 "$LG/build-2.log"; echo "VERDICT: BUILD 2 FAILED"; exit 6; }
   cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1"
-  "$SELF" package; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
+  bash "$SELF" package; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
   ;;
 again)
   # A change of the harness alone: the programs of the last `build` stay in the tree.
   cd "$SRC"; [ "$(grep -c scratch crypto/math-cuda/zc_programs/SELECT)" -eq 4 ] || { echo "VERDICT: NO PROGRAMS"; exit 6; }
   cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-3.log" 2>&1 || { tail -30 "$LG/build-3.log"; echo "VERDICT: BUILD 3 FAILED"; exit 6; }
   cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1.new" && mv "$W/bin/cli-j1.new" "$W/bin/cli-j1"
-  "$SELF" package; echo "VERDICT: BUILT"
+  bash "$SELF" package; echo "VERDICT: BUILT"
   ;;
 package)
   rm -rf "$W/pkg"; mkdir -p "$W/pkg"
@@ -45,7 +45,7 @@ run)
   mode=$2; b=$3; tag=$mode-$b-$(date -u +%H%M%S)
   idle
   rm -f "$W/out/$b.proof"
-  LAMBDA_VM_J1=$mode LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove-program "$W/pkg/c4.pkg" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --time > "$LG/$tag.log" 2>&1 && rc=0 || rc=$?
+  LAMBDA_VM_J1=$mode LAMBDA_VM_J1_CUT=$W/cut/cut_$b.bin LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove-program "$W/pkg/c4.pkg" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --time > "$LG/$tag.log" 2>&1 && rc=0 || rc=$?
   grep -a "^G0 LEVEL 1\|^G2 PROVE prep Digested\|^J1 " "$LG/$tag.log" | cut -c1-420 || true
   own=$(grep -ao "^G0 LEVEL 1: .* prove [0-9.]*" "$LG/$tag.log" | grep -o "[0-9.]*$" || echo none)
   echo "VERDICT: rc $rc block $b own level 1 $own s · log $LG/$tag.log"
