@@ -271,6 +271,32 @@ fn finish_only_slots(kind: &str) -> Option<usize> {
     slots.filter(|_| !elsewhere)
 }
 
+/// The most groups a run may take in the slot plan for its call tables and the page group
+/// ([`leaves_slots`]). Past it the slot groups cost more than they save: each brings level 1 some
+/// 250 k instructions before it holds a table, 48 M for this many, or 20 to 30 GiB of the host's
+/// memory, where an ordinary group takes tens of the same tables. No mainnet block of 2,224 comes
+/// near: 7 is the most. Nor do 60 M gas of BLAKE2b rounds, at 115. Blocks full of SHA-256 calls do.
+pub(crate) const MOST_CALL_GROUPS: usize = 192;
+
+/// Whether a run with `tables`, as [`surely_past`] takes them, is packed the ordinary way from its
+/// first call table on. A rule on the counts of its call tables alone, the other kinds passed over:
+/// the header states them before a table is built, and a block has them whatever machine proves it.
+/// The packer, the early statement, the count of a run and the memory forecast all ask it here.
+/// The verifier does not: it takes the groups from the statement, and labels each by what it holds.
+pub(crate) fn leaves_slots<'a>(tables: impl IntoIterator<Item = (&'a str, usize)>) -> bool {
+    let calls = tables.into_iter().filter(|&(kind, _)| {
+        let mut calls = crate::call_tables::CallTable::ALL.iter();
+        calls.any(|call| call.name() == kind)
+    });
+    surely_past(MOST_CALL_GROUPS, calls)
+}
+
+/// [`leaves_slots`] of a run's tables by their AIRs' names, in AIR order.
+pub(crate) fn names_leave_slots<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let kinds: Vec<String> = names.into_iter().map(kind_of).collect();
+    leaves_slots(kinds.iter().map(|kind| (kind.as_str(), 1)))
+}
+
 /// Whether the slot plan is CERTAIN to pass `max` groups on a run that holds `tables`, each a kind
 /// and its number of tables, in the order the packer meets them. The packer's own machine is
 /// replayed on the kinds only a finish group takes, every table as small as a table gets. A finish
@@ -4306,6 +4332,22 @@ mod tests {
             (MAXP as u128) << multilinear::whir_chain::StackVars::WIDEST,
             1u128 << 29
         );
+    }
+
+    /// ★ Only call tables take a run out of the slot plan, and only past the threshold.
+    #[test]
+    fn a_run_leaves_the_slot_plan_by_its_call_tables_alone() {
+        let most = MOST_CALL_GROUPS;
+        // One group a table, and the page group: 1 + most tables pass it by one.
+        for (tables, leaves) in [(most - 1, false), (most, true)] {
+            assert_eq!(leaves_slots([("SHA256_ROUND", tables)]), leaves, "{tables}");
+            let run = [("MUL", 900), ("SHA256_ROUND", tables), ("KECCAK_W", 900)];
+            assert_eq!(leaves_slots(run), leaves, "{tables}");
+        }
+        // BLAKE2b's round tables, two a group: the most of a 60 M gas block stay.
+        assert!(!leaves_slots([("BLAKE2B", 1), ("BLAKE2B_ROUND", 229)]));
+        assert!(leaves_slots([("BLAKE2B", 1), ("BLAKE2B_ROUND", 2 * most)]));
+        assert!(!leaves_slots([("MUL", 900), ("EQ", 900), ("CPU", 900)]));
     }
 
     /// ★ The slot plan is said to pass a cap only when the packer's own machine passes it on the

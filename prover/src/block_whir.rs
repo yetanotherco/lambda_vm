@@ -6389,8 +6389,9 @@ impl<'a> Packer<'a, '_> {
         }
     }
 
-    /// Route 2's group-cap choice, made once, when the run's AIRs (one per table) are set: whether
-    /// the slot plan must pass [`BLOCK_MAX_GROUPS`]. A lower bound on its finish groups: a finish
+    /// Route 2's choice of the packing, made once, when the run's AIRs (one per table) are set:
+    /// whether its call tables leave the slot plan ([`slot_plan::leaves_slots`]), or it must pass
+    /// [`BLOCK_MAX_GROUPS`]. For the second, a lower bound on its finish groups: a finish
     /// kind with `c` slots a group needs `ceil(n / c)` groups for its `n` tables. The groups sent
     /// so far, that bound and the page group past the cap: the rest leaves the slot plan.
     fn slot_past_cap(&mut self) -> bool {
@@ -6402,11 +6403,25 @@ impl<'a> Packer<'a, '_> {
         if slot.decided {
             return false;
         }
+        // At the first table of the rest, after every streamed one: what was sent before is then
+        // the same whenever the AIRs came.
+        let first = slot.pending.first().and_then(|&id| slot.items[id].as_ref());
+        if !first.is_some_and(|item| matches!(item.key, Key::Air(_))) {
+            return false;
+        }
         let run_airs = slot.run_airs;
         let Some(airs) = run_airs.get() else {
             return false;
         };
         slot.decided = true;
+        if slot_plan::names_leave_slots(airs.air_refs().iter().map(|air| air.name())) {
+            eprintln!(
+                "ROUTE2 SLOT FALLBACK: up front · {sent} groups sent, the call tables take more than {} \
+                 slot groups · the rest packed the ordinary way",
+                slot_plan::MOST_CALL_GROUPS
+            );
+            return true;
+        }
         let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
         for air in airs.air_refs() {
             *counts.entry(slot_plan::kind_of(air.name())).or_default() += 1;
@@ -6828,6 +6843,12 @@ pub(crate) fn estimate_groups(
         true,
     );
     if slots {
+        if slot_plan::names_leave_slots(tables.iter().map(|table| table.name.as_str())) {
+            return Err(Error::InvalidTableCounts(format!(
+                "a block takes at most {} slot {GROUP_CAP_REFUSAL} more by its call tables",
+                slot_plan::MOST_CALL_GROUPS
+            )));
+        }
         plan = plan.with_slot();
     }
     let indices: std::collections::HashMap<_, _> = tables
@@ -7103,6 +7124,10 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
         }
         // The packer's run: every streamed chunk, then the rest in the order
         // it hands them on (a streamed chunk's slot reaches no packer).
+        if ROUTE2_SLOT_GROUPS && slot_plan::names_leave_slots(rest.names.iter().map(String::as_str))
+        {
+            return Err("the call tables leave the slot plan, which this replays".into());
+        }
         let names: std::collections::HashMap<String, usize> = rest
             .names
             .iter()
@@ -10244,7 +10269,7 @@ fn prove_streamed_on_host<'a>(
                     let cycles = cycles.saturating_add(window as u64);
                     let work = header.map_or_else(
                         || regen::Workload::cycles(cycles),
-                        |header| regen::Workload::of(cycles, header, packing, format.max_groups),
+                        |header| regen::Workload::of(cycles, header, packing),
                     );
                     #[cfg(all(test, feature = "cuda"))]
                     memory_plan_card_tests::note(work);

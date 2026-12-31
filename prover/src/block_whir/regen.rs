@@ -606,17 +606,11 @@ impl Workload {
     }
 
     /// The counts of a finish's `header`, over a run of `cycles` packed as `packing`
-    /// says. A run whose slot plan is certain to pass `max_groups` is costed as packed
-    /// the ordinary way, since that is how it is proved in the end.
-    pub(super) fn of(
-        cycles: u64,
-        header: &RestHeader,
-        packing: super::SlotPacking,
-        max_groups: usize,
-    ) -> Self {
+    /// says. A run whose call tables leave the slot plan is costed as packed the ordinary
+    /// way ([`super::slot_plan::leaves_slots`], which the packer asks too).
+    pub(super) fn of(cycles: u64, header: &RestHeader, packing: super::SlotPacking) -> Self {
         let ordinary = super::ROUTE2_SLOT_GROUPS
-            && (packing == super::SlotPacking::Ordinary
-                || calls_surely_past(max_groups, &header.call_counts));
+            && (packing == super::SlotPacking::Ordinary || calls_leave_slots(&header.call_counts));
         Self {
             cycles,
             tables: TableCost::of(header, ordinary),
@@ -624,14 +618,14 @@ impl Workload {
     }
 }
 
-/// Whether the call tables alone, `[id, tables]` a kind in AIR order, take the slot plan
-/// past `max` groups ([`super::slot_plan::surely_past`]).
-fn calls_surely_past(max: usize, calls: &[[u64; 2]]) -> bool {
+/// [`super::slot_plan::leaves_slots`] of a header's call tables, `[id, tables]` a kind in AIR
+/// order.
+fn calls_leave_slots(calls: &[[u64; 2]]) -> bool {
     let calls = calls.iter().filter_map(|&[id, tables]| {
         let kind = CallTable::from_id(id)?;
         Some((kind.name(), usize::try_from(tables).ok()?))
     });
-    super::slot_plan::surely_past(max, calls)
+    super::slot_plan::leaves_slots(calls)
 }
 
 /// What the walk's forecast keeps above its fit.
@@ -1723,19 +1717,16 @@ fn header_of(tables: &str, pages: usize) -> RestHeader {
     }
 }
 
-/// ★ A header is forecast on the packing its run is proved in. Four blocks of SHA-256 calls
-/// pass the group cap, the last two by their round tables alone, and are packed the ordinary
-/// way: each is admitted on the smallest host that holds its forecast, where a slot plan's
-/// price of 341 to 462 GiB refused it. One of 256 byte calls stays under the cap, with 891
-/// groups: it keeps the slot plan's price, and takes the other only when its run is already
-/// in its second packing.
+/// ★ A header is forecast on the packing its run is proved in. Blocks of SHA-256 calls whose
+/// call tables leave the slot plan are packed the ordinary way: each is admitted on the
+/// smallest host that holds its forecast, where a slot plan's price refused it.
 #[test]
 fn a_header_is_forecast_on_the_packing_its_run_is_proved_in() {
     use super::SlotPacking::{Ordinary, Plan};
     let gib = 1u64 << 30;
     let forecast = |cycles, tables, pages, packing, pool: u64| {
         let header = header_of(tables, pages);
-        let work = Workload::of(cycles, &header, packing, super::BLOCK_MAX_GROUPS);
+        let work = Workload::of(cycles, &header, packing);
         tables_hold(work, pool * gib, pool * gib) as f64 / GIB
     };
     for (name, cycles, tables, pages, limit, peak) in [
@@ -1797,11 +1788,47 @@ fn a_header_is_forecast_on_the_packing_its_run_is_proved_in() {
         );
         assert!(slots > 330 * gib, "{name}: in slot groups");
     }
-    let tables = "BRANCH 9, BSWAP64 2, BYTEWISE 11, COPY_W 5, CPU 133, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 8, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 9, MEMW_R 3, MEMW_W 11, MEM_LOAD2W 2, MEM_LOAD8 25, MEM_LOADW 5, MEM_STORE2W 3, MEM_STORE8 20, MEM_STOREW 3, MUL 1, SHA256 8, SHA256_ROUND 485, SHA256_SCHEDULE 364, SHIFT 9";
-    let slots = forecast(278_921_216, tables, 61, Plan, 26);
-    assert!((224.0..225.5).contains(&slots), "{slots:.2}");
-    let again = forecast(278_921_216, tables, 61, Ordinary, 26);
-    assert!(again < 80.0, "{again:.2}");
+}
+
+/// ★ The packer and the forecast take the same packing, on both sides of the threshold: a run of
+/// 191 or 192 groups by the replay stays in the slot plan, one of 193 leaves it. The packer reads
+/// its tables' AIRs, the forecast the header.
+#[test]
+fn the_packer_and_the_forecast_leave_the_slot_plan_together() {
+    use super::SlotPacking::{Ordinary, Plan};
+    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
+    let program = Elf::load(&elf).expect("the ELF loads");
+    for (rounds, schedules, leaves) in [(110, 81, false), (110, 82, false), (110, 83, true)] {
+        let tables = format!(
+            "CPU 7, KECCAK_RND 20, LT 2, MUL 9, DVRM 9, ECDAS 2, SHA256 1, SHA256_ROUND {rounds}, SHA256_SCHEDULE {schedules}, SHA256_K 1"
+        );
+        let header = header_of(&tables, 60);
+        let airs = crate::test_utils::word_airs(
+            &program,
+            &stark::proof::options::ProofOptions::default_test_options(),
+            &header.table_counts,
+            vec![4; header.table_counts.cpu],
+            &[],
+            header.word_counts,
+            &[],
+            &header.call_counts,
+        );
+        let names = airs.air_refs();
+        let names = names.iter().map(|air| air.name());
+        assert_eq!(
+            super::slot_plan::names_leave_slots(names),
+            leaves,
+            "{tables}"
+        );
+        let level1 = |packing| Workload::of(1 << 26, &header, packing).tables.level1;
+        let slots = cost_of(&tables.replace(", SHA256_K 1", ""), 60).level1;
+        assert!(level1(Ordinary) < slots);
+        assert_eq!(
+            level1(Plan),
+            if leaves { level1(Ordinary) } else { slots },
+            "{tables}"
+        );
+    }
 }
 
 /// ★ The replay of the group count rests on one property: a run's call tables reach the
