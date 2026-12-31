@@ -25,16 +25,18 @@ pub(crate) const MOST_LEAVES: usize = 7_000_000;
 const BATCH_LEAVES: usize = 1 << 20;
 const BATCH_LEAVES_A_THREAD: usize = 1 << 16;
 
-/// A group's leaves, at the least of what blocks and heavy runs have on average (36 to 120 thousand).
+/// A group's leaves, at the least of what blocks and heavy runs have on average (36 to 120 thousand),
+/// and a table's, under what statements of thousands of small tables have (1,700 to 2,850).
 const LEAVES_A_GROUP: usize = 30_000;
+const LEAST_LEAVES_A_TABLE: usize = 1_500;
 
 /// How a program is walked: which way, never the verdict.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     /// The most leaves a walk holds at once.
     pub(crate) most: usize,
-    /// Whether a whole walk is begun, to be given up past `most`; not where the groups are sure enough to
-    /// have more.
+    /// Whether a whole walk is begun, to be given up past `most`; not where the groups or their tables are
+    /// sure enough to have more.
     pub(crate) begin_whole: bool,
     /// About how many leaves a batch has.
     pub(crate) batch: usize,
@@ -52,10 +54,12 @@ pub(crate) fn limits(plan: &WhirBlockPlan, of: PartsOf, workers: usize) -> Resul
         PartsOf::Closed => MOST_LEAVES,
         _ => MOST_LEAVES / plan.partition().num_leaves().max(1),
     };
-    let groups = plan.s2_groups_of(of)?.len();
+    let groups = plan.s2_groups_of(of)?;
+    let tables: usize = groups.iter().map(|&g| plan.tables_of_group(g)).sum();
+    let least = (groups.len() * LEAVES_A_GROUP).max(tables * LEAST_LEAVES_A_TABLE);
     Ok(Limits {
         most,
-        begin_whole: groups.saturating_mul(LEAVES_A_GROUP) <= most,
+        begin_whole: least <= most,
         batch: BATCH_LEAVES.max(workers.saturating_mul(BATCH_LEAVES_A_THREAD)),
     })
 }
