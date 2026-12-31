@@ -647,6 +647,9 @@ fn w_leaf_cover(
     rounds: Option<u8>,
     i: usize,
 ) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    if OWN_TIERS.get() {
+        return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
+    }
     match super::cluster_levels::w_list_file()? {
         None => Ok(super::wlfm::canon_tiers::Mode::Tier(i)),
         Some(file) => cover_in(file, "range leaf", rows, levers, rounds, i),
@@ -761,6 +764,33 @@ pub(crate) fn level1_needs(
     tier_needs("level 1", &rows, &levers, level_rounds(plan))
 }
 
+/// [`tier_needs`] of a range leaf of rows by chip `rows`.
+#[cfg(all(
+    test,
+    feature = "designb-v3",
+    not(feature = "blake2b-320"),
+    not(feature = "test-security")
+))]
+pub(crate) fn range_leaf_needs(
+    rows: [usize; super::compiler::NUM_CHIPS],
+    rounds: Option<u8>,
+) -> Result<super::designb_tier::TierNeeds, String> {
+    let width = super::compiler::emit_rows(&[], 0, 0).into_array();
+    let rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: false,
+        lean_tail: level_lean_tail(1),
+        real: rows,
+        width: width.map(|group| group.width),
+    };
+    let kind = ChainKind::Bound([0; std::mem::size_of::<multilinear::whir_commit::Commitment>()]);
+    let last = known_last(LevelStop::DEFAULT, 1);
+    let (_, levers) = level_format(1, LastLevel::pinned(), kind, last);
+    tier_needs("range leaf", &rows, &levers, rounds)
+}
+
+/// How [`cover_in`] says that a level has no entry: any other refusal of it is a fault of the files.
+pub(crate) const NO_ENTRY: &str = "no entry covers its rows";
+
 /// [`tier_cover`]'s rule on `file` for the level named `what`.
 fn cover_in(
     file: &super::designb_tier::TierFile,
@@ -793,7 +823,7 @@ fn cover_in(
     let needs = tier_needs(what, rows, levers, rounds)?;
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
-            "{what}'s tier is not in the release's tier file and no entry covers its rows \
+            "{what}'s tier is not in the release's tier file and {NO_ENTRY} \
              ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)

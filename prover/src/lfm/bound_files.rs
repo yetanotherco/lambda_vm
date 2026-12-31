@@ -189,25 +189,31 @@ pub(crate) fn bind(
     }
 }
 
+#[cfg(test)]
+const CHILD: &str = "BOUND_FILES_CHILD";
+
+/// The process [`alone`] runs the test `name` in.
+#[cfg(test)]
+pub(crate) fn child(name: &str, vars: &[(&str, &std::ffi::OsStr)]) -> std::process::Command {
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+    for (_, env) in FILES {
+        run.env_remove(env);
+    }
+    run.args([name, "--exact", "--nocapture", "--include-ignored"])
+        .env(CHILD, "1")
+        .envs(vars.iter().copied());
+    run
+}
+
 /// Runs the test of path `name` in a process of its own with `vars` set and no other release word,
 /// and requires it to pass; `true` in that process, where the test goes on. A source is decided once
 /// a process, so each case needs one.
 #[cfg(test)]
 pub(crate) fn alone(name: &str, vars: &[(&str, &std::ffi::OsStr)]) -> bool {
-    const CHILD: &str = "BOUND_FILES_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
-    for (_, env) in FILES {
-        run.env_remove(env);
-    }
-    let out = run
-        .args([name, "--exact", "--nocapture", "--include-ignored"])
-        .env(CHILD, "1")
-        .envs(vars.iter().copied())
-        .output()
-        .unwrap();
+    let out = child(name, vars).output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && said.contains("1 passed"),

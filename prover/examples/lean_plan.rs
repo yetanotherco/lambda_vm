@@ -1032,6 +1032,46 @@ fn main() {
                 t.elapsed().as_secs_f64()
             );
         }
+        #[cfg(feature = "designb-v3")]
+        Some("two-cards") => {
+            // The VM's own files for two cards (`lfm/ladder.rs`), an entry a process:
+            // `lean_plan two-cards wrap <index|count> <out file>`: entry <index> of the list, the smallest
+            // first, a list of that one entry; `count` prints how many there are, and their leaves' rows.
+            // `lean_plan two-cards pair <list> <index|count> <out file>`: the same of the pair file, from the
+            // whole list. A pair whose chain needs a fifth level has no entry: it says so, writes none.
+            // Then `tiermerge <file> new <entries>` for each.
+            let builder = lean_plan::TwoCardBuilder::new().expect("the sizes");
+            let t = std::time::Instant::now();
+            let secs = || t.elapsed().as_secs_f64();
+            let index = |i: usize| args[i].parse::<usize>().expect("an index");
+            match (args[2].as_str(), args.get(4).map(String::as_str)) {
+                ("wrap", _) if args[3] == "count" => {
+                    let rows = builder.rows();
+                    println!("LIST {} rows {rows:?}", rows.len());
+                }
+                ("wrap", Some(out)) => {
+                    let (rows, file) = builder.wrap(index(3)).expect("the wrap builds");
+                    std::fs::write(out, &file).expect("the entry writes");
+                    println!("WRAP {} rows {rows:?} in {:.1}s", args[3], secs());
+                }
+                ("pair", Some(at)) => {
+                    let list = std::fs::read(&args[3]).expect("the list reads");
+                    if at == "count" {
+                        let rows = lean_plan::TwoCardBuilder::shape_rows(&list).expect("a list");
+                        println!("PAIRS {} rows of the shapes {rows:?}", rows.len().pow(2));
+                        return;
+                    }
+                    let out = args.get(5).expect("an out file");
+                    let (rows, file) = builder.pair(&list, index(4)).expect("the pair builds");
+                    match file {
+                        Some(file) => std::fs::write(out, &file).expect("the entry writes"),
+                        None => println!("PAIR {at} LEFT OUT: its chain needs a fifth level"),
+                    }
+                    println!("PAIR {at} rows {rows:?} in {:.1}s", secs());
+                }
+                _ => panic!("two-cards wrap <index> <out file> | pair <list> <index> <out file>"),
+            }
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <old file|new> <in>...`: one tier file of shards' files. Of
             // a rebuild (`tierrebuild`): the old file, whose keys the merged one must have, every

@@ -144,24 +144,29 @@ pub(crate) fn excess(
 /// 2^(k/8) in thousandths.
 const EIGHTHS: [usize; 8] = [1000, 1091, 1189, 1297, 1414, 1542, 1682, 1834];
 
-/// Sizes for any mix of tables, by rows a chip: a run of so many groups with 3 or 4 polynomials each and
-/// 2/8 or 5/8 of the tables' part that goes with that many groups. The groups go up in steps of 2^(1/8)
-/// to 256, then of 2^(1/4) to the cap.
-fn coarse_sizes() -> Vec<Rows> {
+/// Sizes for any mix of tables, by rows a chip: for 2^(step/8) groups, each of `steps` up to the cap, a run
+/// of that many groups with so many polynomials each and so many eighths of the tables' part that goes with
+/// them, for each of `mixes`.
+fn sizes_by_groups(steps: impl Fn(usize) -> bool, mixes: &[(usize, usize)]) -> Vec<Rows> {
     let mut out = Vec::new();
-    for step in (0..=8 * BLOCK_MAX_GROUPS.ilog2() as usize).filter(|s| *s <= 64 || s % 2 == 0) {
+    for step in (0..=8 * BLOCK_MAX_GROUPS.ilog2() as usize).filter(|s| steps(*s)) {
         let groups = EIGHTHS[step % 8] << (step / 8);
-        for polynomials in [3, 4] {
-            for eighths in [2, 5] {
-                out.push(std::array::from_fn(|c| {
-                    let group = PARTS.group[c] + polynomials * PARTS.polynomial[c];
-                    let tables = PARTS.tables[c] * eighths / 8 * groups / BLOCK_MAX_GROUPS;
-                    PARTS.once[c] + (group * groups + tables) / 1000
-                }));
-            }
+        for (polynomials, eighths) in mixes {
+            out.push(std::array::from_fn(|c| {
+                let group = PARTS.group[c] + polynomials * PARTS.polynomial[c];
+                let tables = PARTS.tables[c] * eighths / 8 * groups / BLOCK_MAX_GROUPS;
+                PARTS.once[c] + (group * groups + tables) / 1000
+            }));
         }
     }
     out
+}
+
+/// The one-card sizes for any mix of tables: 3 or 4 polynomials a group and 2/8 or 5/8 of the tables' part.
+/// The groups go up in steps of 2^(1/8) to 256, then of 2^(1/4) to the cap.
+fn coarse_sizes() -> Vec<Rows> {
+    let steps = |s| s <= 64 || s % 2 == 0;
+    sizes_by_groups(steps, &[(3, 2), (3, 5), (4, 2), (4, 5)])
 }
 
 /// Sizes where Ethereum blocks lie, on the rungs the format cuts a level's tables to
@@ -211,6 +216,47 @@ pub(crate) fn sizes() -> Vec<Rows> {
     out
 }
 
+/// The [`block_sizes`], by place, that the two-card list leaves out: those whose wrap's shape at most two
+/// sizes of the list have. Each of the 14 shapes would add about 100 pairs to the pair file to spare a few
+/// halves some padding. `two_card_rare_sizes` checks them.
+const TWO_CARD_RARE: [usize; 20] = [
+    69, 75, 248, 249, 483, 643, 644, 657, 658, 661, 662, 722, 731, 737, 738, 747, 748, 752, 753,
+    754,
+];
+
+/// The sizes the two-card list has an entry for, by rows a chip of ONE card's level 1, a range leaf, which
+/// verifies its own groups and reads the roots of all: for any mix of tables a size each time the groups
+/// double, and the one-card sizes for Ethereum blocks but the rare ones. A leaf has a public word more than a
+/// whole run, its share of the sum.
+///
+/// The list ends where two cards do: a size is in it only if its wrap joins the smallest one within four
+/// levels, the most the pair file states. The next one, [`TWO_CARD_GROUPS_END`] groups, does not, nor does
+/// [`MOST_ROWS`]. A leaf that no size has room for in every chip has no entry, and its block is to be proved
+/// on one card. `sizes_past_the_two_card_list_join_nothing` checks the end. No test that runs by itself does:
+/// run it by hand after any change of how a wrap or a join is built.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn two_card_sizes() -> Vec<Rows> {
+    let kept = |(i, rows)| (!TWO_CARD_RARE.contains(&i)).then_some(rows);
+    let mut out = sizes_by_groups(
+        |s| s % 8 == 0 && 1 << (s / 8) < TWO_CARD_GROUPS_END,
+        TWO_CARD_MIX,
+    );
+    out.extend(block_sizes().into_iter().enumerate().filter_map(kept));
+    for rows in &mut out {
+        rows[PUBLIC] = LEAF_PUBLIC;
+    }
+    out
+}
+
+/// The groups, a power of two, of the first size for any mix of tables past the two-card list.
+const TWO_CARD_GROUPS_END: usize = 1024;
+
+/// The polynomials a group and the eighths of the tables' part of those sizes.
+const TWO_CARD_MIX: &[(usize, usize)] = &[(4, 5)];
+
+/// A range leaf's public words: the four of a whole run's level 1 and the leaf's share of the sum.
+const LEAF_PUBLIC: usize = PARTS.once[PUBLIC] + 1;
+
 /// The VM's files, each with its digest ([`TierFile::digest`]).
 const FILES: [(ProofCompression, &[u8], [u8; 32]); 4] = [
     (
@@ -250,6 +296,72 @@ const FILES: [(ProofCompression, &[u8], [u8; 32]); 4] = [
         ],
     ),
 ];
+
+/// The VM's own files for a proof made on two cards, at compression 3: the list, an entry a size of
+/// [`two_card_sizes`] with the wrap over it, and the pair file, an entry an ordered pair of the list's
+/// distinct wrap shapes with the chain above the two. Each with its digest. The pair file's rule names the
+/// list's digest too.
+struct TwoCardFiles {
+    list: (&'static [u8], [u8; 32]),
+    pairs: (&'static [u8], [u8; 32]),
+}
+
+const TWO_CARDS: TwoCardFiles = TwoCardFiles {
+    list: (
+        include_bytes!("ladder/two-cards-3.list"),
+        [
+            0x4d, 0x4d, 0x18, 0xa5, 0x2b, 0x61, 0xfe, 0xc6, 0xd6, 0x26, 0x71, 0x44, 0x08, 0x2a,
+            0x07, 0xf0, 0xaa, 0xd8, 0xfb, 0x63, 0x50, 0xad, 0xad, 0xf0, 0x49, 0x72, 0x52, 0xbb,
+            0x5b, 0xa5, 0xff, 0x55,
+        ],
+    ),
+    pairs: (
+        include_bytes!("ladder/two-cards-3.pairs"),
+        [
+            0x08, 0x5e, 0xb6, 0x06, 0x46, 0x9a, 0x78, 0x5a, 0xc0, 0xd2, 0xfc, 0x8d, 0x06, 0x9c,
+            0x88, 0x92, 0x9c, 0x9c, 0x22, 0x53, 0xa3, 0x15, 0xce, 0x83, 0x52, 0x84, 0x0d, 0x69,
+            0xdc, 0x6a, 0x06, 0x57,
+        ],
+    ),
+};
+
+/// The pairs the pair file leaves out: their chain needs a fifth level, and its builder makes four. They are of
+/// the two largest leaves, of 234 and 460 tables, and a worker's leaf may have 140 at most: with an entry they
+/// would prove nothing on two cards either. A block whose two leaves give one is to be proved on one card. The pair follows from the two leaves' tiers, so it
+/// is known as soon as both leaves' shapes are, before a leaf is proved.
+#[cfg(test)]
+const TWO_CARD_LEFT_OUT: usize = 3;
+
+/// The bytes of the VM's own list and pair file.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) struct TwoCardBytes {
+    pub(crate) list: &'static [u8],
+    pub(crate) pairs: &'static [u8],
+}
+
+/// The VM's own list and pair file in this build, `None` where [`file`] has none: the one way to their
+/// bytes. They serve a package of any one-card compression: a proof made on two cards has the pair file's
+/// ([`TierFile::range_compression`]).
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn two_card_files() -> Result<Option<TwoCardBytes>, String> {
+    if !is_for_this_build() {
+        return Ok(None);
+    }
+    let TwoCardFiles { list, pairs } = TWO_CARDS;
+    match [list, pairs]
+        .iter()
+        .all(|(b, pin)| TierFile::digest(b) == *pin)
+    {
+        true => Ok(Some(TwoCardBytes {
+            list: list.0,
+            pairs: pairs.0,
+        })),
+        false => {
+            Err("the VM's own two-card files are not the ones this source pins: refused".into())
+        }
+    }
+}
 
 /// What an entry's identity takes from the build's chains besides their schedule. A verifier of another
 /// setting refuses every proof made with these entries.
@@ -335,12 +447,19 @@ pub(crate) fn is_for_this_build() -> bool {
     here() == MADE_FOR
 }
 
-/// The digest of the pins of all the VM's tier files, for the VM key.
+/// The digest of the pins of all the VM's tier files, for the VM key: each with its kind, one card's (1), two
+/// cards' list (2) or pair file (3), and its compression.
 pub(crate) fn digest() -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key("lambda-vm VM tier files v1");
+    let mut hasher = blake3::Hasher::new_derive_key("lambda-vm VM tier files v2");
+    let mut add = |kind: u8, compression: ProofCompression, pin: &[u8; 32]| {
+        hasher.update(&[kind, compression.code()]).update(pin);
+    };
     for (compression, _, pin) in &FILES {
-        hasher.update(&[compression.code()]).update(pin);
+        add(1, *compression, pin);
     }
+    // The two-card files' compression is the pair file's; one list serves any.
+    add(2, ProofCompression::Three, &TWO_CARDS.list.1);
+    add(3, ProofCompression::Three, &TWO_CARDS.pairs.1);
     *hasher.finalize().as_bytes()
 }
 
@@ -510,4 +629,240 @@ fn a_large_programs_run_is_under_the_bound_and_has_an_entry() {
     assert_eq!(excess(&rows, (groups, polynomials, tables)), None);
     let without = (groups - 1, polynomials, tables);
     assert!(excess(&rows, without).is_some(), "{without:?}: {rows:?}");
+}
+
+/// ★ The sizes left out of the two-card list are the ones its rule names: counted with them, at most two
+/// sizes have their wrap's shape. That at least three have each other block size's is
+/// [`the_two_card_files_are_this_sources`]'s. The wraps left out are laid out, nothing committed; the
+/// shapes of the others are the list's.
+#[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
+#[test]
+#[ignore = "lays out 20 wraps, one after the other: about 10 GB"]
+fn two_card_rare_sizes() {
+    use super::cluster_levels::{W_WRAP_PROFILE, WPlanBits, leaf_of_rows, w_wrap_prebuild};
+    use super::designb_tier::{level1_tier, tier_bytes};
+    use super::l1_key::LastShape;
+    let (blocks, bits) = (block_sizes(), WPlanBits::of_format());
+    // Each distinct leaf and its wrap's shape.
+    let list = TierFile::from_bytes(TWO_CARDS.list.0).expect("a list");
+    let entries = list.entries.iter();
+    let mut shape_of: std::collections::BTreeMap<_, _> = entries
+        .map(|e| (tier_bytes(&e.l1), tier_bytes(&e.last)))
+        .collect();
+    let mut rare = Vec::new();
+    for i in TWO_CARD_RARE {
+        let mut rows = blocks[i];
+        rows[PUBLIC] = LEAF_PUBLIC;
+        let leaf = leaf_of_rows(&bits, rows, crate::b2h::from32([0; 32])).unwrap();
+        let (_, pre) = w_wrap_prebuild(&leaf, &bits, W_WRAP_PROFILE).unwrap();
+        let shape = tier_bytes(&LastShape::of(pre.artifacts()));
+        shape_of.insert(tier_bytes(&level1_tier(&leaf.artifacts)), shape.clone());
+        rare.push((i, shape));
+    }
+    for (i, shape) in rare {
+        let sharing = shape_of.values().filter(|s| **s == shape).count();
+        assert!(sharing <= 2, "size {i}: {sharing}");
+    }
+}
+
+/// ★ The two-card list ends where its rule says: the wrap of the next size for any mix of tables, and the
+/// wrap of [`MOST_ROWS`], need a fifth level even beside the smallest wrap.
+#[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
+#[test]
+#[ignore = "builds two wraps past the list: about 88 GB, some minutes"]
+fn sizes_past_the_two_card_list_join_nothing() {
+    use super::cluster_levels::{WList, WPlanBits, leaf_of_rows, w_release_wrap};
+    use super::designb_tier::tier_rows;
+    use super::whir_block::lean_plan::TwoCardBuilder;
+    let list = WList::from_bytes(TWO_CARDS.list.0).expect("a list");
+    let shapes = list.shapes();
+    let smallest = shapes.iter().min_by_key(|e| tier_rows(&e.last)).unwrap();
+    let builder = TwoCardBuilder::new().expect("the sizes");
+    let next = |s: usize| 1 << (s / 8) == TWO_CARD_GROUPS_END && s.is_multiple_of(8);
+    let past = sizes_by_groups(next, TWO_CARD_MIX);
+    assert_eq!(past.len(), 1);
+    for mut rows in past.into_iter().chain([MOST_ROWS]) {
+        rows[PUBLIC] = LEAF_PUBLIC;
+        let bits = WPlanBits::of_format();
+        let leaf = leaf_of_rows(&bits, rows, crate::b2h::from32([0; 32])).unwrap();
+        let (large, _) = w_release_wrap(&bits, &leaf).unwrap();
+        for pair in [[*smallest, &large], [&large, *smallest]] {
+            let entry = builder.pair_entry(&list, pair).unwrap();
+            assert!(entry.is_none(), "{} rows join", tier_rows(&large.last));
+        }
+    }
+}
+
+/// ★ A wrap's entry is a function of its leaf's tables alone: the same for two statements the leaf could
+/// be bound to, and the leaf itself is not.
+#[cfg(all(test, feature = "designb-v3", not(feature = "blake2b-320")))]
+#[test]
+fn an_entry_does_not_depend_on_the_leafs_statement() {
+    use super::cluster_levels::{WPlanBits, leaf_of_rows, w_release_wrap};
+    let bits = WPlanBits::of_format();
+    let [a, b] = [1u8, 2].map(|n| {
+        let leaf = leaf_of_rows(&bits, two_card_sizes()[0], crate::b2h::from32([n; 32])).unwrap();
+        let entry = w_release_wrap(&bits, &leaf).unwrap().0;
+        (leaf.artifacts.program_id, entry)
+    });
+    assert_ne!(a.0, b.0);
+    assert!(a.1 == b.1);
+}
+
+/// ★ The two-card files are the ones their pins name, and hold a pair of the list's wrap shapes an entry but
+/// for the ones left out. In every posture.
+///
+/// Where the build's chains are the files', the identity each entry states is the one a verifier of this
+/// build makes from the entry's shape and closing roots, for every entry: one with a wrong shape, root or
+/// identity is caught here without a level built again. That the roots are the right program's is not.
+#[cfg(all(test, not(feature = "blake2b-320")))]
+#[test]
+fn the_two_card_files_have_their_digests() {
+    let TwoCardFiles { list, pairs } = TWO_CARDS;
+    for (bytes, pin) in [list, pairs] {
+        assert_eq!(TierFile::digest(bytes), pin);
+    }
+    let [list, pairs] = [list.0, pairs.0].map(|b| TierFile::from_bytes(b).expect("a tier file"));
+    assert_eq!((list.first, pairs.first), (1, 2));
+    let mut shapes: Vec<_> = list
+        .entries
+        .iter()
+        .map(|e| super::designb_tier::tier_bytes(&e.last))
+        .collect();
+    shapes.sort();
+    shapes.dedup();
+    assert_eq!(shapes.len().pow(2), pairs.entries.len() + TWO_CARD_LEFT_OUT);
+    if !is_for_this_build() {
+        return;
+    }
+    for (i, e) in list.entries.iter().enumerate() {
+        super::cluster_levels::WList::check_entry(e).unwrap_or_else(|e| panic!("size {i}: {e}"));
+    }
+    let last = ProofCompression::Three.last();
+    let words = super::cluster_levels::range_file_words(true, 2);
+    pairs.holds_words(words).expect("a two-card join's words");
+    for (i, e) in pairs.entries.iter().enumerate() {
+        super::levels::tier_last_artifacts(e, last).unwrap_or_else(|e| panic!("pair {i}: {e}"));
+    }
+}
+
+/// ★ The two-card files are the ones this source makes.
+/// - Every size has its entry in the list and no other is there. At least three entries share the wrap shape
+///   of each size for Ethereum blocks.
+/// - The pair file is this list's and this build's by its rule, and holds every pair of the wraps of sizes for
+///   Ethereum blocks: each pair it leaves out has the wrap of a size for any mix of tables in it. Every
+///   size has a pair with the smallest.
+/// - The smallest entries, built again, are the files': of the list, and of the pairs whose chain ends at
+///   level 3 and at level 4. So is the entry in the middle of the list, and a pair of two shapes, the first
+///   with more than one closing root, as only the largest wraps have.
+///
+/// A file made before a change of the wrap, the join or level 4 is caught here: make both files again.
+#[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
+#[test]
+fn the_two_card_files_are_this_sources() {
+    use super::cluster_levels::{WList, w_pair_key};
+    use super::designb_tier::{TierEntry, tier_bytes, tier_rows};
+    use super::whir_block::lean_plan::TwoCardBuilder;
+    let files = two_card_files().expect("the pinned files");
+    let files = files.expect("this build's");
+    let list = WList::from_bytes(files.list).expect("a list");
+    let pairs = TierFile::from_bytes(files.pairs).expect("a pair file");
+    assert_eq!(pairs.range_compression(), Ok(ProofCompression::Three));
+    let builder = TwoCardBuilder::new().expect("the sizes");
+
+    let mut sizes = std::collections::BTreeMap::new();
+    for rows in two_card_sizes() {
+        let tier = builder.tier(rows);
+        sizes.insert((tier_rows(&tier), tier_bytes(&tier)), ());
+    }
+    let mut entries: Vec<&TierEntry> = list.entries().iter().collect();
+    entries.sort_by_key(|e| (tier_rows(&e.l1), tier_bytes(&e.l1)));
+    let there = entries
+        .iter()
+        .map(|e| (tier_rows(&e.l1), tier_bytes(&e.l1)));
+    assert!(sizes.into_keys().eq(there), "make the list again");
+
+    let mut of_blocks: Vec<&TierEntry> = Vec::new();
+    for (i, mut rows) in block_sizes().into_iter().enumerate() {
+        if TWO_CARD_RARE.contains(&i) {
+            continue;
+        }
+        rows[PUBLIC] = LEAF_PUBLIC;
+        let tier = builder.tier(rows);
+        let of = entries.iter().find(|e| e.l1 == tier).expect("its entry");
+        if of_blocks.iter().any(|e| e.last == of.last) {
+            continue;
+        }
+        let sharing = entries.iter().filter(|e| e.last == of.last).count();
+        assert!(sharing >= 3, "size {i}: {sharing}");
+        of_blocks.push(of);
+    }
+
+    assert!(
+        pairs.rule == builder.pair_rule(&list),
+        "make the pair file again"
+    );
+    let of_pair = |pair: [&TierEntry; 2]| {
+        let key = w_pair_key(&pair.map(|e| e.last.clone()));
+        pairs.lookup(&key).ok()
+    };
+    let shapes = list.shapes();
+    let mut held = 0;
+    for a in &shapes {
+        held += shapes.iter().filter(|b| of_pair([a, b]).is_some()).count();
+    }
+    assert_eq!(held, pairs.entries.len(), "an entry of no pair");
+    assert_eq!(shapes.len().pow(2) - held, TWO_CARD_LEFT_OUT);
+    for a in &of_blocks {
+        assert!(of_blocks.iter().all(|b| of_pair([a, b]).is_some()));
+    }
+    let smallest = shapes.iter().min_by_key(|e| tier_rows(&e.last)).unwrap();
+    for a in &shapes {
+        assert!(of_pair([a, smallest]).is_some() && of_pair([smallest, a]).is_some());
+    }
+
+    for i in [0, entries.len() / 2] {
+        let again = builder.wrap_entry(i).expect("the wrap builds");
+        assert!(again == *entries[i], "entry {i}: make the list again");
+    }
+    // The pairs of a shape with itself, the smallest shapes first.
+    let mut shapes = shapes;
+    shapes.sort_by_key(|e| tier_rows(&e.last));
+    for levels in [3, 4] {
+        let ends = |e: &&&TierEntry| of_pair([**e, **e]).is_some_and(|p| p.levels == levels);
+        let e = shapes.iter().find(ends).expect("a pair of these levels");
+        let again = builder.pair_entry(&list, [*e, *e]);
+        let again = again.expect("the pair builds").expect("its levels");
+        assert!(
+            again == *of_pair([*e, *e]).expect("its entry"),
+            "{levels} levels: make the pair file again"
+        );
+    }
+    let large = shapes.iter().rfind(|e| e.last_roots.len() > 1).unwrap();
+    let pair = [*large, shapes[0]];
+    let again = builder.pair_entry(&list, pair).expect("the pair builds");
+    assert!(
+        again.as_ref() == of_pair(pair),
+        "a pair of two shapes: make the pair file again"
+    );
+}
+
+/// ★ The plan bits the two-card files are made under are those of a two-card statement's plan, whatever the
+/// statement: the pair file's rule states them, and a verifier compares them with its plan's.
+#[cfg(all(test, feature = "designb-v3", not(feature = "blake2b-320")))]
+#[test]
+fn a_two_card_plans_bits_are_the_formats() {
+    use super::cluster_levels::{WPlanBits, cluster_plan_from};
+    use super::designb_host::tests as designb;
+    let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    for spec in ["KECCAK_RND:16:8", "ECDAS:17:32,COPY_W:20:4"] {
+        let statement = designb::listed_statement(elf, spec).expect("a statement");
+        let map = designb::two_card_map(statement.groups.len()).expect("two leaves");
+        let view = statement.view();
+        let plan = cluster_plan_from(elf.into(), &opts, &format, view, None.into(), Some(&map));
+        let plan = plan.expect("a plan");
+        assert_eq!(WPlanBits::of(&plan), WPlanBits::of_format(), "{spec}");
+    }
 }

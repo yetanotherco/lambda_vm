@@ -1923,91 +1923,132 @@ fn prove_as<'a>(
             .copied()
             .ok_or_else(|| wire::invalid("group disagrees with authenticated assignment"))
     };
-    let local_owned = own_commits()?;
-    clock.mark("own-commits-joined");
-    for (group, committed) in &local_owned {
-        let (_, roots, answers, prepared, _) = &shapes[*group];
-        let receipt =
-            committed.replica_receipt(prepared.map_or_else(Vec::new, |p| p.roots.to_vec()));
-        if receipt.roots.len() != *roots || receipt.answers.len() != *answers {
-            return Err(fail("coordinator range commitment has the wrong shape"));
-        }
-        slots[*group] = Slot::Committed(receipt);
-    }
-    let commit = Phase {
-        name: "commit",
-        reply: Kind::Committed,
-        end: Kind::CommittedAll,
-        duration: wire::remaining(*commit_deadline).map_err(fail)?,
-        peers,
-        attempt,
-    };
-    clock.mark("wait-receipts");
-    // A test's admission order: every frame held until the phase ends, then
-    // admitted by peer, forward or reversed.
-    #[cfg(test)]
-    let held_order = ADMIT_ORDER.with(std::cell::Cell::get);
-    #[cfg(test)]
-    let mut held: Vec<(usize, Kind, AlignedVec)> = Vec::new();
-    let mut admit = |id: usize, _: Kind, bytes: &AlignedVec| -> WireResult<()> {
-        let CommitReply {
-            group,
-            descriptor,
-            receipt,
-        } = wire::decode(bytes)?;
-        let group = place(id, group)?;
-        check_owner(id, group, descriptor)?;
-        if !std::mem::replace(&mut receipts_from[id], true) {
-            clock.mark(format_args!("first-receipt-W{id}"));
-            #[cfg(test)]
-            RECEIPT_ORDER.with(|order| order.borrow_mut().push(id));
-        }
-        if !matches!(slots[group], Slot::Assigned) {
-            return Err(wire::invalid("duplicate commit reply"));
-        }
-        let (range, roots, answers, prepared, _) = &shapes[group];
-        if receipt.roots.len() != *roots
-            || receipt.answers.len() != *answers
-            || receipt.prepared_roots != prepared.map_or(&[][..], |p| p.roots)
-            || receipt.local_digests != buses.map_or(&[][..], |_| &digests[range.clone()])
-        {
-            return Err(wire::invalid(
-                "commit receipt disagrees with derived roots, digests or counts",
-            ));
-        }
-        slots[group] = Slot::Committed(receipt);
-        Ok(())
-    };
-    commit
-        .run(
-            |_, _, _| Ok(()),
-            |id, kind, bytes| {
-                #[cfg(test)]
-                if held_order.is_some() {
-                    held.push((id, kind, bytes.clone()));
-                    return Ok(());
-                }
-                admit(id, kind, bytes)
-            },
-        )
-        .map_err(peer_io)?;
-    #[cfg(test)]
-    if let Some(bytes) = HELD_ASSIGN.with(|held| held.borrow_mut().take()) {
-        for (id, peer) in peers.iter().enumerate() {
-            peer.write_frame(*commit_deadline, Kind::Assign, attempt, &bytes)
+    // Whether two cards can prove this block at all, asked beside every machine's commits and answered before
+    // Bind: before anything is opened or a leaf is proved.
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+    let has_entries = || {
+        let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
+        let Some(map) = map else {
+            return Ok(());
+        };
+        let roots = Some(prepared_roots.as_slice()).into();
+        let leaves =
+            cluster_levels::cluster_plan_from(program, opts, format, statement, roots, Some(&map))
                 .map_err(fail)?;
-            clock.mark(format_args!("assign-sent-W{id}"));
+        clock.mark("leaf-entries-planned");
+        let groups = leaf_group_counts(&leaves, owners.len());
+        let too_large = |leaf: usize, tables| {
+            let of_worker = owners[leaf] < peers.len();
+            (of_worker && !within_worker_leaf_cap(tables, groups[leaf])).then(|| {
+                format!(
+                    "leaf {leaf}: a worker's leaf of {tables} tables (at most {} for {} groups)",
+                    max_worker_leaf_tables(groups[leaf]),
+                    groups[leaf]
+                )
+            })
+        };
+        let missing = cluster_levels::no_two_card_entries(&leaves, too_large).map_err(fail)?;
+        clock.mark("leaf-entries-found");
+        match missing {
+            Some(why) => Err(Error::OneCard(why)),
+            None => Ok(()),
         }
-        HELD_ASSIGN_SENT.with(|sent| sent.set(peers.len()));
-    }
-    #[cfg(test)]
-    if let Some(reversed) = held_order {
-        held.sort_by_key(|&(id, _, _)| if reversed { usize::MAX - id } else { id });
-        for (id, kind, bytes) in &held {
-            admit(*id, *kind, bytes).map_err(fail)?;
+    };
+    #[cfg(not(all(feature = "designb-v3", not(feature = "blake2b-320"))))]
+    let has_entries = || Ok::<_, Error>(());
+    let local_owned = std::thread::scope(|scope| {
+        let has_entries = scope.spawn(has_entries);
+        let local_owned = own_commits()?;
+        clock.mark("own-commits-joined");
+        for (group, committed) in &local_owned {
+            let (_, roots, answers, prepared, _) = &shapes[*group];
+            let receipt =
+                committed.replica_receipt(prepared.map_or_else(Vec::new, |p| p.roots.to_vec()));
+            if receipt.roots.len() != *roots || receipt.answers.len() != *answers {
+                return Err(fail("coordinator range commitment has the wrong shape"));
+            }
+            slots[*group] = Slot::Committed(receipt);
         }
-    }
-    clock.mark("receipts-received");
+        let commit = Phase {
+            name: "commit",
+            reply: Kind::Committed,
+            end: Kind::CommittedAll,
+            duration: wire::remaining(*commit_deadline).map_err(fail)?,
+            peers,
+            attempt,
+        };
+        clock.mark("wait-receipts");
+        // A test's admission order: every frame held until the phase ends, then
+        // admitted by peer, forward or reversed.
+        #[cfg(test)]
+        let held_order = ADMIT_ORDER.with(std::cell::Cell::get);
+        #[cfg(test)]
+        let mut held: Vec<(usize, Kind, AlignedVec)> = Vec::new();
+        let mut admit = |id: usize, _: Kind, bytes: &AlignedVec| -> WireResult<()> {
+            let CommitReply {
+                group,
+                descriptor,
+                receipt,
+            } = wire::decode(bytes)?;
+            let group = place(id, group)?;
+            check_owner(id, group, descriptor)?;
+            if !std::mem::replace(&mut receipts_from[id], true) {
+                clock.mark(format_args!("first-receipt-W{id}"));
+                #[cfg(test)]
+                RECEIPT_ORDER.with(|order| order.borrow_mut().push(id));
+            }
+            if !matches!(slots[group], Slot::Assigned) {
+                return Err(wire::invalid("duplicate commit reply"));
+            }
+            let (range, roots, answers, prepared, _) = &shapes[group];
+            if receipt.roots.len() != *roots
+                || receipt.answers.len() != *answers
+                || receipt.prepared_roots != prepared.map_or(&[][..], |p| p.roots)
+                || receipt.local_digests != buses.map_or(&[][..], |_| &digests[range.clone()])
+            {
+                return Err(wire::invalid(
+                    "commit receipt disagrees with derived roots, digests or counts",
+                ));
+            }
+            slots[group] = Slot::Committed(receipt);
+            Ok(())
+        };
+        commit
+            .run(
+                |_, _, _| Ok(()),
+                |id, kind, bytes| {
+                    #[cfg(test)]
+                    if held_order.is_some() {
+                        held.push((id, kind, bytes.clone()));
+                        return Ok(());
+                    }
+                    admit(id, kind, bytes)
+                },
+            )
+            .map_err(peer_io)?;
+        #[cfg(test)]
+        if let Some(bytes) = HELD_ASSIGN.with(|held| held.borrow_mut().take()) {
+            for (id, peer) in peers.iter().enumerate() {
+                peer.write_frame(*commit_deadline, Kind::Assign, attempt, &bytes)
+                    .map_err(fail)?;
+                clock.mark(format_args!("assign-sent-W{id}"));
+            }
+            HELD_ASSIGN_SENT.with(|sent| sent.set(peers.len()));
+        }
+        #[cfg(test)]
+        if let Some(reversed) = held_order {
+            held.sort_by_key(|&(id, _, _)| if reversed { usize::MAX - id } else { id });
+            for (id, kind, bytes) in &held {
+                admit(*id, *kind, bytes).map_err(fail)?;
+            }
+        }
+        clock.mark("receipts-received");
+        has_entries
+            .join()
+            .map_err(|_| fail("the look for the leaves' entries panicked"))??;
+        clock.mark("leaf-entries-joined");
+        Ok::<_, Error>(local_owned)
+    })?;
     clock.mark("seal-start");
     let mut receipts = Vec::with_capacity(slots.len());
     for slot in &slots {
@@ -2421,6 +2462,9 @@ fn max_worker_leaf_tables(groups: usize) -> usize {
     bound.saturating_mul(2).min(MAX_WORKER_LEAF_TABLES)
 }
 
+/// What [`worker_child`] says of a leaf above the shape cap. The coordinator proves such a block on one card.
+pub(crate) const WORKER_LEAF_CAP: &str = "worker leaf shapes above the cap";
+
 /// A worker's leaf artifacts as the join's child, refused above the shape
 /// cap: a stated table taller than the format cuts its kind
 /// ([`LeafArtifacts::within_format_heights`]), or more tables than
@@ -2436,9 +2480,9 @@ fn worker_child(
     bound: multilinear::whir_commit::Commitment,
 ) -> Result<WlfmChild, Error> {
     if !artifacts.within_format_heights() {
-        return Err(fail(
-            "worker leaf shapes above the cap: a table taller than the format cuts its kind",
-        ));
+        return Err(fail(format!(
+            "{WORKER_LEAF_CAP}: a table taller than the format cuts its kind"
+        )));
     }
     let artifacts = artifacts
         .into_artifacts(rounds, Some(bound))
@@ -2446,7 +2490,7 @@ fn worker_child(
     let tables = artifacts.table_num_vars.len();
     if !within_worker_leaf_cap(tables, groups) {
         return Err(fail(format!(
-            "worker leaf shapes above the cap: {tables} tables \
+            "{WORKER_LEAF_CAP}: {tables} tables \
              (at most {} for {groups} groups)",
             max_worker_leaf_tables(groups)
         )));
@@ -4913,7 +4957,7 @@ fn prove_ranges_with(
                 )
             })
         });
-        let mut terminal = terminal.map_err(stop)?;
+        let mut terminal = terminal.map_err(range::past_a_block_cap).map_err(stop)?;
         let placed = pass
             .map(|pass| pass.join().map_err(|_| fail("the count pass panicked"))?)
             .transpose()
@@ -4965,6 +5009,7 @@ fn prove_ranges_with(
             metas.iter().map(|m| m.groups.len()).sum(),
             format.max_groups,
         )
+        .map_err(range::past_a_block_cap)
         .map_err(stop)?;
         if metas.iter().any(|m| m.streamed > m.groups.len()) {
             return Err(stop(fail(
@@ -5023,6 +5068,7 @@ fn prove_ranges_with(
             let leaf_statement = laid.statement(&heights).to_owned();
             Ok::<_, Error>((laid, plan, leaf_statement))
         })();
+        let assembled = assembled.map_err(range::past_a_block_cap);
         let (laid, plan, leaf_statement) = assembled.map_err(stop)?;
         clock.mark("plan-assembled");
         #[cfg(test)]

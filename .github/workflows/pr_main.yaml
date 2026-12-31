@@ -442,6 +442,7 @@ jobs:
           cargo nextest run --release -p lambda-vm-prover --lib \
             --features lambda-vm-prover/designb-v3,lambda-vm-prover/test-security \
             -E 'test(order_version_tests::) | test(canon_choice_tests::) | test(a_key_takes_only_the_release_files_it_pins)
+                | test(a_start_names_the_level_or_the_machine_count_its_tier_files_are_not_for)
                 | test(compression_one_refuses_several_chains_before_it_proves)
                 | test(a_w_leaf_above_the_list_pads_to_a_ceiling) | test(a_stated_family_short_of_the_programs_rows_is_refused)
                 | test(a_bundle_off_the_keys_pin_or_release_is_refused) | test(the_fixed_tables_match_the_sum_over_their_rows)
@@ -462,7 +463,8 @@ jobs:
   # The VM's own tier files at the production posture, the only one whose builds take them: the smallest entry of each
   # level count built again (a file older than the upper levels' programs is caught there; the 5-level entries of
   # compressions 2 and 3 are too large, and compression 1 has 2 levels alone), level 1's rows against the bound of the
-  # largest entry, packages made with them, and plan-check on a package of each form.
+  # largest entry, packages made with them, a stored proof made on two cards, what a coordinator and a worker refuse of
+  # another package's files, and plan-check on a package of each form.
   test-tier-files:
     name: Tier files (production posture)
     needs: guest-elfs
@@ -500,7 +502,7 @@ jobs:
           cargo nextest run --release -p lambda-vm-prover --lib --test-threads=2 \
             --features lambda-vm-prover/designb-v3 \
             -E 'test(ladder::) | test(program_key::) | test(level_1_stays_under_the_bound_of_its_parts)
-                | test(one_entry_holds_the_most_rows_of_every_chip)'
+                | test(one_entry_holds_the_most_rows_of_every_chip) | test(one_card_tests::)'
 
       - name: Run plan-check on a package of each form
         run: cargo test --release -p cli --test plan_check -- --ignored --test-threads=1

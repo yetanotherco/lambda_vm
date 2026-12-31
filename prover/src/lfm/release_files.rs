@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::bound_files::{BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST, given};
+use super::cluster_levels::Compressions;
 use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
 use super::verifier_key::VerifierKey;
@@ -114,8 +115,21 @@ pub(crate) fn hold_program(key: &VerifierKey) -> Result<(), String> {
     parse_macros()
 }
 
+/// Holds this process's W list to the range tier file that names it, whose pin the caller held. The list
+/// is not parsed for it.
+pub(crate) fn hold_list() -> Result<(), String> {
+    match super::designb_tier::release_range_tiers()? {
+        Some(file) if TIER_KEY => {
+            let mut files = ReleaseFiles::default();
+            files.0[W_LIST] = super::cluster_levels::w_list_unparsed_digest()?;
+            files.list_is_named(&file.rule)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The profiles a tier file can be built for.
-const PROFILES: [ProofCompression; 6] = [
+pub(super) const PROFILES: [ProofCompression; 6] = [
     ProofCompression::One,
     ProofCompression::Two,
     ProofCompression::Three,
@@ -124,10 +138,12 @@ const PROFILES: [ProofCompression; 6] = [
     ProofCompression::FiveWide,
 ];
 
-/// A coordinator of `workers` workers at `--compression compression` holds its tier files to both
+/// A coordinator of `workers` workers at the compressions `compression` holds its tier files to both
 /// before it starts: each file states the chain it was built for, and a verifier refuses every
-/// proof of another one. The error names the value that differs.
-pub(crate) fn hold_chain(compression: ProofCompression, workers: usize) -> Result<(), String> {
+/// proof of another one. The error names the value that differs. The one-card file is held to the
+/// compression of a block proved as one range and the range file to that of one proved as several:
+/// only a package has two ([`Compressions`]).
+pub(crate) fn hold_chain(compression: Compressions, workers: usize) -> Result<(), String> {
     if !TIER_KEY {
         return Ok(());
     }
@@ -143,16 +159,19 @@ pub(crate) fn hold_chain(compression: ProofCompression, workers: usize) -> Resul
 fn chain_held(
     one: Option<&TierFile>,
     range: Option<&TierFile>,
-    compression: ProofCompression,
+    Compressions { one_range, ranges }: Compressions,
     machines: usize,
 ) -> Result<(), String> {
     // Design W's files before its last level's own query grind state compression 5's rule. No run of
     // this build may take them, at 5 neither: every verifier refuses the proof.
-    if one.is_some() || range.is_some() {
-        super::last_level::refuse_w_before_grind(compression.last())?;
+    for (file, compression) in [(one, one_range), (range, ranges)] {
+        if file.is_some() {
+            super::last_level::refuse_w_before_grind(compression.last())?;
+        }
     }
     // `states`: the file's rule; `wants`: this run's, as this build words it.
     let refused = |file: usize, states: &[u8], wants: &[u8], holds: &dyn Fn(_) -> bool| {
+        let compression = if file == TIERS { one_range } else { ranges };
         let (name, env) = FILES[file];
         if let Some(old) = PROFILES
             .into_iter()
@@ -183,11 +202,9 @@ fn chain_held(
         })
     };
     if let Some(file) = one
-        && file
-            .check_rule(compression.stop(), compression.last())
-            .is_err()
+        && file.check_rule(one_range.stop(), one_range.last()).is_err()
     {
-        let wants = TierFile::rule(compression.stop(), compression.last());
+        let wants = TierFile::rule(one_range.stop(), one_range.last());
         return refused(TIERS, &file.rule, &wants, &|c: ProofCompression| {
             file.check_rule(c.stop(), c.last()).is_ok()
         });
@@ -195,6 +212,7 @@ fn chain_held(
     let Some(file) = range else {
         return Ok(());
     };
+    let compression = ranges;
     let chain = |c: ProofCompression, n: usize| file.is_range_chain(c.stop(), c.last(), n);
     if chain(compression, machines) {
         let w = super::cluster_levels::is_w_rule(&file.rule);
@@ -229,7 +247,7 @@ fn rule_from_the_difference(rule: &[u8], other: &[u8]) -> String {
 }
 
 /// The most machines a range tier file is looked up for, to name the count it was built for.
-const MOST_MACHINES: usize = 16;
+pub(super) const MOST_MACHINES: usize = 16;
 
 /// Parses the header of the release macros given, if any: a file cut short stops a process at its
 /// start, not at its first block.
@@ -410,10 +428,7 @@ impl ReleaseFiles {
         if let Some((path, bundle)) = super::kc_bundle::release_bundle()? {
             super::designb_host::verify::bundle_is_for(path, bundle, key)?;
         }
-        match super::designb_tier::release_range_tiers()? {
-            Some(file) if TIER_KEY => files.list_is_named(&file.rule),
-            _ => Ok(()),
-        }
+        hold_list()
     }
 
     /// The W list is the one the pinned range tier file's rule `rule` names last
@@ -577,9 +592,37 @@ pub(crate) mod tests {
         };
         let one = |c: ProofCompression| file(1, TierFile::rule(c.stop(), c.last()));
         let range = |c: ProofCompression, n| file(2, TierFile::range_rule(c.stop(), c.last(), n));
-        let held = |a: &TierFile, b: &TierFile, c, n| chain_held(Some(a), Some(b), c, n);
+        let held = |a: &TierFile, b: &TierFile, c: ProofCompression, n| {
+            chain_held(Some(a), Some(b), c.into(), n)
+        };
         held(&one(Four), &range(Four, 2), Four, 2).expect("their own level and count");
-        chain_held(None, None, One, 2).expect("no tier file, nothing to hold");
+        chain_held(None, None, One.into(), 2).expect("no tier file, nothing to hold");
+        // A package's: one compression for a block proved as one range, its pair file's for several. Each
+        // file is held to its own, and neither passes for the other's.
+        let package = Compressions {
+            one_range: Four,
+            ranges: Three,
+        };
+        let mut pairs = range(Three, 2);
+        pairs
+            .rule
+            .extend_from_slice(b" | design W: wraps | W list 00");
+        chain_held(Some(&one(Four)), Some(&pairs), package, 2).expect("a package's two");
+        let e = chain_held(Some(&one(Three)), Some(&pairs), package, 2).unwrap_err();
+        assert!(
+            e.contains(FILES[TIERS].1) && e.contains("this run is at 4"),
+            "{e}"
+        );
+        let e = chain_held(Some(&one(Four)), Some(&range(Four, 2)), package, 2).unwrap_err();
+        assert!(
+            e.contains(FILES[RANGE_TIERS].1) && e.contains("this run is at 3"),
+            "{e}"
+        );
+        let e = held(&one(Four), &pairs, Four, 2).unwrap_err();
+        assert!(
+            e.contains(FILES[RANGE_TIERS].1) && e.contains("--compression 3"),
+            "{e}"
+        );
         let mut w = range(Three, 2);
         w.rule.extend_from_slice(b" | design W: wraps | W list 00");
         held(&one(Three), &w, Three, 2).expect("design W's rule starts with the range rule");
@@ -635,7 +678,7 @@ pub(crate) mod tests {
             );
         }
         let old = file(1, older(TierFile::rule(Four.stop(), Four.last())));
-        let e = chain_held(Some(&old), None, Four, 2).unwrap_err();
+        let e = chain_held(Some(&old), None, Four.into(), 2).unwrap_err();
         assert!(
             e.contains(FILES[TIERS].1) && e.contains("another chain rule"),
             "{e}"
