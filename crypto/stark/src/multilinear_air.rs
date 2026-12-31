@@ -721,6 +721,53 @@ enum Step<E: IsField> {
     Neg(u32),
 }
 
+/// A step's value in [`IrShape::combine_at`]: in the base field while only constants of it went in.
+enum Mixed<F: IsField, E: IsField> {
+    Base(FieldElement<F>),
+    Ext(FieldElement<E>),
+}
+
+impl<F: IsSubFieldOf<E>, E: IsField> Mixed<F, E> {
+    /// A constant, in the base field when it lies there.
+    fn of(c: &FieldElement<E>) -> Self {
+        let base = c.clone().to_subfield_vec::<F>().into_iter().next();
+        match base {
+            Some(base) if base.clone().to_extension::<E>() == *c => Self::Base(base),
+            _ => Self::Ext(c.clone()),
+        }
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Base(a), Self::Base(b)) => Self::Base(a + b),
+            (Self::Base(a), Self::Ext(b)) | (Self::Ext(b), Self::Base(a)) => Self::Ext(a + b),
+            (Self::Ext(a), Self::Ext(b)) => Self::Ext(a + b),
+        }
+    }
+
+    fn mul(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Base(a), Self::Base(b)) => Self::Base(a * b),
+            (Self::Base(_), Self::Ext(b)) => Self::Ext(self.mul_ext(b)),
+            (Self::Ext(a), _) => Self::Ext(other.mul_ext(a)),
+        }
+    }
+
+    fn mul_ext(&self, other: &FieldElement<E>) -> FieldElement<E> {
+        match self {
+            Self::Base(a) => a * other,
+            Self::Ext(a) => a * other,
+        }
+    }
+
+    fn neg(&self) -> Self {
+        match self {
+            Self::Base(a) => Self::Base(-a),
+            Self::Ext(a) => Self::Ext(-a),
+        }
+    }
+}
+
 impl<F, E> IrPolynomial<F, E>
 where
     F: IsSubFieldOf<E> + 'static,
@@ -1202,6 +1249,49 @@ where
                 }
                 acc + term
             })
+    }
+
+    /// [`combine`](Self::combine) for a verifier's one evaluation: a step that depends on
+    /// constants of `F` alone stays in `F`, so an integer constant multiplies as a scalar. The
+    /// same value.
+    pub fn combine_at(
+        &self,
+        beta_powers: &[FieldElement<E>],
+        values: &[FieldElement<E>],
+    ) -> Result<FieldElement<E>, MlError> {
+        if beta_powers.len() != self.roots.len() {
+            return Err(MlError::VariableCountMismatch {
+                expected: self.roots.len(),
+                got: beta_powers.len(),
+            });
+        }
+        let mut nodes: Vec<Mixed<F, E>> = Vec::with_capacity(self.steps.len());
+        for step in &self.steps {
+            let node = |i: u32| &nodes[i as usize];
+            let value = match *step {
+                Step::Fixed(ref c) => Mixed::of(c),
+                Step::Var(i) => Mixed::Ext(values[i as usize].clone()),
+                Step::Add(a, b) => node(a).add(node(b)),
+                Step::Sub(a, b) => node(a).add(&node(b).neg()),
+                Step::Mul(a, b) => node(a).mul(node(b)),
+                Step::Neg(a) => node(a).neg(),
+            };
+            nodes.push(value);
+        }
+        let mut sum = FieldElement::<E>::zero();
+        for ((&root, beta), selector) in self
+            .root_steps
+            .iter()
+            .zip(beta_powers)
+            .zip(&self.selector_of_root)
+        {
+            let mut term = nodes[root as usize].mul_ext(beta);
+            if let Some(slot) = selector {
+                term *= &values[*slot];
+            }
+            sum += term;
+        }
+        Ok(sum)
     }
 
     /// The public factors' values at `point`, in factor order.

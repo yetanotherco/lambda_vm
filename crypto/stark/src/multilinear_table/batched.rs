@@ -3243,7 +3243,10 @@ where
     if argue.gkr.len() != plan.bins.len() {
         return Err(MlError::ArgueShapeMismatch { part: "bins" });
     }
-    let interactions: Vec<Vec<Interaction<E>>> = lower(&class_statements, z, alpha)?;
+    let alpha_powers = multilinear_logup::alpha_powers(
+        global.buses.iter().flat_map(|buses| buses.iter()),
+        alpha,
+    );
 
     // ── G ─────────────────────────────────────────────────────────────────
     let member_claims = verify_ladders(
@@ -3255,10 +3258,10 @@ where
         checks,
     )?;
     let mut claims: Vec<Option<GkrClaim<E>>> = vec![None; n];
-    let mut global_lists: Vec<Option<&[Interaction<E>]>> = vec![None; n];
+    let mut global_buses: Vec<Option<&[BusInteraction]>> = vec![None; n];
     for (k, claim) in member_claims.into_iter().enumerate() {
         claims[members[k]] = Some(claim);
-        global_lists[members[k]] = Some(&interactions[k]);
+        global_buses[members[k]] = Some(&global.buses[k]);
     }
     let local_claims: Vec<Option<GkrClaim<E>>> = match local {
         Some(local) => local.claims.clone(),
@@ -3279,17 +3282,17 @@ where
     let stride = rule_stride(local.is_some());
     let weights = table_weights(&lambda, n, stride);
     let lambda_powers = multilinear::challenge_powers(&lambda, 5);
-    let pairs: Vec<TablePairs<'_, E>> = (0..n)
-        .map(|t| TablePairs {
-            global: global_lists[t].zip(claims[t].as_ref().map(|c| c.point.as_slice())),
-            local: local
-                .and_then(|local| local.interactions[t].as_deref())
-                .zip(local_claims[t].as_ref().map(|c| c.point.as_slice())),
-        })
-        .collect();
+    // A table's bus claims, each with the power of `λ` its numerator's rule takes.
+    let bus_claims = |t: usize| {
+        [(1, claims[t].as_ref()), (3, local_claims[t].as_ref())]
+            .into_iter()
+            .filter_map(|(power, claim)| claim.map(|claim| (power, claim)))
+    };
     let claimed = (0..n).fold(FieldElement::<E>::zero(), |acc, t| {
-        acc + &weights[t]
-            * pairs[t].claimed(&lambda_powers, claims[t].as_ref(), local_claims[t].as_ref())
+        bus_claims(t).fold(acc, |acc, (power, claim)| {
+            acc + &weights[t]
+                * (&lambda_powers[power] * &claim.p + &lambda_powers[power + 1] * &claim.q)
+        })
     });
     let sumcheck = sumcheck::verify(
         &argue.constraint,
@@ -3303,26 +3306,50 @@ where
     for (t, statement) in statements.iter().enumerate() {
         let num_vars = statement.num_vars;
         let at = &point[..num_vars];
+        // The rules `table_programs` compiles for the prover, evaluated once: the zerocheck at
+        // `λ^0`, then each bus pair's two, each under its row weight.
         let mark = math::opcount::products();
-        let (rules, powers, eq_points) = table_rules(statement, &pairs[t], &beta)?;
-        op_part("compile", t, mark);
-        let mark = math::opcount::products();
-        let mut public = statement.shape.public_values(at)?;
-        op_part("selectors", t, mark);
-        let mark = math::opcount::products();
-        public.push(eq_eval(&xi[..num_vars], at)?);
-        for eq_point in &eq_points {
-            public.push(eq_eval(eq_point, at)?);
-        }
-        op_part("eq", t, mark);
+        let public = statement.shape.public_values(at)?;
         let values = constraint_argument::weave(statement.kinds, &argue.factor_values[t], &public)?;
-        let mut value = FieldElement::<E>::zero();
-        for (k, (rule, &j)) in rules.iter().zip(&powers).enumerate() {
-            let mark = math::opcount::products();
-            value += &lambda_powers[j] * rule.apply(&values);
-            op_part(["zerocheck", "numerator", "denominator"][k.min(2)], t, mark);
-        }
+        let betas = multilinear_air::beta_powers(&beta, statement.shape.num_roots());
+        let combined = statement.shape.combine_at(&betas, &values)?;
+        op_part("zerocheck", t, mark);
         let mark = math::opcount::products();
+        let mut value = eq_eval(&xi[..num_vars], at)? * combined;
+        op_part("eq", t, mark);
+        for (power, claim) in bus_claims(t) {
+            let mark = math::opcount::products();
+            let sides = match (power, global_buses[t], local) {
+                (1, Some(buses), _) => {
+                    let columns = statement
+                        .slot_of
+                        .iter()
+                        .map(|&slot| {
+                            values.get(slot).cloned().ok_or(MlError::UnknownPolynomial {
+                                index: slot,
+                                len: values.len(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    multilinear_logup::sides_at::<F, E>(buses, &columns, z, &alpha_powers)
+                }
+                (3, _, Some(LocalClaims { interactions, .. })) => interactions[t]
+                    .iter()
+                    .flatten()
+                    .map(|i| (i.numerator.evaluate(&values), i.denominator.evaluate(&values)))
+                    .collect(),
+                _ => return Err(MlError::ArgueShapeMismatch { part: "class" }),
+            };
+            op_part("sides", t, mark);
+            let mark = math::opcount::products();
+            let (p, q) = logup::claim_sides(&sides, &claim.point, num_vars)?;
+            op_part("weights", t, mark);
+            let mark = math::opcount::products();
+            let row = &claim.point[claim.point.len() - num_vars..];
+            value += eq_eval(row, at)?
+                * (&lambda_powers[power] * p + &lambda_powers[power + 1] * q);
+            op_part("eq_row", t, mark);
+        }
         rebuilt += &weights[t] * value * front_loaded::padding_product(point, num_vars);
         op_part("join", t, mark);
         if math::opcount::products() != [0; 3] {

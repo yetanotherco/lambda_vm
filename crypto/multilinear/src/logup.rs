@@ -680,14 +680,44 @@ pub fn claim_row_point<'a, E: IsField>(
     claim_point: &'a [FieldElement<E>],
     num_row_vars: usize,
 ) -> Result<&'a [FieldElement<E>], Error> {
-    let expected = input_layer_vars(interactions.len(), num_row_vars);
+    Ok(split_claim_point(interactions.len(), claim_point, num_row_vars)?.1)
+}
+
+/// The claim point of a table of `interactions` interactions as `(interaction part, row part)`.
+fn split_claim_point<E: IsField>(
+    interactions: usize,
+    claim_point: &[FieldElement<E>],
+    num_row_vars: usize,
+) -> Result<(&[FieldElement<E>], &[FieldElement<E>]), Error> {
+    let expected = input_layer_vars(interactions, num_row_vars);
     if claim_point.len() != expected {
         return Err(Error::VariableCountMismatch {
             expected,
             got: claim_point.len(),
         });
     }
-    Ok(&claim_point[expected - num_row_vars..])
+    Ok(claim_point.split_at(expected - num_row_vars))
+}
+
+/// The two bus rules at one point, without their row weight, from each interaction's
+/// `(numerator, denominator)` there: `Σ_i w_i·p_i` and `Σ_i w_i·q_i` plus the padding slots' share,
+/// `w = eq(interaction part of claim_point, ·)`. What [`claim_programs`]' two programs give with
+/// the row weight at one.
+pub fn claim_sides<E: IsField>(
+    sides: &[(FieldElement<E>, FieldElement<E>)],
+    claim_point: &[FieldElement<E>],
+    num_row_vars: usize,
+) -> Result<(FieldElement<E>, FieldElement<E>), Error> {
+    let (interaction_point, _) = split_claim_point(sides.len(), claim_point, num_row_vars)?;
+    let weights = eq_evals_serial(interaction_point);
+    let (live, padding) = weights.split_at(sides.len());
+    let mut p = FieldElement::<E>::zero();
+    let mut q = padding.iter().fold(FieldElement::zero(), |acc, w| acc + w);
+    for (w, (numerator, denominator)) in live.iter().zip(sides) {
+        p += w * numerator;
+        q += w * denominator;
+    }
+    Ok((p, q))
 }
 
 /// The two bus rule programs. Scoped workers keep the interaction weights on
