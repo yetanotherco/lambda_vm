@@ -377,7 +377,7 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
-        Some("tierceil") | Some("tiercheck") => {
+        Some("tierceil") | Some("tiercheck") | Some("tierroom") => {
             // `lean_plan tierceil <verifier key> <jobs.tsv> <compression> <rows> <mode> <index>
             // <out dir>`: design B change U's tiers from level-1 rows alone, anchored on the first
             // job's plan. <rows>: one statement a line, its rows by chip (the tierkey census's
@@ -436,6 +436,14 @@ fn main() {
             builder
                 .anchor_on(&elf, st.view(), &vk)
                 .expect("the anchor's plan");
+            // `lean_plan tierroom <verifier key> <jobs.tsv> <compression> <rows> <mode> all -`: the
+            // rows each candidate's own tier holds by group of tables, nothing built.
+            if args[1] == "tierroom" {
+                for c in &candidates {
+                    println!("{:?}", builder.room_of(*c).expect("a tier"));
+                }
+                return;
+            }
             if args[1] == "tiercheck" {
                 let (mut ok, mut refused) = (0usize, 0usize);
                 for (i, c) in candidates.iter().enumerate() {
@@ -982,6 +990,46 @@ fn main() {
                 blake3::hash(&bundle).to_hex(),
                 out.len(),
                 blake3::hash(&out).to_hex()
+            );
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("ladder") => {
+            // `lean_plan ladder <elf> <compression> <index|count> <out file>`: entry <index> of the VM's
+            // own tier file (`lfm/ladder.rs`), a tier file of that one entry; `count` prints how many
+            // there are, the smallest first. A process an entry, then `tiermerge <file> new <entries>`.
+            // Any program that runs on no input serves as <elf>: no entry depends on it. A size the format
+            // refuses at this compression ends with its refusal and no file. A tier file named in the
+            // environment would give the sizes its shapes, so none may be.
+            if std::env::var_os("LAMBDA_DESIGNB_TIERS").is_some() {
+                eprintln!(
+                    "LADDER: unset LAMBDA_DESIGNB_TIERS: the sizes are this source's: refused"
+                );
+                std::process::exit(2);
+            }
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            let code: u8 = args[3].parse().expect("a compression code");
+            let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
+            builder.anchor_on_run(&elf).expect("the program runs");
+            let sizes = builder.ladder().expect("the sizes");
+            if args[4] == "count" {
+                println!("LADDER {}", sizes.len());
+                return;
+            }
+            let (rows, size) = sizes[args[4].parse::<usize>().expect("an index")];
+            let t = std::time::Instant::now();
+            let (built, file) = match builder.build_one(size) {
+                Ok(entry) => entry.expect("the first entry"),
+                Err(e) => {
+                    eprintln!("LADDER {}: no entry of {rows} rows: {e}", args[4]);
+                    std::process::exit(1);
+                }
+            };
+            assert_eq!(built, rows);
+            std::fs::write(&args[5], &file).expect("the entry writes");
+            println!(
+                "LADDER {} rows {rows} in {:.1}s of level-1 rows {size:?}",
+                args[4],
+                t.elapsed().as_secs_f64()
             );
         }
         Some("tiermerge") => {

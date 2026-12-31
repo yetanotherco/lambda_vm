@@ -8604,6 +8604,134 @@ impl Laid {
     }
 }
 
+/// Route 2's canonical order (D-ROUTE2-ORDER (d)): the groups stated, absorbed and carried sorted by
+/// class (K, C, W, E, F, P), each class in its close order; phase B's state and order stay in commit
+/// indices. The labels are recomputed here from the laid groups and must be the ones the packer
+/// committed under, `packed_labels` (empty: the block keeps its close order). Returns the order and
+/// the groups as the statement lists them.
+#[allow(clippy::type_complexity)]
+fn stated_order(
+    laid: &Laid,
+    run_airs: &std::sync::OnceLock<VmAirs>,
+    packed_labels: &[Option<usize>],
+    stack: multilinear::whir_chain::StackVars,
+    class_label_fault: bool,
+) -> Result<(Option<Vec<usize>>, Vec<Vec<u32>>), Error> {
+    if packed_labels.is_empty() {
+        return Ok((None, laid.groups.clone()));
+    }
+    let refs = run_airs
+        .get()
+        .ok_or_else(|| Error::Prover("the run's AIR set was never built".into()))?
+        .air_refs();
+    let tables: Vec<Vec<(String, usize, usize)>> = laid
+        .groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|&i| {
+                    let i = i as usize;
+                    let kind = refs.get(i).map_or("LOCAL_BYTES".to_string(), |air| {
+                        slot_plan::kind_of(air.name())
+                    });
+                    (kind, laid.shapes[i].0, laid.shapes[i].1)
+                })
+                .collect()
+        })
+        .collect();
+    let labels = slot_plan::labels_of_groups(&tables, stack).map_err(Error::Prover)?;
+    let differ = packed_labels.len() != labels.len()
+        || labels
+            .iter()
+            .zip(packed_labels)
+            .any(|(l, p)| Some(*l) != *p);
+    // A test's lying prover ([`Deviations::class_label_fault`]) goes on under the labels it
+    // committed under, for the verifier to refuse.
+    let labels = match (differ, class_label_fault) {
+        (false, _) => labels,
+        (true, true) => packed_labels.iter().map(|l| l.unwrap_or(0)).collect(),
+        (true, false) => {
+            return Err(Error::Prover(format!(
+                "route 2: the packer's labels {packed_labels:x?} are not the groups' {labels:x?}"
+            )));
+        }
+    };
+    let canon = slot_plan::canonical_order(&labels);
+    eprintln!("ROUTE2 CANONICAL ORDER: commit -> place {canon:?} · labels {labels:x?}");
+    let stated = slot_plan::stated_groups(&laid.groups, &canon, refs.len());
+    Ok((Some(canon), stated))
+}
+
+/// The prepared roots by the group's place in the statement.
+fn roots_in_order(mut roots: Vec<PreparedRoots>, canon: Option<&[usize]>) -> Vec<PreparedRoots> {
+    if let Some(canon) = canon {
+        for (group, _) in &mut roots {
+            *group = canon[*group];
+        }
+        roots.sort_by_key(|(group, _)| *group);
+    }
+    roots
+}
+
+/// The statement a prove of `program` on `input` makes and its prepared roots, by the prove itself: the
+/// run is executed, its trace built and packed as for a proof, each closed group dropped in place of
+/// its commit, and the prove stops there ([`Deviations::host_only`]). The group-cap retry is the
+/// prove's own.
+#[cfg_attr(
+    not(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn packed_statement(
+    program: BlockProgram<'_>,
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+) -> Result<(OwnedBlockStatement, Vec<PreparedRoots>), Error> {
+    let stated = std::sync::Mutex::new(None);
+    let observe = |statement: BlockStatement<'_>, roots: &[PreparedRoots]| {
+        *stated.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((statement.to_owned(), roots.to_vec()));
+    };
+    // The order the tables reach the packer in, and so the groups, follow what the card fills: this
+    // stop takes a card build's default in every build (the records are dropped with their group).
+    let deviations = Deviations {
+        host_only: true,
+        card_fill: Some(CardFill::EVERY.keccak_rnd),
+        card_fill_streamed: Some(CardFill::EVERY.cpu),
+        card_fill_rows: Some(CardFill::EVERY.rows),
+        ..Default::default()
+    };
+    match prove_block_whir_inner(
+        program,
+        input,
+        opts,
+        format,
+        options,
+        &deviations,
+        &observe,
+        None,
+        &|_| {},
+    ) {
+        Err(Error::Prover(line)) if line.starts_with(HOST_ONLY) => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Err(Error::Prover(
+                "a build that stops after its packing committed its groups".into(),
+            ));
+        }
+    }
+    stated
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .ok_or_else(|| Error::Prover("the packed block was never stated".into()))
+}
+
 /// ★ Design B change U on two cards, the corpus census: the range statement, the leaf owners and
 /// the cycles of a range attempt over `cuts`, nothing committed or proved
 /// ([`cluster::range::statement_local`]).
@@ -11272,11 +11400,26 @@ fn prove_streamed_on_host<'a>(
                 {
                     stamps.layout.host_only_heights = laid
                         .table_names
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .zip(laid.shapes.iter().map(|&(_, log_rows)| 1 << log_rows))
                         .collect();
                 }
                 stamps.phase_a = start.elapsed().as_secs_f64();
+                // The statement the prove would go on with, and its prepared roots.
+                let (canon, stated_groups) = stated_order(
+                    &laid,
+                    run_airs,
+                    &group_labels.all(),
+                    commit_config.format.stack,
+                    deviations.class_label_fault,
+                )?;
+                let columns = std::mem::take(&mut laid.prepared);
+                let config = format.chain_config(&laid.shapes);
+                let (prepared, _, _) = prover_prepared(columns, &laid.groups, &config, deviations)?;
+                let roots = roots_in_order(prepared_roots(&prepared), canon.as_deref());
+                let heights: Vec<u8> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+                on_statement(laid.statement_of(&heights, &stated_groups), &roots);
                 return Err(Error::Prover(format!(
                     "{HOST_ONLY}: the trace built and drained at {:.2}s · {} groups · {} tables · {} \
                      cells · nothing committed",
@@ -11478,64 +11621,13 @@ fn prove_streamed_on_host<'a>(
             ));
         }
         let table_num_vars: Vec<u8> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-        // Route 2's canonical order (D-ROUTE2-ORDER (d)): the groups stated,
-        // absorbed and carried sorted by class (K, C, W, E, F, P), each class in
-        // its close order; phase B's state and order stay in commit indices.
-        // The labels are recomputed here from the laid groups and must be the
-        // ones the packer committed under.
-        let packed_labels = group_labels.all();
-        let mut local_base = 0usize;
-        let canon: Option<Vec<usize>> = if packed_labels.is_empty() {
-            None
-        } else {
-            let refs = run_airs
-                .get()
-                .ok_or_else(|| Error::Prover("the run's AIR set was never built".into()))?
-                .air_refs();
-            let tables: Vec<Vec<(String, usize, usize)>> = laid
-                .groups
-                .iter()
-                .map(|group| {
-                    group
-                        .iter()
-                        .map(|&i| {
-                            let i = i as usize;
-                            let kind = refs.get(i).map_or("LOCAL_BYTES".to_string(), |air| {
-                                slot_plan::kind_of(air.name())
-                            });
-                            (kind, laid.shapes[i].0, laid.shapes[i].1)
-                        })
-                        .collect()
-                })
-                .collect();
-            let labels = slot_plan::labels_of_groups(&tables, commit_config.format.stack)
-                .map_err(Error::Prover)?;
-            let differ = packed_labels.len() != labels.len()
-                || labels
-                    .iter()
-                    .zip(&packed_labels)
-                    .any(|(l, p)| Some(*l) != *p);
-            // A test's lying prover ([`Deviations::class_label_fault`]) goes on
-            // under the labels it committed under, for the verifier to refuse.
-            let labels = match (differ, deviations.class_label_fault) {
-                (false, _) => labels,
-                (true, true) => packed_labels.iter().map(|l| l.unwrap_or(0)).collect(),
-                (true, false) => {
-                    return Err(Error::Prover(format!(
-                        "route 2: the packer's labels {packed_labels:x?} are not the groups' \
-                         {labels:x?}"
-                    )));
-                }
-            };
-            let canon = slot_plan::canonical_order(&labels);
-            eprintln!("ROUTE2 CANONICAL ORDER: commit -> place {canon:?} · labels {labels:x?}");
-            local_base = refs.len();
-            Some(canon)
-        };
-        let stated_groups: Vec<Vec<u32>> = match &canon {
-            None => laid.groups.clone(),
-            Some(canon) => slot_plan::stated_groups(&laid.groups, canon, local_base),
-        };
+        let (canon, stated_groups) = stated_order(
+            &laid,
+            run_airs,
+            &group_labels.all(),
+            commit_config.format.stack,
+            deviations.class_label_fault,
+        )?;
         let mut transcript = multilinear::whir_hash::whir_sponge();
         let prepared_columns = std::mem::take(&mut laid.prepared);
         let statement = laid.statement_of(&table_num_vars, &stated_groups);
@@ -11547,13 +11639,7 @@ fn prove_streamed_on_host<'a>(
         if let Some(ledger) = ledger {
             ledger.line("prepared committed");
         }
-        let mut final_roots = prepared_roots(&prepared);
-        if let Some(canon) = &canon {
-            for (group, _) in &mut final_roots {
-                *group = canon[*group];
-            }
-            final_roots.sort_by_key(|(group, _)| *group);
-        }
+        let final_roots = roots_in_order(prepared_roots(&prepared), canon.as_deref());
         if let Some(outcome) = early_outcome {
             let misses = crate::tables::trace_builder::rows_misses();
             match outcome.sent {

@@ -1007,6 +1007,8 @@ check-160:
 	cargo check -p lambda-vm-prover --features blake2b-320,security-160,route2-160
 	cargo check -p lambda-vm-prover --features canon-tiers,blake2b-320
 	cargo check -p cli --no-default-features --features blake2b-320
+	# The cli's default features beside it: `designb-v3` with the modules that build leaves out.
+	cargo check -p cli --features blake2b-320
 
 # The EthProofs client against a local mock API and fake tools: no card, no
 # network, about ten seconds once built.

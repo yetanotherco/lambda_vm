@@ -2167,6 +2167,21 @@ impl WhirBlockPlan {
             .collect()
     }
 
+    /// The chains level 1 opens, the groups' polynomials and the block's tables. A group opens a chain, or
+    /// more if it is one table of more polynomials than a chain takes; so does each prepared stack.
+    #[cfg(any(test, feature = "designb-v3"))]
+    pub(crate) fn size(&self) -> (usize, usize, usize) {
+        let groups = self.groups.len();
+        let polynomials = (0..groups).map(|g| self.answer_slots(g)).sum();
+        let prepared = self.prepared.iter().map(|s| &s.layout);
+        let chains = self.frame.stack_layouts.iter().chain(prepared).map(|l| {
+            let group = self.frame.config.format.group;
+            multilinear::stacked_eval::index_chains(l.num_polys(), group).len()
+        });
+        let chains = chains.sum();
+        (chains, polynomials, self.group_start(groups))
+    }
+
     /// Where group `g`'s first table sits in the proof's table order.
     fn group_start(&self, g: usize) -> usize {
         self.groups[..g].iter().map(Vec::len).sum()
