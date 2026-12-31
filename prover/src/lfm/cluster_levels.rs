@@ -6122,6 +6122,15 @@ mod one_card_tests {
 
     const ZERO: Commitment = [0; 32];
 
+    /// Statements of made-up table counts, each `KIND:height:tables`: tables of one kind, of several with a
+    /// lookup each, and of calls.
+    const STATEMENTS: [&str; 4] = [
+        "KECCAK_RND:16:8",
+        "CPU:21:3,LT:21:2,SHIFT:21:2,BYTEWISE:21:2,MEMW_R:21:2,BRANCH:21:2",
+        "SHA256_ROUND:17:6,SHA256_SCHEDULE:17:4,SHA256:17:2",
+        "KECCAK_W:17:3,KECCAK_RND:16:5,COPY_W:20:4",
+    ];
+
     /// Runs the test `name` in a process of its own that reads the VM's two files; `true` in it.
     fn with_the_vms_files(name: &str) -> bool {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lfm/ladder/two-cards-3.");
@@ -6202,8 +6211,10 @@ mod one_card_tests {
         assert_eq!(of([small, a]), None, "the coordinator's own");
     }
 
-    /// ★ The rows the count gives a real statement's two leaves are the ones their proofs would have, bound to
-    /// that statement: its entries are found, and it is asked in the plan's own words.
+    /// ★ The rows the count gives a statement's two leaves are, chip by chip, the ones of the programs their
+    /// prover runs, bound to that statement, and both are on one entry of the list: a count that differed would
+    /// find an entry for a leaf that has none, and the block would be lost. And the statement is asked in the
+    /// plan's own words.
     #[test]
     fn a_two_card_statement_is_looked_up_by_its_plan() {
         if !with_the_vms_files("a_two_card_statement_is_looked_up_by_its_plan") {
@@ -6213,39 +6224,56 @@ mod one_card_tests {
         let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = super::super::proof::block_base_options_under(&format.zf);
-        let statement = designb::listed_statement(elf, "KECCAK_RND:16:8").expect("a statement");
-        let map = designb::two_card_map(statement.groups.len()).expect("two leaves");
-        let view = statement.view();
-        let plan = cluster_plan_from(elf.into(), &opts, &format, view, None.into(), Some(&map));
-        let plan = plan.expect("a plan");
-        let seen = std::cell::RefCell::new(Vec::new());
-        let too_large = |leaf, tables| {
-            seen.borrow_mut().push((leaf, tables));
-            None
-        };
-        assert_eq!(no_two_card_entries(&plan, too_large), Ok(None));
-        let bounds = cluster_bounds(&plan).unwrap();
-        for (leaf, tables) in seen.into_inner() {
-            let program = plan.leaf_program(leaf).expect("its program");
-            let made = levels::build_level_shape(
-                &super::super::wlfm::ProgramRows::of(&program),
-                level_rounds(&plan),
-                (LevelStop::DEFAULT, 1),
-                LastLevel::pinned(),
-                Some(bounds.leaves[leaf]),
-            );
-            let made = made.expect("the leaf its prover makes");
-            assert_eq!(made.artifacts.table_num_vars.len(), tables);
+        let tier = |leaf: &WlfmArtifacts| super::super::designb_tier::level1_tier(leaf);
+        let list = w_list().unwrap();
+        let mut own = Vec::new();
+        for spec in STATEMENTS {
+            let statement = designb::listed_statement(elf, spec).expect("a statement");
+            let map = designb::two_card_map(statement.groups.len()).expect("two leaves");
+            let view = statement.view();
+            let plan = cluster_plan_from(elf.into(), &opts, &format, view, None.into(), Some(&map));
+            let plan = plan.expect("a plan");
+            let seen = std::cell::RefCell::new(Vec::new());
+            let too_large = |leaf, tables| {
+                seen.borrow_mut().push((leaf, tables));
+                None
+            };
+            assert_eq!(no_two_card_entries(&plan, too_large), Ok(None), "{spec}");
+            let bounds = cluster_bounds(&plan).unwrap();
+            let bits = WPlanBits::of(&plan);
+            let counted = leaf_rows(&plan).unwrap();
+            let seen = seen.into_inner();
+            assert_eq!((seen.len(), counted.len()), (2, 2));
+            for ((leaf, tables), (rows, bound)) in seen.into_iter().zip(counted) {
+                let program = plan.leaf_program(leaf).expect("its program");
+                let real = super::super::wlfm::ProgramRows::of(&program);
+                assert_eq!(
+                    rows, real.real,
+                    "{spec}, leaf {leaf}: counted and real rows"
+                );
+                let made = levels::build_level_shape(
+                    &real,
+                    level_rounds(&plan),
+                    (LevelStop::DEFAULT, 1),
+                    LastLevel::pinned(),
+                    Some(bounds.leaves[leaf]),
+                );
+                let made = made.expect("the leaf its prover makes").artifacts;
+                assert_eq!(made.table_num_vars.len(), tables);
+                let chosen = leaf_on_the_list(&bits, rows, bound).unwrap().artifacts;
+                assert!(
+                    tier(&made) == tier(&chosen),
+                    "{spec}, leaf {leaf}: its tier"
+                );
+                let entry = |leaf| list.lookup(leaf).expect("an entry").0;
+                assert_eq!(entry(&made), entry(&chosen), "{spec}, leaf {leaf}");
+                assert_eq!(made.program_id, chosen.program_id);
+                own.push(leaf_of_rows(&bits, rows, bound).unwrap());
+            }
         }
 
         // ★ On its own size, as the builder of the files makes one, a leaf finds no entry: a verifier that
         // made it so would refuse every proof and take none.
-        let bits = WPlanBits::of(&plan);
-        let leaves = leaf_rows(&plan).unwrap().into_iter();
-        let own: Vec<_> = leaves
-            .map(|(rows, bound)| leaf_of_rows(&bits, rows, bound).unwrap())
-            .collect();
-        let list = w_list().unwrap();
         for leaf in &own {
             let e = list
                 .lookup(&leaf.artifacts)
@@ -6253,7 +6281,9 @@ mod one_card_tests {
                 .expect_err("no entry");
             assert!(e.contains("the leaf's tier is not in the W list"), "{e}");
         }
-        assert!(has_pair_entry(&own).is_err());
+        for pair in own.chunks(2) {
+            assert!(has_pair_entry(pair).is_err());
+        }
     }
 
     /// ★ Over the leaves of 856 blocks and runs, two cards are chosen exactly where the files have the entries:
