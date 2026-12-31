@@ -930,3 +930,20 @@ pub(super) fn arm<'a>(
         main,
     })
 }
+
+/// The AIR of the tables this arm adds, by name.
+#[cfg(test)]
+pub(super) fn air_named(name: &str) -> BoxAir {
+    match name {
+        "J1_POINTER" => ptr_air(),
+        "J1_COPY" => copy_air(),
+        "J1_LOCAL_CONST" => const_air(),
+        "J1_SITE" => site_air(),
+        "J1_RANGE16" => range_air(),
+        "J1_POINTER_LINES" => routine_air("J1_ROUTINE", PTR_TAG, 3),
+        "J1_COPY_LINES" => routine_air("J1_ROUTINE", COPY_TAG, 2),
+        "J1_LOCAL_CONST_LINES" => routine_air("J1_ROUTINE", CONST_TAG, 5),
+        "J1_SITE_LINES" => routine_air("J1_ROUTINE", CALL_TAG, 1),
+        other => panic!("J1: no table {other}"),
+    }
+}

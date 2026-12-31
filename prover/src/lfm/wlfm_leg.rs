@@ -1730,3 +1730,7 @@ mod bus_id_tests {
         }
     }
 }
+
+/// J-1 (scratch): the count of what level 2 pays.
+#[cfg(all(test, feature = "canon-tiers"))]
+mod j1_count;

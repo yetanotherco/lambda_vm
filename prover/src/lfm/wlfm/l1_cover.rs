@@ -51,7 +51,7 @@ use crate::tables::types::{BusId, GoldilocksExtension, GoldilocksField};
 type F = GoldilocksField;
 type E = GoldilocksExtension;
 type FE = FieldElement<F>;
-type BoxAir = Box<dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>>;
+pub(crate) type BoxAir = Box<dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>>;
 type Proved = BlockProved<F, E>;
 
 const FETCH_BUS: u64 = 9_000;
@@ -2308,3 +2308,50 @@ mod forge;
 
 #[path = "l1_cover_small.rs"]
 mod small;
+
+/// The AIR of the small arm's table `name`, for the count of level 2's rows.
+#[cfg(test)]
+pub(crate) fn air_named(name: &str) -> BoxAir {
+    let specs = small::specs();
+    if let Some(s) = specs.iter().find(|s| s.name == name) {
+        return s.covered_air();
+    }
+    if let Some(s) = specs
+        .iter()
+        .find(|s| name.strip_suffix("_LINES") == Some(s.name))
+    {
+        return routine_air("J1_ROUTINE", s.tag(), s.fetched.len());
+    }
+    if name == "J1_CALL" {
+        return call_air();
+    }
+    small::air_named(name)
+}
+
+/// A table of `width` columns and `terms` bus terms of a memory word each, in the place of one
+/// that nobody has written.
+#[cfg(test)]
+pub(crate) fn stand_in(name: &'static str, width: usize, terms: usize) -> BoxAir {
+    let inter = (0..terms)
+        .map(|k| {
+            let values = (0..5).map(|v| direct((k + v) % width)).collect();
+            BusInteraction::new(BusId::LfmMem, Multiplicity::Column(0), values, k % 2 == 0)
+        })
+        .collect();
+    Box::new(build_lfm_air(
+        width,
+        inter,
+        &air_options(),
+        Covered {
+            inner: EmptyConstraints,
+            inner_count: 0,
+            w: width,
+            e: 0,
+            real: vec![0],
+            gates: vec![vec![(1, 0)], vec![(1, 1)]],
+        },
+        name,
+        [0u8; 32],
+        0,
+    ))
+}

@@ -194,7 +194,7 @@ impl B3lShape {
         not(any(feature = "blake2b-256", feature = "blake2b-320")),
         allow(clippy::needless_update)
     )]
-    fn one_of_each() -> Self {
+    pub(crate) fn one_of_each() -> Self {
         Self {
             rounds: vec![1],
             heads: vec![1],
