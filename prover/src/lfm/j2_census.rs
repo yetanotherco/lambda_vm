@@ -479,7 +479,22 @@ pub fn sink(p: &Prog, kinds: u32) -> Prog {
     // Per movable instruction: the scope, the first reader. Readers before what they read.
     let mut at = vec![(u32::MAX, 0u32); n];
     for i in (0..n).rev() {
-        let own = i as u32 >= p.release && kinds >> (p.ops[i] & 0xff) & 1 == 1 && at[i].0 != u32::MAX && at[i].0 != 0;
+        // One with inputs that lies in the very scope it would be put before stays: its inputs are made there.
+        let before_own = |x: u32, e: u32| {
+            let mut c = owner[e as usize];
+            if c == x {
+                return false;
+            }
+            while nodes[c as usize].parent != x {
+                c = nodes[c as usize].parent;
+            }
+            nodes[c as usize].lo as usize <= i && i < nodes[c as usize].hi as usize
+        };
+        let own = i as u32 >= p.release
+            && kinds >> (p.ops[i] & 0xff) & 1 == 1
+            && at[i].0 != u32::MAX
+            && at[i].0 != 0
+            && (p.r(i).is_empty() || !before_own(at[i].0, at[i].1));
         if !own {
             at[i] = (u32::MAX, 0);
         }
@@ -550,7 +565,14 @@ pub fn sink(p: &Prog, kinds: u32) -> Prog {
     q.r_at.push(q.reads.len() as u32);
     q.w_at.push(q.writes.len() as u32);
     assert_eq!(q.len(), n);
+    assert_eq!(late(&q), late(p), "a move puts a read before its write");
     q
+}
+
+/// Reads that come before their write.
+pub fn late(p: &Prog) -> usize {
+    let prod = producers(p);
+    (0..p.len()).map(|i| p.r(i).iter().filter(|&&a| a != 0 && prod[a as usize] != u32::MAX && prod[a as usize] as usize >= i).count()).sum()
 }
 
 /// The scopes worth a call: at least `min` rows, and call plus imports at most `ratio` of them.
