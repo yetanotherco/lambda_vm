@@ -1065,9 +1065,10 @@ fn main() {
         }
         #[cfg(feature = "designb-v3")]
         Some("ladder") => {
-            // `lean_plan ladder <elf> <compression> <index|count> <out file>`: entry <index> of the VM's
+            // `lean_plan ladder <elf> <compression> <count|<index> <out file>...>`: entry <index> of the VM's
             // own tier file (`lfm/ladder.rs`), a tier file of that one entry; `count` prints how many
-            // there are, the smallest first. A process an entry, then `tiermerge <file> new <entries>`.
+            // there are, the smallest first. Small entries can share a process, the large ones need one
+            // each. Then `tiermerge <file> new <entries>`.
             // Any program that runs on no input serves as <elf>: no entry depends on it. A size the format
             // refuses at this compression ends with its refusal and no file. A tier file named in the
             // environment would give the sizes its shapes, so none may be.
@@ -1086,22 +1087,24 @@ fn main() {
                 println!("LADDER {}", sizes.len());
                 return;
             }
-            let (rows, size) = sizes[args[4].parse::<usize>().expect("an index")];
-            let t = std::time::Instant::now();
-            let (built, file) = match builder.build_one(size) {
-                Ok(entry) => entry.expect("the first entry"),
-                Err(e) => {
-                    eprintln!("LADDER {}: no entry of {rows} rows: {e}", args[4]);
-                    std::process::exit(1);
-                }
-            };
-            assert_eq!(built, rows);
-            std::fs::write(&args[5], &file).expect("the entry writes");
-            println!(
-                "LADDER {} rows {rows} in {:.1}s of level-1 rows {size:?}",
-                args[4],
-                t.elapsed().as_secs_f64()
-            );
+            for entry in args[4..].chunks(2) {
+                let (rows, size) = sizes[entry[0].parse::<usize>().expect("an index")];
+                let t = std::time::Instant::now();
+                let (built, file) = match builder.build_one(size) {
+                    Ok(built) => built.expect("the first entry of its size"),
+                    Err(e) => {
+                        eprintln!("LADDER {}: no entry of {rows} rows: {e}", entry[0]);
+                        std::process::exit(1);
+                    }
+                };
+                assert_eq!(built, rows);
+                std::fs::write(&entry[1], &file).expect("the entry writes");
+                println!(
+                    "LADDER {} rows {rows} in {:.1}s of level-1 rows {size:?}",
+                    entry[0],
+                    t.elapsed().as_secs_f64()
+                );
+            }
         }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <old file|new> <in>...`: one tier file of shards' files. Of
