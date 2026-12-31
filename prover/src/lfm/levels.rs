@@ -8698,6 +8698,41 @@ fn level1_refusal(program: &LfmProgram, what: &str, e: &super::executor::LfmExec
     format!("level 1's {what}: {e:?}")
 }
 
+#[cfg(all(test, feature = "parallel"))]
+mod level1_rows_tests {
+    use super::super::last_level::ProofCompression;
+    use super::super::wlfm::{ProgramRows, canon_tiers as ct};
+    use super::*;
+
+    /// The WHIR round form the block chains use (its default shrink).
+    const ROUNDS: Option<u8> = Some(multilinear::whir_chain::DEFAULT_SHRINK as u8);
+
+    /// ★ Level 1's padding is what its chosen tier holds past the program's own rows, and there is none
+    /// without canonical tiers.
+    #[test]
+    fn level_1s_padding_is_what_its_tier_adds() {
+        let program = super::super::b3l_wlfm_tests::honest();
+        let c = ProofCompression::Four;
+        let kind = ChainKind::Bound(Default::default());
+        let (rows, padding) =
+            level1_rows(&program, ROUNDS, c.stop(), c.last(), kind).expect("level 1's rows");
+        assert!(rows > 0);
+        if !ct::CANON_TIERS {
+            assert_eq!(padding, 0);
+            return;
+        }
+        let r = ProgramRows::of(&program);
+        let (rate, levers) = level_format(1, c.last(), kind, known_last(c.stop(), 1));
+        let config = canon_config(c.stop(), 1, c.last(), kind, rate, levers, ROUNDS, &r);
+        let mode = ct::chosen_mode(&r, &config).expect("a tier");
+        let held = ct::trial(mode, || {
+            super::super::wlfm::table_rows(&r, super::super::wlfm::chunk_log(), &levers.cuts)
+        });
+        let held: usize = held.expect("the tables").1.iter().flatten().sum();
+        assert!(padding > 0 && held as u64 <= rows + padding);
+    }
+}
+
 /// The canonical tier choice depends on the whole level configuration, not on the rows alone.
 #[cfg(all(test, feature = "canon-tiers"))]
 mod canon_choice_tests {

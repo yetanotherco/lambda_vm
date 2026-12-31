@@ -680,7 +680,13 @@ pub(super) fn plan_level1(plan: Option<Level1Plan>) {
 /// up to the tier it is proved at. The entry of a tier file is chosen from level 1's rows,
 /// which the header does not state, so the forecast made there holds no padding.
 pub(crate) fn admit_level1(rows: u64, padding: u64) -> Result<(), String> {
-    match *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner()) {
+    let plan = *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    admit_under(plan, rows, padding)
+}
+
+/// [`admit_level1`] under `plan`.
+fn admit_under(plan: Option<Level1Plan>, rows: u64, padding: u64) -> Result<(), String> {
+    match plan {
         Some(plan) if padding > 0 => plan.admit(rows, padding),
         _ => Ok(()),
     }
@@ -1704,6 +1710,32 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
         let cost = cost_of(&format!("{kind} 5"), 0);
         assert_eq!(cost.level1, 4 * price.2, "{kind}");
     }
+}
+
+/// ★ The second check refuses by name on the exact byte, and only a padded level 1 of a
+/// prove the plan prices: without canonical tiers nothing pads it, and two cards have no plan.
+#[test]
+fn only_a_padded_level_1_past_the_target_is_refused() {
+    let gib = 1u64 << 30;
+    let (rows, padding) = (50_000_000, 10_000_000);
+    let takes = rows * LEVEL1_ROW + padding * PADDING_ROW;
+    let plan = |room| {
+        Some(Level1Plan {
+            beside: 20 * gib,
+            target: 20 * gib + room,
+        })
+    };
+    assert!(admit_under(plan(takes), rows, padding).is_ok());
+    let why = admit_under(plan(takes - 1), rows, padding).unwrap_err();
+    for part in [
+        "the block's memory forecast",
+        "50000000 rows padded by 10000000",
+        ": refused",
+    ] {
+        assert!(why.contains(part), "{why}");
+    }
+    assert!(admit_under(plan(0), rows, 0).is_ok(), "no padding");
+    assert!(admit_under(None, u64::MAX, u64::MAX).is_ok(), "no plan");
 }
 
 /// ★ A level 1 padded to an entry of a release's tier file is held to the target with its
