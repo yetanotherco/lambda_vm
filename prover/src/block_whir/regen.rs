@@ -1723,11 +1723,12 @@ fn header_of(tables: &str, pages: usize) -> RestHeader {
     }
 }
 
-/// ★ A header is forecast on the packing its run is proved in. Four blocks of SHA-256
-/// calls pass the group cap, the last two by their round tables alone, and are packed
-/// the ordinary way: each is admitted on the smallest host that holds its forecast,
-/// where a slot plan's price refused it under 350 GiB. One of 256 byte calls stays under the cap, with 891 groups: it keeps the slot
-/// plan's price, and takes the other only when its run is already in its second packing.
+/// ★ A header is forecast on the packing its run is proved in. Four blocks of SHA-256 calls
+/// pass the group cap, the last two by their round tables alone, and are packed the ordinary
+/// way: each is admitted on the smallest host that holds its forecast, where a slot plan's
+/// price of 341 to 462 GiB refused it. One of 256 byte calls stays under the cap, with 891
+/// groups: it keeps the slot plan's price, and takes the other only when its run is already
+/// in its second packing.
 #[test]
 fn a_header_is_forecast_on_the_packing_its_run_is_proved_in() {
     use super::SlotPacking::{Ordinary, Plan};
