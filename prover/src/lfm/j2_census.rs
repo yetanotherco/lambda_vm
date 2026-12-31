@@ -1294,12 +1294,20 @@ pub fn cells(p: &Prog) -> [[u64; 2]; 4] {
 /// the same cell every pass; the pass before's; a cell outside the loop that moves with the pass; the first pass's
 /// starting values; an older pass's. Then the passes, and the rows inside the outermost loops.
 pub type Split = [u64; 7];
-pub fn split_outside(p: &Prog, nodes: &[Node], on: &[bool], min: u32) -> Split {
+/// `inside`: only the loops within one scope below the outermost, not the outermost's own loops of calls.
+pub fn split_outside(p: &Prog, nodes: &[Node], on: &[bool], min: u32, inside: bool) -> Split {
     let prod = producers(p);
     let mut got: Vec<(u32, u32, u32)> = vec![];
     LOOPS.with(|l| *l.borrow_mut() = Some(vec![]));
     lcensus_with(p, nodes, on, &Mode { min, ..Mode::default() }, "", &mut LList::new());
     LOOPS.with(|l| got = l.borrow_mut().take().unwrap());
+    if inside {
+        let k = &nodes[0].kids;
+        got.retain(|g| {
+            let i = k.partition_point(|&c| nodes[c as usize].hi <= g.0);
+            i < k.len() && nodes[k[i] as usize].lo <= g.0 && g.0 + g.1 * g.2 <= nodes[k[i] as usize].hi
+        });
+    }
     let mut o = [0u64; 7];
     let mut seen = vec![0u32; prod.len()];
     let mut stamp = 0;
