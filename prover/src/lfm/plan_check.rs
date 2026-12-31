@@ -493,7 +493,7 @@ fn unproved_file(
 const SITES: [(&str, [&str; 2], &str, &str); 9] = [
     (
         "tier",
-        ["no entry covers its rows", "and no entry covers its rows"],
+        ["no entry covers its rows", "tier file and {NO_ENTRY}"],
         "lfm/levels.rs",
         include_str!("levels.rs"),
     ),

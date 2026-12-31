@@ -395,6 +395,9 @@ pub enum Error {
     /// A TCP worker (its index, if known) that reported its part of the
     /// attempt failed. Not retried.
     ClusterFailed(Option<usize>, String),
+    /// A block that cannot be proved on several cards though one may prove it: why. A cluster's coordinator
+    /// answers it with a proof made on its own card.
+    OneCard(String),
     /// Proof contains invalid table_counts (e.g. zero for a required table)
     InvalidTableCounts(String),
     /// A non-final continuation epoch contains the program-terminating
@@ -431,6 +434,7 @@ impl fmt::Display for Error {
             | Error::ClusterFailed(_, msg) => {
                 write!(f, "proving error: {msg}")
             }
+            Error::OneCard(why) => write!(f, "the block cannot be proved on several cards: {why}"),
             Error::InvalidTableCounts(msg) => write!(f, "invalid table_counts: {msg}"),
             Error::HaltInNonFinalEpoch => {
                 write!(

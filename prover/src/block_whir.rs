@@ -115,6 +115,9 @@ fn skip_group_cap_choice(_deviations: &Deviations) -> bool {
     false
 }
 
+/// How a refusal words a cap on a whole block ([`cluster::range::past_a_block_cap`]).
+pub(crate) const BLOCK_CAP: &str = "a block takes at most";
+
 /// The packer's group-cap refusal, as its message words it ([`Packer::send`], `PackPlan::closed`).
 pub(crate) const GROUP_CAP_REFUSAL: &str = "groups; this one reached";
 

@@ -27,6 +27,8 @@ fn a_package_is_made_proved_and_verified() {
             "prove shared" => prove(&dir),
             "verify shared" => verify(&dir, "shared.pkg"),
             "verify" => verify(&dir, "guest.pkg"),
+            "verify without the two-card files" => verify_without_two_cards(&dir, None),
+            "verify without the two-card list" => verify_without_two_cards(&dir, Some(PAIRS)),
             "import" => import_it(&dir),
             "import a library that does not fit" => import_unfit(&dir),
             "verify the import" => verify(&dir, "imported.pkg"),
@@ -47,6 +49,8 @@ fn a_package_is_made_proved_and_verified() {
         "prove shared",
         "verify shared",
         "verify",
+        "verify without the two-card files",
+        "verify without the two-card list",
         "import a library that does not fit",
         "import",
         "verify the import",
@@ -234,6 +238,35 @@ fn prove(dir: &Path) {
     assert_eq!(format!("{counted:?}"), format!("{:?}", file.statement));
     let proof = file.to_published_bytes(level).unwrap();
     write(&dir.join("proof"), &proof).unwrap();
+}
+
+/// The VM's pair file. A package of this posture has none, nor a list.
+const PAIRS: &[u8] = include_bytes!("ladder/two-cards-3.pairs");
+
+/// A one-card proof verifies under a key that pins a pair file for two cards, whose list is not there: with
+/// `pairs` in the package, or without that file either. Only a range proof reads them.
+fn verify_without_two_cards(dir: &Path, pairs: Option<&[u8]>) {
+    let name = match pairs {
+        Some(_) => "no-list.pkg",
+        None => "bare.pkg",
+    };
+    let (made, bare) = (dir.join("guest.pkg"), dir.join(name));
+    let files = bare.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    for file in std::fs::read_dir(made.join("files")).unwrap().flatten() {
+        std::fs::copy(file.path(), files.join(file.file_name())).unwrap();
+    }
+    std::fs::copy(made.join("guest.elf"), bare.join("guest.elf")).unwrap();
+    if let Some(pairs) = pairs {
+        write(&files.join(NAMES[RANGE_TIERS]), pairs).unwrap();
+    }
+    let mut key = ProgramKey::from_bytes(&read(&made.join("program.key")).unwrap()).unwrap();
+    let pin = pairs.map_or([7; 32], TierFile::digest);
+    key.key = key.key.with_designb_range_tiers(pin);
+    write(&bare.join("program.key"), &key.to_bytes()).unwrap();
+    assert_eq!(files.join(NAMES[RANGE_TIERS]).exists(), pairs.is_some());
+    assert!(!files.join(NAMES[W_LIST]).exists());
+    verify(dir, name);
 }
 
 /// Verifies the proof under `package`, then every output and slot that is not the proof's.

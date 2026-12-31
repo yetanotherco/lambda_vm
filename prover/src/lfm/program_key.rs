@@ -37,6 +37,7 @@ use super::ladder;
 use super::last_level::ProofCompression;
 use super::levels_file::BlockLevelsFile;
 use super::output_slot::{self, OutputDigest, SLOT_BYTES};
+use super::release_files::MOST_MACHINES;
 use super::verifier_key::VerifierKey;
 use super::whir_block::lean_plan::{TierBuilder, release_table};
 use super::wire::Reader;
@@ -46,9 +47,6 @@ use crate::tables::trace_builder::estimate;
 const VM_MAGIC: &[u8; 8] = b"LVVMKEY\x02";
 /// Version 2: the flags byte with bit 1, the pin of the program's own bodies beside a shared ROM.
 const PROGRAM_MAGIC: &[u8; 8] = b"LVPROGK\x02";
-
-/// The most machines a range tier file is looked up for.
-const MOST_MACHINES: usize = 16;
 
 /// The raw output lengths a package is made for in this version; [`App::Digest`] takes any output.
 pub const OUTPUT_LENGTHS: [u32; 3] = [0, 32, 192];
@@ -479,7 +477,11 @@ impl ProgramKey {
                 "macro library",
                 self.key.designb_macros() == named.map(|n| n.1),
             ),
-            ("range tier file", self.key.designb_range_tiers().is_none()),
+            (
+                "range tier file",
+                self.key.designb_range_tiers()
+                    == ladder::two_card_files()?.map(|f| TierFile::digest(f.pairs)),
+            ),
             (
                 "verifier's bundle",
                 self.key.designb_kc_bundle() == bundle(&self.vm.verifier)?,
@@ -774,6 +776,8 @@ pub struct Created {
     /// The tier file was held to the most rows any run can have. Where not (compression 1, a build of another
     /// chain setting), a run may find no entry, and is refused by name.
     pub holds_every_run: bool,
+    /// What the package holds for proofs made on two cards; `None` in a build of another chain setting.
+    pub two_cards: Option<TwoCards>,
     /// The program's own bodies, beside a shared ROM.
     pub own_bodies: usize,
     /// Seconds of the prepared roots, of the runs and of the tier entries.
@@ -925,6 +929,14 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
             .with_designb_tiers(TierFile::digest(&tiers.file))
             .with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes()),
     };
+    let two_cards = ladder::two_card_files()?;
+    let key = match two_cards {
+        Some(f) => ProgramKey {
+            key: (key.key).with_designb_range_tiers(TierFile::digest(f.pairs)),
+            ..key
+        },
+        None => key,
+    };
     let (vm_rom, vm_macros) = vm_files();
     let (rom, macros) = match new.shared {
         Some(s) => (&s.rom_file, &s.macros_file),
@@ -942,8 +954,13 @@ pub fn create(vm: &VmKey, new: &NewProgram<'_>, dst: &Path) -> Result<Created, S
         ("program.key".into(), &key_bytes),
     ];
     files.extend(own.iter().map(|own| (in_files(OWN_BODIES), &own[..])));
+    if let Some(f) = two_cards {
+        files.push((in_files(NAMES[RANGE_TIERS]), f.pairs));
+        files.push((in_files(NAMES[W_LIST]), f.list));
+    }
     publish(dst, &files)?;
     Ok(Created {
+        two_cards: two_cards.map(TwoCards::of).transpose()?,
         program: key.program(),
         key: key.digest(),
         stacks: key.key.stack_count(),
@@ -1207,6 +1224,8 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
 pub struct Prover {
     program: ProgramKey,
     elf: Vec<u8>,
+    /// The compression of the package's range tier file, if it has one.
+    ranges: Option<ProofCompression>,
 }
 
 impl Prover {
@@ -1216,7 +1235,30 @@ impl Prover {
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, true)?;
         super::release_files::hold_program(&key)?;
-        Ok(Self { program, elf })
+        // Its pin was held just now.
+        let ranges = match key.designb_range_tiers() {
+            Some(_) => Some(super::designb_tier::required_range_tiers()?.range_compression()?),
+            None => None,
+        };
+        Ok(Self {
+            program,
+            elf,
+            ranges,
+        })
+    }
+
+    /// The compression of a cluster's proofs that the package's verifier takes: a block proved as one range
+    /// has the package's own, and one proved as several has its pair file's. Refused for a package without
+    /// one, or whose list is not the one that file names.
+    pub fn cluster_compressions(&self) -> Result<cluster_levels::Compressions, String> {
+        let ranges = self.ranges.ok_or(
+            "the package has no files for two cards, so its verifier takes no proof made on them: refused",
+        )?;
+        super::release_files::hold_list()?;
+        Ok(cluster_levels::Compressions {
+            one_range: self.program.compression,
+            ranges,
+        })
     }
 
     pub fn elf(&self) -> &[u8] {
@@ -1279,6 +1321,7 @@ pub fn check(
     let (stacks, (tiers, vm_tiers), own_bodies) =
         program.check(&elf, files, inputs, shared, derive)?;
     Ok(Checked {
+        two_cards: TwoCards::held(&package.join("files"))?,
         key: program.digest(),
         program: program.program(),
         stacks,
@@ -1289,8 +1332,47 @@ pub fn check(
     })
 }
 
+/// The VM's own files for proofs made on two cards, in a package.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwoCards {
+    /// The sizes of a card's level 1 with an entry, and the pairs of them.
+    pub sizes: usize,
+    pub pairs: usize,
+    /// The compression of such a proof, the pair file's: the package's own is its one-card proofs'.
+    pub compression: ProofCompression,
+}
+
+impl TwoCards {
+    fn of(files: ladder::TwoCardBytes) -> Result<Self, String> {
+        let pairs = TierFile::from_bytes(files.pairs)?;
+        Ok(Self {
+            sizes: TierFile::from_bytes(files.list)?.entries.len(),
+            pairs: pairs.entries.len(),
+            compression: pairs.range_compression()?,
+        })
+    }
+
+    /// Holds the two files in `files` to the VM's own, byte for byte. Their entries are not derived again.
+    fn held(files: &Path) -> Result<Option<Self>, String> {
+        let Some(vms) = ladder::two_card_files()? else {
+            return Ok(None);
+        };
+        for (file, vms) in [(RANGE_TIERS, vms.pairs), (W_LIST, vms.list)] {
+            if read(&files.join(NAMES[file]))? != vms {
+                return Err(format!(
+                    "the package's {} is not the VM's own: refused",
+                    NAMES[file]
+                ));
+            }
+        }
+        Self::of(vms).map(Some)
+    }
+}
+
 /// What [`check`] held.
 pub struct Checked {
+    /// The two-card files are the VM's own, byte for byte; `None` in a build that has none.
+    pub two_cards: Option<TwoCards>,
     /// [`ProgramKey::digest`] of the package's key.
     pub key: [u8; 32],
     /// [`ProgramKey::program`] of the package's key: its ELF alone.
@@ -1314,6 +1396,13 @@ pub struct Verified<T> {
     /// [`ProgramKey::program`] of the bound program: its ELF alone.
     pub program: [u8; 32],
     pub output: T,
+}
+
+/// The form of a published proof: made as several ranges or as one, and its compression.
+#[derive(Clone, Copy)]
+struct Form {
+    range: bool,
+    compression: ProofCompression,
 }
 
 /// The verifier of one program: its package, bound to this process.
@@ -1348,21 +1437,39 @@ impl Verifier {
         self.program.app
     }
 
-    fn parse(&self, proof: &[u8]) -> Result<(bool, BlockLevelsFile), String> {
+    /// The proof's file and its form. A one-card proof has the package's compression. A range proof has the
+    /// one of the range tier file the key pins, held to the pin before its rule is read: never the one the
+    /// proof's header states, which is refused if it is another. Neither file for two cards is read for a
+    /// one-card proof.
+    fn parse(&self, proof: &[u8]) -> Result<(Form, BlockLevelsFile), String> {
         let range = BlockLevelsFile::is_range_published(proof);
-        if range && self.key.designb_range_tiers().is_none() {
-            return Err(
-                "a range proof, and the program's package is for one-card proofs: refused".into(),
-            );
-        }
-        let want = Some(self.program.compression);
+        let compression = match (range, self.key.designb_range_tiers()) {
+            (false, _) => self.program.compression,
+            (true, None) => {
+                return Err(
+                    "a range proof, and the program's package is for one-card proofs: refused"
+                        .into(),
+                );
+            }
+            (true, Some(_)) => {
+                super::designb_tier::check_range_tiers_pin(Some(&self.key))?;
+                super::designb_tier::required_range_tiers()?.range_compression()?
+            }
+        };
         let (_, file) = if range {
-            BlockLevelsFile::from_range_published(proof, want)?
+            BlockLevelsFile::from_range_published(proof, Some(compression))?
         } else {
-            BlockLevelsFile::from_published(proof, want)?
+            BlockLevelsFile::from_published(proof, Some(compression))?
         };
         self.program.holds_length(&file.statement.public_output)?;
-        Ok((range, file))
+        Ok((Form { range, compression }, file))
+    }
+
+    /// Verifies the proof of `file`, of the form `form`, under the bound key.
+    fn holds(&self, form: Form, file: &BlockLevelsFile) -> Result<(), String> {
+        self.key
+            .verify(&self.elf, file, form.compression, form.range)
+            .map(drop)
     }
 
     /// `output`, of a proof that verified.
@@ -1384,14 +1491,13 @@ impl Verifier {
         if let Some(other) = other {
             return Err(format!("the bound program's output is {other}: refused"));
         }
-        let (range, file) = self.parse(proof)?;
-        self.key
-            .verify(&self.elf, &file, self.program.compression, range)?;
+        let (form, file) = self.parse(proof)?;
+        self.holds(form, &file)?;
         Ok(self.verified(file.statement.public_output))
     }
 
     /// The proof's file, for a program in digest mode.
-    fn parse_digest(&self, proof: &[u8]) -> Result<(bool, BlockLevelsFile), String> {
+    fn parse_digest(&self, proof: &[u8]) -> Result<(Form, BlockLevelsFile), String> {
         if self.program.app != App::Digest {
             return Err(
                 "the bound program's public output is its own bytes, not a digest: refused".into(),
@@ -1403,10 +1509,9 @@ impl Verifier {
     /// Verifies a published proof of the bound program, in digest mode, and that `output` is the
     /// output it states: the bytes are hashed here.
     pub fn verify_output(&self, proof: &[u8], output: &[u8]) -> Result<Verified<()>, String> {
-        let (range, file) = self.parse_digest(proof)?;
+        let (form, file) = self.parse_digest(proof)?;
         output_slot::holds(&file.statement.public_output, output)?;
-        self.key
-            .verify(&self.elf, &file, self.program.compression, range)?;
+        self.holds(form, &file)?;
         Ok(self.verified(()))
     }
 
@@ -1414,10 +1519,9 @@ impl Verifier {
     /// stated this digest under this hash: NO output is checked, and nothing ties any bytes to it
     /// until the caller hashes them as [`output_slot`] says.
     pub fn verify_digest(&self, proof: &[u8]) -> Result<Verified<OutputDigest>, String> {
-        let (range, file) = self.parse_digest(proof)?;
+        let (form, file) = self.parse_digest(proof)?;
         let output = output_slot::digest_of(&file.statement.public_output)?;
-        self.key
-            .verify(&self.elf, &file, self.program.compression, range)?;
+        self.holds(form, &file)?;
         Ok(self.verified(output))
     }
 
@@ -1431,10 +1535,10 @@ impl Verifier {
         if self.program.app != App::Ethrex {
             return Err("the bound program is not an ethrex guest: refused".into());
         }
-        let (range, file) = self.parse(proof)?;
+        let (form, file) = self.parse(proof)?;
         let output =
             self.key
-                .verify_ethrex(&self.elf, &file, self.program.compression, range, chain)?;
+                .verify_ethrex(&self.elf, &file, form.compression, form.range, chain)?;
         Ok(self.verified(output))
     }
 }
@@ -1445,6 +1549,10 @@ pub mod plan_check;
 #[cfg(all(test, feature = "test-security"))]
 #[path = "program_key_flow_tests.rs"]
 mod flow_tests;
+
+#[cfg(all(test, not(feature = "test-security"), not(feature = "blake2b-320")))]
+#[path = "program_key_two_card_tests.rs"]
+mod two_card_tests;
 
 #[cfg(test)]
 #[path = "program_key_stack_tests.rs"]
@@ -1828,6 +1936,188 @@ mod tests {
         let e = Verifier::bind(&package).err().expect("another key");
         assert!(e.contains("bound to another program"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ★ A package of any one-card compression holds the VM's own files for two cards, its key pins the pair
+    /// file, and `check` holds both to the VM's bytes. A range proof's compression is the pinned file's: a
+    /// header that states another is refused, the package's own too, and nothing is read of a file that is
+    /// not the pinned one. A one-card proof is read as before, the two files absent or not.
+    #[cfg(not(feature = "test-security"))]
+    #[test]
+    fn a_package_holds_the_vms_two_card_files() {
+        const CASE: &str = "TWO_CARD_PACKAGE_CASE";
+        const CASES: [&str; 4] = ["whole", "another pair file", "neither file", "another pin"];
+        let name = "lfm::program_key::tests::a_package_holds_the_vms_two_card_files";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in CASES {
+                bound_files::alone(name, &[(CASE, case.as_ref())]);
+            }
+            return;
+        };
+        let elf = include_bytes!("testdata/basic-program.elf");
+        let dir = std::env::temp_dir().join(format!("two-card-package-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vm = VmKey::of_this_build(None).unwrap();
+        let level = ProofCompression::Four;
+        let package = dir.join("guest.pkg");
+        for (level, package) in [
+            (ProofCompression::Two, dir.join("two.pkg")),
+            (level, package.clone()),
+        ] {
+            let new = NewProgram {
+                elf,
+                app: App::Raw,
+                output_len: Some(0),
+                compression: level,
+                inputs: &[],
+                tiers: None,
+                shared: None,
+            };
+            let made = create(&vm, &new, &package).expect("made");
+            let two = made.two_cards.expect("this build's");
+            assert_eq!(two.compression, ProofCompression::Three);
+            let held = check(&package, &[], None, false).expect("held");
+            assert_eq!(held.two_cards, Some(two));
+        }
+        let vms = ladder::two_card_files().unwrap().unwrap();
+        let [pairs, list] = [RANGE_TIERS, W_LIST].map(|f| package.join("files").join(NAMES[f]));
+        assert!(read(&pairs).unwrap() == vms.pairs && read(&list).unwrap() == vms.list);
+        let refused = |word: &str| {
+            let e = check(&package, &[], None, false).err().expect(word);
+            assert!(e.contains(word), "{word}: {e}");
+        };
+        let changed = |bytes: &[u8]| {
+            let mut bytes = bytes.to_vec();
+            bytes[100] ^= 1;
+            bytes
+        };
+        // The two bytes after a proof's magic: its form, and the compression it states.
+        use super::super::last_level::{CLUSTER_COMPRESSION_FILE_VERSION, block_file_version};
+        let head = |form: u8, compression: ProofCompression| -> Vec<u8> {
+            [&b"LVBLOCK3"[..], &[form, compression.code()], &[0; 64]].concat()
+        };
+        let range = |c| head(CLUSTER_COMPRESSION_FILE_VERSION, c);
+        let one = |c| head(block_file_version(c), c);
+        let says = |verifier: &Verifier, proof: &[u8]| verifier.verify(proof).unwrap_err();
+        let states = "block proof compression level";
+        match case.as_str() {
+            "whole" => {
+                let verifier = Verifier::bind(&package).expect("bound");
+                for c in [ProofCompression::One, ProofCompression::Two, level] {
+                    let e = says(&verifier, &range(c));
+                    assert!(e.contains(states) && e.contains("expected 3"), "{c}: {e}");
+                }
+                let e = says(&verifier, &one(ProofCompression::Three));
+                assert!(e.contains(states) && e.contains("expected 4"), "{e}");
+                for proof in [range(ProofCompression::Three), one(level)] {
+                    let e = says(&verifier, &proof);
+                    assert!(!e.contains(states), "past the header: {e}");
+                }
+            }
+            "another pair file" => {
+                std::fs::write(&list, changed(vms.list)).unwrap();
+                refused("w.list is not the VM's own");
+                std::fs::write(&list, vms.list).unwrap();
+                // Another file of the same rule: its first entry is gone.
+                let mut file = TierFile::from_bytes(vms.pairs).unwrap();
+                file.entries.remove(0);
+                std::fs::write(&pairs, file.to_bytes()).unwrap();
+                refused("range.tiers is not the VM's own");
+                let verifier = Verifier::bind(&package).expect("bound");
+                let e = says(&verifier, &range(ProofCompression::Three));
+                assert!(e.contains("is not the one the verifier key pins"), "{e}");
+            }
+            "neither file" => {
+                std::fs::remove_file(&pairs).unwrap();
+                std::fs::remove_file(&list).unwrap();
+                refused("range.tiers");
+                let verifier = Verifier::bind(&package).expect("bound");
+                let e = says(&verifier, &one(level));
+                assert!(!e.contains("range.tiers"), "{e}");
+                let e = says(&verifier, &range(ProofCompression::Three));
+                assert!(e.contains("range.tiers"), "{e}");
+            }
+            "another pin" => {
+                let at = package.join("program.key");
+                let mut key = ProgramKey::from_bytes(&read(&at).unwrap()).unwrap();
+                key.key = key.key.with_designb_range_tiers([7; 32]);
+                std::fs::write(&at, key.to_bytes()).unwrap();
+                refused("pins a range tier file that is not made from the ELF alone");
+            }
+            other => panic!("no case {other}"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A tool: packages beside `TWO_CARD_PACKAGE` whose two-card files lack what a block needs, each pinned
+    /// again, so that a coordinator and a worker meet a block two cards cannot prove. `TWO_CARD_ROWS` has the
+    /// rows by chip of the block's two leaves, a line each. The VM's two files are named by the environment.
+    /// - `no-pair`: the pair file without the entry of those two leaves' wraps.
+    /// - `no-size`: the list with its first sizes alone, too small for them, and the pairs of those.
+    #[cfg(not(feature = "test-security"))]
+    #[test]
+    #[ignore = "a tool: writes packages for a run on a card"]
+    fn packages_that_lack_an_entry() {
+        use super::super::designb_tier::tier_rows;
+        let path = |name: &str| PathBuf::from(std::env::var(name).expect("a path"));
+        let made = path("TWO_CARD_PACKAGE");
+        let vms = ladder::two_card_files().unwrap().unwrap();
+        let list = cluster_levels::WList::from_bytes(vms.list).unwrap();
+        let pairs = TierFile::from_bytes(vms.pairs).unwrap();
+        let bits = cluster_levels::WPlanBits::of_format();
+        let rows = String::from_utf8(read(&path("TWO_CARD_ROWS")).unwrap()).unwrap();
+        let rows = rows.lines().map(|line| {
+            let rows: Vec<usize> = line.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            rows.try_into().expect("13 chips")
+        });
+        let rows: Vec<[usize; 13]> = rows.collect();
+        let gone = cluster_levels::pair_of_rows(rows.try_into().expect("two leaves")).unwrap();
+        let write = |name: &str, list: Vec<u8>, pairs: TierFile| {
+            let package = made.with_file_name(name);
+            two_card_tests::with_files(&made, &package, Some(&list), &pairs.to_bytes());
+        };
+        let mut kept = pairs.entries.clone();
+        kept.retain(|e| e.l1 != gone);
+        assert_eq!(kept.len() + 1, pairs.entries.len());
+        let kept = TierFile::new_at(2, pairs.rule.clone(), kept).unwrap();
+        write("no-pair.pkg", vms.list.to_vec(), kept);
+
+        let mut entries = list.entries().to_vec();
+        entries.sort_by_key(|e| tier_rows(&e.l1));
+        entries.truncate(2);
+        let few = cluster_levels::WList::new(entries).unwrap();
+        let three = ProofCompression::Three;
+        let rule = cluster_levels::w_rule(three.stop(), three.last(), 2, &few.digest(), &bits);
+        let kept = TierFile::new_at(2, rule, pairs.entries[..1].to_vec()).unwrap();
+        write("no-size.pkg", few.to_bytes(), kept);
+    }
+
+    /// ★ The verify of a real two-card proof under its package makes no join program: it takes the last level
+    /// from the pair's entry. The proof with another compression in its header, or with a byte changed
+    /// anywhere, is refused. `TWO_CARD_PACKAGE` is the ethrex guest's package, `TWO_CARD_PROOF` a proof.
+    #[cfg(not(feature = "test-security"))]
+    #[test]
+    #[ignore = "needs a two-card proof made on a card, and its package"]
+    fn a_two_card_verify_makes_no_join() {
+        let path = |name: &str| PathBuf::from(std::env::var(name).expect("a path"));
+        let verifier = Verifier::bind(&path("TWO_CARD_PACKAGE")).expect("bound");
+        let proof = read(&path("TWO_CARD_PROOF")).expect("a proof");
+        assert!(BlockLevelsFile::is_range_published(&proof));
+        verifier.verify_ethrex(&proof, None).expect("verified");
+        let joins = &cluster_levels::JOINS_DERIVED;
+        assert_eq!(joins.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(proof[9], ProofCompression::Three.code());
+        for code in [1, 2, 4, 5] {
+            let mut other = proof.clone();
+            other[9] = code;
+            let e = verifier.verify_ethrex(&other, None).unwrap_err();
+            assert!(e.contains("expected 3"), "{code}: {e}");
+        }
+        for at in (10..proof.len()).step_by(proof.len() / 40) {
+            let mut other = proof.clone();
+            other[at] ^= 1;
+            assert!(verifier.verify_ethrex(&other, None).is_err(), "byte {at}");
+        }
     }
 
     /// ★ A tier file without its largest entry is refused where a package is made and where one is checked,

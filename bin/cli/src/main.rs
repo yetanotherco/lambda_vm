@@ -322,6 +322,13 @@ enum Commands {
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "runs")]
         guest: Option<PathBuf>,
 
+        /// Serve a coordinator that proves from this package (`prove-program --topology`), block after
+        /// block until the process is stopped: the coordinator's own package, whose files the two compare
+        /// when they connect
+        #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+        #[arg(long, value_hint = ValueHint::DirPath, conflicts_with_all = ["runs", "guest"])]
+        package: Option<PathBuf>,
+
         /// Look up inputs as DIR/<lowercase BLAKE3 digest in hex>.
         ///
         /// Set this to a directory you control and populate only with files
@@ -730,6 +737,19 @@ fn main() -> ExitCode {
             eprintln!("prove: give --output, or --inputs with --output-dir");
             ExitCode::FAILURE
         }
+        #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+        Commands::Worker {
+            topology,
+            id,
+            package: Some(package),
+            input_dir,
+            ..
+        } => report_runner(cluster_runner::resident_package_worker(
+            &topology,
+            id,
+            &package,
+            input_dir.as_deref(),
+        )),
         Commands::Worker {
             topology,
             id,
@@ -1130,13 +1150,23 @@ fn cmd_prove_cluster_series(
     // Read once, within the cluster's limit.
     let elf =
         cluster_runner::read_guest_elf(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
+    // Read before the coordinator starts: a bad list is refused at once.
+    let series = series_blocks(inputs, output_dir)?;
     let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
-    let mut coordinator =
+    let coordinator =
         cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
             .map_err(|e| format!("cluster: {e}"))?;
+    prove_series_blocks(coordinator, series, output_dir)
+}
+
+/// The blocks of `series` ([`series_blocks`]) by a coordinator that is ready.
+fn prove_series_blocks(
+    mut coordinator: cluster_runner::ResidentCoordinator,
+    (stdin, total, blocks): (bool, String, SeriesBlocks<'_>),
+    output_dir: &Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
     prove_cluster_blocks(&mut coordinator, blocks, &total, || {
         flush_series_line(stdin)
     })
@@ -2559,6 +2589,59 @@ mod tests {
         assert!(!ok(&[
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
         ]));
+        // The same of a package: a coordinator's flags go with a topology, and a worker serves one thing.
+        #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+        {
+            let one = ["cli", "prove-program", "g.pkg", "-o", "p"];
+            let series = [
+                "cli",
+                "prove-program",
+                "g.pkg",
+                "--inputs",
+                "l",
+                "--output-dir",
+                "d",
+            ];
+            let topology = ["--topology", "t"];
+            for yes in [
+                &one[..],
+                &[&one[..], &topology].concat(),
+                &[&series[..], &topology].concat(),
+                &["cli", "worker", "t", "0", "--package", "g.pkg"],
+            ] {
+                assert!(ok(yes), "{yes:?}");
+            }
+            for no in [
+                &one[..3],
+                &series,
+                &[&series[..5], &topology].concat(),
+                &[&series[..], &topology, &one[3..]].concat(),
+                &[&one[..], &topology, &["--time"]].concat(),
+                &[&one[..], &topology, &["--output-file", "o"]].concat(),
+                &[
+                    "cli",
+                    "worker",
+                    "t",
+                    "0",
+                    "--package",
+                    "g.pkg",
+                    "--guest",
+                    "g.elf",
+                ],
+                &[
+                    "cli",
+                    "worker",
+                    "t",
+                    "0",
+                    "--package",
+                    "g.pkg",
+                    "--runs",
+                    "2",
+                ],
+            ] {
+                assert!(!ok(no), "{no:?}");
+            }
+        }
         assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
         // Route 2's fixed chain is gone: its words are refused by name before parsing.
         let words = |v: &[&str]| -> Vec<std::ffi::OsString> { v.iter().map(Into::into).collect() };

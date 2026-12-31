@@ -51,6 +51,12 @@ use std::{
     time::Instant,
 };
 
+#[cfg(all(
+    feature = "parallel",
+    feature = "designb-v3",
+    not(feature = "blake2b-320")
+))]
+use crate::lfm::program_key::Prover;
 use crate::{
     block_whir::{
         BlockFormat, BlockOptions, OwnedBlockStatement,
@@ -61,8 +67,9 @@ use crate::{
     },
     lfm::{
         cluster_levels::{
-            UncheckedClusterFile, VerifiedClusterFile, check_shipment, prove_cluster_attempt,
-            prove_cluster_block_compression_unchecked, prove_range_compression_reference_unchecked,
+            Compressions, UncheckedClusterFile, VerifiedClusterFile, check_shipment,
+            prove_cluster_attempt, prove_cluster_block_compression_unchecked,
+            prove_range_compression_reference_unchecked,
         },
         last_level::{ProofCompression, compression_setting},
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
@@ -174,6 +181,33 @@ pub fn resident_worker(
     Ok(())
 }
 
+/// [`resident_worker`] for the program of `package`, whose files this process is bound to: the coordinator
+/// is bound to the same package.
+#[cfg(all(
+    feature = "parallel",
+    feature = "designb-v3",
+    not(feature = "blake2b-320")
+))]
+pub fn resident_package_worker(
+    topology: &Path,
+    id: usize,
+    package: &Path,
+    input_dir: Option<&Path>,
+) -> Result<(), RunError> {
+    let topology = Topology::read(topology)?;
+    // First: it may start this process again, and a process is bound once.
+    select_cards(&topology.worker_cards(id)?)?;
+    crate::setup::install();
+    crate::block_whir::declare_pair_worker();
+    let prover = Prover::bind(package)?;
+    hold_chain(prover.cluster_compressions()?, topology.workers())?;
+    let format = install_range_format()?;
+    let opts = block_base_options_under(&format.zf);
+    let elf = prover.elf().to_vec();
+    serve_resident(&topology, id, &opts, &format, elf, input_dir)?;
+    Ok(())
+}
+
 fn require_cards(cards: &str) -> Result<(), RunError> {
     if cards.is_empty() {
         return Ok(());
@@ -234,7 +268,15 @@ pub struct ResidentCoordinator {
     topology: Topology,
     session: Session,
     options: BlockOptions,
-    compression: ProofCompression,
+    compression: Compressions,
+    /// The package proved from: its verifier's rules for a public output are asked before a file is
+    /// published.
+    #[cfg(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    ))]
+    package: Option<Prover>,
 }
 
 /// Read a guest ELF within the cluster's limit, once for a whole series
@@ -259,12 +301,44 @@ impl ResidentCoordinator {
         hold_release_files(&elf, key)?;
         let topology = Topology::read(topology)?;
         fallback_has_a_key(topology.local_fallback(), key.is_some())?;
+        let compression = compression.into();
         hold_chain(compression, topology.workers())?;
         Ok(Self {
             topology,
             session: Session::new(elf, key.is_some())?,
             options: BlockOptions::production(),
             compression,
+            #[cfg(all(
+                feature = "parallel",
+                feature = "designb-v3",
+                not(feature = "blake2b-320")
+            ))]
+            package: None,
+        })
+    }
+
+    /// A coordinator whose session proves the program of the package `prover` is bound to. The package's
+    /// files were held to its key when it was bound, so `fallback local` needs no other key. A worker is
+    /// bound to the same package ([`resident_package_worker`]): the two compare their files when they
+    /// connect.
+    #[cfg(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    ))]
+    pub fn of_package(topology: &Path, prover: Prover, cards: &str) -> Result<Self, RunError> {
+        require_cards(cards)?;
+        crate::setup::install();
+        install_range_format()?;
+        let topology = Topology::read(topology)?;
+        let compression = prover.cluster_compressions()?;
+        hold_chain(compression, topology.workers())?;
+        Ok(Self {
+            topology,
+            session: Session::new(prover.elf().to_vec(), true)?,
+            options: BlockOptions::production(),
+            compression,
+            package: Some(prover),
         })
     }
 
@@ -304,12 +378,21 @@ impl ResidentCoordinator {
         output: &Path,
     ) -> Result<(f64, u64), RunError> {
         let input = read_limited_file(input, INPUT_LIMIT)?;
+        self.prove_unchecked_to(&input, output)
+    }
+
+    /// [`Self::prove_file_unchecked_to`] of a private input in memory.
+    pub fn prove_unchecked_to(
+        &mut self,
+        input: &[u8],
+        output: &Path,
+    ) -> Result<(f64, u64), RunError> {
         ensure_absent(output)?;
         let result = (|| -> Result<(f64, u64), RunError> {
             let start = std::time::Instant::now();
             let shipment = prove_cluster_attempt(
                 ClusterGuest::Session(&self.session),
-                &input,
+                input,
                 &self.options,
                 &self.topology,
                 self.compression,
@@ -317,6 +400,17 @@ impl ResidentCoordinator {
             )?;
             let proving_seconds = shipment.proving_seconds_since(start);
             let clock = shipment.stage_clock();
+            #[cfg(all(
+                feature = "parallel",
+                feature = "designb-v3",
+                not(feature = "blake2b-320")
+            ))]
+            if let Some(package) = &self.package {
+                let refused = |e| format!("the proof is not written: {e}");
+                package
+                    .takes(&shipment.contents().0.public_output)
+                    .map_err(refused)?;
+            }
             let bytes = shipment.to_archive_bytes()?;
             clock.mark("outer-encode-done");
             publish_new(output, &bytes)?;
@@ -394,7 +488,7 @@ pub fn prove(
     };
     hold_release_files(&elf_bytes, key)?;
     fallback_has_a_key(topology.local_fallback(), key.is_some())?;
-    hold_chain(settings.compression, topology.workers())?;
+    hold_chain(settings.compression.into(), topology.workers())?;
     prove_runs(
         &topology,
         &elf_bytes,

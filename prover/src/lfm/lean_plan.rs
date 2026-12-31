@@ -2565,6 +2565,132 @@ pub fn range_tier_build(
     Ok((file.to_bytes(), lines))
 }
 
+/// The builder of the VM's own files for two cards ([`crate::lfm::ladder`]): the list, an entry a size of a
+/// card's level 1, and the pair file, an entry an ordered pair of the list's distinct wrap shapes. No block
+/// and no program is behind either.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub struct TwoCardBuilder {
+    bits: crate::lfm::cluster_levels::WPlanBits,
+    /// The distinct leaves, by the rows of their tiers, the smallest first.
+    leaves: Vec<(u64, crate::lfm::wlfm_leg::WlfmChild)>,
+}
+
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+impl TwoCardBuilder {
+    /// The compression the files are for.
+    const COMPRESSION: crate::lfm::last_level::ProofCompression =
+        crate::lfm::last_level::ProofCompression::Three;
+
+    pub fn new() -> Result<Self, String> {
+        use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
+        if !crate::lfm::ladder::is_for_this_build() {
+            return Err(
+                "the two-card files are made by a build of their own chain setting: refused".into(),
+            );
+        }
+        let bits = crate::lfm::cluster_levels::WPlanBits::of_format();
+        let mut leaves = std::collections::BTreeMap::new();
+        for rows in crate::lfm::ladder::two_card_sizes() {
+            let leaf = Self::leaf(&bits, rows)?;
+            let tier = level1_tier(&leaf.artifacts);
+            leaves.insert((tier_rows(&tier), tier_bytes(&tier)), leaf);
+        }
+        let leaves = leaves.into_iter().map(|((n, _), l)| (n, l)).collect();
+        Ok(Self { bits, leaves })
+    }
+
+    /// The leaf of rows by chip `rows`, on its own tier.
+    fn leaf(
+        bits: &crate::lfm::cluster_levels::WPlanBits,
+        rows: [usize; crate::lfm::compiler::NUM_CHIPS],
+    ) -> Result<crate::lfm::wlfm_leg::WlfmChild, String> {
+        use crate::lfm::cluster_levels as cl;
+        if rows[crate::lfm::compiler::chip::PUBLIC] != cl::leaf_words() {
+            return Err("a size does not have a leaf's public words".into());
+        }
+        let bound = crate::b2h::from32([0; 32]);
+        cl::leaf_of_rows(bits, rows, bound)
+    }
+
+    /// The tier of the leaf of rows by chip `rows`.
+    #[cfg(test)]
+    pub(crate) fn tier(
+        &self,
+        rows: [usize; crate::lfm::compiler::NUM_CHIPS],
+    ) -> crate::lfm::l1_key::LastShape {
+        let leaf = Self::leaf(&self.bits, rows).expect("a leaf");
+        crate::lfm::designb_tier::level1_tier(&leaf.artifacts)
+    }
+
+    /// The rows of the leaf of each entry of the list.
+    pub fn rows(&self) -> Vec<u64> {
+        self.leaves.iter().map(|l| l.0).collect()
+    }
+
+    pub(crate) fn wrap_entry(
+        &self,
+        index: usize,
+    ) -> Result<crate::lfm::designb_tier::TierEntry, String> {
+        let (_, leaf) = self.leaves.get(index).ok_or("no such size")?;
+        Ok(crate::lfm::cluster_levels::w_release_wrap(&self.bits, leaf)?.0)
+    }
+
+    /// The list's entry `index`: the rows of its leaf and of its wrap, and a list of that one entry.
+    pub fn wrap(&self, index: usize) -> Result<([u64; 2], Vec<u8>), String> {
+        let entry = self.wrap_entry(index)?;
+        let rows = [&entry.l1, &entry.last].map(crate::lfm::designb_tier::tier_rows);
+        let list = crate::lfm::cluster_levels::WList::new(vec![entry])?;
+        Ok((rows, list.to_bytes()))
+    }
+
+    /// The rows of each wrap shape of `list`: pair `a * n + b` of `n` shapes is of the shapes `a` and `b`.
+    pub fn shape_rows(list: &[u8]) -> Result<Vec<u64>, String> {
+        let list = crate::lfm::cluster_levels::WList::from_bytes(list)?;
+        let shapes = list.shapes().into_iter();
+        Ok(shapes
+            .map(|e| crate::lfm::designb_tier::tier_rows(&e.last))
+            .collect())
+    }
+
+    /// The rule of the pair file of `list`.
+    pub(crate) fn pair_rule(&self, list: &crate::lfm::cluster_levels::WList) -> Vec<u8> {
+        let (stop, last) = (Self::COMPRESSION.stop(), Self::COMPRESSION.last());
+        crate::lfm::cluster_levels::w_rule(stop, last, 2, &list.digest(), &self.bits)
+    }
+
+    pub(crate) fn pair_entry(
+        &self,
+        list: &crate::lfm::cluster_levels::WList,
+        pair: [&crate::lfm::designb_tier::TierEntry; 2],
+    ) -> Result<Option<crate::lfm::designb_tier::TierEntry>, String> {
+        let wraps = crate::lfm::cluster_levels::w_wraps_of(&pair)?;
+        crate::lfm::cluster_levels::w_release_join(
+            &self.bits,
+            &wraps,
+            list,
+            Self::COMPRESSION,
+            None,
+        )
+    }
+
+    /// Pair `index` of the shapes of `list`: the rows of its two wraps, and a pair file of that one entry.
+    /// No file for a pair whose chain needs a fifth level: the pair file does not hold it, and a block
+    /// whose halves give it is to be proved on one card.
+    pub fn pair(&self, list: &[u8], index: usize) -> Result<([u64; 2], Option<Vec<u8>>), String> {
+        use crate::lfm::designb_tier::{TierFile, tier_rows};
+        let list = crate::lfm::cluster_levels::WList::from_bytes(list)?;
+        let shapes = list.shapes();
+        let at = |i: usize| shapes.get(i).copied().ok_or("no such pair");
+        let pair = [at(index / shapes.len())?, at(index % shapes.len())?];
+        let rows = pair.map(|e| tier_rows(&e.last));
+        let file = self
+            .pair_entry(&list, pair)?
+            .map(|entry| TierFile::new_at(2, self.pair_rule(&list), vec![entry]))
+            .transpose()?;
+        Ok((rows, file.map(|f| f.to_bytes())))
+    }
+}
+
 /// Design W's release (the `wrangetier` example; this process is a W release build from here on,
 /// [`crate::lfm::cluster_levels::set_w_release`]): from the published range files `proofs` (U or
 /// W files of the same blocks: only their leaves are read), the W list (each leaf tier's wrap
@@ -2738,7 +2864,8 @@ pub fn w_range_tier_build(
     }
     let t = Instant::now();
     let entries = par_map(&pairs, |pair| {
-        w_release_join(&bits, pair, &list, compression, None)
+        w_release_join(&bits, pair, &list, compression, None)?
+            .ok_or_else(|| "a pair whose chain goes on past level 4".into())
     })?;
     eprintln!(
         "W TABLE built in {:.1} s ({} workers)",

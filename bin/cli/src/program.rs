@@ -6,15 +6,17 @@ use std::time::Instant;
 
 use clap::{Subcommand, ValueHint};
 use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
-use prover::cluster_runner::{ensure_publishable, publish, publish_new_together};
+use prover::cluster_runner::{
+    ResidentCoordinator, ensure_publishable, publish, publish_new_together,
+};
 use prover::lfm::last_level::ProofCompression;
 use prover::lfm::output_slot;
 use prover::lfm::program_key::{self, App, NewProgram, Prover, SharedFiles, Verifier, VmKey};
 use prover::lfm::verify_stamps;
 
 use super::{
-    ProofOutput, compression_parser, hex, print_verify_steps, prove_block_to, read_block_proof,
-    read_private_input, read_verifier_key,
+    ProofOutput, compression_parser, hex, print_verify_steps, prove_block_to, prove_series_blocks,
+    read_block_proof, read_private_input, read_verifier_key, series_blocks,
 };
 
 #[derive(Subcommand)]
@@ -176,6 +178,11 @@ pub enum ProgramCommand {
     },
 
     /// Prove a package's program
+    ///
+    /// With `--topology` on several cards: this process coordinates that topology's workers, each a
+    /// `worker TOPOLOGY ID --package PACKAGE` with the same package. A run cut in ranges gives a proof of
+    /// the compression of the package's pair file, and one proved as a single range a proof of the
+    /// package's own. Check either with `verify-program`.
     ProveProgram {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
@@ -188,11 +195,31 @@ pub enum ProgramCommand {
         time: bool,
         /// Where to write the output of a program in digest mode, for its verifier, a new file as the
         /// proof is: the program is run once more to read it
-        #[arg(long, value_hint = ValueHint::FilePath)]
+        #[arg(long, conflicts_with = "topology", value_hint = ValueHint::FilePath)]
         output_file: Option<PathBuf>,
         /// Where to write the proof, a new file: one that exists is refused before proving
-        #[arg(short, long, value_hint = ValueHint::FilePath)]
-        output: PathBuf,
+        #[arg(
+            short,
+            long,
+            required_unless_present = "inputs",
+            value_hint = ValueHint::FilePath
+        )]
+        output: Option<PathBuf>,
+        /// Coordinate this TCP topology's workers (the file `worker` reads)
+        #[arg(long, conflicts_with = "time", value_hint = ValueHint::FilePath)]
+        topology: Option<PathBuf>,
+        /// With `--topology`: prove a series, one input path a line of this file or of stdin (`-`), as
+        /// `prove --inputs` does
+        #[arg(
+            long,
+            conflicts_with_all = ["input", "output"],
+            requires_all = ["topology", "output_dir"],
+            value_hint = ValueHint::FilePath
+        )]
+        inputs: Option<PathBuf>,
+        /// The directory `--inputs` writes its proofs to
+        #[arg(long, requires = "inputs", value_hint = ValueHint::DirPath)]
+        output_dir: Option<PathBuf>,
     },
 
     /// Verify proofs of a package's program, and print the program key they were checked against
@@ -292,6 +319,16 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     made.own_bodies
                 );
             }
+            match made.two_cards {
+                Some(two) => println!(
+                    "Two cards: {} sizes of a card's level 1 and {} pairs of them, the VM's own. A proof \
+                     made on two cards has compression {}, one made on one card {compression}",
+                    two.sizes, two.pairs, two.compression
+                ),
+                None => println!(
+                    "One card only: the VM's files for two cards are for another chain setting"
+                ),
+            }
             if compression == ProofCompression::One {
                 println!(
                     "Compression 1 proves small runs only: its final proof holds one chain, and a run that \
@@ -344,6 +381,13 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     "Its tier file ({} entries) is the VM's own, the one in this program's source, and was \
                      not derived again: `--derive-tiers` does it",
                     held.tiers
+                );
+            }
+            if let Some(two) = held.two_cards {
+                println!(
+                    "Its files for two cards ({} sizes, {} pairs) are the VM's own too, and were not derived \
+                     again: `--derive-tiers` is for the one-card file alone",
+                    two.sizes, two.pairs
                 );
             }
             if shared.is_some() {
@@ -400,10 +444,53 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
         ProgramCommand::ProveProgram {
             package,
             input,
+            topology: Some(topology),
+            inputs,
+            output,
+            output_dir,
+            ..
+        } => {
+            if let Some(output) = &output {
+                writable(output, None)?;
+            }
+            // Read before the coordinator starts: a bad list is refused at once.
+            let series = match (&inputs, &output_dir) {
+                (Some(inputs), Some(dir)) => Some((series_blocks(inputs, dir)?, dir)),
+                _ => None,
+            };
+            let prover = Prover::bind(&package)?;
+            let input = read_private_input(input.as_ref())?;
+            prover::lfm::last_level::wrap_stream_setting()?;
+            println!("Program key: {}", hex(&prover.key()));
+            println!("Program: {} (BLAKE3 of the ELF)", hex(&prover.program()));
+            let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
+            let named = |e: Box<dyn std::error::Error>| format!("cluster: {e}");
+            let mut coordinator =
+                ResidentCoordinator::of_package(&topology, prover, &cards).map_err(named)?;
+            match (series, output) {
+                (Some((series, dir)), _) => prove_series_blocks(coordinator, series, dir),
+                (None, Some(output)) => {
+                    let (seconds, cycles) = coordinator
+                        .prove_unchecked_to(&input, &output)
+                        .map_err(named)?;
+                    println!(
+                        "Proof of {cycles} cycles in {seconds:.3}s, not checked here: {}",
+                        output.display()
+                    );
+                    Ok(())
+                }
+                _ => Err("give --output, or --inputs with --output-dir".into()),
+            }
+        }
+        ProgramCommand::ProveProgram {
+            package,
+            input,
             time,
             output_file,
             output,
+            ..
         } => {
+            let output = output.ok_or("give --output")?;
             writable(&output, output_file.as_deref())?;
             let prover = Prover::bind(&package)?;
             let input = read_private_input(input.as_ref())?;

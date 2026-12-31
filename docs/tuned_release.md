@@ -147,12 +147,68 @@ other 725 are merged.
 
 **Every change of a pinned tier-file digest gets a full derivation on another machine**: every entry of the file made
 again there from the same source, and the digest equal. A wrong entry lets a false proof verify, and nobody can see one by
-reading the file. For the four files above that was done: a second machine, from a fresh clone and with another `<elf>`, gave
+reading the file. For the four one-card files that was done: a second machine, from a fresh clone and with another `<elf>`, gave
 the same bytes. It shows that the files are what the source makes. It does not show that the source is right, since the
 source, the toolchain and the kind of processor were the same, nor that the sizes cover every run.
 
 CI builds again only the smallest entry of each number of levels: 2, 3 and 4 at compressions 2 and 3, 2 to 5 at compression
 4, and 2 at compression 1, which has no other. The smallest entries of 5 levels at compressions 2 and 3 are too large for it.
+
+**The files for two cards.** In a proof made on two cards each card makes a level 1 of its own, a leaf, over its
+part of the block, and a wrap over it; one more level joins the two wraps. Such a proof is checked against two
+files, at compression 3 only, pinned in `ladder.rs` beside the others:
+
+| File in `prover/src/lfm/ladder/` | An entry for | Entries | Bytes | BLAKE3 |
+|---|---|---:|---:|---|
+| `two-cards-3.list` | each size of a leaf | 745 | 333,445 | `4d4d18a52b61fec6d6267144082a07f0aad8fb6350adadf0497252bb5ba5ff55` |
+| `two-cards-3.pairs` | each ordered pair of the list's 49 wrap shapes | 2,398 | 1,293,779 | `085eb606469a785ac0d2fc8d069c88929c9c2253a315ce8352840d69dc6a0657` |
+
+`program-key` puts both in every package, whatever its one-card compression, and its key pins the pair file, whose rule names
+the list. The list has the dense sizes below but for 20, whose wraps have a shape that at most two
+sizes give, since the pair file grows with the square of the shapes; and a coarse size each time the groups double, to
+512 groups, 468 M rows. No block and no program is behind an entry.
+
+**Two cards do not cover every block.** Two kinds of block have no entry:
+
+- One with a leaf that no size has room for in every chip. The largest size has 468 M rows, but a leaf with fewer can be
+  past it in one chip. The next size, and the largest run, are left out: they need a chain of five levels even beside the
+  smallest wrap, and the builder makes four. That is checked only by a test run by hand,
+  `sizes_past_the_two_card_list_join_nothing`: run it after any change of how a wrap or a join is built.
+- One whose leaves give one of three pairs of the 2,401. With A the wrap over the leaf of 235 M rows and B the one over the
+  leaf of 468 M: (A, B), (B, A) and (B, B). They too need a fifth level. An entry would not help today: the two leaves have
+  234 and 460 tables, and a worker's leaf may have 140.
+
+Both follow from the rows of the two leaves. The coordinator counts them beside the commitments, before a leaf is proved,
+looks the entries up as a verifier does, and proves such a block alone at the package's own compression. It does the same
+where a worker's leaf has too many tables, or where the block passes a cap only because it is cut in ranges. That one card
+can prove the largest of these blocks is not shown: nothing above an entry of 306 M rows has been.
+
+**A worker that leaves.** If the worker is lost while a block is proved, `prove-program` and a series (`prove --inputs`)
+try the block once more and then report it as failed; `prove --topology` for one block reports it at once. With a line
+`fallback local` in the topology file it proves the block itself instead, more slowly. The line is not there by default,
+so add it where every block must be proved.
+
+The list comes first, since the rule of the pair file names its digest:
+
+```sh
+mkdir wraps pairs
+lp-v two-cards wrap count                                  # 745 and the rows of each leaf, the smallest first
+lp-v two-cards wrap <index> wraps/<index>.tiers            # each index from 0 to 744
+lp-v tiermerge two-cards-3.list new wraps/*.tiers
+lp-v two-cards pair two-cards-3.list count                 # 2,401 and the rows of each of the 49 wrap shapes
+lp-v two-cards pair two-cards-3.list <index> pairs/<index>.tiers   # each index from 0 to 2,400
+lp-v tiermerge two-cards-3.pairs new pairs/*.tiers
+```
+
+For a pair it leaves out the tool says `LEFT OUT`, writes no file and ends with code 0.
+
+On a machine with 16 cores, 32 threads and 125 GB the list took about 9 hours of processor time, with up to 32 GB for
+the largest entry, and the pairs 55, with up to 16 GB: about two and a half hours in all.
+
+**The derivation on another machine was done for these two files too**: from a fresh clone, on another processor model and
+with another thread count, all 745 and 2,398 entries came out equal, by key and byte for byte, and so did both files. A
+change of either file asks for it again. CI checks the identity every entry states, and builds five again: the smallest wrap, the middle one, the smallest
+join that ends at level 3 and at level 4, and a join of two shapes, one of them among the largest.
 
 **How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
 format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no

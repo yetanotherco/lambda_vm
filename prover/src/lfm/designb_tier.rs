@@ -383,6 +383,21 @@ impl TierFile {
             .is_some_and(|rest| rest.first().is_none_or(|b| !b.is_ascii_digit()))
     }
 
+    /// The compression this range tier file was made for, read from its rule: the one profile whose chain it
+    /// states. A proof made on several cards has this compression, whatever its header says and whatever the
+    /// package's one-card proofs have.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn range_compression(&self) -> Result<super::last_level::ProofCompression, String> {
+        use super::release_files::{MOST_MACHINES, PROFILES};
+        let mut stated = PROFILES
+            .into_iter()
+            .filter(|c| (2..=MOST_MACHINES).any(|n| self.is_range_chain(c.stop(), c.last(), n)));
+        match (stated.next(), stated.next()) {
+            (Some(compression), None) if self.first == 2 => Ok(compression),
+            _ => Err("the range tier file states no one compression of this build: refused".into()),
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(if self.first == 2 { MAGIC_RANGE } else { MAGIC });

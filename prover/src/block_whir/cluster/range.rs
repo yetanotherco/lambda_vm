@@ -1457,17 +1457,26 @@ pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Err
 pub(super) type BlockCalls = (Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable, usize)>);
 
 /// Apply the verifier's per-block table caps to the sum from [`block_call_tables`], before building
-/// AIRs. Each range may be below the cap while the combined block exceeds it. Independently padded
-/// range tables can exceed the single-process count, so such blocks can fall back to single-process
-/// proving. A named limit: each range pads its own last table of a kind, so a run within `R − 1`
-/// tables of a kind's cap (`R` ranges) is refused here, by name ("BN254 count is 65 — a block takes
-/// at most 64"), while one machine proves it (and `fallback local` does). The executor's bn254 caps
+/// AIRs. Each range may be below the cap while the combined block exceeds it: each pads its own last
+/// table of a kind, so a run within `R − 1` tables of a kind's cap (`R` ranges) is refused here, by name
+/// ("BN254 count is 65 — a block takes at most 64"), while one machine proves it. A coordinator does so
+/// ([`past_a_block_cap`]); `fallback local` would prove the same ranges again. The executor's bn254 caps
 /// are the one-machine ones. No EVM block comes near: 200 M gas of ecMul is about 33,000 calls (one
 /// call table) and 129 step tables.
 pub(super) fn block_calls(metas: &[Metadata]) -> Result<BlockCalls, Error> {
     let stated = block_call_tables(metas)?;
     let calls = crate::call_tables::call_tables_of(&stated)?;
     Ok((stated, calls))
+}
+
+/// `error` of a block put together from its ranges, or of the coordinator's own range: a cap on the block's
+/// tables or groups that the ranges pass becomes [`Error::OneCard`], since one range may be under it. If it is
+/// not, the proof on one card is refused by the same cap.
+pub(in crate::block_whir) fn past_a_block_cap(error: Error) -> Error {
+    match error {
+        Error::InvalidTableCounts(why) => Error::OneCard(why),
+        other => other,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2007,7 +2016,8 @@ pub(in crate::block_whir) fn prove_local(
         opts,
         format,
         by_owner,
-    )?;
+    )
+    .map_err(past_a_block_cap)?;
     stamps.executor.cycles = metas[cuts.len()].end as u64;
     let verify_base = !by_owner;
     let labels = match cluster_map {
@@ -3008,6 +3018,10 @@ mod tests {
                 [CallTable::Bn254.id(), calls as u64],
             ],
         };
+        // The cap on groups, which each range closes its own last of, is worded alike.
+        let groups = check_group_count(BLOCK_MAX_GROUPS + 1, BLOCK_MAX_GROUPS).unwrap_err();
+        assert!(groups.to_string().contains(crate::block_whir::BLOCK_CAP));
+        assert!(matches!(past_a_block_cap(groups), Error::OneCard(_)));
         let (calls, steps) = (BN254_CALL_MAX_TABLES / 2, BN254_STEPS_MAX_TABLES / 2);
         let (_, kinds) = block_calls(&[meta(calls, steps), meta(calls, steps)]).unwrap();
         assert_eq!(
@@ -3035,6 +3049,12 @@ mod tests {
                     if why == &format!("{name} count is {} — a block takes at most {cap}", cap + 1)),
                 "{error:?}"
             );
+            // One machine may be under the cap: the block goes to one card, by the same words.
+            let words = error.to_string();
+            let Error::OneCard(why) = past_a_block_cap(error) else {
+                panic!("{words}");
+            };
+            assert!(words.ends_with(&why) && why.contains(crate::block_whir::BLOCK_CAP));
         }
     }
 
