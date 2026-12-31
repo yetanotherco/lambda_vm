@@ -294,7 +294,6 @@ names the group, both keys and what differed, and the commands print the count (
 A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof can
 get one too, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
 The full check and the release gate have no second pass and refuse every record that does not fit.
-A two-card file has no second pass either, nor the `DBV BY KEY` line: only the table's first two rows hold for it.
 
 ## The ROM and macro library that programs share
 

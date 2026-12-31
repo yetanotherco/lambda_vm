@@ -851,7 +851,7 @@ fn bundle_with_a_misfit(bundle: &[u8], case: usize) -> Vec<u8> {
     out
 }
 
-/// ★ A valid one-card file (`TAMPER_PROOF`, of a block that uses K / C records and pieces) verifies
+/// ★ A valid file (`TAMPER_PROOF`, one card or two, of a block that uses K / C records and pieces) verifies
 /// under a bundle that does not fit it, for each kind of misfit of [`MISFITS`]: the groups are counted, and a
 /// second pass is made only where the walk cannot tell. A changed file is still refused, with one second
 /// pass at most, and the full check refuses every such bundle with none. Each case is a process of its own,
@@ -903,7 +903,7 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
     let wrong = case < MISFITS.len();
     FAIL_STAMPED_RUNS.store(case == 4, SeqCst);
     let (bytes, elf) = (read("TAMPER_PROOF"), read("TAMPER_ELF"));
-    let parts = Parts::of(&bytes, false);
+    let parts = Parts::of(&bytes, bytes[8] == CLUSTER_COMPRESSION_FILE_VERSION);
     // The verdict, the second passes made and the groups named.
     let run = |parts: &Parts| {
         let before = (crate::second_passes(), crate::replay_misfits());

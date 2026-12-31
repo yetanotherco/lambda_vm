@@ -2197,12 +2197,12 @@ mod tests {
                 "{needle}"
             );
         }
-        // One card's verify entry alone makes passes: a two-card file's has one walk of each leaf.
+        // The two verify entries, one card's and two cards', alone make passes.
         let passes = sites(
             concat!("with_second_pass", "(kc"),
             concat!("fn ", "with_second_pass"),
         );
-        assert_eq!(passes, pin[1..]);
+        assert_eq!(passes, pin);
         let callers = |f: &str| sites(&format!("{f}("), &format!("fn {f}"));
         let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
             v.iter()
