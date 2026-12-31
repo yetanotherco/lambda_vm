@@ -4246,10 +4246,8 @@ fn replay_misfit(
     match replayed() {
         Err(e) => Some((None, e)),
         Ok(None) => None,
-        Ok(Some((d, rec, lanes))) => {
-            emission_difference(&rec, &lanes, own, args, front_end)
-                .map(|(_, what)| (Some(short_name(&d)), what))
-        }
+        Ok(Some((d, rec, lanes))) => emission_difference(&rec, &lanes, own, args, front_end)
+            .map(|(_, what)| (Some(short_name(&d)), what)),
     }
 }
 
@@ -7129,7 +7127,11 @@ mod tests {
             |kr: super::super::super::kc_bundle::KcRecord, lanes: Result<(), String>, full| {
                 let kr: &'static _ = Box::leak(Box::new(kr));
                 kc_taken(
-                    Some(([7; crate::lfm::verifier_key::KEY_DIGEST_BYTES], kr, lanes.map(|()| kr.consts.clone()))),
+                    Some((
+                        [7; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
+                        kr,
+                        lanes.map(|()| kr.consts.clone()),
+                    )),
                     &rec,
                     full,
                 )
@@ -7322,6 +7324,31 @@ mod tests {
         assert!(n > 0 && one.totals() == apart.totals());
     }
 
+    /// A release recording holds the level-1 program of its build's posture: under `test-security`
+    /// (fewer queries) it would be another, smaller program's, so it is refused.
+    fn refuse_the_test_posture() {
+        if cfg!(feature = "test-security") {
+            panic!(
+                "a release recording in a test-security build: refused (build without that feature)"
+            );
+        }
+    }
+
+    /// A test-security build refuses to record or write the release macros, before it reads
+    /// anything.
+    #[cfg(feature = "test-security")]
+    #[test]
+    fn a_test_posture_build_records_no_release_macros() {
+        for record in [sched2_memo_release, sched2_macros_out] {
+            let why = std::panic::catch_unwind(record).unwrap_err();
+            let why = why.downcast_ref::<&str>().expect("a named refusal");
+            assert!(
+                why.contains("a release recording in a test-security build: refused"),
+                "{why}"
+            );
+        }
+    }
+
     /// Change L: the release macros of K and C groups from a release memo (`S2_MEMO`, the release
     /// sweep's confirmed records, [`sched2_memo_release`]): every record of a key of the classes
     /// `S2_MACRO_CLASSES` (default `C`; `KC` for both), its literal lanes dropped, written to
@@ -7331,6 +7358,7 @@ mod tests {
     #[test]
     #[ignore = "design B release macros: needs S2_MEMO and S2_MACRO_OUT; box CPU only"]
     fn sched2_macros_out() {
+        refuse_the_test_posture();
         let path = std::env::var("S2_MEMO").expect("S2_MEMO");
         let out = std::env::var("S2_MACRO_OUT").expect("S2_MACRO_OUT");
         let classes = std::env::var("S2_MACRO_CLASSES").unwrap_or_else(|_| "C".into());
@@ -7450,6 +7478,7 @@ mod tests {
     #[test]
     #[ignore = "design B release memo: needs S2_ROM, S2_ELF, S2_MEMO_OUT; box CPU only"]
     fn sched2_memo_release() {
+        refuse_the_test_posture();
         use super::super::tests::{Spec, mix_kinds, release_blocks, release_specs, spec_statement};
         let elf = std::fs::read(std::env::var("S2_ELF").expect("S2_ELF")).expect("elf");
         let out = std::env::var("S2_MEMO_OUT").expect("S2_MEMO_OUT");
