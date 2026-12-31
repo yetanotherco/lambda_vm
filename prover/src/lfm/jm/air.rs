@@ -678,29 +678,46 @@ impl Key {
 
 pub type Proved = BlockProved<F, E>;
 
-/// `(commit seconds, prove seconds, proof)`, or the prover's refusal.
-pub fn prove(key: &Key, trace: &Trace) -> Result<(f64, f64, Proved), String> {
-    prove_tables(&key.airs, &key.shapes(), trace)
+/// One table of a block to prove.
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    pub air: &'a Air,
+    pub cols: &'a [Vec<FE>],
+    pub log: usize,
 }
 
-pub fn prove_tables(
-    airs: &[Air],
-    shapes: &[(usize, usize)],
-    trace: &Trace,
-) -> Result<(f64, f64, Proved), String> {
-    let committed: Vec<CommittedTable<'_, F, E>> = airs
-        .iter()
+/// The tables of `trace`, in the key's order.
+pub fn parts<'a>(airs: &'a [Air], trace: &'a Trace, logs: &[usize]) -> Vec<Part<'a>> {
+    airs.iter()
         .zip(&trace.tables)
+        .zip(logs)
+        .map(|((air, cols), &log)| Part { air, cols, log })
+        .collect()
+}
+
+impl Key {
+    pub fn parts<'a>(&'a self, trace: &'a Trace) -> Vec<Part<'a>> {
+        parts(&self.airs, trace, &self.logs)
+    }
+}
+
+/// `(commit seconds, prove seconds, proof)`, or the prover's refusal.
+pub fn prove(parts: &[Part<'_>]) -> Result<(f64, f64, Proved), String> {
+    let shapes: Vec<(usize, usize)> =
+        parts.iter().map(|p| (p.air.trace_layout().0, p.log)).collect();
+    let shapes = &shapes[..];
+    let committed: Vec<CommittedTable<'_, F, E>> = parts
+        .iter()
         .zip(shapes)
-        .map(|((air, cols), &(w, log))| {
+        .map(|(p, &(w, log))| {
             CommittedTable::new(
-                air.constraint_program(),
-                air.constraints_meta(),
-                air.bus_interactions(),
+                p.air.constraint_program(),
+                p.air.constraints_meta(),
+                p.air.bus_interactions(),
                 w,
                 log,
                 Uniforms::default(),
-                |k| cols[k as usize].clone(),
+                |k| p.cols[k as usize].clone(),
             )
             .map_err(|e| format!("table: {e:?}"))
         })
@@ -799,7 +816,7 @@ pub enum Verdict {
 
 pub fn judge(key: &Key, trace: &Trace) -> Verdict {
     let short = |e: String| e.chars().take(160).collect::<String>();
-    match catch_unwind(AssertUnwindSafe(|| prove(key, trace))) {
+    match catch_unwind(AssertUnwindSafe(|| prove(&key.parts(trace)))) {
         Err(_) => Verdict::NoEvidence("the prover panicked".into()),
         Ok(Err(e)) => Verdict::NoEvidence(format!("the prover refused: {}", short(e))),
         Ok(Ok((_, _, proved))) => {

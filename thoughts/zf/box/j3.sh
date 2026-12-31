@@ -57,12 +57,24 @@ echo "small $small, wrong traces at 2^18 $forge"
 grep -aq "ACCEPTED:\|| Accepted$" "$LG/forge.log" && { echo "VERDICT: A WRONG TRACE WAS ACCEPTED (see $LG/forge.log)"; exit 5; }
 [ "$small$forge" = okok ] || { echo "VERDICT: FUNCTIONAL FAILED (see $LG)"; exit 5; }
 
-for job in 1 2; do
+# Sizes fixed before any number: the brief's (2^22 extension-ALU rows, N = M = 48770), and N = M = 43688, where
+# the base ALU, copy and control tables are full at 2^17. The verdict is read on the first; the second is a
+# diagnosis of the padding.
+once() { # once <log> <test> <full> <rounds>
   idle
-  L=$LG/time-$job.log
-  J3_LOG=22 J3_ROUNDS=3 "$BIN" --exact lfm::jm::tests::timing_against_plain --ignored --nocapture > "$L" 2>&1 || { tail -5 "$L"; echo "VERDICT: TIMING JOB $job FAILED"; exit 7; }
-  [ "$job" = 1 ] && { grep -a "^J3 ROWS" "$L"; grep -a "^J3 WALK" "$L" | sort | uniq -c; }
-  grep -a "^J3 TIME\|^J3 MEDIAN" "$L"
+  J3_LOG=22 J3_FULL=$3 J3_ROUNDS=$4 "$BIN" --exact "lfm::jm::tests::$2" --ignored --nocapture > "$LG/$1.log" 2>&1 || { tail -5 "$LG/$1.log"; echo "VERDICT: $1 FAILED"; exit 7; }
+}
+for job in 1 2; do
+  for full in 0 1; do
+    once "time-$full-$job" timing_against_plain "$full" 3
+    [ "$job" = 1 ] && grep -a "^J3 ROWS" "$LG/time-$full-$job.log"
+    [ "$job$full" = 10 ] && { grep -a "^J3 WALK" "$LG/time-0-1.log" | sort | uniq -c; }
+    grep -a "^J3 TIME\|^J3 MEDIAN" "$LG/time-$full-$job.log"
+  done
 done
-med=$(grep -ah '^J3 MEDIAN.*total' "$LG"/time-?.log | sed 's/^J3 MEDIAN log=22 total: //' | paste -sd'|' -)
-echo "VERDICT: DONE · total: $med · pre-registered for J 1.12 to 1.20 of plain, stop over 1.25"
+for full in 0 1; do
+  once "share-$full" where_the_extra_time_goes "$full" 5
+  grep -a "^J3 SHARE" "$LG/share-$full.log"
+done
+med=$(grep -ah '^J3 MEDIAN.*total' "$LG"/time-0-?.log | sed 's/^J3 MEDIAN N=M=[0-9]* total: //' | paste -sd'|' -)
+echo "VERDICT: DONE · the brief's size, total: $med · pre-registered for J 1.12 to 1.20 of plain, stop over 1.25"

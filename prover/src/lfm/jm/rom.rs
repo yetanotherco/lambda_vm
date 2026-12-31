@@ -327,6 +327,8 @@ pub enum RomError {
     /// A loop's cap is 0 or past the range table.
     BadCap { line: u64 },
     CallCycle { routine: usize },
+    /// A loop whose exit pointer's cell is not above the loop's hole.
+    ExitPointerLow { line: u64 },
     /// An address at or above 2^48, or at or below 0.
     AddressRange,
     /// A read offset not below every offset its line writes.
@@ -426,11 +428,12 @@ impl Checked<'_> {
     ///
     /// Everything a pointer reaches lies below the pointer's own cell. A pointer
     /// line proves it on its row, for the offsets `0 ..= hi`. The two pointers a
-    /// loop writes have no such row, so it is proved here:
+    /// loop writes have no such row, so the program must show it:
     /// - a pass's pointer to its owner sits in the hole and points at the
-    ///   owner's frame: offsets below the hole's first cell;
-    /// - the exit pointer points at the last pass, inside the hole: it must sit
-    ///   above the highest pass's cell.
+    ///   owner's frame: offsets below the hole's first cell, checked here;
+    /// - the exit pointer points at the last pass, inside the hole: it sits above
+    ///   the hole, checked on the loop's line, and the offset is a cell of the
+    ///   pass, checked here by its writer.
     fn reach(&self, cell: Cell, a: Off, line: u64) -> Result<Option<Vec<Cell>>, RomError> {
         let far = RomError::PointerReach { line };
         let unwritten = RomError::NoWriter { line, off: a };
@@ -440,11 +443,7 @@ impl Checked<'_> {
         match cell {
             Cell::Of(q, off) => match self.ops[&self.writes[q][&off]] {
                 Op::Ptr { hi, .. } => if a <= hi { Ok(None) } else { Err(far) },
-                op @ Op::Loop { h, s, ptr, nmax, .. } => {
-                    let last = i128::from(h) + i128::from(s) * i128::from(nmax - 1);
-                    if last + i128::from(a) >= i128::from(ptr) {
-                        return Err(far);
-                    }
+                op @ Op::Loop { h, s, .. } => {
                     let body = self.callee(&op).ok_or(far)?;
                     // The last pass's cell, or with no pass the start below it.
                     let mut cells = self.resolve(body, a).ok_or(unwritten)?;
@@ -570,7 +569,7 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
             let end = i128::from(hole.at) + size;
             let (from, need) = match *op {
                 Op::Call { h, .. } if h == hole.at => (h, i128::from(callee.frame)),
-                Op::Loop { h, s, nmax, .. } if h == hole.at => {
+                Op::Loop { h, s, nmax, ptr, .. } if h == hole.at => {
                     // The control chip writes each pass's owner pointer at -1.
                     let args = i128::from(callee.n_args.max(1));
                     if i128::from(s) < args + i128::from(callee.frame) {
@@ -578,6 +577,9 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
                     }
                     if nmax == 0 || nmax > MAX_CAP {
                         return Err(RomError::BadCap { line: *line });
+                    }
+                    if i128::from(ptr) < i128::from(h) + i128::from(s) * i128::from(nmax) {
+                        return Err(RomError::ExitPointerLow { line: *line });
                     }
                     (h - 1, i128::from(s) * i128::from(nmax))
                 }

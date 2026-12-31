@@ -544,12 +544,6 @@ fn rom_refuses_an_offset_past_the_pointers_reach() {
     let off = p.h2 - 3;
     let e = Err(RomError::NoWriter { line: at(&rom, BODY2, 7), off });
     assert_eq!(changed(BODY2, 7, copy(-1, off, W)), e, "a cell of main nobody writes");
-    // The exit pointer: its cell above all it reaches.
-    let low = Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr: 3, nmax: CAP };
-    let mut q = program(CAP);
-    q[MAIN].lines[7] = low;
-    q[MAIN].lines[9] = copy(3, SUM, p.s_fin);
-    assert_eq!(validate_rom(&layout(&q, FP0)), far(MAIN, 9));
     assert_eq!(changed(MAIN, 9, copy(p.p1, -1, p.s_fin)), far(MAIN, 9));
     // Past the last pass's cells; a cell that no pass writes when N = 0.
     for off in [S1 - 1, 0] {
@@ -561,6 +555,201 @@ fn rom_refuses_an_offset_past_the_pointers_reach() {
     for (k, hi) in [(own, 0), (W, own - W), (W, -1)] {
         assert_eq!(changed(BODY2, 61, ptr(None, k, hi, own)), far(BODY2, 61));
     }
+}
+
+// Every way a value becomes a pointer, one test a row of the judge's table
+// (JUDGE-JMACHINE-opus.md, 9.8). Each reads through the pointer with a copy and
+// with the extension ALU's slot: both go through one function of the checker.
+
+/// The second program with `lines` before its public lines and `routines` after
+/// its own (their first index is 2), as the checker sees it.
+fn extended(lines: &[Src], routines: &[(Off, Vec<Src>)]) -> Rom {
+    let mut p = toy_source(0);
+    let end = p[0].lines.len() - 2;
+    p[0].lines.splice(end..end, lines.iter().copied());
+    p.extend(routines.iter().map(|(n_args, lines)| Source { n_args: *n_args, lines: lines.clone() }));
+    layout(&p, FP0)
+}
+
+/// The checker's word on `build(read)`, `read(p, a, w)` a line that reads cell
+/// `a` past the pointer in `p` and writes `w`: the same for a copy and the slot.
+fn verdict(build: &dyn Fn(&dyn Fn(Off, Off, Off) -> Src) -> Rom) -> Result<(), RomError> {
+    let copy = validate_rom(&build(&|p, a, w| Src::I(Op::Copy { p, a, w })));
+    let slot = validate_rom(&build(&|p, a, w| {
+        Src::I(Op::XaluAt { op: MULBASE, p, a, b: p, c: 0, out: w })
+    }));
+    assert_eq!(copy, slot, "a copy and the slot are judged alike");
+    copy
+}
+
+fn hint_at(out: Off) -> Src {
+    Src::I(Op::Hint { out })
+}
+fn ptr_at(r: Option<Off>, k: Off, hi: Off, w: Off) -> Src {
+    Src::I(Op::Ptr { r, k, hi, w })
+}
+fn one_at(out: Off) -> Src {
+    Src::I(Op::Const { out, v: [1, 0, 0, 0] })
+}
+/// Which refusal, whatever the line.
+fn kind(r: Result<(), RomError>) -> &'static str {
+    match r {
+        Ok(()) => "ok",
+        Err(RomError::NotAPointer { .. }) => "not a pointer",
+        Err(RomError::PointerReach { .. }) => "reach",
+        Err(RomError::ExitPointerLow { .. }) => "exit low",
+        Err(RomError::NoWriter { .. }) => "no writer",
+        Err(e) => panic!("another refusal: {e:?}"),
+    }
+}
+
+#[test]
+fn origin_01_a_pointer_line_into_its_own_frame() {
+    let of = |k, hi, a| kind(verdict(&|read| extended(&[ptr_at(None, k, hi, 20), read(20, a, 21)], &[])));
+    assert_eq!(of(0, 1, 1), "ok");
+    assert_eq!(of(0, 1, 2), "reach");
+    assert_eq!(of(0, 1, -1), "reach");
+    assert_eq!(of(18, 1, 1), "ok");
+    assert_eq!(of(18, 2, 0), "reach", "no run can prove it");
+}
+
+#[test]
+fn origin_02_a_pointer_line_on_a_cell() {
+    // A hint, a base-ALU result, an extension-ALU result, a constant, another
+    // pointer, the loop count of `looped`'s kind (a constant here).
+    for base in [0, 10, TOY_E, 6, TOY_P] {
+        let of = |a| kind(verdict(&|read| extended(&[ptr_at(Some(base), 5, 3, 20), read(20, a, 21)], &[])));
+        assert_eq!([of(0), of(3), of(4), of(-1)], ["ok", "ok", "reach", "reach"], "base {base}");
+    }
+}
+
+/// main with a loop at 24 of stride 3 and cap 2, its exit pointer at `ptr`,
+/// a body of `body`, then `after`.
+fn one_loop(ptr: Off, body: Vec<Src>, after: &[Src]) -> Rom {
+    let mut lines =
+        vec![one_at(16), one_at(21), Src::Loop { h: 24, s: 3, callee: 2, n: 16, ptr, nmax: 2 }];
+    lines.extend(after);
+    extended(&lines, &[(1, body)])
+}
+
+#[test]
+fn origin_03_a_passs_pointer_to_its_owner() {
+    let of = |a| kind(verdict(&|read| one_loop(30, vec![read(-1, a, 0)], &[one_at(22)])));
+    assert_eq!([of(16), of(22)], ["ok", "ok"]);
+    assert_eq!([of(23), of(24), of(-1)], ["reach"; 3]);
+    assert_eq!(of(17), "no writer");
+}
+
+#[test]
+fn origin_04_a_loops_pointer_to_its_last_pass() {
+    let of = |ptr, a| kind(verdict(&|read| one_loop(ptr, vec![one_at(0)], &[read(ptr, a, 40)])));
+    assert_eq!([of(30, 0), of(31, 0)], ["ok", "ok"]);
+    assert_eq!([of(29, 0), of(17, 0)], ["exit low", "exit low"]);
+    assert_eq!([of(30, 1), of(30, 2)], ["no writer"; 2], "outside the pass's frame");
+    assert_eq!(of(30, -1), "reach");
+}
+
+#[test]
+fn origin_05_an_argument_read_in_place() {
+    // Two calls of one routine; the second caller's argument varies.
+    let of = |arg: &[Src], a| {
+        kind(verdict(&|read| {
+            let mut lines = vec![ptr_at(None, 0, 1, 20), Src::Call { h: 21, callee: 2 }];
+            lines.extend(arg);
+            lines.push(Src::Call { h: 41, callee: 2 });
+            extended(&lines, &[(1, vec![read(-1, a, 0)])])
+        }))
+    };
+    assert_eq!(of(&[ptr_at(None, 0, 1, 40)], 1), "ok");
+    assert_eq!(of(&[ptr_at(None, 0, 0, 40)], 1), "reach", "one call site reaches less");
+    assert_eq!(of(&[one_at(40)], 0), "not a pointer", "one call site passes a constant");
+    assert_eq!(of(&[], 0), "no writer");
+}
+
+#[test]
+fn origin_06_a_result_read_in_place() {
+    let of = |made: Src, a| {
+        kind(verdict(&|read| {
+            extended(&[Src::Call { h: 20, callee: 2 }, read(21, a, 30)], &[(0, vec![one_at(0), made])])
+        }))
+    };
+    assert_eq!(of(ptr_at(None, 0, 0, 1), 0), "ok");
+    assert_eq!(of(ptr_at(None, 0, 0, 1), 1), "reach");
+    assert_eq!(of(hint_at(1), 0), "not a pointer");
+}
+
+#[test]
+fn origin_07_the_pointer_of_the_pass_before() {
+    // The body reads the last pass's pointer, then makes its own.
+    let of = |start: Src, own: Off, a| {
+        kind(verdict(&|read| {
+            let body = vec![ptr_at(None, -1, own, 1), read(1 - 4, a, 2)];
+            let lines =
+                [one_at(16), start, Src::Loop { h: 24, s: 4, callee: 2, n: 16, ptr: 32, nmax: 2 }];
+            extended(&lines, &[(1, body)])
+        }))
+    };
+    assert_eq!(of(ptr_at(None, 0, 1, 21), 1, 1), "ok");
+    assert_eq!(of(ptr_at(None, 0, 0, 21), 1, 1), "reach", "the owner's start reaches less");
+    assert_eq!(of(ptr_at(None, 0, 1, 21), 0, 1), "reach", "the pass before reaches less");
+    assert_eq!(of(one_at(21), 1, 0), "not a pointer");
+    assert_eq!(of(one_at(20), 1, 0), "no writer");
+}
+
+#[test]
+fn origin_08_a_copy_of_a_pointer_is_no_pointer() {
+    let copied = [
+        Src::I(Op::Copy { p: TOY_O, a: TOY_P, w: 20 }),
+        Src::I(Op::Balu { op: ADD, a: TOY_P, b: 6, c: 0, out: 20 }),
+        Src::I(Op::Xalu { op: ADD, a: TOY_P, b: 6, c: 0, out: 20 }),
+    ];
+    for c in copied {
+        // TOY_O reaches one cell only, so it is widened first.
+        let wide = ptr_at(None, 0, TOY_P, TOY_O);
+        let of = |tail: &[Src], p| {
+            kind(verdict(&|read| {
+                let mut lines = vec![c];
+                lines.extend(tail);
+                lines.push(read(p, 0, 30));
+                let mut rom = extended(&lines, &[]);
+                let (chip, f) = match wide {
+                    Src::I(op) => op.encode(),
+                    _ => unreachable!("a pointer line"),
+                };
+                let line = at(&rom, 0, 8);
+                rom.chips[chip].iter_mut().find(|l| l.line == line).expect("o's line").f = f;
+                rom
+            }))
+        };
+        assert_eq!(of(&[], 20), "not a pointer", "{c:?}");
+        // One pointer line with K = 0 makes it one again.
+        assert_eq!(of(&[ptr_at(Some(20), 0, 0, 21)], 21), "ok", "{c:?}");
+    }
+}
+
+#[test]
+fn origin_09_no_other_lines_output_is_a_pointer() {
+    for cell in [0, 6, 10, TOY_E, TOY_C, 11] {
+        let of = kind(verdict(&|read| extended(&[read(cell, 0, 30)], &[])));
+        assert_eq!(of, "not a pointer", "cell {cell}");
+    }
+}
+
+#[test]
+fn origin_10_the_owners_pointer_is_not_passed_on_in_place() {
+    // The pass calls a routine at its own base: the callee's -1 is the pass's -1.
+    let of = |h, first: &[Src]| {
+        kind(verdict(&|read| {
+            let mut body = first.to_vec();
+            body.push(Src::Call { h, callee: 3 });
+            let lines =
+                [one_at(16), one_at(20), Src::Loop { h: 24, s: 4, callee: 2, n: 16, ptr: 32, nmax: 2 }];
+            extended(&lines, &[(1, body), (1, vec![read(-1, 16, 0)])])
+        }))
+    };
+    assert_eq!(of(0, &[]), "no writer");
+    // A pointer line passes it.
+    assert_eq!(of(1, &[ptr_at(Some(-1), 0, 16, 0)]), "ok");
 }
 
 #[test]
@@ -588,6 +777,28 @@ fn rom_checks_the_pointer_slot_as_it_checks_a_copy() {
     let mut rom = good.clone();
     rom.slot = false;
     assert!(matches!(validate_rom(&rom), Err(RomError::Malformed { .. })));
+}
+
+#[test]
+fn rom_refuses_an_exit_pointer_not_above_its_hole() {
+    let rom = checked(CAP);
+    let end = H1 + CAP as Off * S1;
+    let with = |ptr| {
+        let mut q = program(CAP);
+        // main's copy goes, so that only the loop's own line is at stake; w moves
+        // off the first cell above the hole.
+        q[MAIN].lines[7] = Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr, nmax: CAP };
+        q[MAIN].lines[9] = Src::I(Op::Const { out: places(CAP).s_fin, v: [0; 4] });
+        q[MAIN].lines[2] = Src::I(Op::Hint { out: places(CAP).p1 });
+        q[BODY2].lines[7] = Src::I(Op::Copy { p: -1, a: places(CAP).p1, w: W });
+        validate_rom(&layout(&q, FP0))
+    };
+    // Below the hole, its last cell, the first cell above it.
+    let line = at(&rom, MAIN, 7);
+    for ptr in [3, end - 1] {
+        assert_eq!(with(ptr), Err(RomError::ExitPointerLow { line }));
+    }
+    assert_eq!(with(end), Ok(()));
 }
 
 /// The rule by itself: two routines that call each other and write nothing
@@ -1692,6 +1903,43 @@ fn looped(a: Off, ptr: Off, w: Off) -> Rom {
 }
 const LOOPED_H: Off = 24;
 
+/// The second program with a loop at 24 whose body runs a loop of its own and
+/// copies, into its cell 11, the first cell of the last inner pass of the pass
+/// before, through the pointer in cell 10. `start` writes that pointer for the
+/// first pass (main's cell 21). main copies the last pass's cell 11 into 51 and
+/// publishes it. Where `start` is a loop, its body, routine 4, copies its
+/// owner's cell 51.
+fn carried(start: Src) -> Rom {
+    let copy = |p, a, w| Src::I(Op::Copy { p, a, w });
+    let mut routines = vec![
+        (
+            1,
+            vec![
+                one_at(0),
+                one_at(1),
+                Src::Loop { h: 4, s: 3, callee: 3, n: 0, ptr: 10, nmax: 2 },
+                copy(10 - 13, 0, 11),
+            ],
+        ),
+        (1, vec![copy(-1, 0, 0)]),
+    ];
+    if matches!(start, Src::Loop { .. }) {
+        routines.push((1, vec![copy(-1, 51, 0)]));
+    }
+    extended(
+        &[
+            one_at(16),
+            one_at(52),
+            start,
+            one_at(22),
+            Src::Loop { h: 24, s: 13, callee: 2, n: 16, ptr: 50, nmax: 2 },
+            copy(50, 11, 51),
+            Src::I(Op::Public { a: 51, index: 2 }),
+        ],
+        &routines,
+    )
+}
+
 /// The second program and two routines nobody calls, A and B, that call each
 /// other at offset 0. With `hint`, A's first line writes its cell 0.
 fn ring(hint: bool) -> Rom {
@@ -1746,13 +1994,17 @@ fn the_second_program_is_accepted_when_its_pointers_look_down() {
     accept(&layout(&far, FP0), &[one(below), one(FP0 + 2)], &[one(FP0 + 2); 2]);
     let hints = [one(FP0 + 1), one(FP0 + 2)];
     accept(&looped(20, 40, 41), &hints, &[one(FP0 + 2), one(FP0 + 2), one(9)]);
+    // A pointer carried from pass to pass, the first one made by a pointer line.
+    let c = one(FP0 + 2);
+    accept(&carried(ptr_at(None, 6, 0, 21)), &hints, &[c, c, [0; 4]]);
 }
 
-/// Programs the checker refuses, each with a FALSE result the verifier accepts
-/// if such a program is given to it all the same: no rule on the trace covers
-/// what these rules on the program do.
+/// NOT wrong traces of the real program. These are other programs, which the
+/// checker refuses; each has a FALSE result that the verifier accepts if the
+/// checker is skipped. They show that the rule which refuses each is needed: no
+/// rule on the trace covers it.
 #[test]
-fn the_checkers_pointer_rules_are_needed() {
+fn programs_only_the_checker_stops() {
     let forged = some(55);
     let one = |v: u64| [v, 0, 0, 0];
     let line = |rom: &Rom, k| at(rom, 0, k);
@@ -1763,7 +2015,7 @@ fn the_checkers_pointer_rules_are_needed() {
         let t = trace(&v, r);
         assert_eq!(diagnose(&v, &t), Vec::<String>::new(), "{what}");
         let verdict = judge(&v, &t);
-        eprintln!("J3 CHECKER {what}: refused with {e:?}; without that rule {verdict:?}");
+        eprintln!("J3 CHECKER-ONLY PROGRAM {what}: validate_rom refuses it, {e:?}; if it is skipped: {verdict:?}");
         assert_eq!(verdict, Verdict::Accepted, "{what}");
     };
     // The first read of a cell nobody wrote yet is any value.
@@ -1798,8 +2050,33 @@ fn the_checkers_pointer_rules_are_needed() {
     // which is main's cell 18.
     let rom = looped(18, 17, 18);
     let r = run(&rom, &hints, bend()).expect("a run");
-    let e = RomError::PointerReach { line: line(&rom, 16) };
-    takes("an exit pointer below the hole", &rom, e, &r, 2);
+    let low = |rom: &Rom, k| RomError::ExitPointerLow { line: line(rom, k) };
+    takes("an exit pointer below the hole", &rom, low(&rom, 15), &r, 2);
+
+    // The same pointer as a call's argument: the callee, whose hole lies below
+    // the loop's, copies the last pass's cell; the pass copies the callee's.
+    let public = |a| Src::I(Op::Public { a, index: 2 });
+    let copy_at = |p, a, w| Src::I(Op::Copy { p, a, w });
+    let rom = extended(
+        &[
+            one_at(16),
+            one_at(21),
+            Src::Loop { h: 24, s: 3, callee: 2, n: 16, ptr: 18, nmax: 2 },
+            Src::Call { h: 19, callee: 3 },
+            public(19),
+        ],
+        &[(1, vec![copy_at(-1, 19, 0)]), (1, vec![copy_at(-1, 0, 0)])],
+    );
+    let r = run(&rom, &hints, bend()).expect("a run");
+    takes("an exit pointer below the hole, passed to a call", &rom, low(&rom, 14), &r, 2);
+
+    // Carried: each outer pass copies through the exit pointer of the pass
+    // before, the first through main's loop at 55, whose hole lies above the
+    // outer loop's. main copies the last outer pass's copy into cell 51, which is
+    // what the loop at 55 copies.
+    let rom = carried(Src::Loop { h: 55, s: 3, callee: 4, n: 16, ptr: 21, nmax: 2 });
+    let r = run(&rom, &hints, bend()).expect("a run");
+    takes("an exit pointer below the hole, carried by an outer loop", &rom, low(&rom, 14), &r, 2);
 
     // A ring of calls nobody entered, with a hint: A at the frame whose cell 0
     // is main's cell 6, the 0 that e = c + 0 adds.
@@ -1952,90 +2229,175 @@ fn export_the_compiled_walk() {
     }
 }
 
+/// The largest cap whose small tables (base ALU, copies, control) fill the
+/// height below the one they need at [`cap_for`]: the same extension-ALU height,
+/// little padding elsewhere.
+fn cap_full(log: usize) -> u64 {
+    let small = heights(cap_for(log))[CTRL] - 1;
+    ((1u64 << small) - 7) / 3
+}
+
+/// The size to time: `J3_LOG`, and `J3_FULL=1` for [`cap_full`].
+fn timed_cap() -> u64 {
+    let log = env("J3_LOG", 22);
+    let cap = if env("J3_FULL", 0) == 1 { cap_full(log) } else { cap_for(log) };
+    assert_eq!(heights(cap)[XALU], log, "the extension ALU's height");
+    cap
+}
+
+/// Both forms of the machine and the plain form, on the same work.
+struct Arms {
+    /// Without and with the pointer slot.
+    forms: Vec<(Key, Trace)>,
+    plain_airs: Vec<air::Air>,
+    plain: Trace,
+    plain_logs: Vec<usize>,
+}
+
+impl Arms {
+    fn new(cap: u64, slots: &[bool]) -> Self {
+        let start = std::time::Instant::now();
+        let input = Inputs::new(cap, cap);
+        let words = input.native();
+        let mut plain_form: Option<(Trace, Vec<usize>)> = None;
+        let mut forms = vec![];
+        for &slot in slots {
+            let rom = checked_with(cap, slot);
+            let r = run(&rom, &input.hints(), None).expect("an honest run");
+            assert_eq!(r.words, words, "the machine against the native values");
+            let v = key(&rom, &words, heights(cap));
+            let t = trace(&v, &r);
+            let (tables, logs) = plain(&r, &words);
+            report(["J", "J+slot"][usize::from(slot)], &r, &v, &tables, &logs);
+            match &plain_form {
+                // The slot changes where w is read, not the work.
+                Some((p, _)) => assert!(p.tables == tables, "one plain form for both"),
+                None => plain_form = Some((Trace { tables }, logs)),
+            }
+            forms.push((v, t));
+        }
+        let (plain, plain_logs) = plain_form.expect("the plain form");
+        eprintln!(
+            "J3 TIME N=M={cap} built in {:.1} s; {}",
+            start.elapsed().as_secs_f64(),
+            host_memory()
+        );
+        Self { forms, plain_airs: air::plain_airs(), plain, plain_logs }
+    }
+
+    fn plain_parts(&self) -> Vec<air::Part<'_>> {
+        air::parts(&self.plain_airs, &self.plain, &self.plain_logs)
+    }
+
+    fn verify_plain(&self, proved: &air::Proved) -> Result<(), String> {
+        let shapes: Vec<(usize, usize)> =
+            self.plain.tables.iter().zip(&self.plain_logs).map(|(c, &l)| (c.len(), l)).collect();
+        let mut fixed = vec![vec![]; self.plain_airs.len()];
+        fixed[4] = self.plain.tables[4].clone();
+        air::verify_tables(&self.plain_airs, &shapes, &fixed, proved)
+    }
+}
+
+/// Proves each arm in turn, `rounds` times after a warm-up that `check` reads,
+/// and gives each arm's median commit, prove and total.
+fn time(
+    arms: &[(String, Vec<air::Part<'_>>)],
+    rounds: usize,
+    check: &dyn Fn(usize, &air::Proved) -> Option<Result<(), String>>,
+) -> Vec<[f64; 3]> {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut times: Vec<Vec<[f64; 3]>> = vec![vec![]; arms.len()];
+    for round in 0..=rounds {
+        for (arm, (name, parts)) in arms.iter().enumerate() {
+            multilinear::gpu::reset_reserved_window();
+            let (commit, prove, proved) = air::prove(parts).expect("a proof");
+            let peak = gib(multilinear::gpu::reserved_window_peak());
+            let word = if round == 0 { check(arm, &proved) } else { None };
+            eprintln!(
+                "J3 TIME round {round} {name}: commit {commit:.3} prove {prove:.3} total {:.3} · \
+                 card peak {peak:.2} GiB · {}{}",
+                commit + prove,
+                host_memory(),
+                word.as_ref().map_or(String::new(), |w| format!(" · verified {w:?}")),
+            );
+            assert!(word.is_none_or(|w| w.is_ok()), "the warm-up verifies");
+            if round > 0 {
+                times[arm].push([commit, prove, commit + prove]);
+            }
+        }
+    }
+    times
+        .iter()
+        .map(|t| {
+            std::array::from_fn(|k| {
+                let mut v: Vec<f64> = t.iter().map(|t| t[k]).collect();
+                v.sort_by(f64::total_cmp);
+                v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+            })
+        })
+        .collect()
+}
+
 /// The machine, without and with the pointer slot, against today's rows on the
 /// same work: `2^J3_LOG` extension-ALU rows, alternating, after a warm-up that
 /// is verified.
 #[test]
 #[ignore = "timing; run on a card box with --ignored --nocapture"]
 fn timing_against_plain() {
-    let log = env("J3_LOG", 22);
-    let rounds = env("J3_ROUNDS", 3);
-    let cap = cap_for(log);
-    let start = std::time::Instant::now();
-    let input = Inputs::new(cap, cap);
-    let words = input.native();
-    let plain_airs = air::plain_airs();
-    let mut plain_form: Option<(Trace, Vec<usize>)> = None;
-    let mut forms: Vec<(Key, Trace)> = vec![];
-    for slot in [false, true] {
-        let rom = checked_with(cap, slot);
-        let r = run(&rom, &input.hints(), None).expect("an honest run");
-        assert_eq!(r.words, words, "the machine against the native values");
-        let v = key(&rom, &words, heights(cap));
-        let t = trace(&v, &r);
-        let (tables, logs) = plain(&r, &words);
-        report(["J", "J+slot"][usize::from(slot)], &r, &v, &tables, &logs);
-        match &plain_form {
-            // One plain form for both: the slot changes where w is read, not the work.
-            Some((p, _)) => assert!(p.tables == tables),
-            None => plain_form = Some((Trace { tables }, logs)),
-        }
-        forms.push((v, t));
+    let cap = timed_cap();
+    let a = Arms::new(cap, &[false, true]);
+    let mut arms = vec![("plain".to_string(), a.plain_parts())];
+    for ((v, t), name) in a.forms.iter().zip(["J", "J+slot"]) {
+        arms.push((name.into(), v.parts(t)));
     }
-    let (plain_t, plain_logs) = plain_form.expect("the plain form");
-    let plain_shapes: Vec<(usize, usize)> =
-        plain_t.tables.iter().zip(&plain_logs).map(|(c, &l)| (c.len(), l)).collect();
-    let mut plain_fixed = vec![vec![]; plain_airs.len()];
-    plain_fixed[4] = plain_t.tables[4].clone();
-    eprintln!(
-        "J3 TIME log={log} N=M={cap} built in {:.1} s; {}",
-        start.elapsed().as_secs_f64(),
-        host_memory()
-    );
-
-    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-    const ARMS: [&str; 3] = ["plain", "J", "J+slot"];
-    let mut times: [Vec<[f64; 3]>; 3] = Default::default();
-    for round in 0..=rounds {
-        for (arm, name) in ARMS.iter().enumerate() {
-            multilinear::gpu::reset_reserved_window();
-            let (commit, prove, proved) = match arm {
-                0 => air::prove_tables(&plain_airs, &plain_shapes, &plain_t),
-                _ => air::prove(&forms[arm - 1].0, &forms[arm - 1].1),
-            }
-            .expect("a proof");
-            let peak = gib(multilinear::gpu::reserved_window_peak());
-            let checked = (round == 0).then(|| {
-                let s = std::time::Instant::now();
-                let res = match arm {
-                    0 => air::verify_tables(&plain_airs, &plain_shapes, &plain_fixed, &proved),
-                    _ => air::verify(&forms[arm - 1].0, &proved),
-                };
-                format!(" verified {res:?} in {:.2} s", s.elapsed().as_secs_f64())
-            });
-            eprintln!(
-                "J3 TIME round {round} {name}: commit {commit:.3} prove {prove:.3} total {:.3} · \
-                 card peak {peak:.2} GiB · {}{}",
-                commit + prove,
-                host_memory(),
-                checked.as_deref().unwrap_or("")
-            );
-            assert!(checked.is_none_or(|c| c.contains("Ok(())")), "the warm-up verifies");
-            if round > 0 {
-                times[arm].push([commit, prove, commit + prove]);
-            }
-        }
-    }
-    let median = |arm: usize, k: usize| {
-        let mut v: Vec<f64> = times[arm].iter().map(|t| t[k]).collect();
-        v.sort_by(f64::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
-    };
+    let med = time(&arms, env("J3_ROUNDS", 3), &|arm, proved| {
+        Some(if arm == 0 { a.verify_plain(proved) } else { air::verify(&a.forms[arm - 1].0, proved) })
+    });
     for (k, what) in ["commit", "prove", "total"].iter().enumerate() {
-        let p = median(0, k);
-        let of = |arm: usize| format!("{:.3} ({:.3}x)", median(arm, k), median(arm, k) / p);
-        eprintln!("J3 MEDIAN log={log} {what}: plain {p:.3} J {} J+slot {}", of(1), of(2));
+        let of = |arm: usize| format!("{:.3} ({:.3}x)", med[arm][k], med[arm][k] / med[0][k]);
+        eprintln!(
+            "J3 MEDIAN N=M={cap} {what}: plain {:.3} J {} J+slot {}",
+            med[0][k],
+            of(1),
+            of(2)
+        );
     }
+}
+
+/// Where the extra time of the form without the slot goes: the same block with
+/// one table left out, or with today's extension-ALU table in place of its own.
+/// Such a block does not balance, so nothing verifies it: only its time is read.
+#[test]
+#[ignore = "timing; run on a card box with --ignored --nocapture"]
+fn where_the_extra_time_goes() {
+    let cap = timed_cap();
+    let a = Arms::new(cap, &[false]);
+    let (v, t) = &a.forms[0];
+    let all = v.parts(t);
+    let plain = a.plain_parts();
+    let cells = |parts: &[air::Part<'_>]| parts.iter().map(|p| p.cols.len() << p.log).sum::<usize>();
+    let mut arms = vec![("plain".to_string(), plain.clone()), ("J".to_string(), all.clone())];
+    for chip in [CTRL, PTR, COPY, BALU] {
+        let left = (0..all.len()).filter(|&k| k != chip && k != air::ROM_AT + chip).map(|k| all[k]);
+        arms.push((format!("J without {}", NAMES[chip]), left.collect()));
+    }
+    let mut old = all.clone();
+    old[XALU] = plain[1];
+    arms.push(("J with today's XALU".into(), old));
+    let med = time(&arms, env("J3_ROUNDS", 5), &|_, _| None);
+    let extra = med[1][2] - med[0][2];
+    eprintln!("J3 SHARE N=M={cap}: plain {:.3} J {:.3}, extra {extra:.3} s", med[0][2], med[1][2]);
+    let mut named = 0.0;
+    for (k, (name, parts)) in arms.iter().enumerate().skip(2) {
+        let d = med[1][2] - med[k][2];
+        named += d;
+        eprintln!(
+            "J3 SHARE N=M={cap} {name}: {d:.3} s less, {:.0} % of the extra; {:.2} M cells less",
+            100.0 * d / extra,
+            (cells(&all) - cells(parts)) as f64 / 1e6
+        );
+    }
+    eprintln!("J3 SHARE N=M={cap} the rest (range, boot, other programs, overlap): {:.3} s", extra - named);
 }
 
 /// Rows and cells by table, real and padded, against the plain form's.
