@@ -389,18 +389,20 @@ the second is for.
   Ethereum guest is far below it.
 - One card only in this version. The range tier file and design W's list for two cards: **not run**.
 - The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof. Every opening chain targets 128 bits and has the same size and query counts under every tier entry; what grows with the proof is the number of chains, M. With proven bounds only the sum is about 129.3 - log2 M bits (DKT26 Theorem 4.4), or 122.4 - log2 M under BCHKS25 Theorem 4.6 as printed. The largest of 2,224 mainnet blocks planned under these files has 130 chains: 122.3 bits (115.4). For statements our prover makes, a proof under the largest entry has up to 1,367 chains: 118.9 bits (112.0). The format allows more. No proof has been made above a level 1 of about 306 million rows (about 980 chains: 119.4 bits, 112.5).
-- **Blocks filled with SHA-256 calls on long inputs: a known issue, and solvable.** The slot plan has one place in a group for
-  each of the two large SHA-256 table kinds, so such a block gets about one table a group, and level 1 grows with the groups.
-  - Past the cap of 1,024 groups the prover packs the block the ordinary way, into 31 to 58 dense groups. Five such blocks were
-    proved on one card, and verified: 160 million cycles with inputs of 1,024 bytes peaks at 60 GiB of memory and is admitted from
-    a host of 83; the largest, 2,116 of these tables, at 66 and from 86. A verify takes about 3 s on one thread and 1 s on 48.
-  - Just under the cap the block stays in slot groups and needs more memory than a host of 128 GiB has. With 31.5 million gas of
-    4 KiB hashes (1,012 groups) a prove was stopped at 97 GiB; the estimate is about 155. With 32.7 million it proves in 37. The
-    prover refuses such a block by its forecast. So it does a few just past the cap, where the table counts alone do not prove it.
-  - Two known fixes. (a) Choose the ordinary packing from the table counts, before the tables are built: small, and good for any
-    kind of table; planned next. (b) Give SHA-256 groups of their own in the slot plan, as CPU and KECCAK_RND have: about 31 groups
-    and 40 GiB by estimate, with the prepared shapes and so the fast verify kept. It changes the slot list, and with it the format,
-    the key version and the recorded release files, so it belongs with the next change of format.
+- **Blocks with very many call tables are packed another way.** The slot plan has one place in a group for each of the two large
+  SHA-256 table kinds, and one for BSWAP64, which PUSH opcodes fill. A block full of either would get about one such table a
+  group, and level 1 grows with the groups. A block whose call tables ask for more than 128 slot groups is packed the ordinary way
+  instead, from its table counts alone: it has the same packing on every machine. BLAKE2b's round tables do not count, since two
+  fill a group either way. No mainnet block we have read comes near: the highest of 2,224 has 18. A block switches from about 4
+  million gas of 4 KiB hashes on, or 52 million of PUSH.
+  - The verifier derives such a block's part of level 1 itself: on one thread about 2 to 3 s for SHA-256 blocks and 4 s for PUSH.
+  - Its memory follows the number of its tables. SHA-256 blocks of 60 million gas, with inputs of 0 bytes to the longest, peak at
+    51 to 66 GiB and are admitted from hosts of 78 to 86. With 31.5 million gas of 4 KiB hashes a block peaks at 36 and needs a
+    host of 55. In slot groups (1,012 of them) it did not fit a host of 120: a prove was stopped at 117 GiB. 60 million gas of
+    PUSH32 peak at 72 GiB, and at 94 in slot groups.
+  - What a packing of its own could still gain: SHA-256 groups in the slot plan, as CPU and KECCAK_RND have, about 31 groups by
+    estimate, would keep the prepared shapes and so the fast verify. It changes the slot list, and with it the format, the key
+    version and the recorded release files, so it belongs with the next change of format.
 - The memory forecast does not count the rows a block is padded up to its tier entry, so a block padded by many percent can
   peak above its forecast. The reserve between the target and the host's limit still holds.
 - A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
