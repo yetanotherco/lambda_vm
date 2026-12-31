@@ -459,7 +459,6 @@ fn chip_cs(chip: usize) -> Cs {
 pub const ROM_AT: usize = CHIPS;
 pub const RANGE_AT: usize = 2 * CHIPS;
 pub const BOOT_AT: usize = RANGE_AT + 1;
-pub const EXPECTED_AT: usize = RANGE_AT + 2;
 pub const TABLES: usize = RANGE_AT + 3;
 
 pub fn table_name(t: usize) -> String {
@@ -566,6 +565,27 @@ impl Key {
 
     pub fn interactions(&self, t: usize) -> &[BusInteraction] {
         self.airs[t].bus_interactions()
+    }
+
+    /// Whether `row` of chip `t` keeps every constraint and sends and takes
+    /// the same tokens with 1 added to its column `k`.
+    pub fn row_is_blind(&self, t: usize, k: usize, row: &dyn Fn(usize) -> FE) -> bool {
+        let read = |bump: bool| {
+            let at = |j: usize| row(j) + if bump && j == k { FE::one() } else { FE::zero() };
+            let mut e = RowEval { row: &at, out: vec![] };
+            chip_cs(t).eval(&mut e);
+            let mut net: BTreeMap<(u64, Vec<u64>), FE> = BTreeMap::new();
+            for i in self.interactions(t) {
+                let m = times(&i.multiplicity, &at);
+                let token = i.values.iter().map(|v| canon(&value(v, &at))).collect();
+                let n = net.entry((i.bus_id, token)).or_insert(FE::zero());
+                *n = if i.is_sender { *n + m } else { *n - m };
+            }
+            net.retain(|_, n| *n != FE::zero());
+            let net: Vec<_> = net.into_iter().map(|(token, n)| (token, canon(&n))).collect();
+            (e.out.iter().all(|(_, v)| *v == FE::zero()), net)
+        };
+        read(false) == read(true)
     }
 }
 
@@ -859,4 +879,57 @@ pub fn transpose(rows: &[FE], width: usize, log: usize) -> Vec<Vec<FE>> {
             c
         })
         .collect()
+}
+
+// ---------------------------- the compiled walk -----------------------------
+
+/// Writes the extension ALU's zerocheck program (`crypto/math-cuda/zc_programs`)
+/// and returns its SELECT line: today's extension ALU runs a compiled walk, so
+/// the two forms compare only when this one does too.
+pub fn export_xalu(dir: &str) -> Result<String, String> {
+    use multilinear::gpu_fused::{LoweredFused, lower_fused, lower_fused_grid_split};
+    use std::fmt::Write as _;
+    let text = |e: &dyn std::fmt::Debug| format!("{e:?}");
+    std::fs::create_dir_all(dir).map_err(|e| text(&e))?;
+    let write = |l: &LoweredFused| -> Result<String, String> {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |w: u64| {
+            for byte in w.to_le_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        eat(l.num_slots as u64);
+        let mut out = format!("{}\n", l.num_slots);
+        for words in [&l.nodes, &l.base_consts] {
+            eat(words.len() as u64);
+            for &w in words {
+                eat(w);
+                write!(out, "{w:x} ").map_err(|e| text(&e))?;
+            }
+            out.push('\n');
+        }
+        std::fs::write(format!("{dir}/{h:016x}.zc"), out).map_err(|e| text(&e))?;
+        Ok(format!("{h:016x}"))
+    };
+    let air = mk_air(NAMES[XALU], c::WIDTH[XALU], chip_interactions(XALU), Cs::Xalu);
+    let layout = layout_of(&air, c::WIDTH[XALU], 4).map_err(|e| text(&e))?;
+    let shape = layout.shape();
+    let constraints = multilinear::fused::Constraints::<F>::from_extension(
+        &shape.steps_as_ops(),
+        shape.root_steps(),
+        shape.selector_of_root(),
+        shape.degree(),
+    )
+    .map_err(|e| text(&e))?;
+    let full = lower_fused(&constraints).ok_or("a program that does not lower")?;
+    let k = write(&full)?;
+    let flags = match lower_fused_grid_split(&constraints) {
+        Some([lo, hi]) => {
+            let pair = format!("{} {}\n", write(&lo)?, write(&hi)?);
+            std::fs::write(format!("{dir}/{k}.split"), pair).map_err(|e| text(&e))?;
+            "sr"
+        }
+        None => "gr",
+    };
+    Ok(format!("{k} {flags}  # J3 XALU  ({} steps, scratch)", full.nodes.len() / 2))
 }

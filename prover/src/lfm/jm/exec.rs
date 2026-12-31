@@ -16,7 +16,7 @@ use super::air::{
     transpose, value,
 };
 use super::rom::{
-    ADD, BALU, CHIPS, CONST, CTRL, DIV, FIELDS, HINT, LOAD, MUL, MULADD, MULBASE, Op, PUBLIC, Rom,
+    ADD, CHIPS, CONST, CTRL, DIV, FIELDS, HINT, LOAD, MUL, MULADD, MULBASE, Op, PUBLIC, Rom,
     SUB, XALU, field,
 };
 use crate::lfm::chips::{balu, const_, hint, public, xalu};

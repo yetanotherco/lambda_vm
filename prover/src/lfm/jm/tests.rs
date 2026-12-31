@@ -3,12 +3,12 @@
 use math::field::element::FieldElement;
 
 use super::air::{
-    self, BOOT_AT, E, EXPECTED_AT, F, FE, Key, RANGE_AT, TABLES, Trace, Verdict, Word, c, canon,
-    diagnose, judge, key, table_name,
+    self, BOOT_AT, E, FE, Key, RANGE_AT, Trace, Verdict, Word, c, canon, diagnose, judge, key,
+    table_name,
 };
-use super::exec::{Bend, Run, Site, plain, run, settle, trace};
+use super::exec::{Bend, Run, Site, plain, run, trace};
 use super::rom::*;
-use crate::lfm::chips::{balu, const_, hint, public, xalu};
+use crate::lfm::chips::{balu, const_, hint, xalu};
 
 // -------------------------------- the program -------------------------------
 // main (N, M, w): loop 1 runs N times, hints a_i and carries s = s + a_i; loop 2
@@ -523,6 +523,7 @@ const FIXED: &str = "PreprocessedMismatch";
 
 /// Frame bases and lines of the program at [`CAP`].
 struct At {
+    cap: u64,
     rom: Rom,
     p: Places,
 }
@@ -551,7 +552,7 @@ impl At {
     }
     /// The trace of `r` against its own words, with the true program.
     fn claim(&self, r: &Run) -> (Key, Trace) {
-        let v = key(&self.rom, &r.words, heights(CAP));
+        let v = key(&self.rom, &r.words, heights(self.cap));
         let t = trace(&v, r);
         (v, t)
     }
@@ -585,8 +586,8 @@ fn set(row: &mut [FE], at: usize, w: &[u64]) {
     }
 }
 
-fn forgeries() -> Vec<Forgery> {
-    let x = At { rom: checked(CAP), p: places(CAP) };
+fn forgeries(cap: u64) -> Vec<Forgery> {
+    let x = At { cap, rom: checked(cap), p: places(cap) };
     let input = Inputs::new(5, 4);
     let mut out: Vec<Forgery> = vec![];
     let mut add = |name: &str, (v, t): (Key, Trace), breaks: &[&'static str], error| {
@@ -639,9 +640,9 @@ fn forgeries() -> Vec<Forgery> {
     // 3. N one over the cap: the last pass's hint lands on w's cell. The first
     // pass of loop 2 reads w, the others the hint.
     {
-        let over = Inputs::new(CAP + 1, 4);
+        let over = Inputs::new(cap + 1, 4);
         let (site, first) = (x.line(BODY2, 6), x.pass2(0));
-        assert_eq!(x.pass1(CAP), FP0 + x.p.w as u64, "the frames overlap at w");
+        assert_eq!(x.pass1(cap), FP0 + x.p.w as u64, "the frames overlap at w");
         let w = over.w;
         let read =
             |s: Site, _: u64, _: Option<Word>| {
@@ -761,7 +762,7 @@ fn forgeries() -> Vec<Forgery> {
             let hints = [p, q].map(|o| [FP0 + o as u64, 0, 0, 0]);
             let bend = Bend { read: Some(&read), limbs_out_of_range: bent, ..Bend::default() };
             let r = run(&toy, &hints, Some(bend)).expect("a forged run");
-            let v = key(&toy, &r.words, heights(CAP));
+            let v = key(&toy, &r.words, heights(cap));
             let t = trace(&v, &r);
             let (breaks, error): (&[&'static str], _) = if bent {
                 (&["range bus"], BUS)
@@ -1003,17 +1004,17 @@ fn forgeries() -> Vec<Forgery> {
             assert_ne!(row.f[f], v);
             row.f[f] = v;
             let r = run(&rom, &i.hints(), Some(Bend::default())).expect("a run of the other ROM");
-            let t = trace(&key(&rom, &r.words, heights(CAP)), &r);
-            add(name, (key(&x.rom, &r.words, heights(CAP)), t), &["fixed"], FIXED);
+            let t = trace(&key(&rom, &r.words, heights(cap)), &r);
+            add(name, (key(&x.rom, &r.words, heights(cap)), t), &["fixed"], FIXED);
         };
         cell("19a CONST: acc starts at 7", CONST, x.line(MAIN, 6), 1, 7, &input);
         cell("19b BALU: loop 2 counts down from N", BALU, x.line(MAIN, 5), 0, N as u64, &input);
         cell("19c XALU: y_5 subtracts a, not w", XALU, x.line(BODY2, 12), 1, 5, &input);
         cell("19d LOAD: s is the last hint", LOAD, x.line(MAIN, 9), 1, 0, &input);
         cell("19e PUBLIC: s published for acc", PUBLIC, x.line(MAIN, 14), 0, x.p.s_fin as u64, &input);
-        cell("19f CTRL: loop 1's cap one higher", CTRL, loop1, 8, CAP + 1, &Inputs::new(CAP + 1, 4));
+        cell("19f CTRL: loop 1's cap one higher", CTRL, loop1, 8, cap + 1, &Inputs::new(cap + 1, 4));
         // Forgery 3 with a range table that holds -1.
-        let r = x.bent(&Inputs::new(CAP + 1, 4), Bend::default());
+        let r = x.bent(&Inputs::new(cap + 1, 4), Bend::default());
         let (v, mut t) = x.claim(&r);
         let spare = (0..1 << 16)
             .rev()
@@ -1030,9 +1031,9 @@ fn forgeries() -> Vec<Forgery> {
         let mut words = r.words.clone();
         words[3] = plus_one(words[3]);
         let (_, t) = x.claim(&r);
-        let v = key(&x.rom, &words, heights(CAP));
+        let v = key(&x.rom, &words, heights(cap));
         add("20a a word changed, the prover keeps the true one", (v, t), &["fixed"], FIXED);
-        let v = key(&x.rom, &words, heights(CAP));
+        let v = key(&x.rom, &words, heights(cap));
         let t = trace(&v, &r);
         add("20b a word changed on both sides", (v, t), &["public bus"], BUS);
     }
@@ -1134,8 +1135,19 @@ fn the_pointer_program_is_accepted_when_its_pointers_look_down() {
 /// VERIFIER refuses it, with the error those rules give.
 #[test]
 fn every_wrong_trace_is_refused_by_the_verifier() {
+    refuse_all(CAP);
+}
+
+/// The same at a height where the card's kernels run.
+#[test]
+#[ignore = "run on a card box with --ignored --nocapture"]
+fn every_wrong_trace_is_refused_on_the_card() {
+    refuse_all(cap_for(env("J3_FORGE_LOG", 18)));
+}
+
+fn refuse_all(cap: u64) {
     let mut bad = vec![];
-    for f in forgeries() {
+    for f in forgeries(cap) {
         let found = diagnose(&f.v, &f.t);
         let mut want: Vec<&str> = f.breaks.clone();
         want.sort_unstable();
@@ -1158,5 +1170,175 @@ fn every_wrong_trace_is_refused_by_the_verifier() {
             bad.push(format!("{}: breaks {found:?}, meant {:?}", f.name, f.breaks));
         }
     }
+    eprintln!("J3 FORGERIES at cap {cap}: {} not as meant", bad.len());
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// --------------------- cells nothing on their row constrains --------------------
+
+/// Changes every cell of every row of an honest trace, one at a time, and
+/// lists the columns where some row's constraints and bus tokens do not move.
+/// Such a cell must be one no rule reads: the list is checked by hand.
+#[test]
+fn cells_nothing_constrains() {
+    let rom = checked(CAP);
+    let input = Inputs::new(17, 9);
+    let v = verifier(CAP, &input.native());
+    let t = trace(&v, &run(&rom, &input.hints(), None).expect("an honest run"));
+    let mut free: std::collections::BTreeMap<String, usize> = Default::default();
+    for (chip, name) in NAMES.iter().enumerate() {
+        let cols = &t.tables[chip];
+        let real = air::real_cols(chip);
+        for r in 0..cols[0].len() {
+            let kind = match real.iter().position(|&k| cols[k][r] == FE::one()) {
+                None => "padding".to_string(),
+                Some(k) if chip == XALU || chip == BALU || chip == CTRL => format!("kind {k}"),
+                Some(_) => "real".into(),
+            };
+            // One padding row stands for all of them.
+            if kind == "padding" && r + 1 < cols[0].len() {
+                continue;
+            }
+            for k in 0..cols.len() {
+                if v.row_is_blind(chip, k, &|j| cols[j][r]) {
+                    *free.entry(format!("{name} {kind} column {k}")).or_default() += 1;
+                }
+            }
+        }
+    }
+    let real: Vec<_> = free.iter().filter(|(k, _)| !k.contains("padding")).collect();
+    let mut padding: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for k in free.keys().filter(|k| k.contains("padding")) {
+        let (chip, col) = k.split_once(" padding column ").expect("a name");
+        padding.entry(chip).or_default().push(col);
+    }
+    for (k, n) in &real {
+        eprintln!("J3 FREE {k}: {n} rows");
+    }
+    eprintln!("J3 FREE on padding rows: {padding:?}");
+    // By hand: a third operand that the operation does not use, and on control
+    // rows the loop columns of a kind that has no loop token.
+    for (k, _) in &real {
+        let ok = (k.starts_with("BALU") && k.ends_with(&format!(" {}", balu::cols::C)))
+            || (k.starts_with("XALU")
+                && (0..3).any(|j| k.ends_with(&format!(" {}", xalu::cols::C0 + j))))
+            || [c::ctrl::N, c::ctrl::PREV].iter().any(|j| **k == format!("CTRL kind 0 column {j}"))
+            || **k == format!("CTRL kind 1 column {}", c::ctrl::PREV);
+        assert!(ok, "{k} is read by no rule");
+    }
+}
+
+// ------------------------------------ time -----------------------------------
+
+fn env(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+#[test]
+#[ignore = "writes the extension ALU's zerocheck program to J3_ZC"]
+fn export_the_compiled_walk() {
+    let dir = std::env::var("J3_ZC").expect("J3_ZC, a folder");
+    println!("J3 SELECT {}", air::export_xalu(&dir).expect("an export"));
+}
+
+/// The machine against today's rows on the same work: `2^J3_LOG` extension-ALU
+/// rows, alternating, after a warm-up that is verified.
+#[test]
+#[ignore = "timing; run on a card box with --ignored --nocapture"]
+fn timing_against_plain() {
+    let log = env("J3_LOG", 22);
+    let rounds = env("J3_ROUNDS", 3);
+    let cap = cap_for(log);
+    let start = std::time::Instant::now();
+    let rom = checked(cap);
+    let input = Inputs::new(cap, cap);
+    let words = input.native();
+    let r = run(&rom, &input.hints(), None).expect("an honest run");
+    assert_eq!(r.words, words, "the machine against the native values");
+    let v = key(&rom, &words, heights(cap));
+    let t = trace(&v, &r);
+    let (plain_cols, plain_logs) = plain(&r, &words);
+    let plain_airs = air::plain_airs();
+    let plain_shapes: Vec<(usize, usize)> =
+        plain_cols.iter().zip(&plain_logs).map(|(c, &l)| (c.len(), l)).collect();
+    let plain_fixed = {
+        let mut f = vec![vec![]; plain_airs.len()];
+        *f.last_mut().expect("the expected words") = plain_cols[4].clone();
+        f
+    };
+    let plain_t = Trace { tables: plain_cols };
+    eprintln!("J3 TIME log={log} N=M={cap} built in {:.1} s", start.elapsed().as_secs_f64());
+
+    let (mut rows, mut cells) = (0usize, 0usize);
+    for (k, name) in NAMES.iter().enumerate() {
+        let n = r.rows[k].len();
+        rows += n;
+        eprintln!(
+            "J3 ROWS {name}: {n} real rows of 2^{}, {} columns, {} bus terms",
+            v.logs[k],
+            c::WIDTH[k],
+            v.interactions(k).len()
+        );
+    }
+    for (k, (w, l)) in v.shapes().into_iter().enumerate() {
+        cells += w << l;
+        if k >= CHIPS {
+            eprintln!("J3 ROWS {}: 2^{l}, {w} columns", table_name(k));
+        }
+    }
+    let plain_cells: usize = plain_shapes.iter().map(|&(w, l)| w << l).sum();
+    let extra = r.rows[CTRL].len() + r.rows[LOAD].len();
+    eprintln!(
+        "J3 ROWS total {rows} real, {cells} cells; plain {plain_cells} cells ({:.3}x); control and \
+         load rows {extra} = {:.2} %",
+        cells as f64 / plain_cells as f64,
+        100.0 * extra as f64 / rows as f64
+    );
+    eprintln!("J3 ROWS plain shapes {plain_shapes:?}");
+    drop(r);
+
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut times: [Vec<[f64; 3]>; 2] = Default::default();
+    for round in 0..=rounds {
+        for form in 0..2 {
+            multilinear::gpu::reset_reserved_window();
+            let name = ["plain", "J"][form];
+            let (commit, prove, proved) = if form == 0 {
+                air::prove_tables(&plain_airs, &plain_shapes, &plain_t)
+            } else {
+                air::prove(&v, &t)
+            }
+            .expect("a proof");
+            let peak = gib(multilinear::gpu::reserved_window_peak());
+            let checked = (round == 0).then(|| {
+                let s = std::time::Instant::now();
+                let res = if form == 0 {
+                    air::verify_tables(&plain_airs, &plain_shapes, &plain_fixed, &proved)
+                } else {
+                    air::verify(&v, &proved)
+                };
+                format!(" verified {res:?} in {:.2} s", s.elapsed().as_secs_f64())
+            });
+            eprintln!(
+                "J3 TIME round {round} {name}: commit {commit:.3} prove {prove:.3} total {:.3} · \
+                 card peak {peak:.2} GiB{}",
+                commit + prove,
+                checked.as_deref().unwrap_or("")
+            );
+            assert!(checked.is_none_or(|c| c.contains("Ok(())")), "the warm-up verifies");
+            if round > 0 {
+                times[form].push([commit, prove, commit + prove]);
+            }
+        }
+    }
+    let median = |form: usize, k: usize| {
+        let mut v: Vec<f64> = times[form].iter().map(|t| t[k]).collect();
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+    };
+    let of = |k: usize| (median(0, k), median(1, k), median(1, k) / median(0, k));
+    for (k, what) in ["commit", "prove", "total"].iter().enumerate() {
+        let (p, j, x) = of(k);
+        eprintln!("J3 MEDIAN log={log} {what}: plain {p:.3} J {j:.3} ({x:.3}x)");
+    }
 }
