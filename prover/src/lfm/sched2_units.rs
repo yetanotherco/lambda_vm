@@ -1363,7 +1363,8 @@ pub(crate) mod tests {
                 for pass in 0..2 {
                     let t = Instant::now();
                     let parts =
-                        walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st).expect("walk");
+                        walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st, Span::ALL)
+                            .expect("walk");
                     let walk_ms = t.elapsed().as_secs_f64() * 1e3;
                     // Version 1: the merge, the layout, the flat evaluation.
                     let t = Instant::now();

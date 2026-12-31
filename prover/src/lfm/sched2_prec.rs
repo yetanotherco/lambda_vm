@@ -84,7 +84,7 @@ pub(crate) fn closed_walk(
         kc: super::KcWalk::Off,
     };
     let mut st = Stats::default();
-    let parts = walk_parts(&walk, plan, of, workers, &mut st)?;
+    let parts = walk_parts(&walk, plan, of, workers, &mut st, super::Span::ALL)?;
     let flats = expand_parts(&parts, workers, &mut st);
     Ok((parts, flats))
 }

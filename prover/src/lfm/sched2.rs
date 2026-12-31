@@ -2633,22 +2633,10 @@ fn expand_parts_where(
     flats
 }
 
-/// The walk ([`schedule_of_v2_of`] up to the expansion): the front, every group (a record, at
-/// its true bases), the tail.
-fn walk_parts(
-    ctx: &Ctx<'_>,
-    plan: &WhirBlockPlan,
-    of: PartsOf,
-    workers: usize,
-    st: &mut Stats,
-) -> Result<WalkParts, String> {
-    walk_span(ctx, plan, of, workers, st, Span::Whole { most: usize::MAX })
-}
-
 /// Where a part of the program starts: its first address, its first B3L and B2L rows.
 type Bases = (u64, u64, u64);
 
-/// The parts of the program one walk makes ([`walk_span`]).
+/// The parts of the program one walk makes ([`walk_parts`]).
 #[derive(Clone, Copy)]
 enum Span<'a> {
     /// All of them; refused with [`PAST_MOST`] when the groups have more than `most` leaves, with no
@@ -2670,6 +2658,11 @@ enum Span<'a> {
         outputs: &'a [(u64, u64)],
         reads: &'a std::collections::HashSet<u64>,
     },
+}
+
+impl Span<'_> {
+    /// The whole program, whatever its size.
+    const ALL: Self = Span::Whole { most: usize::MAX };
 }
 
 /// [`Span::Whole`]'s refusal of a program with more leaves than it may hold.
@@ -2707,8 +2700,9 @@ fn front_reads_of<'a>(
     })
 }
 
-/// [`walk_parts`] of `span`.
-fn walk_span(
+/// The walk ([`schedule_of_v2_of`] up to the expansion): the front, every group (a record, at
+/// its true bases), the tail, or what `span` says of them.
+fn walk_parts(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
     of: PartsOf,
@@ -4168,7 +4162,7 @@ fn full_emission(
     let _alone = kcclose::full_walk_alone();
     let before = closed()?;
     let mut st = Stats::default();
-    let parts = walk_parts(&full, plan, of, workers, &mut st)?;
+    let parts = walk_parts(&full, plan, of, workers, &mut st, Span::ALL)?;
     let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
     let taken = nothing_taken(&st, calls, closed()? - before)?;
     Ok((parts, taken))
@@ -4231,7 +4225,7 @@ pub(crate) fn schedule_entries(
     most: usize,
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
-    let parts = walk_span(ctx, plan, of, workers, st, Span::Whole { most })?;
+    let parts = walk_parts(ctx, plan, of, workers, st, Span::Whole { most })?;
     // Under the units (page order v2 evaluated from the records) the entries are not on the
     // schedule's path: the shape takes its rows from the units, the premises make the entries
     // beside the upper levels ([`units::V2::walk_entries`]).
@@ -6967,8 +6961,7 @@ mod tests {
             MOST_BEGUN / 2,
         ];
         for fails in [None, Some(1)] {
-            let whole = Span::Whole { most: usize::MAX };
-            let (order, most) = taken(whole, &large, 4, fails);
+            let (order, most) = taken(Span::ALL, &large, 4, fails);
             assert_eq!(order, [0, 1, 2, 3]);
             assert_eq!(most, MOST_BEGUN * 2, "the large one alone");
         }

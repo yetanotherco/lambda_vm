@@ -9,7 +9,7 @@
 //!   where each batch starts, and the front and the tail;
 //! * [`Swept::again`] derives each batch again, in program order, and hands it on to be evaluated.
 //!
-//! Both derive a batch by the functions a whole walk takes ([`walk_span`], [`units::v2_of`],
+//! Both derive a batch by the functions a whole walk takes ([`walk_parts`], [`units::v2_of`],
 //! [`items::verifier_v3`]) and make every check it makes. What the first sweep told of a group to the
 //! rest of the program ([`edge`]) is held to the second's.
 
@@ -174,7 +174,7 @@ impl<'a> Walker<'a> {
     }
 
     fn span(&self, st: &mut Stats, span: Span<'_>) -> Result<WalkParts, String> {
-        walk_span(self.ctx, self.plan, self.of, self.workers, st, span)
+        walk_parts(self.ctx, self.plan, self.of, self.workers, st, span)
     }
 
     /// `parts`, which hold the groups `groups`, with their units and their items under the bodies `with`.
