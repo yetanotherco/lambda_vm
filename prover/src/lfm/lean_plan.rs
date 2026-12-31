@@ -2662,7 +2662,7 @@ impl TwoCardBuilder {
         &self,
         list: &crate::lfm::cluster_levels::WList,
         pair: [&crate::lfm::designb_tier::TierEntry; 2],
-    ) -> Result<crate::lfm::designb_tier::TierEntry, String> {
+    ) -> Result<Option<crate::lfm::designb_tier::TierEntry>, String> {
         let wraps = crate::lfm::cluster_levels::w_wraps_of(&pair)?;
         crate::lfm::cluster_levels::w_release_join(
             &self.bits,
@@ -2673,19 +2673,21 @@ impl TwoCardBuilder {
         )
     }
 
-    /// Pair `index` of the shapes of `list`: the rows of its two wraps, the levels of its chain, and a pair
-    /// file of that one entry.
-    pub fn pair(&self, list: &[u8], index: usize) -> Result<([u64; 2], u8, Vec<u8>), String> {
+    /// Pair `index` of the shapes of `list`: the rows of its two wraps, and a pair file of that one entry.
+    /// No file for a pair whose chain needs a fifth level: the pair file does not hold it, and a block
+    /// whose halves give it is to be proved on one card.
+    pub fn pair(&self, list: &[u8], index: usize) -> Result<([u64; 2], Option<Vec<u8>>), String> {
         use crate::lfm::designb_tier::{TierFile, tier_rows};
         let list = crate::lfm::cluster_levels::WList::from_bytes(list)?;
         let shapes = list.shapes();
         let at = |i: usize| shapes.get(i).copied().ok_or("no such pair");
         let pair = [at(index / shapes.len())?, at(index % shapes.len())?];
         let rows = pair.map(|e| tier_rows(&e.last));
-        let entry = self.pair_entry(&list, pair)?;
-        let levels = entry.levels;
-        let file = TierFile::new_at(2, self.pair_rule(&list), vec![entry])?;
-        Ok((rows, levels, file.to_bytes()))
+        let file = self
+            .pair_entry(&list, pair)?
+            .map(|entry| TierFile::new_at(2, self.pair_rule(&list), vec![entry]))
+            .transpose()?;
+        Ok((rows, file.map(|f| f.to_bytes())))
     }
 }
 
@@ -2862,7 +2864,8 @@ pub fn w_range_tier_build(
     }
     let t = Instant::now();
     let entries = par_map(&pairs, |pair| {
-        w_release_join(&bits, pair, &list, compression, None)
+        w_release_join(&bits, pair, &list, compression, None)?
+            .ok_or_else(|| "a pair whose chain goes on past level 4".into())
     })?;
     eprintln!(
         "W TABLE built in {:.1} s ({} workers)",
