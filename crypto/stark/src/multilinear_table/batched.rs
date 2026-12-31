@@ -795,14 +795,23 @@ struct TablePairs<'a, E: IsField> {
     local: Option<BusPair<'a, E>>,
 }
 
+/// `λ`'s power of the global bus pair's numerator rule; its denominator takes the next one. The
+/// prover's rules and the verifier's check both read it here.
+const GLOBAL_PAIR_POWER: usize = 1;
+/// [`GLOBAL_PAIR_POWER`] for the local bus pair, under local lookups.
+const LOCAL_PAIR_POWER: usize = 3;
+
 /// A bus pair's interactions and the point its claim sits at.
 type BusPair<'a, E> = (&'a [Interaction<E>], &'a [FieldElement<E>]);
 
 impl<'a, E: IsField> TablePairs<'a, E> {
     fn buses(&self) -> impl Iterator<Item = (usize, BusPair<'a, E>)> {
-        [(1, self.global), (3, self.local)]
-            .into_iter()
-            .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
+        [
+            (GLOBAL_PAIR_POWER, self.global),
+            (LOCAL_PAIR_POWER, self.local),
+        ]
+        .into_iter()
+        .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
     }
 
     fn rule_powers(&self) -> impl Iterator<Item = usize> {
@@ -826,10 +835,10 @@ impl<'a, E: IsField> TablePairs<'a, E> {
     ) -> FieldElement<E> {
         let mut claim = FieldElement::<E>::zero();
         if let (Some(_), Some(c)) = (&self.global, global) {
-            claim += &powers[1] * &c.p + &powers[2] * &c.q;
+            claim += &powers[GLOBAL_PAIR_POWER] * &c.p + &powers[GLOBAL_PAIR_POWER + 1] * &c.q;
         }
         if let (Some(_), Some(c)) = (&self.local, local) {
-            claim += &powers[3] * &c.p + &powers[4] * &c.q;
+            claim += &powers[LOCAL_PAIR_POWER] * &c.p + &powers[LOCAL_PAIR_POWER + 1] * &c.q;
         }
         claim
     }
@@ -883,7 +892,8 @@ where
         .collect())
 }
 
-/// A table's rules, one function for both sides: the zerocheck at `λ^0`
+/// A table's rules as the prover runs them (the verifier evaluates the same
+/// rules at its one point without compiling them): the zerocheck at `λ^0`
 /// over the weight slot `eq(ξ)`; then, when present, the global bus's two
 /// rules at `λ^1, λ^2` and the local bus's two at `λ^3, λ^4`, each pair at
 /// the next weight slot, its bus claimed at its claim point. Today's table
@@ -3268,9 +3278,12 @@ where
     let lambda_powers = multilinear::challenge_powers(&lambda, 5);
     // A table's bus claims, each with the power of `λ` its numerator's rule takes.
     let bus_claims = |t: usize| {
-        [(1, claims[t].as_ref()), (3, local_claims[t].as_ref())]
-            .into_iter()
-            .filter_map(|(power, claim)| claim.map(|claim| (power, claim)))
+        [
+            (GLOBAL_PAIR_POWER, claims[t].as_ref()),
+            (LOCAL_PAIR_POWER, local_claims[t].as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(power, claim)| claim.map(|claim| (power, claim)))
     };
     let claimed = (0..n).fold(FieldElement::<E>::zero(), |acc, t| {
         bus_claims(t).fold(acc, |acc, (power, claim)| {
@@ -3299,7 +3312,7 @@ where
             eq_eval(&xi[..num_vars], at)? * statement.shape.combine_at(&betas, &values)?;
         for (power, claim) in bus_claims(t) {
             let sides = match (power, global_buses[t], local) {
-                (1, Some(buses), _) => {
+                (GLOBAL_PAIR_POWER, Some(buses), _) => {
                     let columns = statement
                         .slot_of
                         .iter()
@@ -3312,7 +3325,7 @@ where
                         .collect::<Result<Vec<_>, _>>()?;
                     multilinear_logup::sides_at::<F, E>(buses, &columns, z, &alpha_powers)
                 }
-                (3, _, Some(LocalClaims { interactions, .. })) => interactions[t]
+                (LOCAL_PAIR_POWER, _, Some(LocalClaims { interactions, .. })) => interactions[t]
                     .iter()
                     .flatten()
                     .map(|i| {
