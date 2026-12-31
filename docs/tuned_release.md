@@ -44,8 +44,8 @@ prover's source.
 | Guest | `ethrex_gp2.elf`, 13,817,024 bytes, BLAKE3 `aad5a928d1d2cb69d7349ad7854b4a627e055432986954a32355a0aca16fba7a`, built by this repository's CI. The ELF holds the path it was built under, so a build elsewhere has other bytes, and with them other files and another key | |
 | Synthetic statements | 424 (one card), listed in the source: `release_specs` and `release_blocks` in `prover/src/lfm/designb_host.rs` | people: the list's heights, table counts and mixes |
 | Release constants | the words in `prover/src/lfm/l1_release.rs`, taken from the three blocks above when the list was made | a recorded list |
-| Recorded blocks | 151 mainnet blocks: 25475471, 25481021, 26427147, 26605583 to 26605630, and 100 of 26609735 to 26610068 | people: any blocks do, but see the tier file's coverage below |
-| Tier file | 161 entries, a ladder made from the most rows of each chip (step 2). **It was made by a tool that follows in a separate PR, and cannot be made from this commit alone** | people: the ladder's steps, and the 224 blocks its proportions are from |
+| Recorded blocks | 151 mainnet blocks: 25475471, 25481021, 26427147, 26605583 to 26605630, and 100 of 26609735 to 26610068 | people: any blocks do |
+| Tier file | The VM's own, from its source (step 2) | people: how its entries are placed, in `prover/src/lfm/ladder.rs` |
 
 No file is written or edited by hand: every file is a program's output from these inputs. The numbers people
 chose that are part of the format, not of a release, are in the source: above all the ladder of table sizes
@@ -58,8 +58,7 @@ heights, 50 mixes of CPU, Keccak and elliptic-curve tables, 48 that end in a par
 a short Keccak group, and 12 whole blocks.
 
 **Blocks to record from.** The recordings give the bundle its pieces. More and more varied blocks give the
-verifier fewer pieces to derive. They give a tier file its sizes only when it is made by the command of step 2;
-this release's is a ladder made another way. None of them can make a wrong proof pass.
+verifier fewer pieces to derive. None of them can make a wrong proof pass.
 
 ## The steps
 
@@ -89,28 +88,80 @@ A tool that is an ignored test is run as `ut --ignored --nocapture --exact <name
 cli-v vm-key -o vm.key --prover-stamp $(cli-c build-stamp)
 ```
 
-**2. The tier file.** Runs the guest on every block to size level 1, then builds the upper levels' roots
-for each size. For 51 blocks: 35 entries, 15 KB, about 7 minutes (3 s a run, 7 s an entry).
+**2. The tier file.** The VM's own, which `program-key` takes from its own source: the same for every
+guest, with an entry for the largest run the prover is known to make (README, Release files). No block is run.
 
 ```sh
-cli-v program-key vm.key $G --ethrex --input <block 1> --input <block 2> ... --tier-rungs 4 -o tiers.pkg
+cli-v program-key vm.key $G --ethrex -o tiers.pkg
 cp tiers.pkg/files/one-card.tiers .
 ```
 
-The release below does not use that file. Its tier file is a ladder of 161 entries, up to 1,216 million rows,
-made by a tool that follows in a separate PR: it cannot be made from this commit alone. 152 entries are two
-mixes of rows by chip, each chip's largest and middle share over 224 mainnet blocks (all the blocks named on
-this page are among them), at sizes about 9 % apart, up to 968 million rows. The other 9 are made from the most
-rows each chip can need, a bound that is partly fitted and not proved; the last of them is the top. Any build
-of this version reads such a file as data.
+The release below was made one step earlier, with a ladder of 161 entries that the VM's own file replaces
+(BLAKE3 `a0b9e13c97aa03de52cbe4b4ad9d552b0e45f7c833f5abc7f9761cc4689a0976`; its proportions were taken from 224 mainnet
+blocks). **The release has not been made again with the VM's file.** Made now, its tier
+file, bundles, keys and package have other digests; nothing that goes into the ROM or the macro library changed.
 
-What was checked of it here, with builds of this commit: **7 of the 161 entries were made again and have the
-file's bytes**, indices 0, 80, 104, 105, 106, 118 and 154, from the smallest to one of 723 million rows. The
-command makes one entry (50 GiB of memory for the largest of these):
-`lean_plan tierrebuild k0.key $G <proof> 4 one-card.tiers <dir> <index>/<any count above 161>`, with the key of
-step 6, and the ROM and the macro library named in the environment as in step 7. **The other 154 were not made
-again here.** The ten largest, from 747 million rows to the top, need more memory than that machine has; the
-remaining 144 were not tried. For all of those the only evidence is the build that made the file.
+### Making the VM's tier files again
+
+This is for whoever changes the programs of the recursion's upper levels, or wants to check the files. A release does not
+need it. The files are `prover/src/lfm/ladder/compression-<1 to 4>.tiers`, pinned in `prover/src/lfm/ladder.rs`:
+
+| Compression | Entries | Bytes | BLAKE3 |
+|---|---:|---:|---|
+| 1 | 725 | 285,123 | `ecfb7cb2188aec99f93c84f46c309fd787a2ba655e7b8c29a4050d749fbeeaa5` |
+| 2 | 992 | 507,626 | `177aef3e281d1dcaccf5f4799cedd0fa5894777c448aa8bdc7436c6f8a90f495` |
+| 3 | 992 | 507,656 | `e7e9e67da1eecf408055c1770b5aeacab14b83ff421acf3e700d4c6db4fc2586` |
+| 4 | 992 | 522,465 | `dc3671efe067e5b9d73b8893faba6fd4357f065abab1ec9c1f54a8539793e0e5` |
+
+`lean_plan ladder` makes one entry a process and `lean_plan tiermerge` joins them, in any order. `<elf>` is any program that
+runs on no input, for example one of `make compile-programs-asm`: no entry depends on it. Do it in a shell with no
+`LAMBDA_DESIGNB_*` word set (step 7 sets some; the tool refuses `LAMBDA_DESIGNB_TIERS`).
+
+```sh
+mkdir entries
+lp-v ladder <elf> 4 count                                  # how many sizes: 992, the smallest first
+lp-v ladder <elf> 4 <index> entries/<index>.tiers          # each index from 0 to 991
+lp-v tiermerge one-card.tiers new entries/*.tiers          # prints the file's BLAKE3
+cmp one-card.tiers prover/src/lfm/ladder/compression-4.tiers
+```
+
+The most memory an entry took, by the size it is made for:
+
+| Level-1 rows | Index at compressions 2 to 4 | Memory |
+|---|---|---:|
+| Under 20 M | 0 to 525 | 10.8 GB |
+| 20 to 100 M | 526 to 922 | 12.4 GB |
+| 100 to 300 M | 923 to 965 | 26.1 GB |
+| 300 to 700 M | 966 to 985 | 41.1 GB |
+| 700 M to 1,000 M | 986 to 990 | 59.5 GB |
+| 1,216 M | 991 | 78.3 GB |
+
+So run several at once, as many as the memory holds by this table, and the last one alone (about 135 seconds on 32 threads).
+On a machine with 16 cores, 32 threads and 125 GB, compressions
+4, 3, 2 and 1 took 36.7, 32.1, 24.3 and 11.1 hours of processor time; compression 2 took 73 minutes and 3 took 89.
+
+Of the 992 sizes, compression 1 refuses the 267 that one chain does not close. By index: 669, 689, 691,
+698-699, 702, 704, 710-711, 716-717, 719, 721-723, 725-726, 728, 730, 734-735, 738, 741, 743, 745-761, 763, 765, 767 and
+769-991. The tool says so, writes no file and ends with code 1, after up to 43 GB of memory for the largest. The
+other 725 are merged.
+
+**Every change of a pinned tier-file digest gets a full derivation on another machine**: every entry of the file made
+again there from the same source, and the digest equal. A wrong entry lets a false proof verify, and nobody can see one by
+reading the file. For the four files above that was done: a second machine, from a fresh clone and with another `<elf>`, gave
+the same bytes. It shows that the files are what the source makes. It does not show that the source is right, since the
+source, the toolchain and the kind of processor were the same, nor that the sizes cover every run.
+
+CI builds again only the smallest entry of each number of levels: 2, 3 and 4 at compressions 2 and 3, 2 to 5 at compression
+4, and 2 at compression 1, which has no other. The smallest entries of 5 levels at compressions 2 and 3 are too large for it.
+
+**How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
+format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no
+entry is a block's own size. So the padding figures on those blocks, below, are in-sample.
+
+**What `check-package` does with a tier file.** It compares the package's with the one in its own source, byte for byte, and
+derives the entries of any other file. `check-package --derive-tiers` derives the entries of the VM's own too, one after the
+other, which takes some hours (not timed). It needs one run of the program: give an `--input`, any that the program accepts,
+if it does not run on the empty one. The Ethereum guest does not.
 
 A tier file of an older version is refused by name, and `lean_plan tierrebuild` refuses it too: it cannot
 be converted.
@@ -161,7 +212,7 @@ S2_MEMO=memo S2_MACRO_OUT=macros-again.bin S2_MACRO_CLASSES=KCE S2_KEY_IN=k2.key
 minutes each. They differ in the 32 bytes of the build's stamp.
 
 ```sh
-export LAMBDA_DESIGNB_KEY=rom.bin LAMBDA_DESIGNB_MACROS=macros.bin LAMBDA_DESIGNB_TIERS=one-card.tiers
+export LAMBDA_DESIGNB_KEY=rom.bin LAMBDA_DESIGNB_MACROS=macros.bin LAMBDA_DESIGNB_TIERS=one-card.tiers   # not for step 2
 lp-v kcbundle none.key $G bundle-verifier.bin rec/*.proof
 lp-c kcbundle none.key $G bundle-prover.bin rec/*.proof
 lp-v kcpin none.key bundle-verifier.bin verifier.key
@@ -223,7 +274,7 @@ the tier file (step 2):
 |---|---:|---|---|
 | ROM | 85,790,552 | index digest `da49a633aa19fa3ebdad46533b2cc1bce991b3c6593e12329f9bf530d2709a56` | Yes: the same bytes with 4 workers as with 5 (shown on an earlier commit) |
 | Macro library | 33,484,611 | header digest `b52d83591482b7cadb6342ae581c89ec3442fc0559acefc48409387f57f5b30b` | Yes: the same bytes with 1, 4 and 6 statements at once (shown on an earlier commit) |
-| Tier file | 164,850 | `a0b9e13c97aa03de52cbe4b4ad9d552b0e45f7c833f5abc7f9761cc4689a0976` | Not from this commit alone. An entry can be made again from it: 7 of the 161 were, and are equal (step 2) |
+| Tier file: the 161-entry one, now replaced (step 2) | 164,850 | `a0b9e13c97aa03de52cbe4b4ad9d552b0e45f7c833f5abc7f9761cc4689a0976` | No tool here makes the file. An entry can be made again from it: 7 of the 161 were, and are equal |
 | Recordings | about 264,000 each | not pinned | No: a proof's bytes vary from run to run |
 | Bundles | 46,560,481 each | verifier `6f5293841b431f9e19749cc28da701b20c54b48a8e7fd14bbd57a02b9e32b496`, prover `d1821764c5a768461b2703fa1ae506cc614edd7ffed623e5d7d6079dff9383f7` | Yes, but for the 32 bytes of the stamp: on an earlier commit two recordings of the same 51 blocks, made by two builds, gave the same bundle |
 | Keys | 337 each | they hold the pins above and the guest's prepared roots | As the files they pin |
@@ -240,7 +291,7 @@ file, the toolchain file and the features, so another person's builds of the sam
 | ROM | Step 10 with `DBH_ROM_IS` naming their file, which it reads: your build's own sweep must give its pin. A verify compares every body it derives with the ROM's in full | A body that only a record names is held to its id and to the key's pin |
 | Macro library, bundle | `kc-release-gate`: every macro record's structure, and every bundle record and piece that some given proof uses, against the full derivation | Records no given proof uses. The gate says which records it visited |
 | Prepared roots | `cli-v verifier-key $G` derives them again from the ELF | |
-| Tier file | `check-package` derives every entry again, on a package made by `program-key` with this file as `--tiers`. **It was not run on this 161-entry file:** that takes an estimated hour or more, and about 77 GB of memory for the top entry. Instead 7 entries were made again, one at a time (step 2) | For this file, the other 154 entries: a wrong one could let a false proof pass. Nothing, once `check-package` has passed |
+| Tier file | It is the VM's own, byte for byte (`cmp` with step 2's). `check-package --derive-tiers`, on a package made by `program-key`, derives every entry; `lean_plan ladder` makes the file again (step 2) | Nothing, once every entry was derived |
 | Package | Each file is held to the pin in the program key; compare that key's digest with the publisher's | The key itself, as the ELF is |
 
 `check-package` refuses the package of a tuned release by name, because its files are not made from the ELF
@@ -260,13 +311,12 @@ not tried.
 | A shape no entry of the tier file covers | 0 of 70, the 13 sized without proving them. **Not an independent test:** these blocks are among the 224 the ladder's mixes are from |
 | Exact tier entry / a larger one, of the 57 | 15 / 42, with 5.6 % more rows on average and 22.5 % at most |
 
-The test of the ladder on blocks it was not made from is of its own tool, on a nearby commit: 2,000 mainnet
-blocks of five other days were run, sized and derived, not proved. None was without an entry, and none needed a
-body the ROM lacks. The rows added were 3.7 % on average and 20.5 % at most.
+These are the 161-entry file's figures. On 2,000 mainnet blocks of five other days, run, sized and derived but not
+proved, it left none without an entry, none needed a body the ROM lacks, and it added 3.7 % rows on average. The VM's
+own file adds 0.45 % on average over the same 2,000 and 20.9 % at most, computed from their sizes. **That is not an
+independent test:** those blocks are among the ones that told where its entries are dense.
 
-A tier file made from the blocks alone covers less: the 35 entries of 51 blocks missed 4 of the 13. A ladder that
-reaches past every block tried costs some padding instead: with it, two of the three blocks timed above commit
-about 8 % more rows at level 1 than under a tier file that has their exact sizes.
+A tier file made from the blocks alone covers less: the 35 entries of 51 blocks missed 4 of the 13.
 
 The list of statements is not proved complete: that every body a block can need is in the ROM is measured,
 not derived. An earlier version of the list missed one body in 38 of 989 unseen blocks, and statements were
@@ -274,7 +324,7 @@ added. What a miss does:
 
 | Missing | Effect | What to do |
 |---|---|---|
-| A shape no tier entry covers | The prover refuses the block by name and writes no proof, about a minute after level 1's size is known. A verifier would refuse it too | Make the tier file again with that block as one more `--input`, then steps 6 to 8 with the old bundles |
+| A shape no tier entry covers: none is known, since the last entry holds the most rows of every chip that a run can have (a bound from measured parts, not a proof) | The prover refuses the block by name and writes no proof. A verifier would refuse it too | Report it: the VM's tier file has to be made again (`prover/src/lfm/ladder.rs`) |
 | A body the ROM lacks | Nothing is refused: the verifier derives it itself, and prints how many it took (`DBV LOCAL BODIES`). With 3 missing, no time difference was measured; with 35, about 6 ms on a first verify at 1 thread. The release gate fails on one | Add a statement that has it for the next release |
 | A macro record or a recorded piece | Nothing is refused: that part is derived in full, and the verify is slower | Record more blocks |
 
@@ -303,7 +353,6 @@ the second is for.
 | Any file under the `src` of the prover, of a crate it depends on or of the cli, a manifest, the lock file, the toolchain or a feature: the build's stamp moves | The VM key, both bundles, their two keys and the package. The recordings can be kept if the proof format did not change, the macro library and the tier file if the step that made them gives the same bytes, and the ROM if the new build passes `DBH_ROM_IS` |
 | A change of level 1's program or of the bodies' ids | Everything |
 | Another guest ELF | Everything but the tier file, whose entries hold for any program of this version |
-| A block of a larger shape than any entry | The tier file and what pins it: the keys and the package |
 
 ## Limits
 
@@ -311,4 +360,15 @@ the second is for.
 - The program's decoded code and dense pages must fit one proof group; the README gives the bound. The
   Ethereum guest is far below it.
 - One card only in this version. The range tier file and design W's list for two cards: **not run**.
-- A bundle for another program: **not run**. The 160-bit build: **not run**.
+- The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof. Every opening chain targets 128 bits and has the same size and query counts under every tier entry; what grows with the proof is the number of chains, M. With proven bounds only the sum is about 129.3 - log2 M bits (DKT26 Theorem 4.4), or 122.4 - log2 M under BCHKS25 Theorem 4.6 as printed. The largest of 2,224 mainnet blocks planned under these files has 130 chains: 122.3 bits (115.4). For statements our prover makes, a proof under the largest entry has up to 1,367 chains: 118.9 bits (112.0). The format allows more. No proof has been made above a level 1 of about 306 million rows (about 980 chains: 119.4 bits, 112.5).
+- **Today's prover refuses long SHA-256 runs before it proves.** One of 160 million cycles (inputs of 1,024 bytes) passes the
+  cap of 1,024 groups as planned first, and the prove packs it again into 56 or 58 groups, which the tier file covers. But the
+  prover's memory forecast prices each table by its kind, whatever the packing, and comes to 341.6 GiB, so no host of less
+  than about 350 GiB takes it, until the forecast is corrected (#1142). The runs are provable and verifiable under the VM's
+  tier file: an earlier build of the prover, without that forecast (`5c105eca7`), proved two of them on one card in 40.4 and
+  50.6 s, with 65.0 and 77.3 GiB of memory, and a verifier with these files (`de06dffaa`) took both proofs.
+- The memory forecast does not count the rows a block is padded up to its tier entry, so a block padded by many percent can
+  peak above its forecast. The reserve between the target and the host's limit still holds.
+- A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
+  with BLAKE3 and the cubic extension, and a build with `security-160`, `blake2b-256` or `ext4` does not take them: it needs
+  `--tiers` with entries made in that build.
