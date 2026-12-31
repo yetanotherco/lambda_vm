@@ -690,8 +690,8 @@ const LEVEL1_ROW: u64 = 598;
 /// Resident bytes charged for a row that pads level 1 up to an entry of a release's tier
 /// file. Four blocks proved with and without 5.0 to 10.2 M such rows, two runs each, peaked
 /// 0 to 1.2 GiB higher with them: 245 bytes a row at most, by the means. What takes it is
-/// not known: that block uploaded less with the padding than without. Two blocks padded by
-/// 31 and 59 M rows peaked 24 GiB or more under the forecast made with it.
+/// not known: that block uploaded less with the padding than without. Two blocks in slot groups,
+/// padded by 31 and 59 M rows, peaked 24 GiB or more under the forecast made with it.
 const PADDING_ROW: u64 = 245;
 
 /// The memory plan's word on level 1, for the prove it priced last.
@@ -719,9 +719,10 @@ pub(super) fn plan_level1(plan: Option<Level1Plan>) {
 ///
 /// It refuses only a block whose forecast, its margin left out, passes the host's memory, not
 /// its target. The header charges level 1 too little on some blocks and the rest too much, and
-/// the two cancel in its forecast. This one corrects the first alone: 60 M gas of PUSH32 is
-/// forecast here at 120 GiB and peaks at 94. Until the header's costs are fitted again, it is a
-/// backstop for the host, and past the target it says so and lets the block be proved.
+/// the two cancel in its forecast. This one corrects the first alone: 60 M gas of KECCAK on 32
+/// bytes is forecast here at 112 GiB and peaks at 97 to 101. Until the header's costs are fitted
+/// again, it is a backstop for the host, and past the target it says so and lets the block be
+/// proved.
 pub(crate) fn admit_level1(rows: u64, padding: u64) -> Result<(), String> {
     let plan = *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner());
     admit_under(plan, rows, padding)
@@ -1818,11 +1819,14 @@ fn only_a_padded_level_1_past_the_hosts_memory_is_refused() {
     plan_level1(None);
     assert!(admit_level1(rows, padding).is_ok());
     // The reserve that the target leaves, and no more than the host has.
-    assert!(super::memory_limit_of(110 * gib) <= 120 * gib);
+    let host = multilinear::pinned::host_memory_bytes().unwrap_or(u64::MAX);
+    assert_eq!(super::memory_limit_of(110 * gib), (120 * gib).min(host));
+    assert_eq!(super::memory_limit_of(gib), (11 * gib).min(host));
+    assert_eq!(super::memory_limit_of(u64::MAX), host);
 }
 
-/// ★ The second check refuses no block that its header admits and the host holds: six blocks
-/// padded by 9 to 32 M rows, four on the smallest host whose header admits them and two on
+/// ★ The second check refuses no block that its header admits and the host holds: seven blocks
+/// padded by 8 to 20 M rows, five on the smallest host whose header admits them and two on
 /// one of 120 GiB. Its forecast is over every peak. One whose header prices level 1 far too
 /// low is refused where its header admits it.
 #[test]
@@ -1884,11 +1888,20 @@ fn a_padded_level_1_is_held_to_the_hosts_memory() {
         (
             "push32, 60 M gas",
             606_076_928,
-            cost(48_711, 59_361, 8975),
+            cost(48_677, 42_353, 8924),
             120,
-            98_664_452,
-            31_511_040,
-            94.4,
+            51_519_492,
+            8_544_256,
+            71.8,
+        ),
+        (
+            "bls g1 msm, 60 M gas",
+            338_690_048,
+            cost(52_802, 46_371, 29_547),
+            104,
+            68_157_444,
+            17_334_272,
+            96.6,
         ),
         (
             "keccak of 32 bytes, chained, 60 M gas",
@@ -1905,7 +1918,7 @@ fn a_padded_level_1_is_held_to_the_hosts_memory() {
             .unwrap_or_else(|why| panic!("{name} at {limit}: {why}"));
         let over = plan.hold(rows, padding) as f64 / GIB - peak;
         assert!(
-            (1.0..27.0).contains(&over),
+            (1.0..17.0).contains(&over),
             "{name}: {over:.1} over the peak"
         );
     }

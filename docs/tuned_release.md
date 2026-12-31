@@ -402,8 +402,9 @@ the second is for.
 - The rows a block is padded up to its tier entry are known only once level 1's program exists, so the memory forecast made
   before the tables are built does not hold them. The prover forecasts level 1 again there, with its padding, and prints it. It
   refuses the block only if that forecast, without its margin, passes the host's memory, not the target 10 GiB under it. So a
-  block padded by many percent can still peak a little above its target: one did, by 0.3 GiB. A block refused at that point is
-  refused late: the base proof beside it runs to its end first, 16 to 23 s on three blocks.
+  block can still peak above its target. The most seen is 2.6 GiB, on 60 million gas of BLS G1 MSM on a host of 104 GiB, 7.4
+  under the host's memory. A block refused at that point is refused late: the base proof beside it runs to its end first, 16 to
+  23 s on three blocks.
 - A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
   with BLAKE3 and the cubic extension, and a build with `security-160`, `blake2b-256` or `ext4` does not take them: it needs
   `--tiers` with entries made in that build.
