@@ -55,6 +55,10 @@ pub(crate) mod items;
 #[path = "sched2_pcut.rs"]
 pub(crate) mod pcut;
 
+/// A program with more leaves than a walk may hold, derived a batch of groups at a time, twice.
+#[path = "sched2_batches.rs"]
+pub(crate) mod batches;
+
 /// The piece release's recording at release (the K / C bundle's census).
 #[path = "sched2_prec.rs"]
 pub(crate) mod prec;
@@ -2640,6 +2644,10 @@ pub(crate) struct WalkParts {
     absolute: Arc<[bool]>,
     /// Each group's key (its shape projection and the release prologue's digest).
     pub(crate) keys: Vec<String>,
+    /// Where the part after these groups starts.
+    end: Bases,
+    /// The addresses the tail reads below itself.
+    tail_reads: Vec<u64>,
 }
 
 /// Every leaf of the parts, expanded (base + offset adds), groups in parallel.
@@ -2698,14 +2706,83 @@ fn expand_parts_where(
     flats
 }
 
+/// Where a part of the program starts: its first address, its first B3L and B2L rows.
+type Bases = (u64, u64, u64);
+
+/// The parts of the program one walk makes ([`walk_parts`]).
+#[derive(Clone, Copy)]
+enum Span<'a> {
+    /// All of them; refused with [`PAST_MOST`] when the groups have more than `most` leaves, with no
+    /// more groups walked than were begun when they passed it.
+    Whole { most: usize },
+    /// Consecutive groups from the `from`th on, the first at `at` (`None`: the front's end), and
+    /// nothing else: up to the `to`th, or, with no `to`, until they have about `leaves` leaves (at
+    /// least one group, `most` at the most).
+    Groups {
+        from: usize,
+        to: Option<usize>,
+        most: usize,
+        leaves: usize,
+        at: Option<Bases>,
+    },
+    /// The front and the tail, once every group was walked: where the tail starts, the groups' bus
+    /// outputs in order, the front's cells they read.
+    Ends {
+        at: Bases,
+        outputs: &'a [(u64, u64)],
+        reads: &'a std::collections::HashSet<u64>,
+    },
+}
+
+impl Span<'_> {
+    /// The whole program, whatever its size.
+    const ALL: Self = Span::Whole { most: usize::MAX };
+}
+
+/// [`Span::Whole`]'s refusal of a program with more leaves than it may hold.
+pub(crate) const PAST_MOST: &str = "the walk's groups have more leaves than it may hold";
+
+/// Refuses a tail that reads (`outside`: its reads below itself) a select output that group `i`, whose
+/// record is `rec` and whose first address is `f`, decided unread.
+fn tail_reads_no_unread(
+    outside: impl IntoIterator<Item = u64>,
+    i: usize,
+    f: u64,
+    rec: &GroupRec,
+) -> Result<(), String> {
+    for a in outside {
+        if a >= f && a < f + rec.addrs && rec.unread.binary_search(&(a - f)).is_ok() {
+            return Err(format!(
+                "the tail reads group {i}'s select output decided unread"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The front's cells that a group of record `rec` and arguments `args` reads.
+fn front_reads_of<'a>(
+    rec: &'a GroupRec,
+    args: &'a Args,
+    front_end: u64,
+) -> impl Iterator<Item = u64> + 'a {
+    rec.front_reads.iter().filter_map(move |r| match *r {
+        Rc::Carried(i) => Some(args.carried[i as usize]),
+        Rc::Answer(i) => Some(args.answers[i as usize]),
+        Rc::FrontEnd(o) => Some(front_end - o),
+        _ => None,
+    })
+}
+
 /// The walk ([`schedule_of_v2_of`] up to the expansion): the front, every group (a record, at
-/// its true bases), the tail.
+/// its true bases), the tail, or what `span` says of them.
 fn walk_parts(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
     of: PartsOf,
     workers: usize,
     st: &mut Stats,
+    span: Span<'_>,
 ) -> Result<WalkParts, String> {
     use super::super::whir_block::s2::SHAPES;
     SHAPES.with(|s| s.set(Some(ctx.table)));
@@ -2740,8 +2817,15 @@ fn walk_parts(
     st.front_ms = t.elapsed().as_secs_f64() * 1e3;
     // The groups, in parallel.
     let t = Instant::now();
-    let groups = plan.s2_groups_of(of)?;
-    st.groups = groups.len();
+    let mut groups = plan.s2_groups_of(of)?;
+    match span {
+        Span::Whole { .. } => {}
+        Span::Groups { from, to, most, .. } => {
+            groups.truncate(to.unwrap_or(from.saturating_add(most)));
+            groups.drain(..from.min(groups.len()));
+        }
+        Span::Ends { .. } => groups.clear(),
+    }
     // The release prologue (its constants in address order) is part of every key: a record's
     // reads of release constants are fixed addresses, valid only under the same prologue.
     let rel = release_rel(&front_piece.instrs, release_pos);
@@ -2755,7 +2839,6 @@ fn walk_parts(
             Ok(format!("{k}|rel{rel:x}"))
         })
         .collect::<Result<_, String>>()?;
-    st.keys.extend(keys.iter().cloned());
     // Each walked group's class, by its own index (a range leaf's groups are not leaf 0's).
     let classes_of = plan.group_classes_of(&groups);
     let classes_of = &classes_of;
@@ -2767,12 +2850,14 @@ fn walk_parts(
     } else {
         None
     };
-    let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Walked<GroupOut>>>> =
         Mutex::new((0..groups.len()).map(|_| None).collect());
     let absolute_ref = &absolute;
     // Each key's first emitted record ([`one_record`]).
     let firsts: Mutex<HashMap<&str, Arc<GroupRec>>> = Default::default();
+    let sizes = groups.iter().map(|&g| plan.tables_of_group(g));
+    let taking = Taking::new(span, sizes.map(|n| n * LEAVES_A_TABLE).collect());
+    let taking = &taking;
     std::thread::scope(|sc| {
         for _ in 0..workers.min(groups.len()).max(1) {
             sc.spawn(|| {
@@ -2792,13 +2877,13 @@ fn walk_parts(
                 #[cfg(feature = "parallel")]
                 let mut kc_prologue: Option<[u8; 32]> = None;
                 loop {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    if i >= groups.len() {
+                    let Some(mut begun) = taking.next() else {
                         if let Some(sp) = spare.take() {
                             ctx.scratch.lock().unwrap().push(sp);
                         }
                         break;
-                    }
+                    };
+                    let i = begun.group;
                     let g = groups[i];
                     let tg = Instant::now();
                     let mut gst = Stats::default();
@@ -3330,19 +3415,50 @@ fn walk_parts(
                         (!fails).then_some(o).ok_or("failed by a test".into())
                     });
                     let ms = tg.elapsed().as_secs_f64() * 1e3 - gst.strip_total;
+                    begun.leaves = r.as_ref().map_or(0, |GroupOut::Rec(rec, ..)| {
+                        rec.leaves() + gst.calls.iter().map(stamp::CallPart::leaves).sum::<usize>()
+                    });
                     results.lock().unwrap()[i] = Some((r, gst, ms));
                 }
             });
         }
     });
-    let results = groups_walked(results.into_inner().unwrap(), st)?;
-    st.groups_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut results = results.into_inner().unwrap();
+    // The groups are taken in order, so those a walk left for the next one are the last.
+    drop(firsts);
+    let mut keys = keys;
+    if let Span::Groups { to: None, .. } = span {
+        let n = results.iter().take_while(|r| r.is_some()).count();
+        results.truncate(n);
+        groups.truncate(n);
+        keys.truncate(n);
+    }
+    // Given up: what these groups took is counted by the walk that follows. A group's own refusal goes
+    // before, with what was taken.
+    if taking.past_most() {
+        results.retain(Option::is_some);
+        if results.iter().flatten().all(|(r, ..)| r.is_ok()) {
+            return Err(PAST_MOST.into());
+        }
+    }
+    let results = groups_walked(results, st)?;
+    st.groups += groups.len();
+    st.keys.extend(keys.iter().cloned());
+    st.groups_ms += t.elapsed().as_secs_f64() * 1e3;
     let classes = classes_of;
     // True bases.
-    let mut f = front_end;
-    let (mut b3, mut b2) = (front_b3, front_b2);
+    let (mut f, mut b3, mut b2) = match span {
+        Span::Groups { at: Some(at), .. } | Span::Ends { at, .. } => at,
+        _ => (front_end, front_b3, front_b2),
+    };
     let mut bases = Vec::with_capacity(results.len());
-    let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+    let mut outputs: Vec<(Ext, Ext)> = match span {
+        Span::Ends { outputs, .. } => outputs
+            .iter()
+            .map(|&(n, d)| (Ext(Addr(n)), Ext(Addr(d))))
+            .collect(),
+        _ => Vec::new(),
+    };
     for (i, (GroupOut::Rec(rec, _, hit, _), gst, ms)) in results.iter().enumerate() {
         bases.push((f, b3, b2));
         for &(n, d) in &rec.outputs {
@@ -3402,6 +3518,19 @@ fn walk_parts(
                 _ => 0,
             });
     }
+    if let Span::Groups { .. } = span {
+        SHAPES.with(|s| s.set(None));
+        return Ok(WalkParts {
+            front: Flat::default(),
+            groups: group_parts(results, bases),
+            tail: Flat::default(),
+            front_end,
+            absolute,
+            keys,
+            end: (f, b3, b2),
+            tail_reads: Vec::new(),
+        });
+    }
     // The tail, at its true addresses.
     let t = Instant::now();
     let mut bt = plan.closed_block_builder();
@@ -3428,14 +3557,7 @@ fn walk_parts(
     }
     // Guard: the tail reads no select output a group decided unread.
     for (i, (GroupOut::Rec(rec, _, _, _), _, _)) in results.iter().enumerate() {
-        let (gf, _, _) = bases[i];
-        for &(a, _) in &tail.outside {
-            if a >= gf && a < gf + rec.addrs && rec.unread.binary_search(&(a - gf)).is_ok() {
-                return Err(format!(
-                    "the tail reads group {i}'s select output decided unread"
-                ));
-            }
-        }
+        tail_reads_no_unread(tail.outside.iter().map(|x| x.0), i, bases[i].0, rec)?;
     }
     let tail_leaves = cut(&tail_instrs, &tail_marks)?;
     let (tp3, tp2) = b_prefix(&tail_instrs);
@@ -3461,14 +3583,10 @@ fn walk_parts(
         .filter(|&a| a < front_end)
         .collect();
     for (GroupOut::Rec(rec, args, _, _), _, _) in &results {
-        for r in &rec.front_reads {
-            later.insert(match *r {
-                Rc::Carried(i) => args.carried[i as usize],
-                Rc::Answer(i) => args.answers[i as usize],
-                Rc::FrontEnd(o) => front_end - o,
-                _ => continue,
-            });
-        }
+        later.extend(front_reads_of(rec, args, front_end));
+    }
+    if let Span::Ends { reads, .. } = span {
+        later.extend(reads);
     }
     let mut front_instrs = front_piece.instrs;
     {
@@ -3491,7 +3609,23 @@ fn walk_parts(
         &mut new,
     )?;
     st.new_digests += new;
-    let groups: Vec<GroupPart> = results
+    SHAPES.with(|s| s.set(None));
+    let _ = front0;
+    Ok(WalkParts {
+        front: front_per.0,
+        groups: group_parts(results, bases),
+        tail: tail_per.0,
+        front_end,
+        absolute,
+        keys,
+        end: (f, b3, b2),
+        tail_reads: tail.outside.iter().map(|x| x.0).collect(),
+    })
+}
+
+/// The groups' parts at their bases.
+fn group_parts(results: Vec<(GroupOut, Stats, f64)>, bases: Vec<Bases>) -> Vec<GroupPart> {
+    results
         .into_iter()
         .zip(bases)
         .map(
@@ -3512,17 +3646,113 @@ fn walk_parts(
                     .collect(),
             },
         )
-        .collect();
-    SHAPES.with(|s| s.set(None));
-    let _ = front0;
-    Ok(WalkParts {
-        front: front_per.0,
-        groups,
-        tail: tail_per.0,
-        front_end,
-        absolute,
-        keys,
-    })
+        .collect()
+}
+
+/// The most leaves in the groups that a walk's threads have begun and not finished, by the estimates of
+/// [`Taking`]: a group's emission takes several times its record.
+const MOST_BEGUN: usize = 7_000_000;
+
+/// A table's leaves in its group, about: a statement of 52,282 small tables has 2,850 a table. It only
+/// paces the threads.
+const LEAVES_A_TABLE: usize = 3_000;
+
+/// Which group a walk's thread takes next: the next one in order, until the span's leaves are made
+/// ([`Span`]), and never more than [`MOST_BEGUN`] at once.
+struct Taking<'a> {
+    span: Span<'a>,
+    /// Each group's tables' leaves, about.
+    sizes: Vec<usize>,
+    at: Mutex<Taken>,
+    finished: std::sync::Condvar,
+}
+
+/// The groups taken so far.
+#[derive(Default)]
+struct Taken {
+    next: usize,
+    /// The leaves of those finished, and the most of one.
+    leaves: usize,
+    largest: usize,
+    /// Those begun and not finished, and their leaves, about.
+    begun: usize,
+    begun_leaves: usize,
+}
+
+/// A group taken ([`Taking::next`]); dropped, it is finished, its thread's panic included.
+struct Begun<'t, 'a> {
+    taking: &'t Taking<'a>,
+    group: usize,
+    about: usize,
+    leaves: usize,
+}
+
+impl<'a> Taking<'a> {
+    fn new(span: Span<'a>, sizes: Vec<usize>) -> Self {
+        Self {
+            span,
+            sizes,
+            at: Default::default(),
+            finished: Default::default(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Taken> {
+        self.at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The next group; `None` when this walk has none left.
+    fn next(&self) -> Option<Begun<'_, 'a>> {
+        let mut at = self.lock();
+        loop {
+            let enough = match self.span {
+                Span::Whole { most } => at.leaves > most,
+                Span::Groups {
+                    to: None, leaves, ..
+                } => at.leaves.saturating_add(at.begun_leaves) >= leaves,
+                _ => false,
+            };
+            let group = at.next;
+            if enough || group >= self.sizes.len() {
+                return None;
+            }
+            let about = self.sizes[group].max(at.largest);
+            if at.begun == 0 || at.begun_leaves.saturating_add(about) <= MOST_BEGUN {
+                at.next += 1;
+                at.begun += 1;
+                at.begun_leaves = at.begun_leaves.saturating_add(about);
+                return Some(Begun {
+                    taking: self,
+                    group,
+                    about,
+                    leaves: 0,
+                });
+            }
+            at = self
+                .finished
+                .wait(at)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Whether the groups finished have more leaves than a whole walk may hold.
+    fn past_most(&self) -> bool {
+        matches!(self.span, Span::Whole { most } if self.lock().leaves > most)
+    }
+}
+
+impl Drop for Begun<'_, '_> {
+    fn drop(&mut self) {
+        let mut at = self.taking.lock();
+        at.begun -= 1;
+        at.begun_leaves = at.begun_leaves.saturating_sub(self.about);
+        at.leaves = at.leaves.saturating_add(self.leaves);
+        at.largest = at.largest.max(self.leaves);
+        drop(at);
+        self.taking.finished.notify_all();
+    }
 }
 
 /// Leaves of one template in program order as affine pieces: piece `p` is `count[p]` leaves,
@@ -4075,10 +4305,27 @@ fn full_emission(
     let _alone = kcclose::full_walk_alone();
     let before = closed()?;
     let mut st = Stats::default();
-    let parts = walk_emitting_all(ctx, KcWalk::Off, plan, of, workers, &mut st)?;
+    let parts = walk_emitting_all(ctx, KcWalk::Off, plan, of, workers, &mut st, Span::ALL)?;
     let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
     let taken = nothing_taken(&st, calls, closed()? - before)?;
     Ok((parts, taken))
+}
+
+/// `span` of a verifier's walk, in one pass or in batches: a verify's second pass emits every group of it
+/// ([`walk_emitting_all`]).
+fn walk_of_pass(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
+    workers: usize,
+    st: &mut Stats,
+    span: Span<'_>,
+) -> Result<WalkParts, String> {
+    match ctx.kc {
+        #[cfg(feature = "parallel")]
+        KcWalk::Emitted(..) => walk_emitting_all(ctx, ctx.kc, plan, of, workers, st, span),
+        _ => walk_parts(ctx, plan, of, workers, st, span),
+    }
 }
 
 /// ★ The walk with every group's body run: of [`full_emission`] (`kc` off), and of a verify's second
@@ -4092,6 +4339,7 @@ fn walk_emitting_all(
     of: PartsOf,
     workers: usize,
     st: &mut Stats,
+    span: Span<'_>,
 ) -> Result<WalkParts, String> {
     let memo: Memo = Mutex::new(HashMap::new());
     let full = Ctx {
@@ -4101,7 +4349,7 @@ fn walk_emitting_all(
         kc,
         ..*ctx
     };
-    let parts = walk_parts(&full, plan, of, workers, st)?;
+    let parts = walk_parts(&full, plan, of, workers, st, span)?;
     let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
     nothing_taken(st, calls, 0)?;
     Ok(parts)
@@ -4340,7 +4588,9 @@ fn same_leaves(a: &[Flat], b: &[Flat]) -> Result<usize, String> {
 
 /// ★ [`schedule_plan`] for a verifier: the walk's entries with no leaf expanded. Under the full
 /// check ([`items::full_check`]: tests, gates, `DBV_CROSS=1`) its leaves are held to the
-/// full-emission walk's ([`full_emission`]).
+/// full-emission walk's ([`full_emission`]). Refused with [`PAST_MOST`] when the groups have more
+/// than `most` leaves.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_entries(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
@@ -4349,13 +4599,10 @@ pub(crate) fn schedule_entries(
     workers: usize,
     st: &mut Stats,
     units_with: Option<(&RomMap, &FactsMap, &units::PrepCache)>,
+    most: usize,
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
-    let parts = match ctx.kc {
-        #[cfg(feature = "parallel")]
-        KcWalk::Emitted(..) => walk_emitting_all(ctx, ctx.kc, plan, of, workers, st)?,
-        _ => walk_parts(ctx, plan, of, workers, st)?,
-    };
+    let parts = walk_of_pass(ctx, plan, of, workers, st, Span::Whole { most })?;
     // Under the units (page order v2 evaluated from the records) the entries are not on the
     // schedule's path: the shape takes its rows from the units, the premises make the entries
     // beside the upper levels ([`units::V2::walk_entries`]).
@@ -5191,6 +5438,8 @@ mod tests {
             groups,
             tail: Flat::default(),
             front_end: 1,
+            end: (0, 0, 0),
+            tail_reads: Vec::new(),
             absolute: Arc::from(Vec::new()),
             keys: Vec::new(),
         };
@@ -7046,8 +7295,17 @@ mod tests {
         for _ in 0..2 {
             let mut st = Stats::default();
             let of = PartsOf::Closed;
-            schedule_entries(&ctx, plan, of, &Default::default(), 4, &mut st, None)
-                .expect("a walk");
+            schedule_entries(
+                &ctx,
+                plan,
+                of,
+                &Default::default(),
+                4,
+                &mut st,
+                None,
+                usize::MAX,
+            )
+            .expect("a walk");
         }
         let mut recs: Vec<(String, GroupRec)> = Vec::new();
         for (key, state) in memo.into_inner().unwrap() {
@@ -7062,6 +7320,70 @@ mod tests {
         let runs = recs.iter().flat_map(|(_, r)| &r.runs);
         let named = runs.map(|r| r.body).collect();
         (macros_bytes(&recs), named)
+    }
+
+    /// The groups that `threads` threads take of `sizes` leaves each, in the order taken, under `span`; the
+    /// thread that takes group `fails` panics. With the most leaves begun at once.
+    fn taken(
+        span: Span<'_>,
+        sizes: &[usize],
+        threads: usize,
+        fails: Option<usize>,
+    ) -> (Vec<usize>, usize) {
+        let taking = Taking::new(span, sizes.to_vec());
+        let (order, most) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            let work = || {
+                while let Some(mut g) = taking.next() {
+                    order.lock().unwrap().push(g.group);
+                    most.fetch_max(taking.lock().begun_leaves, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    assert!(Some(g.group) != fails, "failed by a test");
+                    g.leaves = sizes[g.group];
+                }
+            };
+            let all: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+            let failed = all.into_iter().filter_map(|t| t.join().err()).count();
+            assert_eq!(failed, usize::from(fails.is_some()));
+        });
+        let mut order = order.into_inner().unwrap();
+        order.sort_unstable();
+        (order, most.into_inner())
+    }
+
+    /// ★ A walk's threads take consecutive groups until the span has its leaves, one group at least and
+    /// each once; no more leaves are begun at once than [`MOST_BEGUN`], but for a group larger than that
+    /// alone; and a thread that panics keeps no other waiting.
+    #[test]
+    fn groups_are_taken_in_order_and_paced() {
+        let some = |leaves| Span::Groups {
+            from: 0,
+            to: None,
+            most: usize::MAX,
+            leaves,
+            at: None,
+        };
+        let sizes = vec![10; 40];
+        for threads in [1, 8] {
+            for (span, n) in [(some(1), 1), (some(100), 10), (some(usize::MAX), 40)] {
+                let (order, _) = taken(span, &sizes, threads, None);
+                assert_eq!(order, (0..n).collect::<Vec<_>>(), "{threads} threads");
+            }
+            let most = |most| taken(Span::Whole { most }, &sizes, threads, None).0.len();
+            assert_eq!(most(400), 40);
+            assert!((11..=10 + threads).contains(&most(100)), "{}", most(100));
+        }
+        let large = vec![
+            MOST_BEGUN / 2,
+            MOST_BEGUN * 2,
+            MOST_BEGUN / 2,
+            MOST_BEGUN / 2,
+        ];
+        for fails in [None, Some(1)] {
+            let (order, most) = taken(Span::ALL, &large, 4, fails);
+            assert_eq!(order, [0, 1, 2, 3]);
+            assert_eq!(most, MOST_BEGUN * 2, "the large one alone");
+        }
     }
 
     /// A K / C group's bundle record is taken only when it gives its lanes and states its macro's
@@ -7245,8 +7567,17 @@ mod tests {
             let (held, facts, preps) = Default::default();
             let with = Some((&held, &facts, &preps));
             let of = PartsOf::Closed;
-            let w = schedule_entries(&ctx, &plan, of, &Default::default(), 4, &mut st, with)
-                .expect("a walk");
+            let w = schedule_entries(
+                &ctx,
+                &plan,
+                of,
+                &Default::default(),
+                4,
+                &mut st,
+                with,
+                usize::MAX,
+            )
+            .expect("a walk");
             assert!(
                 preps.lock().unwrap().is_empty(),
                 "nothing kept for a later walk"
@@ -7847,6 +8178,7 @@ mod tests {
                                         walk_workers,
                                         &mut st,
                                         None,
+                                        usize::MAX,
                                     )?;
                                 }
                                 Ok(classes)

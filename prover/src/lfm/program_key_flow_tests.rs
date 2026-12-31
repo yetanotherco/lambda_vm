@@ -31,6 +31,11 @@ fn a_package_is_made_proved_and_verified() {
             "import a library that does not fit" => import_unfit(&dir),
             "verify the import" => verify(&dir, "imported.pkg"),
             "verify a wrong length" => verify_a_wrong_length(&dir),
+            "recorded files" => recorded_files(&dir.join("recorded")),
+            "recorded bundle" => recorded_bundle(&dir.join("recorded"), &dir.join("proof")),
+            "recorded prove" => prove_recorded(&dir.join("recorded")),
+            "recorded verify" => verify_in_batches(&dir.join("recorded")),
+            "recorded misfit" => verify_a_misfit_in_batches(&dir.join("recorded")),
             "prove what the files lack" => prove_uncovered(&dir),
             "verify what the files lack" => verify_uncovered(&dir),
             other => panic!("no role {other}"),
@@ -41,6 +46,8 @@ fn a_package_is_made_proved_and_verified() {
     let files = dir.join("guest.pkg/files");
     let mut named = [MACROS, BUNDLE, ROM, TIERS].map(|f| (FILES[f].1, files.join(NAMES[f])));
     named[2].1 = dir.join("rom-link");
+    let recorded =
+        [MACROS, ROM, TIERS, BUNDLE].map(|f| (FILES[f].1, dir.join("recorded").join(NAMES[f])));
     for role in [
         "make",
         "make shared",
@@ -53,6 +60,11 @@ fn a_package_is_made_proved_and_verified() {
         "verify a wrong length",
         "prove what the files lack",
         "verify what the files lack",
+        "recorded files",
+        "recorded bundle",
+        "recorded prove",
+        "recorded verify",
+        "recorded misfit",
     ] {
         let mut vars = vec![
             (ROLE, role.as_ref()),
@@ -61,6 +73,18 @@ fn a_package_is_made_proved_and_verified() {
         ];
         if role == "import" {
             vars.extend(named.iter().map(|(env, path)| (*env, path.as_os_str())));
+        }
+        let given = match role {
+            "recorded bundle" => 3,
+            "recorded prove" | "recorded verify" => 4,
+            "recorded misfit" => 3,
+            _ => 0,
+        };
+        let given = recorded[..given].iter();
+        vars.extend(given.map(|(env, path)| (*env, path.as_os_str())));
+        let misfit = dir.join("recorded").join(MISFIT);
+        if role == "recorded misfit" {
+            vars.push((FILES[BUNDLE].1, misfit.as_os_str()));
         }
         let library = dir.join("library");
         if role == "import a library that does not fit" {
@@ -370,5 +394,176 @@ fn import_it(dir: &Path) {
         let file = into.join("files").join(name);
         assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
         std::fs::write(made.join("files").join(name), b"changed").unwrap();
+    }
+}
+
+/// A release with recorded files, made in the order a real one is: here the bodies of the guest's run, an
+/// empty macro library (so small a run has no K, C or E group) and the tier file, and the key that pins
+/// them; then the bundle, recorded from the proof there is; then a proof under them.
+fn recorded_files(dir: &Path) {
+    std::fs::create_dir(dir).unwrap();
+    let elf = guest();
+    let statement = counted(&Elf::load(&elf).unwrap(), &elf, INPUT.to_vec()).unwrap();
+    let plan = host::tests::plan_of_statement(&elf, &statement);
+    let macros = vm_files().1;
+    let rom = own_file(&host::derived_bodies(&plan).unwrap());
+    let shared = SharedFiles::of(rom.clone(), macros.clone()).expect("shared files");
+    let new = NewProgram {
+        elf: &elf,
+        app: App::Digest,
+        output_len: None,
+        compression: ProofCompression::Four,
+        inputs: &[INPUT.to_vec()],
+        tiers: None,
+        shared: Some(&shared),
+    };
+    let package = dir.join("package");
+    create(&VmKey::of_this_build(None).unwrap(), &new, &package).expect("made");
+    let made = ProgramKey::from_bytes(&read(&package.join("program.key")).unwrap()).unwrap();
+    let key = VerifierKey::from_elf(&elf)
+        .unwrap()
+        .with_designb_tiers(made.key.designb_tiers().unwrap())
+        .with_designb_rom(host::index_pin(&rom).unwrap())
+        .with_designb_macros(sched2::MacroTop::of_bytes(macros.clone()).unwrap().digest);
+    std::fs::copy(
+        package.join("files").join(NAMES[TIERS]),
+        dir.join(NAMES[TIERS]),
+    )
+    .unwrap();
+    write(&dir.join(NAMES[ROM]), &rom).unwrap();
+    write(&dir.join(NAMES[MACROS]), &macros).unwrap();
+    write(&dir.join("key"), &key.to_bytes()).unwrap();
+}
+
+fn prove_recorded(dir: &Path) {
+    let level = ProofCompression::Four;
+    let run = prove_blake3_block_compression(&guest(), INPUT, level, true).expect("proved");
+    let file = BlockLevelsFile::of_compression(&run, level).unwrap();
+    write(&dir.join("proof"), &file.to_published_bytes(level).unwrap()).unwrap();
+}
+
+fn recorded_bundle(dir: &Path, recording: &Path) {
+    let key = VerifierKey::from_bytes(&read(&dir.join("key")).unwrap()).unwrap();
+    let recording = read(recording).unwrap();
+    let rom = || Ok(key.designb_rom().unwrap());
+    let verify = || {
+        let (level, file) = BlockLevelsFile::from_published(&recording, None)?;
+        key.verify(&guest(), &file, level, false).map(drop)
+    };
+    let (bundle, line) =
+        super::super::kc_release::bundle_of(&guest(), rom, 1, verify).expect("a bundle");
+    println!("{line}");
+    let key = key.with_designb_kc_bundle(*blake3::hash(&bundle).as_bytes());
+    write(&dir.join(NAMES[BUNDLE]), &bundle).unwrap();
+    write(&dir.join("key with a bundle"), &key.to_bytes()).unwrap();
+    // The bundle with another literal in each piece template that has one.
+    let misfit = super::super::file_tamper_tests::bundle_with_a_misfit(&bundle, 3);
+    assert!(misfit != bundle, "a template with a literal");
+    let key = key.with_designb_kc_bundle(*blake3::hash(&misfit).as_bytes());
+    write(&dir.join(MISFIT), &misfit).unwrap();
+    write(&dir.join("key with a misfit"), &key.to_bytes()).unwrap();
+}
+
+const MISFIT: &str = "misfit.bin";
+
+/// ★ A second pass in batches: a real proof under a pinned bundle whose templates do not fit its groups is
+/// refused by the first pass and accepted by the second, which takes nothing from the bundle in either sweep
+/// of any batch, and names the groups: the same ones, by the same words, in batches of one group, in one
+/// batch and in one pass. A damaged proof is refused.
+fn verify_a_misfit_in_batches(dir: &Path) {
+    use sched2::batches::{FOR_TEST, Limits};
+    let level = ProofCompression::Four;
+    let proof = read(&dir.join("proof")).unwrap();
+    let mut damaged = proof.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let mut named = Vec::new();
+    for batch in [None, Some(1), Some(usize::MAX)] {
+        *FOR_TEST.lock().unwrap() = Some(Limits {
+            most: batch.map_or(usize::MAX, |_| 1),
+            begin_whole: batch != Some(usize::MAX),
+            batch: batch.unwrap_or(0),
+        });
+        let verify = |bytes: &[u8]| {
+            let key = read(&dir.join("key with a misfit")).unwrap();
+            let key = VerifierKey::from_bytes(&key).unwrap();
+            let (_, file) = BlockLevelsFile::from_published(bytes, Some(level)).unwrap();
+            host::WALKS.lock().unwrap().clear();
+            host::NAMED.lock().unwrap().clear();
+            let before = (crate::second_passes(), crate::replay_misfits());
+            let verdict = key.verify(&guest(), &file, level, false).map(drop);
+            let walks = std::mem::take(&mut *host::WALKS.lock().unwrap());
+            let passes = crate::second_passes() - before.0;
+            let names = std::mem::take(&mut *host::NAMED.lock().unwrap());
+            assert_eq!(names.len(), crate::replay_misfits() - before.1);
+            (verdict, passes, names, walks)
+        };
+        let (verdict, passes, misfits, walks) = verify(&proof);
+        assert_eq!(verdict, Ok(()), "{batch:?}");
+        assert_eq!(passes, 1, "{batch:?}");
+        let [first, second] = walks[..] else {
+            panic!("{batch:?}: {walks:?}")
+        };
+        assert!(first[3] > 0, "the first stamps: {first:?}");
+        assert_eq!(second[1..], [0; 3], "the second takes nothing");
+        assert_eq!(first[0], second[0], "both go one way");
+        match batch {
+            None => assert_eq!(first[0], 0),
+            Some(1) => assert!(first[0] > 1, "several batches: {first:?}"),
+            Some(_) => assert_eq!(first[0], 1),
+        }
+        named.push(misfits);
+        let (verdict, passes, ..) = verify(&damaged);
+        assert!(verdict.is_err() && passes <= 1, "{batch:?}");
+    }
+    assert!(
+        !named[0].is_empty() && named.iter().all(|n| *n == named[0]),
+        "{named:?}"
+    );
+}
+
+/// ★ A real proof under a release with recorded files is accepted when level 1 is derived in batches, by
+/// the verifier as it ships, with piece calls stamped from the bundle in them, whether a batch is one group
+/// or all, also with level 1 held to the whole program's. A damaged proof is refused, and one pass gives
+/// the same verdicts. (Replayed groups in batches: `batches_give_the_whole_walks_level_1`.)
+fn verify_in_batches(dir: &Path) {
+    use sched2::batches::{FOR_TEST, Limits};
+    let read_key = || {
+        let bytes = read(&dir.join("key with a bundle")).unwrap();
+        VerifierKey::from_bytes(&bytes).unwrap()
+    };
+    let level = ProofCompression::Four;
+    let proof = read(&dir.join("proof")).unwrap();
+    let mut damaged = proof.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    // The verdict and the walk of one verify: its batches, captured and replayed groups, stamped calls.
+    let verify = |bytes: &[u8], memory| {
+        let (_, file) = BlockLevelsFile::from_published(bytes, Some(level)).unwrap();
+        host::WALKS.lock().unwrap().clear();
+        let key = read_key().with_memory(memory);
+        let verdict = key.verify(&guest(), &file, level, false).map(drop);
+        let walks = std::mem::take(&mut *host::WALKS.lock().unwrap());
+        // A damaged proof may be refused by a second pass.
+        assert!(walks.len() == 1 || verdict.is_err());
+        (verdict, walks[0])
+    };
+    let (verdict, [batches, taken @ ..]) = verify(&proof, VerifyMemory::OnePass);
+    verdict.expect("in one pass");
+    assert_eq!(batches, 0);
+    assert!(taken[2] > 0, "stamped calls: {taken:?}");
+    let refused = verify(&damaged, VerifyMemory::OnePass).0.unwrap_err();
+    for full in [false, true] {
+        super::super::designb_host::FULL_CHECK.store(full, std::sync::atomic::Ordering::SeqCst);
+        for batch in [1, usize::MAX] {
+            *FOR_TEST.lock().unwrap() = Some(Limits {
+                most: 1,
+                begin_whole: batch == 1,
+                batch,
+            });
+            let (verdict, walk) = verify(&proof, VerifyMemory::Low);
+            verdict.expect("in batches");
+            assert_eq!(walk[0] > 1, batch == 1, "{walk:?}");
+            assert_eq!(walk[1..], taken, "taken as in one pass");
+            assert_eq!(verify(&damaged, VerifyMemory::Low).0.unwrap_err(), refused);
+        }
     }
 }

@@ -3889,8 +3889,10 @@ pub(super) fn verify_blake3_block_compression_using(
             _ => None,
         };
         lap.stamp("release shape table");
+        let memory = key.verifier_key().map(|key| key.memory());
         let mut plan =
             verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key, release)?;
+        plan.memory = memory.unwrap_or_default();
         stamp_plan(lap.take());
         // The process never returns freed pages on its own (the prover's
         // allocator posture). Pages kept across blocks are reused by the next
@@ -4487,7 +4489,8 @@ pub(super) fn with_second_pass(
                 "a wrong file: a record that does not fit its group is refused before this check",
             _ =>
                 "a wrong file, or a record that does not fit its group; the same command with \
-                 DBV_CROSS=1 holds each record to its group and tells which",
+                 DBV_CROSS=1, and without --memory-mode low, holds each record to its group and \
+                 tells which",
         }
     );
     if second.is_none() {
@@ -5034,6 +5037,7 @@ fn level1_from_key(
     let one_by_one = verify::check_premises(key, sched)?;
     lap.stamp("level 1 key: memory premises");
     let (mine, st) = verify::level1_values(
+        plan,
         key,
         sched,
         artifacts,
@@ -5045,6 +5049,7 @@ fn level1_from_key(
     if super::designb_host::full_check() {
         cross_check_level1(plan, stop, last_level, tables, points, &mine)?;
     }
+    let one_by_one = one_by_one + st.one_by_one;
     let [e0, e1, e2] = verify::take_v3_eval_ms();
     let words = super::wlfm::digest_of_values(artifacts, tables, points, &mine)?;
     lap.stamp("level 1 key: evaluation + digest");
@@ -5218,7 +5223,7 @@ pub(crate) fn keyed_shape<'a>(
     verify_stamps::census(|| format!("{name} rows by chip (the schedule's): {totals:?}"));
     lap.stamp(&format!("{name} shape"));
     // The items last: a statement that no tier entry covers, or whose points are not its shape's, is
-    // refused before they take their memory.
+    // refused before they take their memory. One walked in batches made them a batch at a time.
     let t = std::time::Instant::now();
     sched.page_items(plan, of, key)?;
     sched_s += t.elapsed().as_secs_f64();
