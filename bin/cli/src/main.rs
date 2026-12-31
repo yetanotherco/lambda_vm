@@ -1649,16 +1649,21 @@ impl SecondPass {
         ])
     }
 
-    /// Names the file on the error output when its verify made a second pass, accepted or not, or was
-    /// refused without one after records were taken by key alone. Returns the summary's line for one that
-    /// verifies.
+    /// Names the file on the error output when a recorded group did not fit, when its verify made a second
+    /// pass, accepted or not, or when it was refused without one after records were taken by key alone.
+    /// Returns the summary's line for one that verifies.
     fn found(self, file: &Path) -> String {
         let Self(now) = Self::before();
         let [passes, misfits, refused] = std::array::from_fn(|i| now[i] - self.0[i]);
         let file = file.display();
+        if misfits > 0 {
+            eprintln!(
+                "MISFIT on {file}: {misfits} recorded groups did not fit (see DBV REPLAY MISFIT above)"
+            );
+        }
         if passes > 0 {
             eprintln!(
-                "SECOND PASS on {file}: {misfits} recorded groups did not fit (see DBV REPLAY MISFIT above)"
+                "SECOND PASS on {file}: every group of level 1 was emitted (see DBV SECOND PASS above)"
             );
         } else if refused > 0 {
             eprintln!(
@@ -1666,7 +1671,7 @@ impl SecondPass {
                  (see DBV BY KEY above)"
             );
         }
-        format!("Recorded groups that did not fit, derived here by a second pass: {misfits}")
+        format!("Recorded groups that did not fit, their own runs used here: {misfits}")
     }
 }
 

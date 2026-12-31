@@ -79,9 +79,9 @@ pub fn bodies_derived() -> usize {
 pub(crate) static BODIES_DERIVED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 /// The K / C groups and piece-holding groups of level 1 that this process's verifies found not to fit what
-/// the pinned bundle's records gave for them by key alone, over all verifies since the process began. Each
-/// was found by a second pass ([`second_passes`]), which derives every group itself and whose verdict
-/// stands; the log line `DBV REPLAY MISFIT` names the group, both keys and what differed. One above 0 means
+/// the pinned bundle holds for them, over all verifies since the process began. Each was found by the walk
+/// itself, or by a second pass ([`second_passes`]), and the group's own run was used in its place; the log
+/// line `DBV REPLAY MISFIT` names the group, both keys and what differed. One above 0 means
 /// that the release holds a record that does not stand for what its key says: report it. One verify's is
 /// the difference across it, with no other verify running.
 pub fn replay_misfits() -> usize {

@@ -1275,7 +1275,7 @@ pub(crate) struct Stats {
     whole: Option<GroupRec>,
     /// An emitted group's own literal lanes ([`GroupPart::lanes`]).
     lanes: Option<Vec<u64>>,
-    /// Under [`KcWalk::Emitted`]: the groups whose emission is not what the first pass took.
+    /// The groups that what the bundle holds for them does not fit, as far as this walk could tell.
     pub(crate) misfits: Vec<Misfit>,
     /// Emitted groups whose record is an earlier group's of their key ([`one_record`]).
     pub(crate) shared: usize,
@@ -1623,6 +1623,11 @@ struct Args {
     hinted_end: u64,
 }
 
+/// Tests only: every run of a group with its pieces stamped fails after its emission.
+#[cfg(test)]
+pub(crate) static FAIL_STAMPED_RUNS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// A missed group, emitted on `b` (just sealed) and recorded.
 fn record_group(
     ctx: &Ctx<'_>,
@@ -1667,9 +1672,15 @@ fn record_group(
     } else {
         None
     };
-    let outputs = r?;
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    // Sealed before an error leaves: a builder resumes only after a seal, and a stamped run that fails is
+    // followed by the group's full one.
     let piece = b.seal();
+    let outputs = r?;
+    #[cfg(test)]
+    if stamping && FAIL_STAMPED_RUNS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("failed by a test".into());
+    }
     st.emit_ms += t_emit.elapsed().as_secs_f64() * 1e3;
     let t_post = Instant::now();
     let mut instrs = piece.instrs;
@@ -2207,6 +2218,7 @@ fn kc_decoded_run(
 /// prologue's digest), and its literal lanes from the record's recipes over the classifier's plan
 /// values (the commit label, the fork index, the affine lanes). Nothing is emitted. `None`: not
 /// replayable (the classifier does not admit the group, or the bundle has no record for its key).
+/// Lanes that the record's recipes cannot give are an error of the record's own, apart from the replay's.
 #[cfg(feature = "parallel")]
 pub(crate) fn kc_replay(
     kc: KcWalk,
@@ -2237,17 +2249,48 @@ pub(crate) fn kc_replay(
     let Some(rec) = bundle.records.get(&d) else {
         return Ok(None);
     };
-    let lanes = rec.lanes_of(call.label, call.fork, &call.lanes)?;
+    let lanes = rec.lanes_of(call.label, call.fork, &call.lanes);
     Ok(Some((d, rec, lanes)))
 }
 
-/// A replayed K / C group: its key's digest, its record, its literal lanes.
+/// A replayed K / C group: its key's digest, its record, its literal lanes (or why the record's recipes
+/// do not give them).
 #[cfg(feature = "parallel")]
 pub(crate) type KcReplayed = (
     [u8; 32],
     &'static super::super::kc_bundle::KcRecord,
-    Vec<u64>,
+    Result<Vec<u64>, String>,
 );
+
+/// What the verifier's walk takes for a K / C group that has a release macro.
+#[cfg(feature = "parallel")]
+enum KcTaken {
+    /// The bundle record (its key's digest) with these literal lanes, nothing emitted.
+    Record([u8; 32], Vec<u64>),
+    /// The group's own capture. With the record's key digest and what is wrong, when the bundle holds
+    /// a record that does not fit.
+    Capture(Option<([u8; 32], String)>),
+    /// The capture, which this replay must equal, else the file is refused.
+    Held(KcReplayed),
+}
+
+/// ★ [`KcTaken`] of a replay `r` over the release macro `rec`. The record is taken when it gives its
+/// lanes and states the macro's structure. If not, the group's own capture is taken, the way of a group
+/// without a record, and the record is named; under the full check (`full`) it is held to the capture
+/// instead, which refuses it.
+#[cfg(feature = "parallel")]
+fn kc_taken(r: Option<KcReplayed>, rec: &GroupRec, full: bool) -> KcTaken {
+    let Some((d, kr, lanes)) = r else {
+        return KcTaken::Capture(None);
+    };
+    let what = match lanes {
+        Ok(lanes) if replays(kr, &lanes, rec) => return KcTaken::Record(d, lanes),
+        lanes if full => return KcTaken::Held((d, kr, lanes)),
+        Ok(_) => "its record states another structure than its release macro".to_string(),
+        Err(e) => e,
+    };
+    KcTaken::Capture(Some((d, what)))
+}
 
 /// The capture path's K / C shadow source: the walk's pinned bundle (the replay, which must
 /// equal capture), else the process maps while the release generation collects, else none.
@@ -2887,8 +2930,8 @@ fn walk_parts(
                         // ★ The K / C replay (the default under a pinned bundle, review
                         // R-KCREPLAY-RO): an admitted K / C group whose key has a record takes
                         // the record's lanes over its own plan values, nothing emitted, when the
-                        // record's structure is the release macro's; else it takes capture below
-                        // (and, holding a record, the replay must equal capture there).
+                        // record's structure is the release macro's; else it takes capture below,
+                        // its record named ([`kc_taken`]).
                         #[cfg(feature = "parallel")]
                         let mut replayed = None;
                         #[cfg(feature = "parallel")]
@@ -2908,17 +2951,34 @@ fn walk_parts(
                                     p
                                 }
                             };
-                            let r = kc_replay(ctx.kc, plan, &front, g, &b, &prologue)?;
-                            if let Some((d, kr, lanes)) = &r
-                                && replays(kr, lanes, &rec)
-                            {
-                                gst.captured += 1;
-                                gst.kc_replayed += 1;
-                                gst.kc_hits.push(*d);
-                                let lanes = lanes.clone();
-                                return Ok(GroupOut::Rec(rec, args, true, Some(lanes)));
-                            }
-                            replayed = Some(r);
+                            let r = kc_replay(ctx.kc, plan, &front, g, &b, &prologue)
+                                .map_err(|e| {
+                                    format!(
+                                        "design B verify: K / C replay: group {g} (class {}, key \
+                                         {}): {e}: refused",
+                                        classes_of[i],
+                                        &blake3::hash(key.as_bytes()).to_hex()[..16]
+                                    )
+                                })?;
+                            replayed = Some(match kc_taken(r, &rec, items::full_check()) {
+                                KcTaken::Record(d, lanes) => {
+                                    gst.captured += 1;
+                                    gst.kc_replayed += 1;
+                                    gst.kc_hits.push(d);
+                                    return Ok(GroupOut::Rec(rec, args, true, Some(lanes)));
+                                }
+                                KcTaken::Held(r) => Some(r),
+                                KcTaken::Capture(wrong) => {
+                                    gst.misfits.extend(wrong.map(|(d, what)| Misfit {
+                                        group: g,
+                                        class: classes_of[i],
+                                        key: *blake3::hash(key.as_bytes()).as_bytes(),
+                                        record: Some(d),
+                                        what,
+                                    }));
+                                    None
+                                }
+                            });
                         }
                         if instance
                             && kc_admitted
@@ -2961,11 +3021,12 @@ fn walk_parts(
                             match capture_fits(&rec, addrs, &outs, cap.len(), stream.as_ref()) {
                                 Ok(()) => {
                                     gst.captured += 1;
-                                    // kcsound stage 3: under a pinned bundle (the shadow arm, or
-                                    // a replay that fell back here) the bundle's replay must
-                                    // reproduce capture when the key has a record, else the
-                                    // proof is refused; while the release generation collects,
-                                    // the decoded arm, then the record.
+                                    // kcsound stage 3: under the shadow arm or the full check the
+                                    // pinned bundle's replay must reproduce capture when the key
+                                    // has a record, else the proof is refused (a verify's own walk
+                                    // named such a record above and has none here); while the
+                                    // release generation collects, the decoded arm, then the
+                                    // record.
                                     #[cfg(feature = "parallel")]
                                     if let Some(src) = walk_kc_source(ctx.kc)
                                         && matches!(classes_of.get(i).copied(), Some('K' | 'C'))
@@ -3003,6 +3064,7 @@ fn walk_parts(
                                                 };
                                                 match r {
                                                     Some((d, r, lanes)) => {
+                                                        let lanes = lanes.map_err(refuse)?;
                                                         kc_replay_fits(r, &lanes, captured)
                                                             .map_err(refuse)?;
                                                         gst.kc_hits.push(d);
@@ -3096,13 +3158,31 @@ fn walk_parts(
                             )
                         };
                         // A group whose reads of a stamped call's selects are not the recorded
-                        // ones is emitted in full.
+                        // ones is emitted in full. So is one whose stamped run fails in another
+                        // way: a fault that is the group's own fails its emission too. Such a group
+                        // is named; under the full check it is refused.
                         let stamping =
                             v3_collect.is_some() && !ctx.learn && ctx.capture && stamp::infos().is_some();
                         let mut rec = match run(stamping, &mut gst) {
                             Err(e) if e == stamp::SELECTS => {
                                 gst.stamp_fallback += 1;
                                 run(false, &mut gst)?
+                            }
+                            Err(e) if stamping && !items::full_check() => {
+                                // Nothing the failed run counted is this group's.
+                                gst = Stats {
+                                    stamp_fallback: 1,
+                                    ..Stats::default()
+                                };
+                                let rec = run(false, &mut gst)?;
+                                gst.misfits.push(Misfit {
+                                    group: g,
+                                    class: classes_of.get(i).copied().unwrap_or('?'),
+                                    key: *blake3::hash(key.as_bytes()).as_bytes(),
+                                    record: None,
+                                    what: format!("its run with the pieces stamped fails: {e}"),
+                                });
+                                rec
                             }
                             r => r?,
                         };
@@ -3120,9 +3200,8 @@ fn walk_parts(
                                 Ok(_) => {
                                     stamped_misfit(&other, &gst.v3_cut, &rec, &args, front_end)
                                 }
-                                // The first pass emitted this group in full too.
-                                Err(e) if e == stamp::SELECTS => None,
-                                Err(e) => Some((None, e)),
+                                // The first pass emitted this group in full too, and named it.
+                                Err(_) => None,
                             };
                         }
                         // The full check (tests, gates, `DBV_CROSS=1`): the group emitted in full
@@ -4027,9 +4106,9 @@ fn walk_emitting_all(
     Ok(parts)
 }
 
-/// A group for which what a verify's first pass took by key alone (a K / C record of the pinned bundle,
-/// its stamped piece templates) is not what the group emits: found by the second pass, which uses the
-/// emission.
+/// A group for which the pinned bundle's K / C record or its stamped piece templates are not what the group
+/// emits. Found by a second pass, which uses the emission, or by the first pass itself where it can tell
+/// ([`kc_taken`], a stamped run that fails); the group's own run is used then too.
 #[derive(Clone, Debug)]
 pub(crate) struct Misfit {
     group: usize,
@@ -4119,8 +4198,9 @@ fn emission_difference(
 }
 
 /// [`Misfit`]'s record and text for K / C group `g` of class `class`, emitted as `own`: `None` when the
-/// first pass did not replay it, or its replay is its emission. An error of the replay is reported as a
-/// difference: it refuses the first pass, never this one. `prologue`: the builder's, once made.
+/// first pass did not take its record (it named one that does not fit its macro itself), or the replay is
+/// the emission. An error of the replay is reported as a difference, never as a refusal. `prologue`: the
+/// builder's, once made.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
 fn replay_misfit(
@@ -4147,9 +4227,11 @@ fn replay_misfit(
             None => prologue_digest_of(&b.closed_prologue().ok_or("an open pool")?),
         };
         *prologue = Some(made);
-        Ok(kc_replay(kc, plan, front, g, b, &made)?
-            .filter(|(_, kr, lanes)| replays(kr, lanes, &rec))
-            .map(|(d, _, lanes)| (d, rec, lanes)))
+        let r = kc_replay(kc, plan, front, g, b, &made)?;
+        Ok(match kc_taken(r, &rec, false) {
+            KcTaken::Record(d, lanes) => Some((d, rec, lanes)),
+            KcTaken::Capture(_) | KcTaken::Held(_) => None,
+        })
     };
     match replayed() {
         Err(e) => Some((None, e)),
@@ -6913,6 +6995,59 @@ mod tests {
         let runs = recs.iter().flat_map(|(_, r)| &r.runs);
         let named = runs.map(|r| r.body).collect();
         (macros_bytes(&recs), named)
+    }
+
+    /// A K / C group's bundle record is taken only when it gives its lanes and states its macro's
+    /// structure. Any other is named and the group's own capture is taken; under the full check it is held
+    /// to the capture instead.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_kc_record_that_does_not_fit_its_macro_leaves_the_capture() {
+        let rec = kcclose::test_rec(10);
+        let fits = super::super::super::kc_bundle::KcRecord {
+            stream: rec.stream,
+            addrs: rec.addrs,
+            outputs: rec.outputs.clone(),
+            consts: rec.slots.clone(),
+            derived: Vec::new(),
+        };
+        let edits: [fn(&mut super::super::super::kc_bundle::KcRecord); 4] = [
+            |r| r.stream[0] ^= 1,
+            |r| r.addrs += 1,
+            |r| r.outputs.push((1, 2)),
+            |r| r.consts.push(0),
+        ];
+        let taken =
+            |kr: super::super::super::kc_bundle::KcRecord, lanes: Result<(), String>, full| {
+                let kr: &'static _ = Box::leak(Box::new(kr));
+                kc_taken(
+                    Some(([7; 32], kr, lanes.map(|()| kr.consts.clone()))),
+                    &rec,
+                    full,
+                )
+            };
+        for full in [false, true] {
+            assert!(matches!(kc_taken(None, &rec, full), KcTaken::Capture(None)));
+            assert!(matches!(
+                taken(fits.clone(), Ok(()), full),
+                KcTaken::Record(d, lanes) if d == [7; 32] && lanes == rec.slots
+            ));
+        }
+        for edit in edits {
+            let mut kr = fits.clone();
+            edit(&mut kr);
+            assert!(matches!(
+                taken(kr.clone(), Ok(()), false),
+                KcTaken::Capture(Some((d, what))) if d == [7; 32] && what.contains("another structure")
+            ));
+            assert!(matches!(taken(kr, Ok(()), true), KcTaken::Held(_)));
+        }
+        let no_lanes = || Err("no lanes".to_string());
+        assert!(matches!(
+            taken(fits.clone(), no_lanes(), false),
+            KcTaken::Capture(Some((_, what))) if what == "no lanes"
+        ));
+        assert!(matches!(taken(fits, no_lanes(), true), KcTaken::Held(_)));
     }
 
     /// What a first pass took for a group is its emission only when every leaf, size, bus output and read is:

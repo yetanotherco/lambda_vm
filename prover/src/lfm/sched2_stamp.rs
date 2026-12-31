@@ -254,6 +254,15 @@ impl Stamp {
         !self.lits.is_empty()
     }
 
+    /// This form with its first literal lane one off; `None` without one.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(crate) fn with_another_literal(&self) -> Option<Self> {
+        let mut s = self.clone();
+        let x = s.lits.first_mut()?;
+        *x = x.checked_sub(1).unwrap_or(1);
+        Some(s)
+    }
+
     /// Whether a call with these port addresses has this form's leaves (`abs`: a release constant
     /// or the zero cell).
     pub(crate) fn fits(&self, ports: &[u64], abs: impl Fn(u64) -> bool) -> bool {
