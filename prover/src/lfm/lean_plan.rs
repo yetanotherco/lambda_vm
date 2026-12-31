@@ -2583,6 +2583,11 @@ impl TwoCardBuilder {
 
     pub fn new() -> Result<Self, String> {
         use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
+        if !crate::lfm::ladder::is_for_this_build() {
+            return Err(
+                "the two-card files are made by a build of their own chain setting: refused".into(),
+            );
+        }
         let bits = crate::lfm::cluster_levels::WPlanBits::of_format();
         let mut leaves = std::collections::BTreeMap::new();
         for rows in crate::lfm::ladder::two_card_sizes() {

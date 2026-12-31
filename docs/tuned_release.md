@@ -147,7 +147,7 @@ other 725 are merged.
 
 **Every change of a pinned tier-file digest gets a full derivation on another machine**: every entry of the file made
 again there from the same source, and the digest equal. A wrong entry lets a false proof verify, and nobody can see one by
-reading the file. For the four files above that was done: a second machine, from a fresh clone and with another `<elf>`, gave
+reading the file. For the four one-card files that was done: a second machine, from a fresh clone and with another `<elf>`, gave
 the same bytes. It shows that the files are what the source makes. It does not show that the source is right, since the
 source, the toolchain and the kind of processor were the same, nor that the sizes cover every run.
 
@@ -165,14 +165,15 @@ files, at compression 3 only, pinned in `ladder.rs` beside the others:
 
 No command reads them yet. The list has the dense sizes below but for 20, whose wraps have a shape that at most two
 sizes give, since the pair file grows with the square of the shapes; and a coarse size each time the groups double, to
-512 groups, 469 M rows. No block and no program is behind an entry.
+512 groups, 468 M rows. No block and no program is behind an entry.
 
 **Two cards do not cover every block.** The builder makes a chain of four levels. Two kinds of block need more, and have
 to be proved on one card:
 
 - A leaf larger than the largest size. The next size, and the largest run, need a fifth level even beside the smallest
   wrap, so the list has neither.
-- Three pairs of the 2,401, among the two largest shapes. The pair file leaves them out.
+- Three pairs of the 2,401. With A the wrap over the leaf of 235 M rows and B the one over the leaf of 468 M: (A, B),
+  (B, A) and (B, B). The pair file leaves them out.
 
 Both follow from the shapes of the two leaves, so a prover can know before it proves a leaf. One that looks for the pair
 only at the end proves the whole block, and the verifier refuses the proof for want of an entry.
@@ -192,9 +193,11 @@ lp-v tiermerge two-cards-3.pairs new pairs/*.tiers
 For a pair it leaves out the tool says `LEFT OUT`, writes no file and ends with code 0.
 
 On a machine with 16 cores, 32 threads and 125 GB the list took about 9 hours of processor time, with up to 32 GB for
-the largest entry, and the pairs 55, with up to 16 GB: about two and a half hours in all. CI builds again the smallest wrap, the
-middle one, and the smallest join that ends at level 3 and at level 4.
+the largest entry, and the pairs 55, with up to 16 GB: about two and a half hours in all.
 
+**The derivation on another machine is still owed for these two files.** Nothing may read them before it gives the same
+bytes. CI checks the identity every entry states, and builds five again: the smallest wrap, the middle one, the smallest
+join that ends at level 3 and at level 4, and a join of two shapes, one of them among the largest.
 
 **How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
 format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no

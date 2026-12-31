@@ -699,6 +699,10 @@ fn an_entry_does_not_depend_on_the_leafs_statement() {
 
 /// ★ The two-card files are the ones their pins name, and hold a pair of the list's wrap shapes an entry but
 /// for the ones left out. In every posture.
+///
+/// Where the build's chains are the files', the identity each entry states is the one a verifier of this
+/// build makes from the entry's shape and closing roots, for every entry: one with a wrong shape, root or
+/// identity is caught here without a level built again. That the roots are the right program's is not.
 #[cfg(all(test, not(feature = "blake2b-320")))]
 #[test]
 fn the_two_card_files_have_their_digests() {
@@ -716,6 +720,16 @@ fn the_two_card_files_have_their_digests() {
     shapes.sort();
     shapes.dedup();
     assert_eq!(shapes.len().pow(2), pairs.entries.len() + TWO_CARD_LEFT_OUT);
+    if !is_for_this_build() {
+        return;
+    }
+    for (i, e) in list.entries.iter().enumerate() {
+        super::cluster_levels::WList::check_entry(e).unwrap_or_else(|e| panic!("size {i}: {e}"));
+    }
+    let last = ProofCompression::Three.last();
+    for (i, e) in pairs.entries.iter().enumerate() {
+        super::levels::tier_last_artifacts(e, last).unwrap_or_else(|e| panic!("pair {i}: {e}"));
+    }
 }
 
 /// ★ The two-card files are the ones this source makes.
@@ -725,7 +739,8 @@ fn the_two_card_files_have_their_digests() {
 ///   Ethereum blocks: each pair it leaves out has the wrap of a size for any mix of tables in it. Every
 ///   size has a pair with the smallest.
 /// - The smallest entries, built again, are the files': of the list, and of the pairs whose chain ends at
-///   level 3 and at level 4. So is the entry in the middle of the list.
+///   level 3 and at level 4. So is the entry in the middle of the list, and a pair of two shapes, the first
+///   with more than one closing root, as only the largest wraps have.
 ///
 /// A file made before a change of the wrap, the join or level 4 is caught here: make both files again.
 #[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
@@ -808,4 +823,11 @@ fn the_two_card_files_are_this_sources() {
             "{levels} levels: make the pair file again"
         );
     }
+    let large = shapes.iter().rfind(|e| e.last_roots.len() > 1).unwrap();
+    let pair = [*large, shapes[0]];
+    let again = builder.pair_entry(&list, pair).expect("the pair builds");
+    assert!(
+        again.as_ref() == of_pair(pair),
+        "a pair of two shapes: make the pair file again"
+    );
 }
