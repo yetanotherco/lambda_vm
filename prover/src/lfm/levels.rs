@@ -4387,12 +4387,13 @@ pub(super) enum At {
 
 impl At {
     /// ★ The one rule of which refusals a second pass decides, given that the first pass took something by
-    /// key alone: the layer relation's. A record that does not fit its group gives level 1 another digest,
-    /// so it is refused there, also when it changes the rows by chip or the tier entry. It is refused
-    /// earlier ([`Self::Levels`]), with no second pass, only when no tier entry covers those rows, when the
-    /// file's points or its last proof no longer have the shape that follows from them, or a premise breaks.
+    /// key alone: every one that a record not fitting its group can give. Such a record gives level 1 another
+    /// digest, which the layer relation refuses, also when it changes the rows by chip or the tier entry. It
+    /// is refused earlier ([`Self::Levels`]) when no tier entry covers those rows, when the file's points or
+    /// its last proof no longer have the shape that follows from them, or when a premise breaks. What comes
+    /// after the relation ([`Self::LastProof`]) is a wrong file's alone.
     fn decided_by_a_second_pass(self) -> bool {
-        matches!(self, Self::Relation)
+        matches!(self, Self::Levels | Self::Relation)
     }
 }
 
@@ -4555,10 +4556,10 @@ mod second_pass_tests {
     /// Which refusals a second pass decides, and that it is asked for only when something was taken by key
     /// alone. A wider rule is a change of [`At::decided_by_a_second_pass`] and of this list.
     #[test]
-    fn a_second_pass_decides_the_layer_relation_alone() {
+    fn a_second_pass_decides_what_a_record_can_cause() {
         let first = || Err("first".to_string());
         for (at, decided) in [
-            (At::Levels, false),
+            (At::Levels, true),
             (At::Relation, true),
             (At::LastProof, false),
         ] {
@@ -4575,11 +4576,13 @@ mod second_pass_tests {
     /// there is no second either.
     #[test]
     fn a_second_pass_is_the_last() {
-        for at in [At::Levels, At::Relation, At::LastProof] {
-            assert_eq!(
-                passes(At::Relation, [3, 2, 5], Err(at)),
-                (2, Err("second".to_string()))
-            );
+        for first in [At::Levels, At::Relation] {
+            for at in [At::Levels, At::Relation, At::LastProof] {
+                assert_eq!(
+                    passes(first, [3, 2, 5], Err(at)),
+                    (2, Err("second".to_string()))
+                );
+            }
         }
         let none = |_: Option<KcPin>| Err(Refused::by_check("LayerRelationMismatch", "it".into()));
         assert_eq!(
@@ -4606,7 +4609,8 @@ mod second_pass_tests {
     }
 
     /// Where a refusal is from: only the last proof's layer relation is [`At::Relation`]; words alone are of
-    /// the levels, and so is a panic, which is refused and counted like any other, inside a walk too.
+    /// the levels, and so is a panic, which is refused, counted and given a second pass like any other,
+    /// inside a walk too.
     #[test]
     fn a_refusal_says_where_it_is_from() {
         let of = |why: &str| Refused::by_check(why, String::new()).at;
@@ -4624,7 +4628,7 @@ mod second_pass_tests {
         });
         let why = verdict.expect_err("a panic is a refusal");
         assert!(
-            made == 1 && why.contains("panicked") && why.contains("a test's panic"),
+            made == 2 && why.contains("panicked") && why.contains("a test's panic"),
             "{why}"
         );
         assert_eq!(

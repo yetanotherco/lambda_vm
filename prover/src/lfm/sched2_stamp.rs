@@ -263,6 +263,26 @@ impl Stamp {
         Some(s)
     }
 
+    /// This form without its last leaf, whose template `rom` holds; `None` for a form of one leaf, or whose
+    /// last leaf holds a literal lane.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(crate) fn without_its_last_leaf(&self, rom: &RomMap) -> Option<Self> {
+        let mut s = self.clone();
+        let last = s.runs.last_mut()?;
+        if s.leaves < 2 || last.base.iter().any(|w| matches!(w, Rc::Slot(_))) {
+            return None;
+        }
+        let rows = &rom.get(&last.body)?.rows;
+        s.b3 -= u64::from(rows[compiler::chip::B3L]);
+        s.b2 -= u64::from(rows[compiler::chip::B2L]);
+        s.leaves -= 1;
+        last.count -= 1;
+        if last.count == 0 {
+            s.runs.pop();
+        }
+        Some(s)
+    }
+
     /// Whether a call with these port addresses has this form's leaves (`abs`: a release constant
     /// or the zero cell).
     pub(crate) fn fits(&self, ports: &[u64], abs: impl Fn(u64) -> bool) -> bool {

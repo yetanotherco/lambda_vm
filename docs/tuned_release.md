@@ -337,12 +337,12 @@ names the group, both keys and what differed, and the commands print the count (
 |---|---|
 | A K / C record of another structure than its macro record, or whose recipes do not give its lanes | Accepted: the group's own capture is used |
 | A piece whose stamped run fails | Accepted: the group is derived in full |
-| Any other that is not in the next row, a changed count of rows included | Accepted by a second pass: the last proof's layer relation fails, and the file is checked once more with every group derived in full |
-| One whose rows no tier entry covers (none is known, see above); one that changes the number or the heights of level 1's points, or the shape of the last level; that breaks a memory premise, an item or the evaluation; or that makes the check panic | **Refused**, with a line `DBV BY KEY` that says how many records were taken by key. `DBV_CROSS=1` before the same command, without `--memory-mode low`, names the group |
+| Any other, a changed count of rows included | Accepted by a second pass: the last proof's layer relation fails, and the file is checked once more with every group derived in full |
+| One whose rows no tier entry covers (none is known, see above); one that changes the number or the heights of level 1's points, or the shape of the last level; that breaks a memory premise, an item or the evaluation; or that makes the check panic | Accepted by a second pass too: level 1 or a level above it is refused, before the last proof is checked. A line `DBV BY KEY` says where, and how many records were taken by key |
 | Any piece, at the prover | **Not proved:** the prover holds every piece to its template and hands out no proof that differs (`the prover's check beside its proof`) |
 
-How many rows a misfit can add or lose before it is refused depends on the chip and the block. Under the VM's own tier
-file, over 203 mainnet blocks, the chip nearest its edge had room for 37,000 rows more in the median, 0.4 % of level 1.
+How many rows a misfit can add or lose before level 1 has another shape depends on the chip and the block.
+Under the VM's own tier file, over 203 mainnet blocks, the chip nearest its edge had room for 37,000 rows more in the median, 0.4 % of level 1.
 In the tightest block it was 490 rows more, or 62 fewer. The PUBLIC chip is not counted: it has no room for another
 row in any of these blocks, but no group writes to it, so no misfit can.
 
@@ -354,8 +354,9 @@ refuses a file whose misfit a newer one accepts.
 Run it without `--memory-mode low`: a walk in batches is not held leaf by leaf, so a K / C record with a wrong value is
 refused by level 1's columns alone, which name a count of tables and no group.
 
-A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof can
-get one too, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
+A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof gets
+one too when it is refused after the walk took a record by key and before the last proof's checks that follow the
+layer relation, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
 The full check and the release gate have no second pass and refuse every record that does not fit.
 
 ## The ROM and macro library that programs share
