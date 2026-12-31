@@ -4312,7 +4312,7 @@ enum LastProof<'a> {
 
 /// Where a pass refuses a file, for what follows the refusal ([`with_second_pass`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum At {
+enum At {
     /// Before the last proof is checked: level 1 (its walk, shape, tier, points, items, premises, digest),
     /// the levels above it, and the last proof's decoding, whose sizes follow from them. Also a panic.
     Levels,
@@ -4335,14 +4335,14 @@ impl At {
 }
 
 /// A pass's refusal. One in words alone is of the levels ([`At::Levels`]).
-pub(super) struct Refused {
+struct Refused {
     why: String,
     at: At,
 }
 
 impl Refused {
     /// The last proof's check refused by `why`, told as `told`.
-    pub(super) fn by_check(why: &str, told: String) -> Self {
+    fn by_check(why: &str, told: String) -> Self {
         let at = if super::release_files::reads_another_program(why) {
             At::Relation
         } else {
@@ -4352,7 +4352,7 @@ impl Refused {
     }
 
     /// The last proof's claim refused.
-    pub(super) fn at_last_proof(why: impl Into<String>) -> Self {
+    fn at_last_proof(why: impl Into<String>) -> Self {
         Self {
             why: why.into(),
             at: At::LastProof,
@@ -4387,7 +4387,7 @@ impl From<&str> for Refused {
 ///
 /// Every refusal of a first pass that took something by key is printed and counted
 /// ([`crate::refused_after_records`]), wherever it comes from.
-pub(super) fn with_second_pass(
+fn with_second_pass(
     kc: Option<KcPin>,
     statement: &[u8],
     mut pass: impl FnMut(Option<KcPin>) -> Result<(), Refused>,
