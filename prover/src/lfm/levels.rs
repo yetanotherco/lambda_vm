@@ -7699,9 +7699,9 @@ pub(crate) fn prove_levels_with_base<T>(
             let plan = plan_ref.get().ok_or("the plan is set")?;
             let _ = program_ref.set(program);
             let program = program_ref.get().ok_or("the program is set")?;
-            // Its tier, chosen here so that a level 1 the host cannot hold stops before it runs.
+            // Its tier, chosen here so that the memory plan's second forecast comes before it runs.
             let (rows, padding) = level1_rows(program, level_rounds(plan), stop, last, level1_kind(plan))?;
-            crate::block_whir::regen::admit_level1(rows, padding)?;
+            crate::block_whir::regen::forecast_level1(rows, padding);
             let _ = btx.send(());
             // The admission validator runs beside the execution; level 1 is
             // refused at the execution's end if it fails.
@@ -9024,8 +9024,8 @@ mod canon_choice_tests {
     /// The WHIR round form the block chains use (its default shrink).
     const ROUNDS: Option<u8> = Some(multilinear::whir_chain::DEFAULT_SHRINK as u8);
 
-    /// ★ Level 1's padding, which the memory plan's second check reads, is all its chosen tier holds
-    /// past the program's own rows: never none for a level the tier cuts larger.
+    /// ★ Level 1's padding, which the memory plan's second forecast reads, is all its chosen tier
+    /// holds past the program's own rows: never none for a level the tier cuts larger.
     #[test]
     fn level_1s_padding_is_what_its_tier_adds() {
         let program = super::super::b3l_wlfm_tests::honest();

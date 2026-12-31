@@ -404,11 +404,10 @@ the second is for.
     estimate, would keep the prepared shapes and so the fast verify. It changes the slot list, and with it the format, the key
     version and the recorded release files, so it belongs with the next change of format.
 - The rows a block is padded up to its tier entry are known only once level 1's program exists, so the memory forecast made
-  before the tables are built does not hold them. The prover forecasts level 1 again there, with its padding, and prints it. It
-  refuses the block only if that forecast, without its margin, passes the host's memory, not the target 10 GiB under it. So a
-  block can still peak above its target. The most seen is 2.6 GiB, on 60 million gas of BLS G1 MSM on a host of 104 GiB, 7.4
-  under the host's memory. A block refused at that point is refused late: the base proof beside it runs to its end first, 16 to
-  23 s on three blocks.
+  before the tables are built does not hold them. The prover forecasts level 1 again there, with its padding, prints it,
+  and warns if that forecast, without its margin, passes the target and the 10 GiB it leaves. It refuses nothing: this forecast
+  often reads too high. 71 million gas of BLS G1 MSM is forecast there at 120.6 GiB and was proved on a host of 120, with a peak
+  of 111.5. A block can peak above its target: the most seen is 2.6 GiB, on 60 million gas of BLS G1 MSM on a host of 104.
 - A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
   with BLAKE3 and the cubic extension, and a build with `security-160`, `blake2b-256` or `ext4` does not take them: it needs
   `--tiers` with entries made in that build.
