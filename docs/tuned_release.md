@@ -364,7 +364,8 @@ the second is for.
 - **Blocks filled with SHA-256 calls are packed another way.** The slot plan has one place in a group for each of the two large
   SHA-256 table kinds, so such a block would get about one table a group, and level 1 grows with the groups. A block whose call
   tables ask for more than 192 slot groups is packed the ordinary way instead, into 30 to 58 dense groups, from its table counts
-  alone: it has the same packing on every machine. No mainnet block of 2,224 comes near that number: the highest has 7.
+  alone: it has the same packing on every machine. No mainnet block we have read comes near that number: the highest of 2,224 has
+  18, and one with 183 tables of BLAKE2b rounds has 93. A block switches from about 6 million gas of 4 KiB hashes on.
   - The verifier derives such a block's part of level 1 itself: about 2 to 3 s on one thread, 0.7 to 1 s on 48.
   - Its memory follows the number of its tables. Blocks of 60 million gas, with inputs of 0 bytes to the longest, peak at 51 to
     66 GiB and are admitted from hosts of 78 to 86. With 31.5 million gas of 4 KiB hashes a block peaks at 36 and needs a host of

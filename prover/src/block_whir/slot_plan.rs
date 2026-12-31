@@ -274,8 +274,9 @@ fn finish_only_slots(kind: &str) -> Option<usize> {
 /// The most groups a run may take in the slot plan for its call tables and the page group
 /// ([`leaves_slots`]). Past it the slot groups cost more than they save: each brings level 1 some
 /// 250 k instructions before it holds a table, 48 M for this many, or 20 to 30 GiB of the host's
-/// memory, where an ordinary group takes tens of the same tables. No mainnet block of 2,224 comes
-/// near: 7 is the most. Nor do 60 M gas of BLAKE2b rounds, at 115. Blocks full of SHA-256 calls do.
+/// memory, where an ordinary group takes tens of the same tables. No mainnet block read comes near:
+/// 18 is the most of 2,224, and one with 183 BLAKE2b round tables has 93. Of 60 M gas of one
+/// operation, PUSH has 149 and BLAKE2b rounds 115. Blocks full of SHA-256 calls have 239 to 951.
 pub(crate) const MOST_CALL_GROUPS: usize = 192;
 
 /// Whether a run with `tables`, as [`surely_past`] takes them, is packed the ordinary way from its
