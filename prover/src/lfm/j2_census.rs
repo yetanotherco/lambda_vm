@@ -1566,3 +1566,353 @@ pub fn rules(p: &Prog, nodes: &[Node], tree: &[Node], d: &Design) -> Rules {
     o.need[0] = o.runs - per.len() as u64;
     o
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// The rows between routines as code: loops whose count, list and addresses are data.
+
+/// What the cut knows before it reads a program: per scope label the contents seen (a content: its rows' operations,
+/// no wiring), and the loop bodies seen. Learned from some programs, then used on others.
+#[derive(Default, Clone)]
+pub struct Known {
+    pub content: HashMap<String, std::collections::BTreeMap<u64, u32>>,
+    pub looping: std::collections::HashSet<String>,
+    pub bodies: HashMap<String, std::collections::BTreeSet<Vec<u64>>>,
+}
+/// The most rows learned of one content.
+const INLINE: u32 = 256;
+/// What is written out in full: a scope's content that is known, of at most `rows` rows, in a scope with at most
+/// `variants` of them. Any other goes through the general code: its loops.
+#[derive(Clone, Copy)]
+pub struct Full {
+    pub variants: usize,
+    pub rows: u32,
+}
+#[derive(Clone)]
+enum Tok {
+    Row(u32, u64),
+    Kid(u32, u64),
+    Rep(Vec<Vec<Tok>>, Vec<u64>),
+}
+impl Tok {
+    fn key(&self) -> u64 {
+        match self {
+            Tok::Row(_, k) | Tok::Kid(_, k) => *k,
+            Tok::Rep(_, k) => k.iter().fold(0x4c00, |h, x| mix(h, *x)),
+        }
+    }
+}
+/// Runs of equal stretches by key alone, the shortest first; a known body met once is a run of one.
+fn runs(mut v: Vec<Tok>, known: Option<&std::collections::BTreeSet<Vec<u64>>>) -> Vec<Tok> {
+    for size in 1..=48usize {
+        let mut again = true;
+        while again {
+            again = false;
+            if v.len() < size {
+                break;
+            }
+            let k: Vec<u64> = v.iter().map(Tok::key).collect();
+            let mut out: Vec<Tok> = Vec::with_capacity(v.len());
+            let mut i = 0;
+            let mut it: Vec<Option<Tok>> = v.into_iter().map(Some).collect();
+            while i < it.len() {
+                let mut n = 1;
+                while i + (n + 1) * size <= it.len() && k[i..i + size] == k[i + n * size..i + (n + 1) * size] {
+                    n += 1;
+                }
+                let lone = size == 1 && matches!(it[i], Some(Tok::Rep(..)));
+                let once = n == 1 && !lone && i + size <= it.len() && known.is_some_and(|b| b.contains(&k[i..i + size]));
+                if n > 1 && !(size == 1 && lone && false) || once {
+                    let passes = (0..n).map(|t| (0..size).map(|j| it[i + t * size + j].take().unwrap()).collect()).collect();
+                    out.push(Tok::Rep(passes, k[i..i + size].to_vec()));
+                    i += n * size;
+                    // Longer bodies are made of what this left: once more over the same size is not needed.
+                } else {
+                    out.push(it[i].take().unwrap());
+                    i += 1;
+                }
+            }
+            v = out;
+        }
+    }
+    v
+}
+
+/// `nodes` with a scope for each tree of a ladder step's relation (one half or two, then its weights).
+pub fn with_trees(p: &mut Prog, nodes: &[Node]) -> Vec<Node> {
+    let find = |p: &Prog, l: &str| p.labels.iter().position(|x| x == l).map(|x| x as u32);
+    let (Some(rel), Some(frac)) = (find(p, "emit_relation"), find(p, "emit_fraction")) else { return nodes.to_vec() };
+    let label = p.labels.len() as u32;
+    p.labels.push("rel_tree".into());
+    let mut v: Vec<(u32, u32, u32, u32)> = vec![];
+    for (i, k) in nodes.iter().enumerate().skip(1) {
+        if k.hi > k.lo {
+            v.push((k.lo, k.hi, i as u32 * 2 + 1, k.label));
+        }
+        if k.label != rel {
+            continue;
+        }
+        let f: Vec<&Node> = k.kids.iter().map(|&c| &nodes[c as usize]).filter(|c| c.label == frac).collect();
+        let mut j = 0;
+        while j < f.len() {
+            let two = j + 1 < f.len() && f[j + 1].lo == f[j].hi;
+            let n = j + 1 + two as usize;
+            v.push((f[j].lo, f.get(n).map_or(k.hi, |x| x.lo), i as u32 * 2 + 2, label));
+            j = n;
+        }
+    }
+    v.sort_by_key(|c| (c.0, std::cmp::Reverse(c.1), c.2));
+    let mut out = vec![Node { lo: 0, hi: p.len() as u32, label: NONE, parent: NONE, kids: vec![] }];
+    let mut st = vec![0u32];
+    for (lo, hi, _, label) in v {
+        while out[*st.last().unwrap() as usize].hi <= lo {
+            st.pop();
+        }
+        let parent = *st.last().unwrap();
+        assert!(hi <= out[parent as usize].hi, "scopes nest");
+        let id = out.len() as u32;
+        out.push(Node { lo, hi, label, parent, kids: vec![] });
+        out[parent as usize].kids.push(id);
+        st.push(id);
+    }
+    out
+}
+
+/// The cut's result: units (first, last + 1, how: 0 straight, 1 a loop's passes, 2 a switched pass), the passes over
+/// loops that hold calls or loops, the scopes entered, and what is learned.
+#[derive(Default)]
+pub struct Code {
+    pub units: Vec<(u32, u32, u8)>,
+    pub passes: u64,
+    pub loops: u64,
+    pub entered: u64,
+    /// The control text: per composite scope its order of parts, every count erased.
+    pub text: HashMap<String, HashMap<u64, u64>>,
+}
+/// `routine`: a scope that is a call of its own. `inside[x]`: within a routine, not the glue's.
+pub fn code_cut(p: &Prog, nodes: &[Node], routine: &[bool], skip: &[bool], known: &Known, learn: Option<&mut Known>, size: u32, full: Full) -> Code {
+    let prod = producers(p);
+    let absolute = |a: u32| a == 0 || prod[a as usize] < p.release && p.ops[prod[a as usize] as usize] & 0xff == 0;
+    let lab = |x: u32| if x == 0 { "root" } else { p.labels[nodes[x as usize].label as usize].as_str() };
+    let word = |l: &str| l.bytes().fold(0x77, |h, b| mix(h, b as u64));
+    let row = |i: u32, x: u32| -> u64 {
+        let k = &nodes[x as usize];
+        let u = i as usize;
+        p.r(u).iter().fold(mix(mix(5, p.ops[u] as u64), p.imm[u]), |h, &a| {
+            let c = if absolute(a) { 2 } else if prod[a as usize] >= k.lo && prod[a as usize] < k.hi { 1 } else { 3 };
+            mix(h, c)
+        })
+    };
+    struct W<'a> {
+        p: &'a Prog,
+        nodes: &'a [Node],
+        routine: &'a [bool],
+        skip: &'a [bool],
+        known: &'a Known,
+        learn: Option<&'a mut Known>,
+        size: u32,
+        full: Full,
+        /// Per scope: 0 the general code, 1 written out, 2 written out behind a switch.
+        form: Vec<u8>,
+        o: Code,
+        buf: Option<(u32, u32, u8)>,
+    }
+    impl W<'_> {
+        fn flush(&mut self) {
+            if let Some(b) = self.buf.take() {
+                self.o.units.push(b);
+            }
+        }
+        fn add(&mut self, lo: u32, hi: u32) {
+            match &mut self.buf {
+                Some(b) if b.1 == lo => b.1 = hi,
+                _ => {
+                    self.flush();
+                    self.buf = Some((lo, hi, 0));
+                }
+            }
+        }
+    }
+    fn span(nodes: &[Node], t: &Tok) -> (u32, u32) {
+        match t {
+            Tok::Row(i, _) => (*i, i + 1),
+            Tok::Kid(k, _) => (nodes[*k as usize].lo, nodes[*k as usize].hi),
+            Tok::Rep(b, _) => (span(nodes, &b[0][0]).0, span(nodes, b.last().unwrap().last().unwrap()).1),
+        }
+    }
+    fn flat(w: &W, t: &Tok) -> bool {
+        match t {
+            Tok::Row(..) => true,
+            Tok::Kid(k, _) => !w.routine[*k as usize] && w.form[*k as usize] > 0,
+            Tok::Rep(..) => false,
+        }
+    }
+    fn emit(w: &mut W, v: &[Tok], lab: &dyn Fn(u32) -> String, row: &dyn Fn(u32, u32) -> u64) {
+        for t in v {
+            let (lo, hi) = span(w.nodes, t);
+            match t {
+                Tok::Row(..) => w.add(lo, hi),
+                Tok::Kid(k, _) if w.routine[*k as usize] => {
+                    w.flush();
+                    // What it leaves to its caller.
+                    holes(w, *k, lab, row);
+                }
+                Tok::Kid(k, _) if flat(w, t) => {
+                    if w.form[*k as usize] == 2 {
+                        w.flush();
+                        w.o.units.push((lo, hi, 2));
+                    } else {
+                        w.add(lo, hi);
+                    }
+                }
+                Tok::Kid(k, _) => {
+                    w.flush();
+                    w.o.entered += 1;
+                    visit(w, *k, lab, row);
+                    w.flush();
+                }
+                Tok::Rep(passes, _) => {
+                    w.flush();
+                    w.o.loops += 1;
+                    let all = passes[0].iter().all(|t| flat(w, t));
+                    if all {
+                        // Members of one kind in a row, as many a unit as hold about `size` rows; the rest by powers of two.
+                        // A list whose members differ in kind picks the kind again where it changes.
+                        let kind = |b: &Vec<Tok>| -> (u64, u32) {
+                            let (lo, hi) = (span(w.nodes, &b[0]).0, span(w.nodes, b.last().unwrap()).1);
+                            ((lo..hi).fold(1, |h, i| mix(mix(h, w.p.ops[i as usize] as u64), w.p.imm[i as usize])), hi - lo)
+                        };
+                        let kinds: Vec<(u64, u32)> = passes.iter().map(kind).collect();
+                        let mixed = kinds.iter().any(|k| *k != kinds[0]);
+                        let mut at = 0;
+                        while at < passes.len() {
+                            let mut left = kinds[at..].iter().take_while(|k| **k == kinds[at]).count();
+                            let u = w.size.div_ceil(kinds[at].1).next_power_of_two() as usize;
+                            let mut first = mixed;
+                            while left > 0 {
+                                let mut t = u;
+                                while t > left {
+                                    t /= 2;
+                                }
+                                let last = span(w.nodes, passes[at + t - 1].last().unwrap()).1;
+                                w.o.units.push((span(w.nodes, &passes[at][0]).0, last, 1 + first as u8));
+                                first = false;
+                                at += t;
+                                left -= t;
+                            }
+                        }
+                    } else {
+                        for b in passes {
+                            w.o.passes += 1;
+                            emit(w, b, lab, row);
+                            w.flush();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn holes(w: &mut W, x: u32, lab: &dyn Fn(u32) -> String, row: &dyn Fn(u32, u32) -> u64) {
+        for c in w.nodes[x as usize].kids.clone() {
+            if w.skip[c as usize] {
+                visit(w, c, lab, row);
+                w.flush();
+            } else {
+                holes(w, c, lab, row);
+            }
+        }
+    }
+    fn visit(w: &mut W, x: u32, lab: &dyn Fn(u32) -> String, row: &dyn Fn(u32, u32) -> u64) {
+        let k = &w.nodes[x as usize];
+        let mut v = vec![];
+        let (mut i, mut c) = (k.lo, 0);
+        while i < k.hi {
+            if c < k.kids.len() && w.nodes[k.kids[c] as usize].lo == i {
+                let id = k.kids[c];
+                c += 1;
+                if w.nodes[id as usize].hi > i {
+                    v.push(Tok::Kid(id, lab(id).bytes().fold(0x77, |h, b| mix(h, b as u64))));
+                    i = w.nodes[id as usize].hi;
+                }
+                continue;
+            }
+            v.push(Tok::Row(i, row(i, x)));
+            i += 1;
+        }
+        let l = lab(x);
+        let v = runs(v, w.known.bodies.get(&l));
+        let text = v.iter().fold(3, |h, t| mix(h, t.key()));
+        *w.o.text.entry(l.clone()).or_default().entry(text).or_default() += 1;
+        if let Some(n) = &mut w.learn {
+            // A loop of rows alone, or of anything: this scope is not of one size.
+            fn note(v: &[Tok], n: &mut Known, l: &str) {
+                for t in v {
+                    if let Tok::Rep(b, k) = t {
+                        n.looping.insert(l.into());
+                        n.bodies.entry(l.into()).or_default().insert(k.clone());
+                        b.iter().for_each(|b| note(b, n, l));
+                    }
+                }
+            }
+            note(&v, n, &l);
+        }
+        emit(w, &v, lab, row);
+        w.flush();
+    }
+    let _ = word;
+    let name = |x: u32| lab(x).to_string();
+    let mut w = W { p, nodes, routine, skip, known, learn, size, full, form: vec![0; nodes.len()], o: Code::default(), buf: None };
+    // Contents first: every scope's rows, wiring left out. One that holds a routine has none.
+    let mut calls = w.routine.to_vec();
+    for x in (1..nodes.len()).rev() {
+        if calls[x] {
+            calls[nodes[x].parent as usize] = true;
+        }
+    }
+    for (x, k) in w.nodes.iter().enumerate().skip(1) {
+        if k.hi == k.lo || k.hi - k.lo > INLINE || calls[x] {
+            continue;
+        }
+        let h = (k.lo..k.hi).fold(1, |h, i| mix(mix(h, w.p.ops[i as usize] as u64), w.p.imm[i as usize]));
+        if let Some(c) = w.known.content.get(lab(x as u32))
+            && c.len() <= w.full.variants
+            && k.hi - k.lo <= w.full.rows
+            && c.contains_key(&h)
+        {
+            w.form[x] = 1 + (c.len() > 1) as u8;
+        }
+        if let Some(n) = &mut w.learn {
+            n.content.entry(name(x as u32)).or_default().insert(h, k.hi - k.lo);
+        }
+    }
+    visit(&mut w, 0, &name, &row);
+    w.o
+}
+
+/// The design's tree with the glue as [`code_cut`]'s units. `known` is learned from these programs beforehand.
+pub fn code_tree(p: &mut Prog, nodes: &[Node], d: &Design, known: &Known, learn: Option<&mut Known>, full: Full) -> (Vec<Node>, Code) {
+    let is = |v: &[String], x: usize| x > 0 && nodes[x].hi > nodes[x].lo && v.iter().any(|l| *l == p.labels[nodes[x].label as usize]);
+    let routine: Vec<bool> = (0..nodes.len()).map(|x| is(&d.routine, x)).collect();
+    // Within a routine only its holes and its nested routines count.
+    let skip: Vec<bool> = (0..nodes.len()).map(|x| is(&d.hole, x)).collect();
+    let code = code_cut(p, nodes, &routine, &skip, known, learn, d.unit, full);
+    let l = p.labels.len() as u32;
+    let mut cuts: Vec<(u32, u32, u32)> =
+        (1..nodes.len()).filter(|&x| routine[x] || skip[x]).map(|x| (nodes[x].lo, nodes[x].hi, nodes[x].label)).collect();
+    cuts.extend(code.units.iter().map(|u| (u.0, u.1, l + u.2 as u32)));
+    p.labels.extend(["g:straight", "g:loop", "g:switch"].map(String::from));
+    cuts.sort_by_key(|c| (c.0, std::cmp::Reverse(c.1), c.2 >= l));
+    let mut out = vec![Node { lo: 0, hi: p.len() as u32, label: NONE, parent: NONE, kids: vec![] }];
+    let mut st = vec![0u32];
+    for (lo, hi, label) in cuts {
+        while out[*st.last().unwrap() as usize].hi <= lo {
+            st.pop();
+        }
+        let parent = *st.last().unwrap();
+        assert!(hi <= out[parent as usize].hi, "a unit crosses a scope");
+        let id = out.len() as u32;
+        out.push(Node { lo, hi, label, parent, kids: vec![] });
+        out[parent as usize].kids.push(id);
+        st.push(id);
+    }
+    (out, code)
+}
