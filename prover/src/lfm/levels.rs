@@ -4387,8 +4387,8 @@ impl At {
     /// ★ The one rule of which refusals a second pass decides, given that the first pass took something by
     /// key alone: the layer relation's. A record that does not fit its group gives level 1 another digest,
     /// so it is refused there, also when it changes the rows by chip or the tier entry. It is refused
-    /// earlier ([`Self::Levels`]), with no second pass, only when the file's points or its last proof no
-    /// longer have the shape that follows from those rows, or a premise breaks.
+    /// earlier ([`Self::Levels`]), with no second pass, only when no tier entry covers those rows, when the
+    /// file's points or its last proof no longer have the shape that follows from them, or a premise breaks.
     fn decided_by_a_second_pass(self) -> bool {
         matches!(self, Self::Relation)
     }
@@ -4474,7 +4474,7 @@ pub(super) fn with_second_pass(
     crate::REFUSED_AFTER_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     eprintln!(
         "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {pieces} pieces \
-         ({leaves} leaves) were taken by key alone{}: {}",
+         ({leaves} leaves, with those of hint runs) were taken by key alone{}: {}",
         refused.at,
         if open {
             ", in a walk that takes them and did not end"
@@ -4564,6 +4564,7 @@ mod second_pass_tests {
             assert_eq!(after([3, 0, 0]), want, "{at:?}, groups");
             assert_eq!(after([0, 2, 5]), want, "{at:?}, pieces");
             assert_eq!(after([0; 3]), (1, first()), "{at:?}, nothing by key");
+            assert_eq!(after([0, 0, 9]), (1, first()), "{at:?}, hint runs alone");
         }
     }
 
