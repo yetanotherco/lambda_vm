@@ -3,12 +3,14 @@
 use math::field::element::FieldElement;
 
 use super::air::{
-    self, BOOT_AT, E, FE, Key, RANGE_AT, Trace, Verdict, Word, c, canon, diagnose, judge, key,
+    self, BOOT_AT, E, FE, Key, RANGE_AT, Trace, Verdict, Word, c, canon, diagnose, judge,
     table_name,
 };
 use super::exec::{Bend, POINTER, Run, Site, plain, run, trace};
 use super::rom::*;
 use crate::lfm::chips::{balu, const_, hint, xalu};
+
+mod forging;
 
 // -------------------------------- the program -------------------------------
 // main (N, M, w): loop 1 runs N times, hints a_i and carries s = s + a_i; loop 2
@@ -20,6 +22,10 @@ use crate::lfm::chips::{balu, const_, hint, xalu};
 // (always as operand A) reads it in place.
 
 const FP0: u64 = 1 << 20;
+
+fn key(rom: &Rom, expected: &[Word], logs: [usize; CHIPS]) -> Key {
+    air::key(rom, expected, logs).expect("a line on every chip")
+}
 
 const N: Off = 0;
 const M: Off = 1;
@@ -2010,6 +2016,7 @@ fn programs_only_the_checker_stops() {
     let line = |rom: &Rom, k| at(rom, 0, k);
     let takes = |what: &str, rom: &Rom, e: RomError, r: &Run, index: usize| {
         assert_eq!(validate_rom(rom), Err(e), "{what}");
+        assert_eq!(broken_rules(rom), [e], "{what}: no other rule");
         assert_eq!(r.words[index], forged, "{what}: any value");
         let v = key(rom, &r.words, heights(CAP));
         let t = trace(&v, r);

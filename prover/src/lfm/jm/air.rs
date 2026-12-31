@@ -584,8 +584,20 @@ fn chip_air(k: usize, slot: bool) -> Air {
     mk_air(NAMES[k], width, chip_interactions(k, slot), chip_cs(k, slot))
 }
 
-/// The verifier's key for `rom`, `expected` and the chips' heights.
-pub fn key(rom: &Rom, expected: &[Word], chip_logs: [usize; CHIPS]) -> Key {
+/// The verifier's key for `rom`, `expected` and the chips' heights. A program
+/// table's padding repeats a line of the program, so each chip needs one.
+pub fn key(rom: &Rom, expected: &[Word], chip_logs: [usize; CHIPS]) -> Result<Key, String> {
+    for (k, rows) in rom.chips.iter().enumerate() {
+        if rows.is_empty() {
+            return Err(format!("the program has no line on {}", NAMES[k]));
+        }
+        if rows.iter().any(|l| l.f.len() != FIELDS[k]) {
+            return Err(format!("a line of {} has not its fields", NAMES[k]));
+        }
+        if rows.iter().any(|l| l.f.iter().skip(fields(k, rom.slot)).any(|&v| v != 0)) {
+            return Err("a line uses the pointer slot, the program has none".into());
+        }
+    }
     let mut airs: Vec<Air> = (0..CHIPS).map(|k| chip_air(k, rom.slot)).collect();
     let mut logs = chip_logs.to_vec();
     let mut fixed: Vec<Vec<Vec<FE>>> = vec![vec![]; CHIPS];
@@ -593,8 +605,7 @@ pub fn key(rom: &Rom, expected: &[Word], chip_logs: [usize; CHIPS]) -> Key {
         let rows: Vec<Vec<u64>> = rom.chips[k]
             .iter()
             .map(|l| {
-                let (held, left_out) = l.f.split_at(fields(k, rom.slot));
-                assert!(left_out.iter().all(|&v| v == 0), "a pointer slot this program has not");
+                let held = &l.f[..fields(k, rom.slot)];
                 std::iter::once(l.line).chain(held.iter().copied()).collect()
             })
             .collect();
@@ -631,7 +642,7 @@ pub fn key(rom: &Rom, expected: &[Word], chip_logs: [usize; CHIPS]) -> Key {
     rows.resize(1 << log, vec![0; 6]);
     fixed.push(columns(rows, log));
     logs.push(log);
-    Key { airs, fixed, logs, slot: rom.slot }
+    Ok(Key { airs, fixed, logs, slot: rom.slot })
 }
 
 /// A trace: every table's columns, in [`Key`]'s order.

@@ -34,6 +34,9 @@ pub const DIV: usize = 3;
 pub const MULADD: usize = 4;
 pub const MULBASE: usize = 5;
 
+/// Every line number is below this: far below p, where two numbers would be one
+/// field element.
+pub const LINE_LIMIT: u64 = 1 << 32;
 /// Every address is below this.
 pub const ADDR_LIMIT: i128 = 1 << 48;
 /// The largest loop cap: `NMAX - N` is looked up in the 2^16 table.
@@ -110,7 +113,7 @@ pub struct Rom {
 }
 
 /// The Goldilocks prime.
-const P: u64 = 0xFFFF_FFFF_0000_0001;
+pub const P: u64 = 0xFFFF_FFFF_0000_0001;
 
 pub fn field(v: Off) -> u64 {
     if v < 0 { P - v.unsigned_abs() } else { v as u64 }
@@ -306,6 +309,9 @@ pub fn layout(sources: &[Source], fp0: u64) -> Rom {
 /// Why a program is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RomError {
+    /// A line number at or above 2^32, or a field at or above p. The proof holds
+    /// both reduced mod p, so the rules below would speak of other values.
+    OutOfField { line: u64 },
     /// A row no instruction encodes to.
     Malformed { line: u64 },
     /// A line number in two rows, of one chip or of two.
@@ -335,7 +341,7 @@ pub enum RomError {
     ReadNotBelowWrite { line: u64, off: Off },
     /// A read of a cell that some run of the routine finds unwritten.
     NoWriter { line: u64, off: Off },
-    /// An extension quotient that something reads, or that a read at a
+    /// A quotient, of either ALU, that something reads, or that a read at a
     /// computed address may reach, whose numerator is not a nonzero constant.
     FreeQuotient { line: u64 },
     /// A copy whose pointer cell is, at some call site, written by a line that
@@ -463,41 +469,78 @@ impl Checked<'_> {
     }
 }
 
-/// Every static rule of the memory and control argument, on the tables.
+/// Every static rule of the memory and control argument, on the tables. The
+/// first rule broken.
 pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
+    check(rom, &mut Err)
+}
+
+/// Every rule `rom` breaks, as far as the checker can go on: it stops where the
+/// lines do not make routines, and at a cycle of calls.
+pub fn broken_rules(rom: &Rom) -> Vec<RomError> {
+    let mut all = vec![];
+    let _ = check(rom, &mut |e| {
+        all.push(e);
+        Ok(())
+    });
+    all
+}
+
+/// Hands each broken rule to `bad`, which stops the check with an error or lets
+/// it go on. Every `return Ok(())` before the end follows a call of `bad`.
+fn check(
+    rom: &Rom,
+    bad: &mut dyn FnMut(RomError) -> Result<(), RomError>,
+) -> Result<(), RomError> {
     // Lines: each in one row of one chip, each row an instruction.
-    let mut ops = BTreeMap::new();
+    let mut ops: BTreeMap<u64, Op> = BTreeMap::new();
     for (chip, rows) in rom.chips.iter().enumerate() {
         for row in rows {
-            let op = Op::decode(chip, &row.f).ok_or(RomError::Malformed { line: row.line })?;
-            if matches!(op, Op::XaluAt { .. }) && !rom.slot {
-                return Err(RomError::Malformed { line: row.line });
+            let line = row.line;
+            if line >= LINE_LIMIT || row.f.iter().any(|&v| v >= P) {
+                bad(RomError::OutOfField { line })?;
             }
-            if ops.insert(row.line, op).is_some() {
-                return Err(RomError::LineTwice { line: row.line });
+            let f: Vec<u64> = row.f.iter().map(|v| v % P).collect();
+            let Some(op) = Op::decode(chip, &f)
+                .filter(|op| rom.slot || !matches!(op, Op::XaluAt { .. }))
+            else {
+                bad(RomError::Malformed { line })?;
+                continue;
+            };
+            if ops.contains_key(&line) {
+                bad(RomError::LineTwice { line })?;
+                continue;
             }
+            ops.insert(line, op);
         }
     }
-    let in_routine: u64 = rom.routines.iter().map(|r| r.len).sum();
     let mut index = HashMap::new();
     let mut owner = HashSet::new();
     for (k, r) in rom.routines.iter().enumerate() {
+        if r.first.checked_add(r.len).is_none_or(|past| past >= LINE_LIMIT) {
+            bad(RomError::OutOfField { line: r.first })?;
+            if r.first.checked_add(r.len).is_none() {
+                return Ok(());
+            }
+        }
         if r.len == 0 || r.first == 0 {
-            return Err(RomError::LineMissing { line: r.first });
+            bad(RomError::LineMissing { line: r.first })?;
+            return Ok(());
         }
         for line in r.first..r.past() {
             if !ops.contains_key(&line) || !owner.insert(line) {
-                return Err(RomError::LineMissing { line });
+                bad(RomError::LineMissing { line })?;
+                return Ok(());
             }
         }
         if ops.contains_key(&r.past()) {
-            return Err(RomError::PastEndUsed { line: r.past() });
+            bad(RomError::PastEndUsed { line: r.past() })?;
         }
         index.insert((r.first, r.past()), k);
     }
-    if in_routine != ops.len() as u64 {
-        let line = *ops.keys().find(|l| !owner.contains(l)).unwrap_or(&0);
-        return Err(RomError::LineMissing { line });
+    if let Some(&line) = ops.keys().find(|l| !owner.contains(l)) {
+        bad(RomError::LineMissing { line })?;
+        return Ok(());
     }
 
     let n = rom.routines.len();
@@ -505,8 +548,10 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
     for r in 0..n {
         for (line, op) in c.lines(r).collect::<Vec<_>>() {
             if op.target().is_some() {
-                let q = c.callee(&op).ok_or(RomError::BadTarget { line })?;
-                c.sites[q].push((r, line));
+                match c.callee(&op) {
+                    Some(q) => c.sites[q].push((r, line)),
+                    None => bad(RomError::BadTarget { line })?,
+                }
             }
         }
     }
@@ -529,42 +574,49 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
         Ok(())
     }
     for r in 0..n {
-        visit(&c, r, &mut state)?;
+        if let Err(e) = visit(&c, r, &mut state) {
+            bad(e)?;
+            return Ok(());
+        }
     }
 
     // Addresses: the boot frame holds every other one.
     let main = &rom.routines[rom.main];
     let top = i128::from(rom.fp0) + i128::from(main.frame);
     if rom.fp0 == 0 || main.n_args != 0 || top > ADDR_LIMIT {
-        return Err(RomError::AddressRange);
+        bad(RomError::AddressRange)?;
     }
 
     // Each frame: own cells, arguments, holes.
     for r in 0..n {
         let q = &rom.routines[r];
         if q.n_args < 0 || q.frame < 0 || i128::from(q.frame) > ADDR_LIMIT {
-            return Err(RomError::AddressRange);
+            bad(RomError::AddressRange)?;
         }
         let lines: Vec<(u64, Op)> = c.lines(r).collect();
         for (line, op) in &lines {
             for w in op.writes() {
                 if !(0..q.frame).contains(&w) {
-                    return Err(RomError::Overlap { routine: r, off: w });
+                    bad(RomError::Overlap { routine: r, off: w })?;
                 }
                 if c.writes[r].insert(w, *line).is_some() {
-                    return Err(RomError::DoubleWrite { routine: r, off: w });
+                    bad(RomError::DoubleWrite { routine: r, off: w })?;
                 }
             }
         }
         // Each control line's hole, as the cells the callee side may write.
         let mut spans: Vec<(Off, Off)> = vec![];
+        let mut listed = 0;
         for (line, op) in &lines {
             let Some(k) = c.callee(op) else { continue };
             let callee = &rom.routines[k];
-            let mut mine = q.holes.iter().filter(|h| h.line == *line);
+            let line = *line;
+            let mut mine = q.holes.iter().filter(|h| h.line == line);
             let (Some(hole), None) = (mine.next(), mine.next()) else {
-                return Err(RomError::HoleTooSmall { line: *line });
+                bad(RomError::HoleTooSmall { line })?;
+                continue;
             };
+            listed += 1;
             let size = i128::from(hole.size);
             let end = i128::from(hole.at) + size;
             let (from, need) = match *op {
@@ -573,36 +625,39 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
                     // The control chip writes each pass's owner pointer at -1.
                     let args = i128::from(callee.n_args.max(1));
                     if i128::from(s) < args + i128::from(callee.frame) {
-                        return Err(RomError::StrideTooSmall { line: *line });
+                        bad(RomError::StrideTooSmall { line })?;
                     }
                     if nmax == 0 || nmax > MAX_CAP {
-                        return Err(RomError::BadCap { line: *line });
+                        bad(RomError::BadCap { line })?;
                     }
                     if i128::from(ptr) < i128::from(h) + i128::from(s) * i128::from(nmax) {
-                        return Err(RomError::ExitPointerLow { line: *line });
+                        bad(RomError::ExitPointerLow { line })?;
                     }
                     (h - 1, i128::from(s) * i128::from(nmax))
                 }
-                _ => return Err(RomError::HoleTooSmall { line: *line }),
+                _ => {
+                    bad(RomError::HoleTooSmall { line })?;
+                    continue;
+                }
             };
             if size < need {
-                return Err(RomError::HoleTooSmall { line: *line });
+                bad(RomError::HoleTooSmall { line })?;
             }
             if from < 0 || end > i128::from(q.frame) {
-                return Err(RomError::Overlap { routine: r, off: from });
+                bad(RomError::Overlap { routine: r, off: from })?;
             }
             spans.push((from, end as Off));
         }
-        if q.holes.len() != spans.len() {
-            return Err(RomError::Overlap { routine: r, off: 0 });
+        if q.holes.len() != listed {
+            bad(RomError::Overlap { routine: r, off: 0 })?;
         }
         spans.sort_unstable();
         if let Some(w) = spans.windows(2).find(|w| w[1].0 < w[0].1) {
-            return Err(RomError::Overlap { routine: r, off: w[1].0 });
+            bad(RomError::Overlap { routine: r, off: w[1].0 })?;
         }
         for &w in c.writes[r].keys() {
             if spans.iter().any(|&(from, end)| (from..end).contains(&w)) {
-                return Err(RomError::Overlap { routine: r, off: w });
+                bad(RomError::Overlap { routine: r, off: w })?;
             }
         }
     }
@@ -625,44 +680,51 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
             }
             for off in op.reads() {
                 if writes.iter().any(|&w| off >= w) {
-                    return Err(RomError::ReadNotBelowWrite { line, off });
+                    bad(RomError::ReadNotBelowWrite { line, off })?;
                 }
-                let cells = c.resolve(r, off).ok_or(RomError::NoWriter { line, off })?;
-                note(cells);
+                match c.resolve(r, off) {
+                    Some(cells) => note(cells),
+                    None => bad(RomError::NoWriter { line, off })?,
+                }
             }
+            // A pointer cell with no writer was reported as a read just above.
             if let Some((p, a)) = op.through() {
-                for cell in c.resolve(r, p).ok_or(RomError::NoWriter { line, off: p })? {
-                    match c.reach(cell, a, line)? {
-                        Some(cells) => note(cells),
-                        None => computed = true,
+                for cell in c.resolve(r, p).unwrap_or_default() {
+                    match c.reach(cell, a, line) {
+                        Ok(Some(cells)) => note(cells),
+                        Ok(None) => computed = true,
+                        Err(e) => bad(e)?,
                     }
                 }
             }
             if let Op::Ptr { r: base, k, hi, w } = op {
                 let small = |v: Off| i128::from(v).abs() < ADDR_LIMIT;
                 if hi < 0 || !small(hi) || !small(k) || (base.is_none() && k + hi >= w) {
-                    return Err(RomError::PointerReach { line });
+                    bad(RomError::PointerReach { line })?;
                 }
             }
             if let Op::Public { index, .. } = op
                 && (r != rom.main || !published.insert(index))
             {
-                return Err(RomError::BadPublic { line });
+                bad(RomError::BadPublic { line })?;
             }
         }
     }
+    // Quotients: `b * out = a` holds for any `out` at 0/0, on both ALUs.
     for r in 0..n {
         for (line, op) in c.lines(r) {
-            let (numerator, out) = match op {
-                Op::Xalu { op: DIV, a, out, .. } => (c.writes[r].get(&a), out),
-                Op::XaluAt { op: DIV, out, .. } => (None, out),
+            // The numerator's cell, and how many of its lanes the ALU reads.
+            let (numerator, lanes, out) = match op {
+                Op::Balu { op: DIV, a, out, .. } => (c.writes[r].get(&a), 1, out),
+                Op::Xalu { op: DIV, a, out, .. } => (c.writes[r].get(&a), 3, out),
+                Op::XaluAt { op: DIV, out, .. } => (None, 3, out),
                 _ => continue,
             };
             let constant = numerator.is_some_and(
-                |l| matches!(c.ops[l], Op::Const { v, .. } if v.iter().any(|&x| x != 0)),
+                |l| matches!(c.ops[l], Op::Const { v, .. } if v[..lanes].iter().any(|&x| x != 0)),
             );
             if !constant && (computed || read.contains(&(r, out))) {
-                return Err(RomError::FreeQuotient { line });
+                bad(RomError::FreeQuotient { line })?;
             }
         }
     }
