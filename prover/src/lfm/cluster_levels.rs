@@ -415,6 +415,8 @@ fn join_level(
     on_host: bool,
     bound: Option<Commitment>,
 ) -> Result<Level, String> {
+    #[cfg(test)]
+    JOINS_DERIVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     check_leaf_stop(stop, children.iter().map(|c| c.artifacts.sizes.len()).sum())?;
     let bound = join_bound(children, bound)?;
     if on_host {
@@ -3330,6 +3332,11 @@ fn derive_join(
     Ok((plan, children, join.build.artifacts))
 }
 
+/// The join programs this process made, by a prover, a verifier or a builder of the files.
+#[cfg(test)]
+pub(crate) static JOINS_DERIVED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(test)]
 thread_local! {
     /// Shipments this thread checked with the levels verifier.
@@ -4581,6 +4588,8 @@ fn w_join_program(
     wraps: &[WlfmChild],
     catalog: &super::wlfm_leg::LegCatalog,
 ) -> Result<LfmProgram, String> {
+    #[cfg(test)]
+    JOINS_DERIVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let layout = bits.child_layout;
     let n = layout.total();
     if wraps.len() < 2

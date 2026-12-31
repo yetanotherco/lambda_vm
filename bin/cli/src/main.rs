@@ -2555,6 +2555,59 @@ mod tests {
         assert!(!ok(&[
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
         ]));
+        // The same of a package: a coordinator's flags go with a topology, and a worker serves one thing.
+        #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+        {
+            let one = ["cli", "prove-program", "g.pkg", "-o", "p"];
+            let series = [
+                "cli",
+                "prove-program",
+                "g.pkg",
+                "--inputs",
+                "l",
+                "--output-dir",
+                "d",
+            ];
+            let topology = ["--topology", "t"];
+            for yes in [
+                &one[..],
+                &[&one[..], &topology].concat(),
+                &[&series[..], &topology].concat(),
+                &["cli", "worker", "t", "0", "--package", "g.pkg"],
+            ] {
+                assert!(ok(yes), "{yes:?}");
+            }
+            for no in [
+                &one[..3],
+                &series,
+                &[&series[..5], &topology].concat(),
+                &[&series[..], &topology, &one[3..]].concat(),
+                &[&one[..], &topology, &["--time"]].concat(),
+                &[&one[..], &topology, &["--output-file", "o"]].concat(),
+                &[
+                    "cli",
+                    "worker",
+                    "t",
+                    "0",
+                    "--package",
+                    "g.pkg",
+                    "--guest",
+                    "g.elf",
+                ],
+                &[
+                    "cli",
+                    "worker",
+                    "t",
+                    "0",
+                    "--package",
+                    "g.pkg",
+                    "--runs",
+                    "2",
+                ],
+            ] {
+                assert!(!ok(no), "{no:?}");
+            }
+        }
         assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
         // Route 2's fixed chain is gone: its words are refused by name before parsing.
         let words = |v: &[&str]| -> Vec<std::ffi::OsString> { v.iter().map(Into::into).collect() };

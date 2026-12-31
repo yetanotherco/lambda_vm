@@ -2044,6 +2044,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// ★ The verify of a real two-card proof under its package makes no join program: it takes the last level
+    /// from the pair's entry. The proof with another compression in its header, or with a byte changed
+    /// anywhere, is refused. `TWO_CARD_PACKAGE` is the ethrex guest's package, `TWO_CARD_PROOF` a proof.
+    #[cfg(not(feature = "test-security"))]
+    #[test]
+    #[ignore = "needs a two-card proof made on a card, and its package"]
+    fn a_two_card_verify_makes_no_join() {
+        let path = |name: &str| PathBuf::from(std::env::var(name).expect("a path"));
+        let verifier = Verifier::bind(&path("TWO_CARD_PACKAGE")).expect("bound");
+        let proof = read(&path("TWO_CARD_PROOF")).expect("a proof");
+        assert!(BlockLevelsFile::is_range_published(&proof));
+        verifier.verify_ethrex(&proof, None).expect("verified");
+        let joins = &cluster_levels::JOINS_DERIVED;
+        assert_eq!(joins.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(proof[9], ProofCompression::Three.code());
+        for code in [1, 2, 4, 5] {
+            let mut other = proof.clone();
+            other[9] = code;
+            let e = verifier.verify_ethrex(&other, None).unwrap_err();
+            assert!(e.contains("expected 3"), "{code}: {e}");
+        }
+        for at in (10..proof.len()).step_by(proof.len() / 40) {
+            let mut other = proof.clone();
+            other[at] ^= 1;
+            assert!(verifier.verify_ethrex(&other, None).is_err(), "byte {at}");
+        }
+    }
+
     /// ★ A tier file without its largest entry is refused where a package is made and where one is checked,
     /// whatever program it is for; at compression 1, whose files can hold none, it is taken. Beside a tier
     /// file given, an input is run.
