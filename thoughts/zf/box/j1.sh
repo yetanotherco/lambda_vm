@@ -25,6 +25,7 @@ build)
   LAMBDA_VM_J1_EXPORT=$X "$CARGO_TARGET_DIR/release/cli" prove "$J1_ELF" --input "$J1_IN/input_25475471.bin" -o "$W/out/none.proof" --compression 4 > "$LG/export.log" 2>&1 || true
   [ "$(grep -c '^J1 SELECT' "$LG/export.log")" -eq 4 ] || { tail -20 "$LG/export.log"; echo "VERDICT: EXPORT FAILED"; exit 6; }
   cp "$X"/* "$Z/"; grep '^J1 SELECT' "$LG/export.log" | sed 's/^J1 SELECT //' >> "$Z/SELECT"
+  touch crypto/math-cuda/build.rs
   cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-2.log" 2>&1 || { tail -30 "$LG/build-2.log"; echo "VERDICT: BUILD 2 FAILED"; exit 6; }
   cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1"; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
   ;;

@@ -145,7 +145,11 @@ impl<'k> Edits<'k> {
                     }
                     let term = sign * n * f.inv().expect("no collision");
                     let sum = sums.entry(i.bus_id).or_insert_with(FE::zero);
-                    *sum = if i.is_sender { *sum + term } else { *sum - term };
+                    *sum = if i.is_sender {
+                        *sum + term
+                    } else {
+                        *sum - term
+                    };
                 }
             }
             if let (Some((c, _)), true) = (table.chip, t < self.cov.main)
@@ -359,7 +363,15 @@ pub(super) fn run(
         e.uses(first + *j as u64, -1);
         e.uses(first + *i as u64, 1);
     }
-    judge(kept, cov, f, &e, &format!("half a routine twice ({twice} lines of the second half replaced by lines of the first)"));
+    judge(
+        kept,
+        cov,
+        f,
+        &e,
+        &format!(
+            "half a routine twice ({twice} lines of the second half replaced by lines of the first)"
+        ),
+    );
 
     // 2. One line skipped.
     let mut e = fresh();
@@ -454,11 +466,7 @@ pub(super) fn run(
 fn judge(kept: &Kept, cov: &Arm<'_>, f: &Frame, e: &Edits<'_>, what: &str) {
     let open = e.open();
     let arm = Arm {
-        airs: cov
-            .airs
-            .iter()
-            .map(|a| AirRef::Level1(a.get()))
-            .collect(),
+        airs: cov.airs.iter().map(|a| AirRef::Level1(a.get())).collect(),
         tables: e.tables(),
         main: cov.main,
     };

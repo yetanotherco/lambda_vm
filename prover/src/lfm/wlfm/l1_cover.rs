@@ -76,7 +76,8 @@ fn canon(v: &FE) -> u64 {
 // ------------------------------- what is kept -------------------------------
 
 /// Where each part of the walks ended, in instructions: the front, each group.
-static ENDS: Mutex<Vec<Vec<usize>>> = Mutex::new(Vec::new());
+/// One entry a walk, with the thread that made it: walks run beside each other.
+static ENDS: Mutex<Vec<(std::thread::ThreadId, Vec<usize>)>> = Mutex::new(Vec::new());
 
 /// The walk's part ended at instruction `at` (`first`: the front of a new walk).
 pub(crate) fn note_part_end(at: usize, first: bool) {
@@ -84,10 +85,11 @@ pub(crate) fn note_part_end(at: usize, first: bool) {
         return;
     }
     let mut ends = ENDS.lock().unwrap_or_else(|e| e.into_inner());
-    if first || ends.is_empty() {
-        ends.push(Vec::new());
+    let me = std::thread::current().id();
+    if first {
+        ends.push((me, Vec::new()));
     }
-    if let Some(walk) = ends.last_mut() {
+    if let Some((_, walk)) = ends.iter_mut().rev().find(|(by, _)| *by == me) {
         walk.push(at);
     }
 }
@@ -173,11 +175,23 @@ pub(crate) fn keep(
         return Err("J1: a cap table's rows are not covered".into());
     }
     let ends = ENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let ends = ends
+    let walks: Vec<&Vec<usize>> = ends
         .iter()
-        .rev()
-        .find(|w| w.last().is_some_and(|&e| e <= seq.len()) && w.len() > 1)
-        .cloned()
+        .map(|(_, w)| w)
+        .filter(|w| {
+            w.len() > 1
+                && w.last()
+                    .is_some_and(|&e| e <= seq.len() && 2 * e > seq.len())
+        })
+        .collect();
+    eprintln!(
+        "J1 WALKS: {} noted, {} over this program",
+        ends.len(),
+        walks.len()
+    );
+    let ends = walks
+        .last()
+        .map(|w| w.to_vec())
         .ok_or("J1: no walk's parts noted")?;
     eprintln!(
         "J1 KEPT: {} instrs, {} addresses, {} groups, witness counts {}, paged {}, {:.3}s",
@@ -512,7 +526,10 @@ impl Spec {
                 let Multiplicity::Column(c) = i.multiplicity else {
                     panic!("J1: {name}: a send without its count column");
                 };
-                assert!(addrs[at].count.replace(c).is_none(), "J1: {name}: two sends");
+                assert!(
+                    addrs[at].count.replace(c).is_none(),
+                    "J1: {name}: two sends"
+                );
             } else {
                 addrs[at].reads.push(terms_of(&i.multiplicity));
             }
@@ -1750,6 +1767,29 @@ fn prove(kept: &Kept, arm: &Arm<'_>, f: &Frame, label: &str) -> Result<Run, Stri
             Src::Wide(c) => Src::Wide(Arc::new(c.as_ref().clone())),
         })
         .collect();
+    // Where the uploads start from: the pinned pool or pageable memory.
+    let (mut pinned, mut pageable) = (0usize, 0usize);
+    let mut tally = |ptr: *const u8, bytes: usize| {
+        if bytes > 0 && multilinear::pinned::is_pinned(ptr, bytes) {
+            pinned += bytes;
+        } else {
+            pageable += bytes;
+        }
+    };
+    for src in &sources {
+        match src {
+            Src::Records(r) => {
+                if let RecordsFill::LfmChip { prefix, values, .. } = r.fill() {
+                    tally(prefix.data().as_ptr(), prefix.data().len());
+                    tally(values.as_ptr().cast(), std::mem::size_of_val(values));
+                }
+            }
+            Src::Narrow(p) => tally(p.data().as_ptr(), p.data().len()),
+            Src::Wide(c) => c
+                .iter()
+                .for_each(|c| tally(c.as_ptr().cast(), std::mem::size_of_val(&c[..]))),
+        }
+    }
     let before = multilinear::gpu::settle_card_untrimmed();
     let t = Instant::now();
     let tables: Vec<CommittedTable<'_, F, E>> = layouts
@@ -1798,19 +1838,20 @@ fn prove(kept: &Kept, arm: &Arm<'_>, f: &Frame, label: &str) -> Result<Run, Stri
     let phase_a = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let order: Vec<usize> = (0..f.sizes.len()).collect();
-    let proved = multilinear_block::block_prove_in_order::<F, E, multilinear::whir_hash::WhirSponge>(
-        block,
-        &f.config,
-        &mut transcript,
-        &[],
-        &[],
-        &|g| g,
-        &ArgueDeviation::default(),
-        &|_| {},
-        &order,
-        None,
-    )
-    .map_err(|e| format!("phase B: {e:?}"))?;
+    let proved =
+        multilinear_block::block_prove_in_order::<F, E, multilinear::whir_hash::WhirSponge>(
+            block,
+            &f.config,
+            &mut transcript,
+            &[],
+            &[],
+            &|g| g,
+            &ArgueDeviation::default(),
+            &|_| {},
+            &order,
+            None,
+        )
+        .map_err(|e| format!("phase B: {e:?}"))?;
     let phase_b = t.elapsed().as_secs_f64();
     let after = multilinear::gpu::settle_card_untrimmed();
     let peak = after.map_or(0.0, |c| gib(c.1));
@@ -1829,7 +1870,11 @@ fn prove(kept: &Kept, arm: &Arm<'_>, f: &Frame, label: &str) -> Result<Run, Stri
         eprintln!(
             "J1 GROUP {label} g {g} {}: tables {} polys {} cells {} upload {:.3} paid {:.3} commit \
              {:.3} | argue {:.3} encode {:.3} open {:.3} b {:.3}..{:.3}",
-            if g < main_groups { "level1" } else { "ROUTINES" },
+            if g < main_groups {
+                "level1"
+            } else {
+                "ROUTINES"
+            },
             st.tables,
             st.polys,
             st.cells,
@@ -1845,7 +1890,8 @@ fn prove(kept: &Kept, arm: &Arm<'_>, f: &Frame, label: &str) -> Result<Run, Stri
     }
     eprintln!(
         "J1 PROVE {label}: {:.3}s = prep {prep:.3} + phase_a {phase_a:.3} + phase_b {phase_b:.3} | \
-         groups {} ({main_groups} level1) tables {} cells {} | card peak {peak:.2} GiB (used before \
+         groups {} ({main_groups} level1) tables {} cells {} | uploads pinned {pinned} pageable \
+         {pageable} B | card peak {peak:.2} GiB (used before \
          {:.2})",
         prep + phase_a + phase_b,
         f.sizes.len(),
