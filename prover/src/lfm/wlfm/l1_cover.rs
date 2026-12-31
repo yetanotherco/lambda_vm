@@ -2051,7 +2051,7 @@ fn verdict(what: &str, v: Result<(), String>) {
 type Sessions = std::collections::BTreeMap<(u64, bool), u64>;
 
 fn sessions() -> Sessions {
-    match multilinear::gpu_fused::SESSIONS.lock() {
+    match multilinear::gpu_fused::WALK_SESSIONS.lock() {
         Ok(seen) => seen.clone(),
         Err(_) => Sessions::new(),
     }

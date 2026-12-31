@@ -15,7 +15,7 @@
 
 #[cfg(any(test, feature = "test-faults"))]
 /// Scratch (J-1): the sessions by program and by compiled or interpreted.
-pub use math_cuda::argue_fused::compiled::SESSIONS;
+pub use math_cuda::argue_fused::compiled::SESSIONS as WALK_SESSIONS;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 
