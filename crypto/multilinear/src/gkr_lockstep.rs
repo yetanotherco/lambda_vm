@@ -1980,6 +1980,13 @@ where
         })
         .collect();
     let mut point: Vec<FieldElement<F>> = Vec::new();
+    let probe = (math::opcount::products()[0] > 0);
+    let mut parts = [0u64; 5];
+    if probe {
+        eprintln!("OPLADDER form {form:?} trees {} heights {input_vars:?}", outputs.len());
+    }
+    let at = || math::opcount::products()[0];
+    let start = at();
 
     for (i, (step, layer)) in schedule.iter().zip(&proof.layers).enumerate() {
         if layer.halves.len() != step.halves() {
@@ -1987,6 +1994,7 @@ where
                 part: "ladder step",
             });
         }
+        let t0 = at();
         let mu: FieldElement<F> = transcript.sample_field_element();
         let weights = challenge_powers(&mu, 2 * step.relations.len());
         let claimed = step
@@ -1997,6 +2005,7 @@ where
                 acc + &w[0] * &claims[t].0 + &w[1] * &claims[t].1
             });
 
+        let t1 = at();
         let claim = sumcheck::verify(
             &layer.sumcheck,
             claimed,
@@ -2004,6 +2013,7 @@ where
             step.degree,
             transcript,
         )?;
+        let t2 = at();
 
         let values: Vec<FieldElement<F>> = layer
             .halves
@@ -2017,8 +2027,10 @@ where
                 ]
             })
             .collect();
-        let expected =
-            eq_eval(&point, &claim.point)? * step_relation(&step.relations, &weights, &values);
+        let eq = eq_eval(&point, &claim.point)?;
+        let t3 = at();
+        let expected = eq * step_relation(&step.relations, &weights, &values);
+        let t4 = at();
         if check_residual && expected != claim.expected_evaluation {
             return Err(Error::LayerRelationMismatch { layer: i });
         }
@@ -2037,6 +2049,16 @@ where
             &mut claims,
             &mut inputs,
         )?;
+        for (part, d) in parts.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t4 - t3, at() - t4]) {
+            *part += d;
+        }
+    }
+    if probe {
+        eprintln!(
+            "OPLADDER total {} claims {} rounds {} eq {} relation {} lines {} steps {} degrees {:?}",
+            at() - start, parts[0], parts[1], parts[2], parts[3], parts[4], schedule.len(),
+            schedule.iter().map(|s| s.degree).collect::<Vec<_>>()
+        );
     }
 
     inputs

@@ -375,7 +375,11 @@ where
         }
         let r = transcript.sample_field_element();
 
+        let before = math::opcount::products()[0];
         current = interpolate(&all, &r);
+        if (math::opcount::products()[0] > 0) {
+            eprintln!("OPINTERP degree {degree} products {}", math::opcount::products()[0] - before);
+        }
         point.push(r);
     }
 
