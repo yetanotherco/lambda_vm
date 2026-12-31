@@ -6,7 +6,7 @@ use super::air::{
     self, BOOT_AT, E, FE, Key, RANGE_AT, Trace, Verdict, Word, c, canon, diagnose, judge, key,
     table_name,
 };
-use super::exec::{Bend, Run, Site, plain, run, trace};
+use super::exec::{Bend, POINTER, Run, Site, plain, run, trace};
 use super::rom::*;
 use crate::lfm::chips::{balu, const_, hint, xalu};
 
@@ -16,6 +16,8 @@ use crate::lfm::chips::{balu, const_, hint, xalu};
 // makes a pointer to a_(M-1-i) from an address it computes and copies through
 // it, calls Q (32 lines, w passed as a pointer) and carries acc = acc * w + r.
 // main copies both results through the exit pointers and publishes N, M, s, acc.
+// With the pointer slot, no line copies w: each extension-ALU line that uses it
+// (always as operand A) reads it in place.
 
 const FP0: u64 = 1 << 20;
 
@@ -71,6 +73,10 @@ fn places(cap: u64) -> Places {
 }
 
 fn program(cap: u64) -> Vec<Source> {
+    program_with(cap, false)
+}
+
+fn program_with(cap: u64, slot: bool) -> Vec<Source> {
     let p = places(cap);
     let i = Src::I;
     let konst = |out, v| i(Op::Const { out, v: [v, 0, 0, 0] });
@@ -103,44 +109,63 @@ fn program(cap: u64) -> Vec<Source> {
         i(Op::Balu { op: ADD, a: -1, b: 3, c: 0, out: 4 }),
         i(Op::Ptr { r: Some(4), k: H1, hi: 0, w: PA }),
         i(Op::Copy { p: PA, a: 0, w: A }),
-        i(Op::Copy { p: -1, a: p.w, w: W }),
     ];
+    if !slot {
+        body2.push(i(Op::Copy { p: -1, a: p.w, w: W }));
+    }
     let (a, w) = (A, W);
+    // A line whose operand A is w.
+    let of_w = |op, b, c, out| {
+        i(if slot {
+            Op::XaluAt { op, p: -1, a: p.w, b, c, out }
+        } else {
+            Op::Xalu { op, a: w, b, c, out }
+        })
+    };
     for j in 0..FILLS {
         let y = |k: Off| FILL + j - k;
         let out = if j == FILLS - 1 { HC - 1 } else { FILL + j };
         let x = |op, a, b, c| i(Op::Xalu { op, a, b, c, out });
         body2.push(match (j, j % 4) {
-            (0, _) => x(MULADD, a, w, a),
-            (1, _) => x(DIV, 1, w, 0),
+            (0, _) => of_w(MULADD, a, a, out),
+            (1, _) => x(DIV, 1, a, 0),
             (2, _) => x(MULADD, y(1), y(2), a),
             (3, _) => x(MULBASE, y(1), 0, 0),
             (_, 0) => x(ADD, y(1), y(2), 0),
-            (_, 1) => x(SUB, y(1), w, 0),
+            (_, 1) => of_w(SUB, y(1), 0, out),
             (_, 2) => x(MUL, y(1), y(3), 0),
             _ => x(MULADD, y(1), a, y(2)),
         });
     }
-    body2.push(i(Op::Ptr { r: None, k: w, hi: 0, w: HC - 2 }));
+    // w for Q, as a pointer.
+    let (r, k) = if slot { (Some(-1), p.w) } else { (None, w) };
+    body2.push(i(Op::Ptr { r, k, hi: 0, w: HC - 2 }));
     body2.push(Src::Call { h: HC, callee: Q });
-    body2.push(i(Op::Xalu { op: MULADD, a: ACC - S2, b: w, c: HC + R, out: ACC }));
+    body2.push(of_w(MULADD, ACC - S2, HC + R, ACC));
 
     let (x, w) = (-1, 0);
-    let q = (0..32)
+    let q = (Off::from(slot)..32)
         .map(|j| {
             let op = |op, a, b, c| i(Op::Xalu { op, a, b, c, out: j });
+            let of_w = |op, b, c| {
+                i(if slot {
+                    Op::XaluAt { op, p: -2, a: 0, b, c, out: j }
+                } else {
+                    Op::Xalu { op, a: w, b, c, out: j }
+                })
+            };
             match (j, j % 4) {
                 (0, _) => i(Op::Copy { p: -2, a: 0, w }),
-                (1, _) => op(MULADD, x, w, x),
-                (2, _) => op(SUB, 1, w, 0),
+                (1, _) => of_w(MULADD, x, x),
+                (2, _) => of_w(SUB, 1, 0),
                 (_, 0) => op(ADD, j - 1, j - 2, 0),
                 (_, 1) => op(SUB, j - 1, x, 0),
                 (_, 2) => op(MUL, j - 1, j - 2, 0),
-                _ => op(MULADD, j - 1, w, j - 2),
+                _ => of_w(MULADD, j - 1, j - 2),
             }
         })
         .collect();
-    assert_eq!(body2.len(), 64);
+    assert_eq!(body2.len(), 64 - usize::from(slot));
     vec![
         Source { n_args: 0, lines: main },
         Source { n_args: 1, lines: body1 },
@@ -187,7 +212,7 @@ fn word(e: &X) -> Word {
 
 fn native_q(x: &X, w: &X) -> Vec<X> {
     let mut q = vec![w.clone(), x * w + x];
-    q.push(&q[1] - w);
+    q.push(w - &q[1]);
     for j in 3..32 {
         let (a, b) = (q[j - 1], q[j - 2]);
         q.push(match j % 4 {
@@ -207,13 +232,13 @@ fn native(n: u64, m: u64, w: &Word, a: &[Word]) -> Vec<Word> {
     let mut acc = X::zero();
     for i in 0..m as usize {
         let a = ext(&a[m as usize - 1 - i]);
-        let mut y = vec![a * w + a, w.inv().expect("w is not 0")];
+        let mut y = vec![a * w + a, a.inv().expect("a is not 0")];
         y.push(y[1] * y[0] + a);
         y.push(y[2] * X::from(S1 as u64));
         for j in 4..FILLS as usize {
             let v = match j % 4 {
                 0 => y[j - 1] + y[j - 2],
-                1 => y[j - 1] - w,
+                1 => w - y[j - 1],
                 2 => y[j - 1] * y[j - 3],
                 _ => y[j - 1] * a + y[j - 2],
             };
@@ -261,7 +286,11 @@ impl Inputs {
 const CAP: u64 = 46;
 
 fn checked(cap: u64) -> Rom {
-    let rom = layout(&program(cap), FP0);
+    checked_with(cap, false)
+}
+
+fn checked_with(cap: u64, slot: bool) -> Rom {
+    let rom = layout(&program_with(cap, slot), FP0);
     validate_rom(&rom).expect("the program passes its checker");
     rom
 }
@@ -455,7 +484,7 @@ fn rom_refuses_a_line_past_a_routines_end() {
 fn rom_refuses_a_free_extension_quotient() {
     let rom = checked(CAP);
     let line = at(&rom, BODY2, 9);
-    let div = |a| Src::I(Op::Xalu { op: DIV, a, b: W, c: 0, out: FILL + 1 });
+    let div = |a| Src::I(Op::Xalu { op: DIV, a, b: A, c: 0, out: FILL + 1 });
     // The numerator is a copied value: 0/0 leaves the quotient free.
     assert_eq!(changed(BODY2, 9, div(A)), Err(RomError::FreeQuotient { line }));
     // A constant that is 0 is no better.
@@ -534,6 +563,33 @@ fn rom_refuses_an_offset_past_the_pointers_reach() {
     }
 }
 
+#[test]
+fn rom_checks_the_pointer_slot_as_it_checks_a_copy() {
+    let good = checked_with(CAP, true);
+    let p = places(CAP);
+    // The first line that reads w in place.
+    let k = 7;
+    let line = at(&good, BODY2, k);
+    let is = |op, p, a, b| {
+        let mut q = program_with(CAP, true);
+        q[BODY2].lines[k as usize] = Src::I(Op::XaluAt { op, p, a, b, c: 0, out: FILL });
+        validate_rom(&layout(&q, FP0))
+    };
+    assert_eq!(is(MUL, -1, p.w, A), Ok(()));
+    assert_eq!(is(MUL, 4, 0, A), Err(RomError::NotAPointer { line }));
+    for (q, a) in [(PA, 1), (PA, -1), (-1, p.h2 - 1), (-1, -1)] {
+        assert_eq!(is(MUL, q, a, A), Err(RomError::PointerReach { line }));
+    }
+    assert_eq!(is(MUL, -1, p.h2 - 3, A), Err(RomError::NoWriter { line, off: p.h2 - 3 }));
+    assert_eq!(is(MUL, FILL, 0, A), Err(RomError::ReadNotBelowWrite { line, off: FILL }));
+    // A numerator read in place is no constant the checker knows.
+    assert_eq!(is(DIV, -1, p.w, A), Err(RomError::FreeQuotient { line }));
+    // A program that says it has no slot has no such line.
+    let mut rom = good.clone();
+    rom.slot = false;
+    assert!(matches!(validate_rom(&rom), Err(RomError::Malformed { .. })));
+}
+
 /// The rule by itself: two routines that call each other and write nothing
 /// break no other rule. (A cycle that writes also breaks the holes: each frame
 /// holds its callee's, so round a cycle no cell is left over.)
@@ -581,32 +637,39 @@ fn rom_refuses_rows_that_are_no_instruction() {
 
 // -------------------------------- honest runs --------------------------------
 
-/// The verifier's key for these words, and the same key as the prover's.
-fn verifier(cap: u64, words: &[Word]) -> Key {
-    key(&checked(cap), words, heights(cap))
+#[test]
+fn honest_runs_are_accepted() {
+    honest(&checked(CAP));
 }
 
 #[test]
-fn honest_runs_are_accepted() {
-    let rom = checked(CAP);
+fn honest_runs_with_the_pointer_slot_are_accepted() {
+    honest(&checked_with(CAP, true));
+}
+
+fn honest(rom: &Rom) {
     let mut shapes = None;
     for (n, m) in [(1, 1), (5, 4), (17, 9), (30, 30), (CAP, CAP), (5, 0), (0, 0)] {
         let input = Inputs::new(n, m);
-        let r = run(&rom, &input.hints(), None).expect("an honest run");
+        let r = run(rom, &input.hints(), None).expect("an honest run");
         assert_eq!(r.words, input.native(), "N {n} M {m}: the machine against the native values");
-        let v = verifier(CAP, &input.native());
+        let v = key(rom, &input.native(), heights(CAP));
         let t = trace(&v, &r);
         assert_eq!(diagnose(&v, &t), Vec::<String>::new(), "N {n} M {m}");
         assert_eq!(*shapes.get_or_insert(v.shapes()), v.shapes(), "one set of heights");
         let start = std::time::Instant::now();
         let verdict = judge(&v, &t);
-        eprintln!("J3 HONEST N={n} M={m} -> {verdict:?} ({:.2} s)", start.elapsed().as_secs_f64());
+        eprintln!(
+            "J3 HONEST N={n} M={m} slot {} -> {verdict:?} ({:.2} s)",
+            rom.slot,
+            start.elapsed().as_secs_f64()
+        );
         assert_eq!(verdict, Verdict::Accepted, "N {n} M {m}");
     }
     // A loop's count over its cap, and a copy of a cell no pass wrote, stop
     // the honest interpreter.
-    assert!(run(&rom, &Inputs::new(CAP + 1, 1).hints(), None).is_err());
-    assert!(run(&rom, &Inputs::new(3, 4).hints(), None).is_err());
+    assert!(run(rom, &Inputs::new(CAP + 1, 1).hints(), None).is_err());
+    assert!(run(rom, &Inputs::new(3, 4).hints(), None).is_err());
 }
 
 // --------------------------------- forgeries ---------------------------------
@@ -841,13 +904,13 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
             if k < 3 { canon(&old[xalu::cols::OUT0 + k]) } else { 0 }
         });
         let read = |s: Site, _: u64, _: Option<Word>| {
-            (s.line == acc && s.fp == fp && s.slot == 0).then_some(old)
+            (s.line == acc && s.fp == fp && s.slot == 1).then_some(old)
         };
         let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
         add("9a carry of pass i-2 at the address of i-1", x.claim(&r), &["memory bus"], BUS);
         let k = r.one(XALU, acc, fp);
         let off = field(ACC - 2 * S2);
-        set(r.rows[XALU].row_mut(k), xalu::cols::A_ADDR, &[off]);
+        set(r.rows[XALU].row_mut(k), xalu::cols::B_ADDR, &[off]);
         add("9b carry of pass i-2 at its own address", x.claim(&r), &["fetch XALU bus"], BUS);
     }
 
@@ -1084,7 +1147,7 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
         let (acc, fp) = (x.acc(), x.pass2(1));
         let wrong = plus_one(input.w);
         let read = |s: Site, _: u64, _: Option<Word>| {
-            (s.line == acc && s.fp == fp && s.slot == 1).then_some(wrong)
+            (s.line == acc && s.fp == fp && s.slot == 0).then_some(wrong)
         };
         let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
         let k = r.one(COPY, x.line(BODY2, 7), fp);
@@ -1333,7 +1396,7 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
         };
         cell("19a CONST: acc starts at 7", CONST, x.line(MAIN, 6), 1, 7, &input);
         cell("19b BALU: loop 2 counts down from N", BALU, x.line(MAIN, 5), 0, N as u64, &input);
-        cell("19c XALU: y_5 subtracts a, not w", XALU, x.line(BODY2, 13), 1, A as u64, &input);
+        cell("19c XALU: y_5 is a - y_4, not w - y_4", XALU, x.line(BODY2, 13), 0, A as u64, &input);
         cell("19d PTR: the sum of a pass, not its hint", PTR, x.line(BODY2, 5), 2, H1 as u64 + 1, &input);
         cell("19h COPY: s is the last hint", COPY, x.line(MAIN, 9), 1, 0, &input);
         cell("19e PUBLIC: s published for acc", PUBLIC, x.line(MAIN, 14), 0, x.p.s_fin as u64, &input);
@@ -1426,6 +1489,146 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
             }
             add(&format!("22 a run of {n} passes with no ENTER"), x.claim(&r), &["loop bus"], BUS);
         }
+    }
+    out
+}
+
+/// 26 to 28: the program whose extension ALU has the pointer slot.
+fn slot_forgeries(cap: u64) -> Vec<Forgery> {
+    use c::slot as sl;
+    use xalu::cols as l;
+    let x = At { cap, rom: checked_with(cap, true), p: places(cap) };
+    let input = Inputs::new(5, 4);
+    let mut out: Vec<Forgery> = vec![];
+    let mut add = |name: &str, (v, t): (Key, Trace), breaks: &[&'static str], error| {
+        out.push(Forgery { name: name.into(), v, t, breaks: breaks.to_vec(), error });
+    };
+    let fp = x.pass2(1);
+    // `line` under `fp` reads `v` as operand A (and `q` as its pointer).
+    let bent = |line: u64, fp: u64, v: Option<Word>, q: Option<u64>| {
+        let read = |s: Site, _: u64, _: Option<Word>| match s.slot {
+            _ if s.line != line || s.fp != fp => None,
+            0 => v,
+            POINTER => q.map(|q| [q, 0, 0, 0]),
+            _ => None,
+        };
+        x.bent(&input, Bend { read: Some(&read), ..Bend::default() })
+    };
+    let edit = |r: &mut Run, line: u64, fp: u64, cells: &[(usize, u64)]| {
+        let k = r.one(XALU, line, fp);
+        for &(col, v) in cells {
+            set(r.rows[XALU].row_mut(k), col, &[v]);
+        }
+    };
+    let result = |r: &Run, line: u64, fp: u64| -> Word {
+        let row = r.rows[XALU].row(r.one(XALU, line, fp));
+        std::array::from_fn(|j| if j < 3 { canon(&row[l::OUT0 + j]) } else { 0 })
+    };
+    let h = x.honest(&input);
+
+    // y_2 = y_1 * y_0 + a, an ordinary line, takes y_1 of the pass before.
+    let (y1, y2) = (x.line(BODY2, 8), x.line(BODY2, 9));
+    let old = result(&h, y1, x.pass2(0));
+    let mut r = bent(y2, fp, Some(old), None);
+    edit(&mut r, y2, fp, &[(sl::Q, x.pass2(0))]);
+    add("26a IS_PTR = 0, Q the frame of the pass before", x.claim(&r), &["constraint 29 of XALU"], BATCH);
+    // The same by a pointer the row says it has: its cell is a real pointer.
+    let to = x.pass1(2);
+    let (off, a) = (field(PA), field(SUM));
+    let sum = result(&h, x.line(BODY1, 1), to);
+    let mut r = bent(y2, fp, Some(sum), None);
+    let cells = [(sl::Q, to), (sl::OFF_P, off), (sl::IS_PTR, 1), (l::A_ADDR, a)];
+    edit(&mut r, y2, fp, &cells);
+    add("27a an ordinary line that reads through a pointer", x.claim(&r), &["fetch XALU bus"], BUS);
+
+    // The last line reads w through [-1]: the pointer read as another value.
+    let acc = x.line(BODY2, 62);
+    let away = x.pass1(0) - x.p.w as u64;
+    let r = bent(acc, fp, None, Some(away));
+    add("26b the pointer read as another", x.claim(&r), &["memory bus"], BUS);
+    // The line says it has no pointer: A at FP + w's offset, a cell of a later
+    // pass, with as many passes as that takes.
+    {
+        let there = fp + x.p.w as u64;
+        let m = 3 + (x.p.w / S2) as u64;
+        let more = Inputs::new(m, m);
+        let h = x.honest(&more);
+        let row = (0..h.rows[XALU].len())
+            .map(|k| h.rows[XALU].row(k))
+            .find(|row| canon(&(row[l::OUT_ADDR] + row[c::PC[XALU] + 1])) == there)
+            .expect("an extension-ALU cell of a later pass");
+        let v = std::array::from_fn(|j| if j < 3 { canon(&row[l::OUT0 + j]) } else { 0 });
+        // A lie in the carry reaches later passes' last lines only.
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == acc && s.fp == fp && s.slot == 0).then_some(v)
+        };
+        let mut r = x.bent(&more, Bend { read: Some(&read), ..Bend::default() });
+        edit(&mut r, acc, fp, &[(sl::Q, fp), (sl::OFF_P, 0), (sl::IS_PTR, 0)]);
+        add("27b IS_PTR = 0 on a line that has a pointer", x.claim(&r), &["fetch XALU bus"], BUS);
+    }
+    // Q reads w through its argument; now through its caller's pointer to a.
+    let first = x.line(Q, 0);
+    let a_cell = x.pass1(2);
+    let r = bent(first, x.q(1), None, Some(a_cell));
+    add("26c Q's pointer read as its caller's other one", x.claim(&r), &["memory bus"], BUS);
+    let mut r = r;
+    edit(&mut r, first, x.q(1), &[(sl::OFF_P, field(PA - HC))]);
+    add("27c OFF_P not the program's", x.claim(&r), &["fetch XALU bus"], BUS);
+    // The right pointer, another offset: main's sum in place of w.
+    let s_fin = result(&h, x.line(BODY1, 1), x.pass1(4));
+    let mut r = bent(acc, fp, Some(s_fin), None);
+    edit(&mut r, acc, fp, &[(l::A_ADDR, x.p.s_fin as u64)]);
+    add("27d another offset past the right pointer", x.claim(&r), &["fetch XALU bus"], BUS);
+
+    // 28. M is published as M + 1.
+    {
+        let site = x.line(MAIN, 12);
+        let read = |s: Site, _: u64, v: Option<Word>| {
+            (s.line == site).then(|| plus_one(v.expect("M")))
+        };
+        let r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let (m, v) = (FP0 + M as u64, input.m + 1);
+        let neg = canon(&(FE::zero() - FE::one()));
+        let mut pad = |name: &str, cells: &[(usize, u64)], breaks: &[&'static str]| {
+            let (k, mut t) = x.claim(&r);
+            for &(col, v) in cells {
+                t.tables[XALU][col][r.rows[XALU].len()] = FE::from(v);
+            }
+            add(name, (k, t), breaks, BATCH);
+        };
+        let fp = c::PC[XALU] + 1;
+        pad(
+            "28a padding XALU row, IS_PTR = -1",
+            &[(sl::IS_PTR, neg), (sl::Q, v), (fp, v), (sl::OFF_P, m - v)],
+            &["constraint 28 of XALU"],
+        );
+        pad(
+            "28b padding XALU row, IS_PTR = -1, Q not FP",
+            &[(sl::IS_PTR, neg), (sl::Q, v), (sl::OFF_P, m)],
+            &["constraint 28 of XALU", "constraint 29 of XALU"],
+        );
+        pad(
+            "14c padding XALU row with MULT = 1, slot",
+            &[(l::OUT_ADDR, m), (l::OUT0, v), (l::MULT, 1)],
+            &["constraint 27 of XALU"],
+        );
+        pad(
+            "15b padding XALU row, ADD = 1, MULADD = -1, slot",
+            &[(l::SEL_ADD, 1), (l::SEL_MULADD, neg), (l::A0, v), (l::OUT0, v), (l::C_ADDR, m), (l::C0, v)],
+            &["constraint 21 of XALU", "constraint 25 of XALU"],
+        );
+    }
+    // A real ordinary line that sends (FP + OFF_P, FP): in main's frame there is
+    // none, so body 1's sum offers its own frame's base as its hint.
+    {
+        let (line, at) = (x.line(BODY1, 1), x.pass1(1));
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == line && s.fp == at && s.slot == 1).then_some([at, 0, 0, 0])
+        };
+        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let neg = canon(&(FE::zero() - FE::one()));
+        edit(&mut r, line, at, &[(sl::IS_PTR, neg)]);
+        add("28c IS_PTR = -1 on a real line", x.claim(&r), &["fetch XALU bus"], BUS);
     }
     out
 }
@@ -1638,7 +1841,7 @@ fn every_wrong_trace_is_refused_on_the_card() {
 
 fn refuse_all(cap: u64) {
     let mut bad = vec![];
-    for f in forgeries(cap) {
+    for f in forgeries(cap).into_iter().chain(slot_forgeries(cap)) {
         let found = diagnose(&f.v, &f.t);
         let mut want: Vec<&str> = f.breaks.clone();
         want.sort_unstable();
@@ -1672,10 +1875,15 @@ fn refuse_all(cap: u64) {
 /// Such a cell must be one no rule reads: the list is checked by hand.
 #[test]
 fn cells_nothing_constrains() {
-    let rom = checked(CAP);
+    for slot in [false, true] {
+        sweep(&checked_with(CAP, slot));
+    }
+}
+
+fn sweep(rom: &Rom) {
     let input = Inputs::new(17, 9);
-    let v = verifier(CAP, &input.native());
-    let t = trace(&v, &run(&rom, &input.hints(), None).expect("an honest run"));
+    let v = key(rom, &input.native(), heights(CAP));
+    let t = trace(&v, &run(rom, &input.hints(), None).expect("an honest run"));
     let mut free: std::collections::BTreeMap<String, usize> = Default::default();
     for (chip, name) in NAMES.iter().enumerate() {
         let cols = &t.tables[chip];
@@ -1704,9 +1912,9 @@ fn cells_nothing_constrains() {
         padding.entry(chip).or_default().push(col);
     }
     for (k, n) in &real {
-        eprintln!("J3 FREE {k}: {n} rows");
+        eprintln!("J3 FREE {k}: {n} rows (slot {})", rom.slot);
     }
-    eprintln!("J3 FREE on padding rows: {padding:?}");
+    eprintln!("J3 FREE on padding rows (slot {}): {padding:?}", rom.slot);
     // By hand: a third operand that the operation does not use, and on control
     // rows the loop columns of a kind that has no loop token.
     for (k, _) in &real {
@@ -1739,11 +1947,14 @@ fn host_memory() -> String {
 #[ignore = "writes the extension ALU's zerocheck program to J3_ZC"]
 fn export_the_compiled_walk() {
     let dir = std::env::var("J3_ZC").expect("J3_ZC, a folder");
-    println!("J3 SELECT {}", air::export_xalu(&dir).expect("an export"));
+    for slot in [false, true] {
+        println!("J3 SELECT {}", air::export_xalu(&dir, slot).expect("an export"));
+    }
 }
 
-/// The machine against today's rows on the same work: `2^J3_LOG` extension-ALU
-/// rows, alternating, after a warm-up that is verified.
+/// The machine, without and with the pointer slot, against today's rows on the
+/// same work: `2^J3_LOG` extension-ALU rows, alternating, after a warm-up that
+/// is verified.
 #[test]
 #[ignore = "timing; run on a card box with --ignored --nocapture"]
 fn timing_against_plain() {
@@ -1751,73 +1962,54 @@ fn timing_against_plain() {
     let rounds = env("J3_ROUNDS", 3);
     let cap = cap_for(log);
     let start = std::time::Instant::now();
-    let rom = checked(cap);
     let input = Inputs::new(cap, cap);
     let words = input.native();
-    let r = run(&rom, &input.hints(), None).expect("an honest run");
-    assert_eq!(r.words, words, "the machine against the native values");
-    let v = key(&rom, &words, heights(cap));
-    let t = trace(&v, &r);
-    let (plain_cols, plain_logs) = plain(&r, &words);
     let plain_airs = air::plain_airs();
-    let plain_shapes: Vec<(usize, usize)> =
-        plain_cols.iter().zip(&plain_logs).map(|(c, &l)| (c.len(), l)).collect();
-    let plain_fixed = {
-        let mut f = vec![vec![]; plain_airs.len()];
-        *f.last_mut().expect("the expected words") = plain_cols[4].clone();
-        f
-    };
-    let plain_t = Trace { tables: plain_cols };
-    eprintln!("J3 TIME log={log} N=M={cap} built in {:.1} s", start.elapsed().as_secs_f64());
-
-    let (mut rows, mut cells) = (0usize, 0usize);
-    for (k, name) in NAMES.iter().enumerate() {
-        let n = r.rows[k].len();
-        rows += n;
-        eprintln!(
-            "J3 ROWS {name}: {n} real rows of 2^{}, {} columns, {} bus terms",
-            v.logs[k],
-            c::WIDTH[k],
-            v.interactions(k).len()
-        );
-    }
-    for (k, (w, l)) in v.shapes().into_iter().enumerate() {
-        cells += w << l;
-        if k >= CHIPS {
-            eprintln!("J3 ROWS {}: 2^{l}, {w} columns", table_name(k));
+    let mut plain_form: Option<(Trace, Vec<usize>)> = None;
+    let mut forms: Vec<(Key, Trace)> = vec![];
+    for slot in [false, true] {
+        let rom = checked_with(cap, slot);
+        let r = run(&rom, &input.hints(), None).expect("an honest run");
+        assert_eq!(r.words, words, "the machine against the native values");
+        let v = key(&rom, &words, heights(cap));
+        let t = trace(&v, &r);
+        let (tables, logs) = plain(&r, &words);
+        report(["J", "J+slot"][usize::from(slot)], &r, &v, &tables, &logs);
+        match &plain_form {
+            // One plain form for both: the slot changes where w is read, not the work.
+            Some((p, _)) => assert!(p.tables == tables),
+            None => plain_form = Some((Trace { tables }, logs)),
         }
+        forms.push((v, t));
     }
-    let plain_cells: usize = plain_shapes.iter().map(|&(w, l)| w << l).sum();
-    let extra = r.rows[CTRL].len() + r.rows[PTR].len() + r.rows[COPY].len();
+    let (plain_t, plain_logs) = plain_form.expect("the plain form");
+    let plain_shapes: Vec<(usize, usize)> =
+        plain_t.tables.iter().zip(&plain_logs).map(|(c, &l)| (c.len(), l)).collect();
+    let mut plain_fixed = vec![vec![]; plain_airs.len()];
+    plain_fixed[4] = plain_t.tables[4].clone();
     eprintln!(
-        "J3 ROWS total {rows} real, {cells} cells; plain {plain_cells} cells ({:.3}x); control, \
-         pointer and copy rows {extra} = {:.2} %",
-        cells as f64 / plain_cells as f64,
-        100.0 * extra as f64 / rows as f64
+        "J3 TIME log={log} N=M={cap} built in {:.1} s; {}",
+        start.elapsed().as_secs_f64(),
+        host_memory()
     );
-    eprintln!("J3 ROWS plain shapes {plain_shapes:?}");
-    drop(r);
-    eprintln!("J3 TIME before the first proof: {}", host_memory());
 
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-    let mut times: [Vec<[f64; 3]>; 2] = Default::default();
+    const ARMS: [&str; 3] = ["plain", "J", "J+slot"];
+    let mut times: [Vec<[f64; 3]>; 3] = Default::default();
     for round in 0..=rounds {
-        for form in 0..2 {
+        for (arm, name) in ARMS.iter().enumerate() {
             multilinear::gpu::reset_reserved_window();
-            let name = ["plain", "J"][form];
-            let (commit, prove, proved) = if form == 0 {
-                air::prove_tables(&plain_airs, &plain_shapes, &plain_t)
-            } else {
-                air::prove(&v, &t)
+            let (commit, prove, proved) = match arm {
+                0 => air::prove_tables(&plain_airs, &plain_shapes, &plain_t),
+                _ => air::prove(&forms[arm - 1].0, &forms[arm - 1].1),
             }
             .expect("a proof");
             let peak = gib(multilinear::gpu::reserved_window_peak());
             let checked = (round == 0).then(|| {
                 let s = std::time::Instant::now();
-                let res = if form == 0 {
-                    air::verify_tables(&plain_airs, &plain_shapes, &plain_fixed, &proved)
-                } else {
-                    air::verify(&v, &proved)
+                let res = match arm {
+                    0 => air::verify_tables(&plain_airs, &plain_shapes, &plain_fixed, &proved),
+                    _ => air::verify(&forms[arm - 1].0, &proved),
                 };
                 format!(" verified {res:?} in {:.2} s", s.elapsed().as_secs_f64())
             });
@@ -1830,18 +2022,45 @@ fn timing_against_plain() {
             );
             assert!(checked.is_none_or(|c| c.contains("Ok(())")), "the warm-up verifies");
             if round > 0 {
-                times[form].push([commit, prove, commit + prove]);
+                times[arm].push([commit, prove, commit + prove]);
             }
         }
     }
-    let median = |form: usize, k: usize| {
-        let mut v: Vec<f64> = times[form].iter().map(|t| t[k]).collect();
+    let median = |arm: usize, k: usize| {
+        let mut v: Vec<f64> = times[arm].iter().map(|t| t[k]).collect();
         v.sort_by(f64::total_cmp);
         v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
     };
-    let of = |k: usize| (median(0, k), median(1, k), median(1, k) / median(0, k));
     for (k, what) in ["commit", "prove", "total"].iter().enumerate() {
-        let (p, j, x) = of(k);
-        eprintln!("J3 MEDIAN log={log} {what}: plain {p:.3} J {j:.3} ({x:.3}x)");
+        let p = median(0, k);
+        let of = |arm: usize| format!("{:.3} ({:.3}x)", median(arm, k), median(arm, k) / p);
+        eprintln!("J3 MEDIAN log={log} {what}: plain {p:.3} J {} J+slot {}", of(1), of(2));
     }
+}
+
+/// Rows and cells by table, real and padded, against the plain form's.
+fn report(form: &str, r: &Run, v: &Key, plain: &[Vec<Vec<FE>>], plain_logs: &[usize]) {
+    let shapes = v.shapes();
+    let (mut rows, mut real) = (0usize, 0usize);
+    for (k, name) in NAMES.iter().enumerate() {
+        let (n, (w, l)) = (r.rows[k].len(), shapes[k]);
+        rows += n;
+        real += n * w;
+        eprintln!(
+            "J3 ROWS {form} {name}: {n} real rows of 2^{l}, {w} columns, {} bus terms",
+            v.interactions(k).len()
+        );
+    }
+    for (k, (w, l)) in shapes.iter().enumerate().skip(CHIPS) {
+        eprintln!("J3 ROWS {form} {}: 2^{l}, {w} columns", table_name(k));
+    }
+    let cells: usize = shapes.iter().map(|(w, l)| w << l).sum();
+    let plain_cells: usize = plain.iter().zip(plain_logs).map(|(c, &l)| c.len() << l).sum();
+    let extra: usize = [CTRL, PTR, COPY].iter().map(|&k| r.rows[k].len()).sum();
+    eprintln!(
+        "J3 ROWS {form} total: {rows} real rows, {real} real cells, {cells} cells with padding; plain \
+         {plain_cells} cells ({:.3}x); control, pointer and copy rows {extra} = {:.2} %",
+        cells as f64 / plain_cells as f64,
+        100.0 * extra as f64 / rows as f64
+    );
 }

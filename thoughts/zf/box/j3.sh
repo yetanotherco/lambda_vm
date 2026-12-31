@@ -2,7 +2,8 @@
 # J-3 on one card, from the root of a clean checkout of zf/exp-j3-jump.
 #   EXPECT_HEAD=<sha> [CARD=0] bash thoughts/zf/box/j3.sh
 # Builds once (with the experiment's extension-ALU walk compiled, as today's is), proves and verifies the
-# honest runs and the wrong traces on the card, then times 2^22 rows against today's rows, 2 jobs.
+# honest runs and the wrong traces on the card, then times 2^22 rows, without and with the pointer slot,
+# against today's rows, 2 jobs. The stop line of 1.25 is read on the form without the slot.
 # PATH and CUDA_HOME come from the caller or from /root/zf/j3/env.sh.
 set -euo pipefail
 W=/root/zf/j3; LG=$W/lg; mkdir -p "$LG"
@@ -19,13 +20,13 @@ idle() {
   [ "$used" -lt 500 ] && [ "$apps" -eq 0 ] || { echo "VERDICT: CARD $CARD BUSY ($used MiB, $apps apps)"; exit 9; }
 }
 
-# The walk: exported by `export_the_compiled_walk`, copied into this tree only, never committed there. One
+# The walks, without and with the pointer slot: exported by `export_the_compiled_walk`, copied into this tree only, never committed there. One
 # printed line a session says which programs run compiled (today's extension ALU: ad6cc8accf10244e).
 Z=crypto/math-cuda/zc_programs; C=crypto/math-cuda/src/argue_fused/compiled.rs
 git checkout -q -- "$Z" "$C"
 cp thoughts/zf/box/j3-zc/*.zc thoughts/zf/box/j3-zc/*.split "$Z/"
 cat thoughts/zf/box/j3-zc/SELECT >> "$Z/SELECT"
-key=$(cut -d' ' -f1 thoughts/zf/box/j3-zc/SELECT)
+key=$(cut -d' ' -f1 thoughts/zf/box/j3-zc/SELECT | tr '\n' ' ')
 python3 - "$C" <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
@@ -43,8 +44,8 @@ export CUDA_VISIBLE_DEVICES=$CARD
 nvidia-smi -i "$CARD" --query-gpu=name,power.limit,driver_version --format=csv,noheader
 
 mkdir -p "$W/zc"
-now=$(J3_ZC=$W/zc "$BIN" --exact lfm::jm::tests::export_the_compiled_walk --ignored --nocapture 2>/dev/null | grep -a -o "J3 SELECT [0-9a-f]*" | cut -d' ' -f3)
-[ "$now" = "$key" ] || { echo "VERDICT: THE WALK IS STALE ($now, not $key)"; exit 6; }
+now=$(J3_ZC=$W/zc "$BIN" --exact lfm::jm::tests::export_the_compiled_walk --ignored --nocapture 2>/dev/null | grep -a -o "J3 SELECT [0-9a-f]*" | cut -d' ' -f3 | tr '\n' ' ')
+[ "$now" = "$key" ] || { echo "VERDICT: THE WALKS ARE STALE ($now, not $key)"; exit 6; }
 
 free=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
 [ "$free" -ge "${NEED_GIB:=24}" ] || { echo "VERDICT: $free GiB OF HOST MEMORY FREE, NOT $NEED_GIB"; exit 9; }
@@ -63,4 +64,5 @@ for job in 1 2; do
   [ "$job" = 1 ] && { grep -a "^J3 ROWS" "$L"; grep -a "^J3 WALK" "$L" | sort | uniq -c; }
   grep -a "^J3 TIME\|^J3 MEDIAN" "$L"
 done
-echo "VERDICT: DONE · J against plain, total: $(grep -ah '^J3 MEDIAN.*total' "$LG"/time-?.log | grep -o '([0-9.]*x)' | tr '\n' ' ')· pre-registered 1.12 to 1.20, stop over 1.25"
+med=$(grep -ah '^J3 MEDIAN.*total' "$LG"/time-?.log | sed 's/^J3 MEDIAN log=22 total: //' | paste -sd'|' -)
+echo "VERDICT: DONE · total: $med · pre-registered for J 1.12 to 1.20 of plain, stop over 1.25"

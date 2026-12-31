@@ -27,7 +27,9 @@ use stark::multilinear_table::{CommittedTable, TableLayout, TableStatement};
 use stark::proof::options::ProofOptions;
 use stark::traits::AIR;
 
-use super::rom::{BALU, CHIPS, CONST, COPY, CTRL, FIELDS, HINT, NAMES, PTR, PUBLIC, Rom, XALU};
+use super::rom::{
+    BALU, CHIPS, CONST, COPY, CTRL, FIELDS, HINT, NAMES, PTR, PUBLIC, Rom, SLOT_FIELDS, XALU,
+};
 use crate::lfm::chips::{balu, const_, hint, public, xalu};
 use crate::lfm::wlfm::{WlfmRate, wlfm_config, wlfm_group_polys};
 use crate::multilinear_prove::{layout_of, stacks};
@@ -83,13 +85,23 @@ pub mod c {
     pub const WIDTH: [usize; 8] = [
         const_::cols::NUM_COLUMNS + 2,
         balu::cols::NUM_COLUMNS + 2,
-        xalu::cols::NUM_COLUMNS + 2,
+        slot::NUM,
         hint::cols::NUM_COLUMNS + 3,
         ptr::NUM,
         copy::NUM,
         public::cols::NUM_COLUMNS + 2,
         ctrl::NUM,
     ];
+
+    /// The extension ALU's pointer slot, after its PC and FP: operand A is read
+    /// at Q + its offset, Q a pointer from cell FP + OFF_P or FP itself. The
+    /// last columns, so a program without the slot drops them.
+    pub mod slot {
+        pub const Q: usize = super::xalu::cols::NUM_COLUMNS + 2;
+        pub const OFF_P: usize = Q + 1;
+        pub const IS_PTR: usize = Q + 2;
+        pub const NUM: usize = Q + 3;
+    }
 
     /// Writes a pointer, X + K, once per pointer checks how far it reaches.
     pub mod ptr {
@@ -157,7 +169,7 @@ pub enum Cs {
     /// Constants, hints and copies: the row's bit and its count.
     Word { real: usize, mult: usize },
     Balu,
-    Xalu,
+    Xalu { slot: bool },
     Ptr,
     Public,
     Ctrl,
@@ -186,7 +198,7 @@ fn sum<B: ConstraintBuilder<F, E>>(b: &B, first: usize, n: usize) -> B::Expr {
 impl ConstraintSet<F, E> for Cs {
     fn max_degree(&self) -> usize {
         match self {
-            Cs::Balu | Cs::Xalu | Cs::PlainXalu => 3,
+            Cs::Balu | Cs::Xalu { .. } | Cs::PlainXalu => 3,
             _ => 2,
         }
     }
@@ -206,13 +218,23 @@ impl ConstraintSet<F, E> for Cs {
                 let real = sum(b, l::SEL_ADD, l::NUM_SELECTORS);
                 gate(b, 6, real, &gates);
             }
-            Cs::Xalu => {
+            Cs::Xalu { slot } => {
                 use xalu::cols as l;
                 xalu::XaluConstraints.eval(b);
                 let mut gates: Vec<usize> = (0..l::NUM_SELECTORS).map(|i| l::SEL_ADD + i).collect();
                 gates.push(l::MULT);
                 let real = sum(b, l::SEL_ADD, l::NUM_SELECTORS);
-                gate(b, 7 * crate::tables::types::EXT_DEGREE, real, &gates);
+                let at = 7 * crate::tables::types::EXT_DEGREE;
+                gate(b, at, real.clone(), &gates);
+                if slot {
+                    use c::slot as s;
+                    // 28: no pointer on padding; 29: without one Q is FP.
+                    let at = at + gates.len();
+                    gate(b, at, real, &[s::IS_PTR]);
+                    let fp = b.main(0, c::PC[XALU] + 1);
+                    let e = (b.one() - b.main(0, s::IS_PTR)) * (b.main(0, s::Q) - fp);
+                    b.emit_base(at + 1, e);
+                }
             }
             Cs::Ptr => {
                 use c::ptr as l;
@@ -346,7 +368,7 @@ pub fn real_cols(chip: usize) -> Vec<usize> {
     }
 }
 
-fn chip_interactions(chip: usize) -> Vec<BusInteraction> {
+fn chip_interactions(chip: usize, slot: bool) -> Vec<BusInteraction> {
     let real = real_cols(chip);
     let fp = c::PC[chip] + 1;
     let zero = || lin(&[], 0);
@@ -364,7 +386,23 @@ fn chip_interactions(chip: usize) -> Vec<BusInteraction> {
         }
         XALU => {
             let mut v = framed(xalu::bus_interactions(), fp);
-            v.extend(row_terms(chip, &real, cols(0..xalu::cols::MULT)));
+            let mut fetched = cols(0..xalu::cols::MULT);
+            if slot {
+                use c::slot as s;
+                let a = v
+                    .iter_mut()
+                    .find(|i| i.bus_id == MEM && i.values[1] == col(xalu::cols::A0))
+                    .expect("operand A");
+                a.values[0] = lin(&[(1, s::Q), (1, xalu::cols::A_ADDR)], 0);
+                let cell = lin(&[(1, fp), (1, s::OFF_P)], 0);
+                v.push(BusInteraction::receiver(
+                    MEM,
+                    count(&[s::IS_PTR]),
+                    vec![cell, col(s::Q), zero(), zero(), zero()],
+                ));
+                fetched.extend([col(s::OFF_P), col(s::IS_PTR)]);
+            }
+            v.extend(row_terms(chip, &real, fetched));
             v
         }
         HINT => {
@@ -475,11 +513,11 @@ fn chip_interactions(chip: usize) -> Vec<BusInteraction> {
     }
 }
 
-fn chip_cs(chip: usize) -> Cs {
+fn chip_cs(chip: usize, slot: bool) -> Cs {
     match chip {
         CONST => Cs::Word { real: c::CONST_REAL, mult: const_::cols::MULT },
         BALU => Cs::Balu,
-        XALU => Cs::Xalu,
+        XALU => Cs::Xalu { slot },
         HINT => Cs::Word { real: c::HINT_REAL, mult: hint::cols::MULT },
         PTR => Cs::Ptr,
         COPY => Cs::Word { real: c::copy::IS_REAL, mult: c::copy::MULT },
@@ -517,6 +555,7 @@ pub struct Key {
     /// Per table, its leading columns the verifier evaluates itself.
     pub fixed: Vec<Vec<Vec<FE>>>,
     pub logs: Vec<usize>,
+    slot: bool,
 }
 
 fn log_of(rows: usize) -> usize {
@@ -535,20 +574,32 @@ fn columns(rows: Vec<Vec<u64>>, log: usize) -> Vec<Vec<FE>> {
         .collect()
 }
 
+/// The fields chip `k`'s program table holds.
+fn fields(k: usize, slot: bool) -> usize {
+    FIELDS[k] - if k == XALU && !slot { SLOT_FIELDS } else { 0 }
+}
+
+fn chip_air(k: usize, slot: bool) -> Air {
+    let width = if k == XALU && !slot { c::slot::Q } else { c::WIDTH[k] };
+    mk_air(NAMES[k], width, chip_interactions(k, slot), chip_cs(k, slot))
+}
+
 /// The verifier's key for `rom`, `expected` and the chips' heights.
 pub fn key(rom: &Rom, expected: &[Word], chip_logs: [usize; CHIPS]) -> Key {
-    let mut airs: Vec<Air> = (0..CHIPS)
-        .map(|k| mk_air(NAMES[k], c::WIDTH[k], chip_interactions(k), chip_cs(k)))
-        .collect();
+    let mut airs: Vec<Air> = (0..CHIPS).map(|k| chip_air(k, rom.slot)).collect();
     let mut logs = chip_logs.to_vec();
     let mut fixed: Vec<Vec<Vec<FE>>> = vec![vec![]; CHIPS];
     for k in 0..CHIPS {
         let rows: Vec<Vec<u64>> = rom.chips[k]
             .iter()
-            .map(|l| std::iter::once(l.line).chain(l.f.iter().copied()).collect())
+            .map(|l| {
+                let (held, left_out) = l.f.split_at(fields(k, rom.slot));
+                assert!(left_out.iter().all(|&v| v == 0), "a pointer slot this program has not");
+                std::iter::once(l.line).chain(held.iter().copied()).collect()
+            })
             .collect();
         let log = log_of(rows.len());
-        let w = 1 + FIELDS[k];
+        let w = 1 + fields(k, rom.slot);
         let send = BusInteraction::sender(FETCH + k as u64, count(&[w]), cols(0..w));
         airs.push(mk_air("ROM", w + 1, vec![send], Cs::Empty));
         fixed.push(columns(rows, log));
@@ -580,7 +631,7 @@ pub fn key(rom: &Rom, expected: &[Word], chip_logs: [usize; CHIPS]) -> Key {
     rows.resize(1 << log, vec![0; 6]);
     fixed.push(columns(rows, log));
     logs.push(log);
-    Key { airs, fixed, logs }
+    Key { airs, fixed, logs, slot: rom.slot }
 }
 
 /// A trace: every table's columns, in [`Key`]'s order.
@@ -609,7 +660,7 @@ impl Key {
         let read = |bump: bool| {
             let at = |j: usize| row(j) + if bump && j == k { FE::one() } else { FE::zero() };
             let mut e = RowEval { row: &at, out: vec![] };
-            chip_cs(t).eval(&mut e);
+            chip_cs(t, self.slot).eval(&mut e);
             let mut net: BTreeMap<(u64, Vec<u64>), FE> = BTreeMap::new();
             for i in self.interactions(t) {
                 let m = times(&i.multiplicity, &at);
@@ -850,7 +901,7 @@ pub fn diagnose(key: &Key, trace: &Trace) -> Vec<String> {
                 bad.push(format!("fixed column {k} of {}", table_name(t)));
             }
         }
-        let cs = if t < CHIPS { chip_cs(t) } else { Cs::Empty };
+        let cs = if t < CHIPS { chip_cs(t, key.slot) } else { Cs::Empty };
         for r in 0..1usize << key.logs[t] {
             let row = |k: usize| cols[k][r];
             if t < CHIPS {
@@ -922,7 +973,7 @@ pub fn transpose(rows: &[FE], width: usize, log: usize) -> Vec<Vec<FE>> {
 /// Writes the extension ALU's zerocheck program (`crypto/math-cuda/zc_programs`)
 /// and returns its SELECT line: today's extension ALU runs a compiled walk, so
 /// the two forms compare only when this one does too.
-pub fn export_xalu(dir: &str) -> Result<String, String> {
+pub fn export_xalu(dir: &str, slot: bool) -> Result<String, String> {
     use multilinear::gpu_fused::{LoweredFused, lower_fused, lower_fused_grid_split};
     use std::fmt::Write as _;
     let text = |e: &dyn std::fmt::Debug| format!("{e:?}");
@@ -947,8 +998,8 @@ pub fn export_xalu(dir: &str) -> Result<String, String> {
         std::fs::write(format!("{dir}/{h:016x}.zc"), out).map_err(|e| text(&e))?;
         Ok(format!("{h:016x}"))
     };
-    let air = mk_air(NAMES[XALU], c::WIDTH[XALU], chip_interactions(XALU), Cs::Xalu);
-    let layout = layout_of(&air, c::WIDTH[XALU], 4).map_err(|e| text(&e))?;
+    let air = chip_air(XALU, slot);
+    let layout = layout_of(&air, air.trace_layout().0, 4).map_err(|e| text(&e))?;
     let shape = layout.shape();
     let constraints = multilinear::fused::Constraints::<F>::from_extension(
         &shape.steps_as_ops(),
@@ -967,5 +1018,6 @@ pub fn export_xalu(dir: &str) -> Result<String, String> {
         }
         None => "gr",
     };
-    Ok(format!("{k} {flags}  # J3 XALU  ({} steps, scratch)", full.nodes.len() / 2))
+    let name = if slot { "J3 XALU with the slot" } else { "J3 XALU" };
+    Ok(format!("{k} {flags}  # {name}  ({} steps, scratch)", full.nodes.len() / 2))
 }

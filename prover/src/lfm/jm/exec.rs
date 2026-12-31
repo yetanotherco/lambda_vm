@@ -16,7 +16,7 @@ use super::air::{
     transpose, value,
 };
 use super::rom::{
-    ADD, CHIPS, CONST, COPY, CTRL, DIV, FIELDS, HINT, MUL, MULADD, MULBASE, Op, PUBLIC, Rom,
+    ADD, CHIPS, CONST, COPY, CTRL, DIV, HINT, MUL, MULADD, MULBASE, Op, PUBLIC, Rom,
     SUB, XALU, field,
 };
 use crate::lfm::chips::{balu, const_, hint, public, xalu};
@@ -81,6 +81,9 @@ pub struct Site {
     pub fp: u64,
     pub slot: usize,
 }
+
+/// [`Site::slot`] of an extension-ALU line's pointer.
+pub const POINTER: usize = 3;
 
 type ReadBend<'a> = dyn Fn(Site, u64, Option<Word>) -> Option<Word> + 'a;
 type LoopBend<'a> = dyn Fn(u64, u64) -> Option<(Vec<u64>, u64)> + 'a;
@@ -207,8 +210,17 @@ impl Machine<'_> {
                 use balu::cols as l;
                 set.extend([(l::A, canon(&x)), (l::B, canon(&y)), (l::C, canon(&z)), (l::OUT, v)]);
             }
-            Op::Xalu { op, a, b, c: cc, out } => {
-                let x = self.read(line, fp, 0, plus(fp, a))?;
+            Op::Xalu { op, a, b, c: cc, out } | Op::XaluAt { op, a, b, c: cc, out, .. } => {
+                use c::slot as s;
+                // The last two fields have their columns after PC and FP.
+                set.truncate(xalu::cols::MULT);
+                let mut q = fp;
+                if let Some((p, _)) = self.ops[line as usize].and_then(|op| op.through()) {
+                    q = self.base(line, fp, POINTER, plus(fp, p))?;
+                    set.extend([(s::OFF_P, field(p)), (s::IS_PTR, 1)]);
+                }
+                set.push((s::Q, q));
+                let x = self.read(line, fp, 0, plus(q, a))?;
                 let y = self.read(line, fp, 1, plus(fp, b))?;
                 let mut z = [0; 4];
                 if op == MULADD {
@@ -356,6 +368,10 @@ pub fn trace(prover: &Key, run: &Run) -> Trace {
         .map(|(k, r)| transpose(&r.data, r.width, prover.logs[k]))
         .collect();
     let shapes = prover.shapes();
+    for (t, (w, _)) in tables.iter_mut().zip(&shapes) {
+        // A program without the pointer slot has not its columns.
+        t.truncate(*w);
+    }
     for t in CHIPS..air::TABLES {
         let mut cols = prover.fixed[t].clone();
         cols.resize(shapes[t].0, vec![FE::zero(); 1 << shapes[t].1]);
@@ -431,7 +447,7 @@ pub fn settle(key: &Key, trace: &mut Trace) {
             .find(|i| i.bus_id == FETCH + t as u64)
             .expect("every chip fetches");
         let rom = &trace.tables[ROM_AT + t];
-        let w = FIELDS[t] + 1;
+        let w = rom.len() - 1;
         let mut lines: HashMap<u64, usize> = HashMap::new();
         for r in 0..rom[0].len() {
             lines.entry(canon(&rom[0][r])).or_insert(r);
@@ -494,6 +510,10 @@ pub fn plain(run: &Run, words: &[Word]) -> (Vec<Vec<Vec<FE>>>, Vec<usize>) {
             out.extend_from_slice(&row[..width]);
             for &k in reads {
                 out[at + k] = home(abs(row, chip, k));
+            }
+            if chip == XALU {
+                use xalu::cols::A_ADDR;
+                out[at + A_ADDR] = home(canon(&(row[A_ADDR] + row[c::slot::Q])));
             }
             if let Some(k) = write {
                 out[at + k] = FE::from(abs(row, chip, k));

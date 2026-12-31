@@ -22,8 +22,10 @@ pub const CTRL: usize = 7;
 pub const CHIPS: usize = 8;
 pub const NAMES: [&str; CHIPS] =
     ["CONST", "BALU", "XALU", "HINT", "PTR", "COPY", "PUBLIC", "CTRL"];
-/// Instruction fields a chip fetches, past the line number.
-pub const FIELDS: [usize; CHIPS] = [5, 9, 10, 1, 5, 3, 2, 9];
+/// Instruction fields a chip fetches, past the line number. The extension
+/// ALU's last two are its pointer slot's; a program without one leaves them out.
+pub const FIELDS: [usize; CHIPS] = [5, 9, 12, 1, 5, 3, 2, 9];
+pub const SLOT_FIELDS: usize = 2;
 
 pub const ADD: usize = 0;
 pub const SUB: usize = 1;
@@ -43,6 +45,8 @@ pub enum Op {
     Const { out: Off, v: [u64; 4] },
     Balu { op: usize, a: Off, b: Off, c: Off, out: Off },
     Xalu { op: usize, a: Off, b: Off, c: Off, out: Off },
+    /// The same with operand `a` read past the pointer that cell `p` holds.
+    XaluAt { op: usize, p: Off, a: Off, b: Off, c: Off, out: Off },
     Hint { out: Off },
     /// Writes `X + k`, a pointer for reads at offsets `0 ..= hi`. X is the value
     /// of cell `r`, or the frame's own base when `None`.
@@ -101,6 +105,8 @@ pub struct Rom {
     pub routines: Vec<Routine>,
     pub main: usize,
     pub fp0: u64,
+    /// Whether the extension ALU has its pointer slot.
+    pub slot: bool,
 }
 
 /// The Goldilocks prime.
@@ -126,7 +132,11 @@ impl Op {
             ),
             Op::Xalu { op, a, b, c, out } => (
                 XALU,
-                [a, b, c, out].map(field).into_iter().chain(sel(6, op)).collect(),
+                [a, b, c, out].map(field).into_iter().chain(sel(6, op)).chain([0, 0]).collect(),
+            ),
+            Op::XaluAt { op, p, a, b, c, out } => (
+                XALU,
+                [a, b, c, out].map(field).into_iter().chain(sel(6, op)).chain([field(p), 1]).collect(),
             ),
             Op::Hint { out } => (HINT, vec![field(out)]),
             Op::Ptr { r, k, hi, w } => (
@@ -157,7 +167,14 @@ impl Op {
         let op = match chip {
             CONST => Op::Const { out: o(0), v: [f[1], f[2], f[3], f[4]] },
             BALU => Op::Balu { op: hot(&f[4..])?, a: o(0), b: o(1), c: o(2), out: o(3) },
-            XALU => Op::Xalu { op: hot(&f[4..])?, a: o(0), b: o(1), c: o(2), out: o(3) },
+            XALU => {
+                let (op, a, b, c, out) = (hot(&f[4..10])?, o(0), o(1), o(2), o(3));
+                if f[11] == 1 {
+                    Op::XaluAt { op, p: o(10), a, b, c, out }
+                } else {
+                    Op::Xalu { op, a, b, c, out }
+                }
+            }
             HINT => Op::Hint { out: o(0) },
             PTR => Op::Ptr { r: (f[4] == 1).then(|| o(0)), k: o(2), hi: o(3), w: o(1) },
             COPY => Op::Copy { p: o(0), a: o(1), w: o(2) },
@@ -174,7 +191,7 @@ impl Op {
             },
             _ => return None,
         };
-        let unused_c = matches!(op, Op::Balu { op, c, .. } | Op::Xalu { op, c, .. }
+        let unused_c = matches!(op, Op::Balu { op, c, .. } | Op::Xalu { op, c, .. } | Op::XaluAt { op, c, .. }
             if op != MULADD && c != 0);
         (!unused_c && op.encode() == (chip, f.to_vec())).then_some(op)
     }
@@ -186,10 +203,21 @@ impl Op {
             Op::Balu { op, a, b, c, .. } | Op::Xalu { op, a, b, c, .. } => {
                 if op == MULADD { vec![a, b, c] } else { vec![a, b] }
             }
+            Op::XaluAt { op, p, b, c, .. } => {
+                if op == MULADD { vec![p, b, c] } else { vec![p, b] }
+            }
             Op::Ptr { r, .. } => r.into_iter().collect(),
             Op::Copy { p, .. } => vec![p],
             Op::Public { a, .. } => vec![a],
             Op::Loop { n, .. } => vec![n],
+        }
+    }
+
+    /// The pointer cell this line reads through, and the offset past it.
+    pub fn through(&self) -> Option<(Off, Off)> {
+        match *self {
+            Op::Copy { p, a, .. } | Op::XaluAt { p, a, .. } => Some((p, a)),
+            _ => None,
         }
     }
 
@@ -199,6 +227,7 @@ impl Op {
             Op::Const { out, .. }
             | Op::Balu { out, .. }
             | Op::Xalu { out, .. }
+            | Op::XaluAt { out, .. }
             | Op::Hint { out } => vec![out],
             Op::Ptr { w, .. } | Op::Copy { w, .. } => vec![w],
             Op::Public { .. } | Op::Call { .. } => vec![],
@@ -270,7 +299,8 @@ pub fn layout(sources: &[Source], fp0: u64) -> Rom {
     for c in &mut chips {
         c.sort_by_key(|l| l.line);
     }
-    Rom { chips, routines, main: 0, fp0 }
+    let slot = sources.iter().flat_map(|s| &s.lines).any(|l| matches!(l, Src::I(Op::XaluAt { .. })));
+    Rom { chips, routines, main: 0, fp0, slot }
 }
 
 /// Why a program is refused.
@@ -441,6 +471,9 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
     for (chip, rows) in rom.chips.iter().enumerate() {
         for row in rows {
             let op = Op::decode(chip, &row.f).ok_or(RomError::Malformed { line: row.line })?;
+            if matches!(op, Op::XaluAt { .. }) && !rom.slot {
+                return Err(RomError::Malformed { line: row.line });
+            }
             if ops.insert(row.line, op).is_some() {
                 return Err(RomError::LineTwice { line: row.line });
             }
@@ -593,15 +626,15 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
                     return Err(RomError::ReadNotBelowWrite { line, off });
                 }
                 let cells = c.resolve(r, off).ok_or(RomError::NoWriter { line, off })?;
-                if let Op::Copy { a, .. } = op {
-                    for &cell in &cells {
-                        match c.reach(cell, a, line)? {
-                            Some(cells) => note(cells),
-                            None => computed = true,
-                        }
+                note(cells);
+            }
+            if let Some((p, a)) = op.through() {
+                for cell in c.resolve(r, p).ok_or(RomError::NoWriter { line, off: p })? {
+                    match c.reach(cell, a, line)? {
+                        Some(cells) => note(cells),
+                        None => computed = true,
                     }
                 }
-                note(cells);
             }
             if let Op::Ptr { r: base, k, hi, w } = op {
                 let small = |v: Off| i128::from(v).abs() < ADDR_LIMIT;
@@ -618,8 +651,12 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
     }
     for r in 0..n {
         for (line, op) in c.lines(r) {
-            let Op::Xalu { op: DIV, a, out, .. } = op else { continue };
-            let constant = c.writes[r].get(&a).is_some_and(
+            let (numerator, out) = match op {
+                Op::Xalu { op: DIV, a, out, .. } => (c.writes[r].get(&a), out),
+                Op::XaluAt { op: DIV, out, .. } => (None, out),
+                _ => continue,
+            };
+            let constant = numerator.is_some_and(
                 |l| matches!(c.ops[l], Op::Const { v, .. } if v.iter().any(|&x| x != 0)),
             );
             if !constant && (computed || read.contains(&(r, out))) {
