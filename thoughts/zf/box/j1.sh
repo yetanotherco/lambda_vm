@@ -2,7 +2,7 @@
 # J-1 on card 0. j1.sh build | j1.sh run <control|all> <block> [forge]
 # Env: EXPECT_HEAD (the sha the tree must be at), J1_ELF, J1_IN (a folder with input_<block>.bin).
 set -euo pipefail
-W=/root/zf/j1; SRC=$W/src; LG=$W/lg; mkdir -p "$LG" "$W/bin" "$W/out"
+SELF=$(readlink -f "$0"); W=/root/zf/j1; SRC=$W/src; LG=$W/lg; mkdir -p "$LG" "$W/bin" "$W/out"
 . "$W/env.sh"                       # PATH and CUDA_HOME of this box, written by hand at set-up
 export CUDA_VISIBLE_DEVICES=0 CARGO_TARGET_DIR=$W/tgt CARGO_INCREMENTAL=0
 [ "$(git -C "$SRC" rev-parse HEAD)" = "${EXPECT_HEAD:?}" ] || { echo "VERDICT: WRONG HEAD"; exit 8; }
@@ -28,14 +28,14 @@ build)
   touch crypto/math-cuda/build.rs
   cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-2.log" 2>&1 || { tail -30 "$LG/build-2.log"; echo "VERDICT: BUILD 2 FAILED"; exit 6; }
   cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1"
-  "$0" package; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
+  "$SELF" package; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
   ;;
 again)
   # A change of the harness alone: the programs of the last `build` stay in the tree.
   cd "$SRC"; [ "$(grep -c scratch crypto/math-cuda/zc_programs/SELECT)" -eq 4 ] || { echo "VERDICT: NO PROGRAMS"; exit 6; }
   cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-3.log" 2>&1 || { tail -30 "$LG/build-3.log"; echo "VERDICT: BUILD 3 FAILED"; exit 6; }
   cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1.new" && mv "$W/bin/cli-j1.new" "$W/bin/cli-j1"
-  "$0" package; echo "VERDICT: BUILT"
+  "$SELF" package; echo "VERDICT: BUILT"
   ;;
 package)
   rm -rf "$W/pkg"; mkdir -p "$W/pkg"
