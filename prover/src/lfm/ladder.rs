@@ -657,7 +657,7 @@ fn two_card_rare_sizes() {
 /// wrap of [`MOST_ROWS`], need a fifth level even beside the smallest wrap.
 #[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
 #[test]
-#[ignore = "builds the two largest wraps: about 73 GB, some minutes"]
+#[ignore = "builds two wraps past the list: about 88 GB, some minutes"]
 fn sizes_past_the_two_card_list_join_nothing() {
     use super::cluster_levels::{WList, WPlanBits, leaf_of_rows, w_release_wrap};
     use super::designb_tier::tier_rows;
