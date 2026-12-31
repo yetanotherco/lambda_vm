@@ -3207,6 +3207,7 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
 {
+    let _phase = math::opcount::phase(math::opcount::p::CONSTRAINT);
     let n = statements.len();
     let beta = beta.clone();
     if local.is_some_and(|local| !local.fits(n)) {
@@ -3314,6 +3315,7 @@ where
     }
 
     // ── Rd ────────────────────────────────────────────────────────────────
+    let _reduce_phase = math::opcount::phase(math::opcount::p::REDUCE);
     let mut reduced_claims = Vec::with_capacity(n);
     for (t, statement) in statements.iter().enumerate() {
         let at = &point[..statement.num_vars];
@@ -3373,6 +3375,7 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
 {
+    let _phase = math::opcount::phase(math::opcount::p::LADDER);
     if bus_outputs.len() != plan.trees() || gkr.len() != plan.bins.len() {
         return Err(MlError::ArgueShapeMismatch { part: "bins" });
     }

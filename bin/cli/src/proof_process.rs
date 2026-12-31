@@ -1,5 +1,46 @@
+#[cfg(not(feature = "op-count"))]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// EXPERIMENT: the system's allocator (which DHAT reads), its bytes counted.
+#[cfg(feature = "op-count")]
+#[global_allocator]
+static ALLOC: counting::Counting = counting::Counting;
+
+#[cfg(feature = "op-count")]
+mod counting {
+    use math::opcount::MEM;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    pub struct Counting;
+
+    fn took(n: usize) {
+        MEM[0].fetch_add(n as u64, Relaxed);
+        let live = MEM[1].fetch_add(n as u64, Relaxed) + n as u64;
+        MEM[2].fetch_max(live, Relaxed);
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            took(l.size());
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            took(l.size());
+            unsafe { System.alloc_zeroed(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            MEM[1].fetch_sub(l.size() as u64, Relaxed);
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            took(n);
+            MEM[1].fetch_sub(l.size() as u64, Relaxed);
+            unsafe { System.realloc(p, l, n) }
+        }
+    }
+}
 
 // jemalloc, never purging.
 //

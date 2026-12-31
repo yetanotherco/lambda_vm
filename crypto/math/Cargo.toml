@@ -43,6 +43,8 @@ parallel = ["dep:rayon"]
 lambdaworks-serde-binary = ["dep:serde", "alloc"]
 proptest = ["dep:proptest"]
 instruments = []
+# EXPERIMENT: operation counts (`opcount`).
+op-count = ["std"]
 test-utils = []
 rkyv = ["dep:rkyv"]
 

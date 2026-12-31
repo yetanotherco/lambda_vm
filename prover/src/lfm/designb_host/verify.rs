@@ -2108,6 +2108,7 @@ fn b3l_values(
 ) -> Result<Vec<(usize, Vec<FEE>)>, String> {
     let c = compiler::chip::B3L;
     let (chunks, total) = b3l_chunks(entries, bodies, w)?;
+    math::opcount::add(math::opcount::k::B3L_ROWS, total as u64);
     if total != real {
         return Err(format!(
             "design B verify: the leaves hold {total} B3L rows, the chip {real}"
@@ -2555,6 +2556,7 @@ pub(crate) fn level1_values(
     }
     stamps.paged = t.elapsed().as_secs_f64();
 
+    let _b3l_phase = math::opcount::phase(math::opcount::p::L1_B3L);
     // The frame's weights: the B3L chip's tables (emission order) and the fixed tables.
     let frame = LevelFrame::new(trows.clone(), &a.counts, points, rows.real, b3_lean)
         .map_err(|r| r.text())?;
@@ -2604,6 +2606,7 @@ pub(crate) fn level1_values(
     }
     stamps.b3l = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
+    let _fixed_phase = math::opcount::phase(math::opcount::p::L1_FIXED);
     for (t, v) in fixed_sums(&frame).map_err(|r| r.text())? {
         if let Some(k) = point_of[t] {
             values[k] = Some(v);

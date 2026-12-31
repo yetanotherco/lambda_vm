@@ -143,9 +143,15 @@ where
         .map(|q| tree.position(q, depth))
         .zip(hashes)
         .collect();
+    let _phase = math::opcount::phase(math::opcount::p::Q_PATH);
+    let before = nodes.len();
     if !verify_frontier::<Backend<C>>(root, depth, openings, nodes) {
         return Err(Error::FrontierRejected { depth });
     }
+    math::opcount::add(
+        math::opcount::k::NODES,
+        ((before - nodes.len()) * size_of::<Commitment>()) as u64,
+    );
     Ok(())
 }
 
@@ -166,6 +172,14 @@ where
             expected: positions.len(),
             got: openings.len(),
         });
+    }
+    let _phase = math::opcount::phase(math::opcount::p::Q_LEAF);
+    math::opcount::add(math::opcount::k::LEAVES, openings.len() as u64);
+    for opening in openings {
+        math::opcount::add(
+            math::opcount::k::OPENED,
+            size_of_val(opening.values.as_slice()) as u64,
+        );
     }
     let hashes = (openings.iter())
         .map(|opening| Backend::<C>::hash_data(&opening.values))
@@ -221,6 +235,7 @@ where
     F: IsField,
     T: IsTranscript<F>,
 {
+    let _phase = math::opcount::phase(math::opcount::p::Q_SAMPLE);
     (0..num_queries)
         .map(|_| transcript.sample_u64(bound as u64) as usize)
         .collect()
@@ -539,7 +554,15 @@ where
         )),
         Some(nodes) => {
             let mut hashes = [Vec::new(), Vec::new()];
+            let _phase = math::opcount::phase(math::opcount::p::Q_LEAF);
             for leaves in &proof.current {
+                for leaf in leaves {
+                    math::opcount::hit(math::opcount::k::LEAVES);
+                    math::opcount::add(
+                        math::opcount::k::OPENED,
+                        size_of_val(leaf.values.as_slice()) as u64,
+                    );
+                }
                 let [main, fixed] = leaves.as_slice() else {
                     return Err(Error::JointPrefix("expected one leaf from each tree"));
                 };
@@ -562,6 +585,7 @@ where
             None
         }
     };
+    let _phase = math::opcount::phase(math::opcount::p::Q_FOLD);
     for (i, (&q, leaves)) in queries.iter().zip(&proof.current).enumerate() {
         let [main, fixed] = leaves.as_slice() else {
             return Err(Error::JointPrefix("expected one leaf from each tree"));

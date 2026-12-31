@@ -113,6 +113,7 @@ pub(crate) fn armed() -> bool {
 /// Stamps `step` at `secs` on this thread's armed recorder, if any, with the
 /// process's memory read now.
 pub(crate) fn stamp(step: &str, secs: f64) {
+    math::opcount::lap(step);
     if !armed() {
         return;
     }

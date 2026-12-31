@@ -47,6 +47,8 @@ nvtx = ["cuda", "instruments", "stark/nvtx"]
 profile-markers = ["stark/profile-markers"]
 # Host-only verification hash counters (see `crypto::hash_metrics`).
 hash-metrics = ["crypto/hash-metrics"]
+# EXPERIMENT: the operations of one verify, by kind and phase (`math::opcount`).
+op-count = ["hash-metrics", "math/op-count"]
 # TEST ONLY: the prover crate's own unit-test binary proves and verifies at a low
 # security target (32 bits, grinds of at most 8 bits; `security_posture`). It
 # has no effect on any other build: the posture is gated on `cfg(test)` as well,

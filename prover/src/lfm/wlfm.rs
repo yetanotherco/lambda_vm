@@ -6955,6 +6955,7 @@ fn verify_block_under(
     {
         return Err("the terminal block check needs its fixed-prefix opening".into());
     }
+    let _phase = math::opcount::phase(math::opcount::p::STATEMENT);
     let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, claimed);
     // What the tables owe: the `LfmPublic` balance of the claimed words, at the

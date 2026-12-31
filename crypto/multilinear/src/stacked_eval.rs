@@ -1928,6 +1928,7 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
 {
+    let _phase = math::opcount::phase(math::opcount::p::BATCH);
     let [proof] = proof.polys.as_slice() else {
         return Err(Error::JointPrefix("expected one opening chain"));
     };

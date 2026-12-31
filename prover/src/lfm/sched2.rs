@@ -492,6 +492,7 @@ impl Sh {
     /// position mod 4), then the length. It keys only this process's leaf caches (the digest
     /// map and a part's local map), never a file: a hit is still a whole-stream compare.
     fn digest(&self) -> u128 {
+        math::opcount::add(math::opcount::k::STREAM_WORDS, self.s.len() as u64);
         const K: [u64; 4] = [
             0x9E37_79B9_7F4A_7C15,
             0xD6E8_FEB8_6659_FD93,
@@ -4511,6 +4512,7 @@ fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
         MacroPart::Record => "lambda-vm DBMAC006 record",
     });
     for p in pieces {
+        math::opcount::add(math::opcount::k::FILE_BYTES, p.len() as u64);
         h.update(p);
     }
     *h.finalize().as_bytes()

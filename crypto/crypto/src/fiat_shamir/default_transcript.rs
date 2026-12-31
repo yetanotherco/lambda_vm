@@ -119,6 +119,8 @@ where
     /// Invalidate the buffer so a later buffered draw cannot reuse bytes from
     /// before this squeeze.
     pub fn sample(&mut self) -> [u8; 32] {
+        let _sponge = math::opcount::sponge();
+        math::opcount::hit(math::opcount::k::SQUEEZES);
         // ★ Hash-agnostic, and deliberately here rather than inside a digest:
         // a counter that lives in keccak reads ZERO for an algebraic
         // transcript, which is indistinguishable from "no transcript ran".
@@ -209,6 +211,8 @@ where
     FieldElement<F>: AsBytes,
 {
     fn append_bytes(&mut self, new_bytes: &[u8]) {
+        let _sponge = math::opcount::sponge();
+        math::opcount::add(math::opcount::k::ABSORBED, new_bytes.len() as u64);
         // Absorbing new input invalidates any buffered squeeze output: a
         // subsequent challenge must depend on this input, so drop the bytes
         // squeezed before it.
@@ -225,6 +229,7 @@ where
     }
 
     fn append_field_element(&mut self, element: &FieldElement<F>) {
+        let _sponge = math::opcount::sponge();
         // Stream bytes into the sponge with the same invalidation as `append_bytes`.
         // Count each sponge update: a serializer may write one element in several pieces.
         self.out_pos = SQUEEZE_LEN;
@@ -245,6 +250,7 @@ where
                 }
                 *window += b.len();
             }
+            math::opcount::add(math::opcount::k::ABSORBED, b.len() as u64);
             hasher.update(b);
         });
     }
@@ -260,6 +266,7 @@ where
     }
 
     fn state(&self) -> [u8; 32] {
+        let _sponge = math::opcount::sponge();
         // Count clone finalization separately from squeezing. It neither resets nor
         // advances the chain, so a counter on `sample` would miss it.
         crate::hash_metrics::count_transcript_state::<T::Digest>();
@@ -267,6 +274,7 @@ where
     }
 
     fn binding_state(&self) -> alloc::vec::Vec<u8> {
+        let _sponge = math::opcount::sponge();
         crate::hash_metrics::count_transcript_state::<T::Digest>();
         T::binding_state(&self.hasher)
     }

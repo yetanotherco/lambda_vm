@@ -231,6 +231,7 @@ mod imp {
     pub fn count_finalize(nbytes: usize) {
         TOTAL.fetch_add(1, Ordering::Relaxed);
         PERMS.fetch_add((nbytes / RATE + 1) as u64, Ordering::Relaxed);
+        math::opcount::add(math::opcount::k::KECCAK_F, (nbytes / RATE + 1) as u64);
     }
 
     /// A keccak absorb (`Update::update`) of `nbytes` — the guest's dominant

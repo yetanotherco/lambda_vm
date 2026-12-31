@@ -77,6 +77,7 @@ impl IsField for GoldilocksField {
     /// with a predicted-not-taken branch for the exceedingly rare double overflow.
     #[inline(always)]
     fn add(a: &u64, b: &u64) -> u64 {
+        crate::opcount::hit(crate::opcount::k::BASE_ADD);
         let (sum, over) = a.overflowing_add(*b);
         let (mut sum, over) = sum.overflowing_add((over as u64) * EPSILON);
         if over {
@@ -96,6 +97,7 @@ impl IsField for GoldilocksField {
     /// Subtraction with branch hint for rare double-underflow.
     #[inline(always)]
     fn sub(a: &u64, b: &u64) -> u64 {
+        crate::opcount::hit(crate::opcount::k::BASE_SUB);
         let (diff, under) = a.overflowing_sub(*b);
         let (mut diff, under) = diff.overflowing_sub((under as u64) * EPSILON);
         if under {
@@ -116,6 +118,7 @@ impl IsField for GoldilocksField {
     /// LLVM generates optimal MUL+UMULH code on ARM64.
     #[inline(always)]
     fn mul(a: &u64, b: &u64) -> u64 {
+        crate::opcount::hit(crate::opcount::k::BASE_MUL);
         let product = (*a as u128) * (*b as u128);
         reduce128(product)
     }
@@ -123,6 +126,7 @@ impl IsField for GoldilocksField {
     /// Squaring using 128-bit intermediate and fast reduction.
     #[inline(always)]
     fn square(a: &u64) -> u64 {
+        crate::opcount::hit(crate::opcount::k::BASE_MUL);
         let a_val = *a;
         let product = (a_val as u128) * (a_val as u128);
         reduce128(product)
@@ -131,6 +135,7 @@ impl IsField for GoldilocksField {
     /// Negation: -a = p - a (or 0 if a = 0)
     #[inline(always)]
     fn neg(a: &u64) -> u64 {
+        crate::opcount::hit(crate::opcount::k::BASE_NEG);
         let canonical = Self::canonical(a);
         if canonical == 0 {
             0
@@ -141,6 +146,7 @@ impl IsField for GoldilocksField {
 
     /// Multiplicative inverse using Fermat's little theorem: a^(-1) = a^(p-2)
     fn inv(a: &u64) -> Result<u64, FieldError> {
+        crate::opcount::hit(crate::opcount::k::BASE_INV);
         let canonical = Self::canonical(a);
         if canonical == 0 {
             return Err(FieldError::InvZeroError);

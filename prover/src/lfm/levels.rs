@@ -4788,6 +4788,8 @@ fn verify_levels_with_points(
             super::last_level::check_block_form(&final_artifacts)?;
             let shape = super::wire::TightShape::of(&final_artifacts)?;
             let (words, state) = super::whir_block::tight_public_words(plan, &digests);
+            #[cfg(feature = "op-count")]
+            eprintln!("OPBODY {} bytes of the last proof", body.len());
             decoded = super::wire::decode_tight(body, &shape, words, state)?;
             lap.stamp("decode final proof");
             &decoded
@@ -4922,6 +4924,11 @@ pub(crate) fn tier_last_artifacts(
     let index = usize::from(entry.levels);
     let levers = levers_bound(last_level, ChainKind::TierClosing, index, true);
     let s = &entry.last;
+    #[cfg(feature = "op-count")]
+    eprintln!(
+        "OPSHAPE levels {index} chunks {:?} b3l {:?} rounds {:?}",
+        s.lfm_chunks, s.b3l, s.rounds
+    );
     if let Some(shrink) = levers.shrink
         && s.rounds != Some(shrink)
     {

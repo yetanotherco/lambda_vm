@@ -421,6 +421,7 @@ impl TierFile {
             _ => return Err("not a design B tier file (magic)".into()),
         };
         let (body, trailer) = bytes.split_at(bytes.len() - 32);
+        math::opcount::add(math::opcount::k::FILE_BYTES, body.len() as u64);
         if blake3::hash(body).as_bytes() != trailer {
             return Err("the tier file's digest is not its contents'".into());
         }

@@ -72,6 +72,7 @@ pub fn blake3_compress_rounds(
     flags: u32,
     rounds: usize,
 ) -> [u32; 16] {
+    math::opcount::compression();
     let mut v: [u32; 16] = [
         h[0],
         h[1],

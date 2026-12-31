@@ -8,6 +8,7 @@ license.workspace = true
 executor = { path = "../../executor" }
 prover = { path = "../../prover", package = "lambda-vm-prover" }
 stark = { path = "../../crypto/stark" }
+math = { path = "../../crypto/math", optional = true }
 clap = { version = "4.3.10", features = ["derive"] }
 # pointer_width_64: proof-format pointer width — see prover/Cargo.toml.
 rkyv = { version = "0.8.10", default-features = false, features = ["alloc", "bytecheck", "aligned", "pointer_width_64"] }
@@ -51,6 +52,8 @@ security-160 = ["prover/security-160"]
 # PoC: route 2's slot groups under the 160-bit suite (`blake2b-320`).
 route2-160 = ["prover/route2-160"]
 jemalloc-stats = []
+# EXPERIMENT: operation and allocation counts of a verify, on the system allocator (for DHAT).
+op-count = ["prover/op-count", "dep:math"]
 instruments = ["prover/instruments", "stark/instruments"]
 # GPU profiling build (Nsight): CUDA prover + instruments spans + NVTX ranges.
 nvtx = ["prover/nvtx", "instruments"]

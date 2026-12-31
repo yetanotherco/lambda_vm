@@ -310,6 +310,7 @@ impl H2 {
         }
     }
     fn fin(&self) -> u128 {
+        math::opcount::add(math::opcount::k::FILE_BYTES, self.0.len() as u64);
         let h = blake3::hash(&self.0);
         u128::from_le_bytes(h.as_bytes()[..16].try_into().expect("16 bytes"))
     }

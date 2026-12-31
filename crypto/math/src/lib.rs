@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod errors;
 pub mod field;
+pub mod opcount;
 pub mod traits;
 pub mod unsigned_integer;
 

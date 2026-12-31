@@ -318,6 +318,7 @@ dependencies = [
  "env_logger",
  "executor",
  "lambda-vm-prover",
+ "math",
  "rkyv",
  "stark",
  "tempfile",

@@ -4598,6 +4598,7 @@ where
     W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
 {
     CHAINS_VERIFIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _phase = math::opcount::phase(math::opcount::p::ROUND_SUMCHECK);
     // A chain over no variable runs no round, so it would open no tree: the
     // closing equation alone would then accept any claimed value against any
     // root. Refused, before anything is read.
@@ -4800,6 +4801,7 @@ where
                         got: sent_poly.values.len(),
                     });
                 }
+                let _phase = math::opcount::phase(math::opcount::p::FINAL_POLY);
                 for value in &sent_poly.values {
                     transcript.append_field_element(value);
                 }
@@ -4813,6 +4815,7 @@ where
                     data,
                     &round_config,
                     |q| {
+                        let _phase = math::opcount::phase(math::opcount::p::Q_FINAL);
                         let y = generator.pow(q as u64).to_extension::<E>();
                         poly.evaluate_on_host(&ood_point(&y, rem))
                     },
@@ -4947,6 +4950,7 @@ where
         return Err(Error::FrontierLeftover { nodes: left.len() });
     }
 
+    let _weight_phase = math::opcount::phase(math::opcount::p::FINAL_WEIGHT);
     // The accumulated weight at the full challenge point: the caller's own,
     // plus each round's batched `eq` over the challenges that came after it —
     // its out-of-domain claim's and, under the round form, every shift
@@ -4958,6 +4962,7 @@ where
         }
     }
     if !round_form_fault(RoundFormFault::ShiftClaimsNotInWeight) {
+        let _phase = math::opcount::phase(math::opcount::p::Q_CLAIM);
         for (scale, point, bound) in &shift {
             weight += scale * eq_eval(point, &alphas[*bound..])?;
         }
@@ -5046,6 +5051,7 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
 {
+    let _phase = math::opcount::phase(math::opcount::p::ROUND_OOD);
     let num_leaves = at.current_domain.size() >> round_config.log_folding;
     if round_form_fault(RoundFormFault::PositionsBeforeSuccessor) {
         let _ = whir_round::sample_queries(transcript, round_config.num_queries, num_leaves);
@@ -5158,6 +5164,7 @@ where
     }
 
     let gamma: FieldElement<E> = transcript.sample_field_element();
+    let _claim_phase = math::opcount::phase(math::opcount::p::Q_CLAIM);
     let mut power = gamma.clone();
     for (q, value) in folds {
         let scale = if round_form_fault(RoundFormFault::ReuseGammaPower) {
@@ -5251,6 +5258,7 @@ where
             }
         }
     }
+    let _phase = math::opcount::phase(math::opcount::p::Q_FOLD);
     positions
         .into_iter()
         .zip(current_openings)
@@ -5354,6 +5362,7 @@ where
                 return Err(Error::OpeningRejected { query: i });
             }
         }
+        let _phase = math::opcount::phase(math::opcount::p::Q_FOLD);
         if fold_coset::<F, C, N>(&opening.values, current_domain, q, alphas)? != expected(q)? {
             return Err(Error::FoldInconsistent { query: i });
         }

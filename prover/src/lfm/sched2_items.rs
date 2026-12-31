@@ -294,6 +294,11 @@ fn red_sums(
         while row < hi {
             let e = &eqd[row - start];
             let rr = row - f0;
+            math::opcount::hit(math::opcount::k::TMPL_ROWS);
+            math::opcount::add(
+                math::opcount::k::TMPL_CELLS,
+                u64::from(nz.at[rr + 1] - nz.at[rr]),
+            );
             for &(col, word, v) in &nz.cells[nz.at[rr] as usize..nz.at[rr + 1] as usize] {
                 let (mut cst, col) = (v, col as usize);
                 if word != NONE {
@@ -467,6 +472,8 @@ pub(crate) fn eval_rel(
     w: usize,
     ph: &mut [f64; 3],
 ) -> (Vec<FEE>, usize) {
+    let _phase = math::opcount::phase(math::opcount::p::L1_POINT);
+    math::opcount::add(math::opcount::k::PAGES, pages.len() as u64);
     let t0 = Instant::now();
     let n = r.len();
     let (keys, order) = page_keys(items, tmpls.len(), pages);
@@ -486,6 +493,8 @@ pub(crate) fn eval_rel(
     };
     ph[0] += t0.elapsed().as_nanos() as f64;
     let t1 = Instant::now();
+    let _tmpl_phase = math::opcount::phase(math::opcount::p::L1_TEMPLATES);
+    math::opcount::add(math::opcount::k::PIECES, keys.len() as u64);
     let mut scratch = RedScratch::default();
     let sums: Vec<RedSums> = keys
         .iter()
@@ -504,6 +513,7 @@ pub(crate) fn eval_rel(
         .collect();
     ph[1] += t1.elapsed().as_nanos() as f64;
     let t2 = Instant::now();
+    let _page_phase = math::opcount::phase(math::opcount::p::L1_PAGES);
     let mut out = vec![FEE::zero(); w];
     let mut work = 0usize;
     let mut from = 0usize;
@@ -554,7 +564,13 @@ pub(crate) fn eval_rel(
         }
         add_lanes(&mut out, rp, &lanes, &acc);
         add_lanes(&mut out, dp, &dlanes, &accd);
+        // What a checker with one product a (page, lane, column) would do.
+        math::opcount::add(
+            math::opcount::k::LANE_COLUMN_PRODUCTS,
+            (pis.len() * (rp.len() + dp.len())) as u64,
+        );
     }
+    math::opcount::add(math::opcount::k::LANE_PRODUCTS, work as u64);
     ph[2] += t2.elapsed().as_nanos() as f64;
     (out, work)
 }

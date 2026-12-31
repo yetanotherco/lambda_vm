@@ -364,6 +364,7 @@ impl IsField for Degree3GoldilocksExtensionField {
     /// Returns the component-wise addition of `a` and `b`
     #[inline(always)]
     fn add(a: &Self::BaseType, b: &Self::BaseType) -> Self::BaseType {
+        crate::opcount::hit(crate::opcount::k::EXT_ADD);
         [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
     }
 
@@ -380,6 +381,7 @@ impl IsField for Degree3GoldilocksExtensionField {
     /// add/sub). The reduction savings outweigh the extra multiplications.
     #[inline(always)]
     fn mul(a: &Self::BaseType, b: &Self::BaseType) -> Self::BaseType {
+        crate::opcount::hit(crate::opcount::k::EXT_MUL);
         let (a0, a1, a2) = (*a[0].value(), *a[1].value(), *a[2].value());
         let (b0, b1, b2) = (*b[0].value(), *b[1].value(), *b[2].value());
 
@@ -404,6 +406,7 @@ impl IsField for Degree3GoldilocksExtensionField {
     ///   c2 = 2*a0*a2 + a1^2
     #[inline(always)]
     fn square(a: &Self::BaseType) -> Self::BaseType {
+        crate::opcount::hit(crate::opcount::k::EXT_SQUARE);
         let (a0, a1, a2) = (*a[0].value(), *a[1].value(), *a[2].value());
 
         let a0_2 = GoldilocksField::double(&a0);
@@ -423,17 +426,20 @@ impl IsField for Degree3GoldilocksExtensionField {
     /// Returns the component-wise subtraction of `a` and `b`
     #[inline(always)]
     fn sub(a: &Self::BaseType, b: &Self::BaseType) -> Self::BaseType {
+        crate::opcount::hit(crate::opcount::k::EXT_SUB);
         [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
     }
 
     /// Returns the component-wise negation of `a`
     #[inline(always)]
     fn neg(a: &Self::BaseType) -> Self::BaseType {
+        crate::opcount::hit(crate::opcount::k::EXT_NEG);
         [-a[0], -a[1], -a[2]]
     }
 
     /// Returns the multiplicative inverse of `a`
     fn inv(a: &Self::BaseType) -> Result<Self::BaseType, FieldError> {
+        crate::opcount::hit(crate::opcount::k::EXT_INV);
         let a0_sq = a[0].square();
         let a1_sq = a[1].square();
         let a2_sq = a[2].square();
@@ -494,6 +500,7 @@ impl IsField for Degree3GoldilocksExtensionField {
     }
 
     fn double(a: &Self::BaseType) -> Self::BaseType {
+        crate::opcount::hit(crate::opcount::k::EXT_DOUBLE);
         [a[0].double(), a[1].double(), a[2].double()]
     }
 }
@@ -509,6 +516,7 @@ impl IsSubFieldOf<Degree3GoldilocksExtensionField> for GoldilocksField {
         a: &Self::BaseType,
         b: &<Degree3GoldilocksExtensionField as IsField>::BaseType,
     ) -> <Degree3GoldilocksExtensionField as IsField>::BaseType {
+        crate::opcount::hit(crate::opcount::k::MIX_MUL);
         let c0 = FpE::from_raw(<Self as IsField>::mul(a, b[0].value()));
         let c1 = FpE::from_raw(<Self as IsField>::mul(a, b[1].value()));
         let c2 = FpE::from_raw(<Self as IsField>::mul(a, b[2].value()));
@@ -520,6 +528,7 @@ impl IsSubFieldOf<Degree3GoldilocksExtensionField> for GoldilocksField {
         a: &Self::BaseType,
         b: &<Degree3GoldilocksExtensionField as IsField>::BaseType,
     ) -> <Degree3GoldilocksExtensionField as IsField>::BaseType {
+        crate::opcount::hit(crate::opcount::k::MIX_ADD);
         let c0 = FpE::from_raw(<Self as IsField>::add(a, b[0].value()));
         [c0, b[1], b[2]]
     }
@@ -537,6 +546,7 @@ impl IsSubFieldOf<Degree3GoldilocksExtensionField> for GoldilocksField {
         a: &Self::BaseType,
         b: &<Degree3GoldilocksExtensionField as IsField>::BaseType,
     ) -> <Degree3GoldilocksExtensionField as IsField>::BaseType {
+        crate::opcount::hit(crate::opcount::k::MIX_SUB);
         let c0 = FpE::from_raw(<Self as IsField>::sub(a, b[0].value()));
         let c1 = FpE::from_raw(<Self as IsField>::neg(b[1].value()));
         let c2 = FpE::from_raw(<Self as IsField>::neg(b[2].value()));

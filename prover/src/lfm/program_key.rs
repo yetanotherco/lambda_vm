@@ -1048,7 +1048,10 @@ pub fn import(
                     .digest
             }
             ROM => host::index_pin(&bytes).map_err(named)?,
-            _ => *blake3::hash(&bytes).as_bytes(),
+            _ => {
+                math::opcount::add(math::opcount::k::FILE_BYTES, bytes.len() as u64);
+                *blake3::hash(&bytes).as_bytes()
+            }
         };
         if pin.is_some_and(|pin| pin != digest) {
             return Err(format!(
