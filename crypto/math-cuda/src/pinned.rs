@@ -1369,20 +1369,29 @@ unsafe extern "C" fn hook_alloc(
     let defaults = DEFAULT_HOOKS.load(Ordering::Acquire);
     // Always more than the extent, so that its own size can come from the list
     // again ([`Ranges::take`]).
-    let step = if new_addr.is_null() {
+    let mut step = if new_addr.is_null() {
         (size + alignment).max(OVERFLOW_STEP)
     } else {
         size
     };
+    let mut ptr = std::ptr::null_mut();
     // SAFETY: the default table is jemalloc's static one, and its `alloc` is
     // called with the arguments jemalloc gave this one, the size raised to a
     // step.
-    let ptr = unsafe {
+    unsafe {
         let Some(alloc) = defaults.as_ref().and_then(|d| d.alloc) else {
-            return std::ptr::null_mut();
+            return ptr;
         };
-        alloc(defaults, new_addr, step, alignment, zero, commit, arena_ind)
-    };
+        // Where the system refuses a step, the extent alone may still fit.
+        for bytes in [step, size] {
+            if ptr.is_null() {
+                ptr = alloc(
+                    defaults, new_addr, bytes, alignment, zero, commit, arena_ind,
+                );
+                step = bytes;
+            }
+        }
+    }
     if ptr.is_null() {
         return ptr;
     }
@@ -1416,7 +1425,9 @@ unsafe extern "C" fn hook_dalloc(
 ) -> bool {
     let at = addr as usize;
     if in_pool(at, size) {
-        let taken = lists().pool.put(at, at + size, joins);
+        // Counted under the lock, as [`carve`] counts.
+        let mut lists = lists();
+        let taken = lists.pool.put(at, at + size, joins);
         if taken {
             CARVED.fetch_sub(size, Ordering::Relaxed);
         }

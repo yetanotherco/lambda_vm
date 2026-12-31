@@ -248,7 +248,9 @@ fn pooled_executor_log_buffers_hold_the_same_logs_survive_a_purge_and_spill_when
         again_in[1..again_in.len() - 1].iter().all(|&p| p),
         "the second run's windows in the pool: {again_in:?}"
     );
-    let grew = math_cuda::pinned::stats().carved_bytes - carved;
+    // Less than before is fine: the arenas give room back between the runs.
+    let now = math_cuda::pinned::stats().carved_bytes;
+    let grew = now.saturating_sub(carved);
     // One window's buffer at most: the last window's spare, never taken.
     assert!(
         grew <= window_bytes as u64,
