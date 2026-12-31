@@ -241,8 +241,15 @@ fn family(elf: &[u8], format: &BlockFormat, work: &Path) -> Result<FamilyProver,
     let catalog = ChildCatalog::tagged(children, tags());
     let mut leaves: Vec<_> = (0..LEAVES.len()).map(|_| None).collect();
     for &id in ids {
+        let start = Instant::now();
         let (program, marks) = emit_padded(&ceiling, &shapes, id)?;
+        let emitted = start.elapsed().as_secs_f64();
         leaves[id] = Some((CachedClosing::new(&ceiling, program)?, marks));
+        eprintln!(
+            "B2 LEAF HELD id={id} shape={} emit={emitted:.3} build={:.3}",
+            LEAVES[id].1,
+            start.elapsed().as_secs_f64() - emitted
+        );
         let _ = crate::alloc_purge::purge_now();
         memory_gate(&format!("leaf program {id} held"), true)?;
     }
