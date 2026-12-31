@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# J-1 on card 0. j1.sh build | j1.sh run <control|all> <block> [forge]
+# Env: EXPECT_HEAD (the sha the tree must be at), J1_ELF, J1_IN (a folder with input_<block>.bin).
+set -euo pipefail
+W=/root/zf/j1; SRC=$W/src; LG=$W/lg; mkdir -p "$LG" "$W/bin" "$W/out"
+. "$W/env.sh"                       # PATH and CUDA_HOME of this box, written by hand at set-up
+export CUDA_VISIBLE_DEVICES=0 CARGO_TARGET_DIR=$W/tgt CARGO_INCREMENTAL=0
+[ "$(git -C "$SRC" rev-parse HEAD)" = "${EXPECT_HEAD:?}" ] || { echo "VERDICT: WRONG HEAD"; exit 8; }
+
+idle() {
+  local used apps uuid
+  used=$(nvidia-smi -i 0 --query-gpu=memory.used --format=csv,noheader,nounits)
+  uuid=$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)
+  apps=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader | grep -c "$uuid" || true)
+  [ "$used" -lt 500 ] && [ "$apps" -eq 0 ] || { echo "VERDICT: CARD 0 BUSY ($used MiB, $apps apps)"; exit 9; }
+}
+
+case "$1" in
+build)
+  # The covered forms' zerocheck programs, exported by a first build, then compiled into the second:
+  # today's forms keep their walks, so neither arm falls back to the interpreter where level 1 does not.
+  Z=$SRC/crypto/math-cuda/zc_programs; X=$W/zc; rm -rf "$X"; mkdir -p "$X"
+  cd "$SRC"; git checkout -q -- crypto/math-cuda/zc_programs
+  cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-1.log" 2>&1 || { tail -30 "$LG/build-1.log"; echo "VERDICT: BUILD 1 FAILED"; exit 6; }
+  LAMBDA_VM_J1_EXPORT=$X "$CARGO_TARGET_DIR/release/cli" prove "$J1_ELF" --input "$J1_IN/input_25475471.bin" -o "$W/out/none.proof" --compression 4 > "$LG/export.log" 2>&1 || true
+  [ "$(grep -c '^J1 SELECT' "$LG/export.log")" -eq 4 ] || { tail -20 "$LG/export.log"; echo "VERDICT: EXPORT FAILED"; exit 6; }
+  cp "$X"/* "$Z/"; grep '^J1 SELECT' "$LG/export.log" | sed 's/^J1 SELECT //' >> "$Z/SELECT"
+  cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-2.log" 2>&1 || { tail -30 "$LG/build-2.log"; echo "VERDICT: BUILD 2 FAILED"; exit 6; }
+  cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1"; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
+  ;;
+run)
+  mode=$2; b=$3; tag=$mode-$b-$(date -u +%H%M%S)
+  idle
+  LAMBDA_VM_J1=$mode LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove "$J1_ELF" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --compression 4 --time > "$LG/$tag.log" 2>&1 && rc=0 || rc=$?
+  grep -a "^G0 LEVEL 1\|^G2 PROVE prep Digested\|^J1 " "$LG/$tag.log" | cut -c1-420 || true
+  own=$(grep -ao "^G0 LEVEL 1: .* prove [0-9.]*" "$LG/$tag.log" | grep -o "[0-9.]*$" || echo none)
+  echo "VERDICT: rc $rc block $b own level 1 $own s · log $LG/$tag.log"
+  exit "$rc"
+  ;;
+esac
