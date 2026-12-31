@@ -2400,6 +2400,60 @@ fn where_the_extra_time_goes() {
     eprintln!("J3 SHARE N=M={cap} the rest (range, boot, other programs, overlap): {:.3} s", extra - named);
 }
 
+/// What a row of each chip costs, in units of a row of today's extension ALU:
+/// a block of one such table of `2^J3_LOG` rows, with a second table of the same
+/// height beside it. The rows are real ones, repeated, and no padding. Such a
+/// block does not balance, so nothing verifies it: only its time is read. The
+/// chips other than the extension ALU have no compiled walk here.
+#[test]
+#[ignore = "timing; run on a card box with --ignored --nocapture"]
+fn what_a_row_costs() {
+    let log = env("J3_LOG", 22);
+    let a = Arms::new(cap_for(log.min(16)), &[false, true]);
+    // The real rows of a table, over and over, to `2^log`.
+    let tall = |cols: &[Vec<FE>], real: &[usize]| -> Vec<Vec<FE>> {
+        let is_real = |r: usize| real.iter().any(|&k| cols[k][r] != FE::zero());
+        let n = (0..cols[0].len()).take_while(|&r| is_real(r)).count();
+        cols.iter().map(|c| (0..1usize << log).map(|r| c[r % n]).collect()).collect()
+    };
+    let (v, t) = &a.forms[0];
+    let (vs, ts) = &a.forms[1];
+    let old = &a.plain_airs[1];
+    let of = |chip: usize| tall(&t.tables[chip], &air::real_cols(chip));
+    let plain = tall(&a.plain.tables[1], &air::real_cols(XALU));
+    let second = [
+        ("today's XALU", old, plain.clone()),
+        ("J XALU", v.air(XALU), of(XALU)),
+        ("J+slot XALU", vs.air(XALU), tall(&ts.tables[XALU], &air::real_cols(XALU))),
+        ("CTRL", v.air(CTRL), of(CTRL)),
+        ("PTR", v.air(PTR), of(PTR)),
+        ("COPY", v.air(COPY), of(COPY)),
+        ("J BALU", v.air(BALU), of(BALU)),
+    ];
+    let first = air::Part { air: old, cols: &plain, log };
+    let mut arms = vec![("one table".to_string(), vec![first])];
+    for (name, air, cols) in &second {
+        arms.push((format!("and {name}"), vec![first, air::Part { air, cols, log }]));
+    }
+    let med = time(&arms, env("J3_ROUNDS", 3), &|_, _| None);
+    let unit: [f64; 3] = std::array::from_fn(|k| med[1][k] - med[0][k]);
+    for (k, (name, air, cols)) in second.iter().enumerate() {
+        let d: [f64; 3] = std::array::from_fn(|j| med[k + 1][j] - med[0][j]);
+        use stark::traits::AIR;
+        eprintln!(
+            "J3 ROW {name}: 2^{log} rows add commit {:.3} prove {:.3} total {:.3} s = {:.2} of a plain row \
+             ({} columns, {:.2} of its cells; {} bus terms)",
+            d[0],
+            d[1],
+            d[2],
+            d[2] / unit[2],
+            cols.len(),
+            cols.len() as f64 / plain.len() as f64,
+            air.bus_interactions().len()
+        );
+    }
+}
+
 /// Rows and cells by table, real and padded, against the plain form's.
 fn report(form: &str, r: &Run, v: &Key, plain: &[Vec<Vec<FE>>], plain_logs: &[usize]) {
     let shapes = v.shapes();

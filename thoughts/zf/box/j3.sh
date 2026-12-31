@@ -76,5 +76,9 @@ for full in 0 1; do
   once "share-$full" where_the_extra_time_goes "$full" 5
   grep -a "^J3 SHARE" "$LG/share-$full.log"
 done
+for job in 1 2; do
+  once "row-$job" what_a_row_costs 0 3
+  grep -a "^J3 ROW " "$LG/row-$job.log"
+done
 med=$(grep -ah '^J3 MEDIAN.*total' "$LG"/time-0-?.log | sed 's/^J3 MEDIAN N=M=[0-9]* total: //' | paste -sd'|' -)
 echo "VERDICT: DONE · the brief's size, total: $med · pre-registered for J 1.12 to 1.20 of plain, stop over 1.25"

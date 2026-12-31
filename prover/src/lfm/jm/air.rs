@@ -696,6 +696,10 @@ pub fn parts<'a>(airs: &'a [Air], trace: &'a Trace, logs: &[usize]) -> Vec<Part<
 }
 
 impl Key {
+    pub fn air(&self, t: usize) -> &Air {
+        &self.airs[t]
+    }
+
     pub fn parts<'a>(&'a self, trace: &'a Trace) -> Vec<Part<'a>> {
         parts(&self.airs, trace, &self.logs)
     }
