@@ -50,6 +50,7 @@ GUEST_MANIFESTS=(
   executor/programs/rust/modexp_heap_cases/Cargo.toml
   tooling/arith256-cycles/guest/Cargo.toml
   crypto/ethrex-crypto/Cargo.toml
+  executor/programs/cpp/ethone/accel/rust/Cargo.toml
 )
 
 # Host-side tooling: builds fixtures, never lands in the ELF.

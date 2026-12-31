@@ -84,7 +84,10 @@ const WORD_SIZE: usize = 4;
 // Off riscv only `init` is reachable (no `#[global_allocator]` is installed and
 // `sys_alloc_aligned` goes through `std::alloc`), so the plumbing is dead there.
 #[cfg(not(feature = "dlmalloc-alloc"))]
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+#[cfg_attr(
+    any(not(target_arch = "riscv64"), feature = "external-runtime"),
+    allow(dead_code)
+)]
 mod imp {
     use core::alloc::{GlobalAlloc, Layout};
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -96,7 +99,10 @@ mod imp {
     static HEAP_POS: AtomicUsize = AtomicUsize::new(0);
     static HEAP_END: AtomicUsize = AtomicUsize::new(0);
 
-    #[cfg_attr(target_arch = "riscv64", global_allocator)]
+    #[cfg_attr(
+        all(target_arch = "riscv64", not(feature = "external-runtime")),
+        global_allocator
+    )]
     static ALLOC: BumpAlloc = BumpAlloc;
 
     /// Idempotent: a later call must not rewind the cursor over live allocations. See
@@ -530,7 +536,10 @@ mod imp {
 
     struct DlGlobal;
 
-    #[cfg_attr(target_arch = "riscv64", global_allocator)]
+    #[cfg_attr(
+        all(target_arch = "riscv64", not(feature = "external-runtime")),
+        global_allocator
+    )]
     static ALLOC: DlGlobal = DlGlobal;
 
     /// Idempotent: a later call must not rewind the segment cursor, which would hand

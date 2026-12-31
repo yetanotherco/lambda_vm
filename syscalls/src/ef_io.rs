@@ -14,10 +14,10 @@
 //!   running commitment index in synthetic register `x254`, so multiple
 //!   ECALLs naturally concatenate at the proof level.
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(feature = "external-runtime")))]
 use core::arch::asm;
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(feature = "external-runtime")))]
 use crate::syscalls::{PRIVATE_INPUT_START, SyscallNumbers, private_input_len};
 
 /// EF IO: return a zero-copy pointer and size for the private input.
@@ -32,7 +32,7 @@ use crate::syscalls::{PRIVATE_INPUT_START, SyscallNumbers, private_input_len};
 /// # Safety
 ///
 /// `buf_ptr` and `buf_size` must be valid, writable pointers.
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(feature = "external-runtime")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read_input(buf_ptr: *mut *const u8, buf_size: *mut usize) {
     unsafe {
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn read_input(buf_ptr: *mut *const u8, buf_size: *mut usiz
 /// # Safety
 ///
 /// `output` must point to `size` readable bytes within guest memory.
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(feature = "external-runtime")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write_output(output: *const u8, size: usize) {
     unsafe {
