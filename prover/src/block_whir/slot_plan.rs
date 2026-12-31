@@ -4741,3 +4741,87 @@ mod pair_label_tests {
 mod testkit;
 #[cfg(test)]
 pub(crate) use testkit::*;
+
+/// B-1 (scratch, never merged): each kind's width, local and global interactions and degree, and the
+/// native plan of every group of a few statements, as input of the Python counter.
+#[cfg(test)]
+mod b1_coverage {
+    use super::*;
+    use stark::multilinear_table::{ArgueShape, argue_plan_packed, batched};
+
+    #[test]
+    #[ignore = "B-1: needs B1_ELF + B1_FILES"]
+    fn b1_kinds_and_plans() {
+        let elf = std::fs::read(std::env::var("B1_ELF").expect("B1_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let buses: &[u64] = &crate::tables::local_bytes::LOCAL_BUSES;
+        let mut kinds: BTreeMap<String, (usize, usize, usize, usize, bool)> = BTreeMap::new();
+        for kind in crate::call_tables::CallTable::ALL {
+            if kind.caps().is_none() {
+                continue;
+            }
+            let air = crate::call_tables::call_table_air(kind, 0, &opts).expect("air");
+            let width = air.trace_layout().0;
+            let layout = crate::multilinear_prove::layout_of(air.as_ref(), width, 6).expect("layout");
+            let st = layout.statement();
+            let (l, g) = batched::split_by_class(st.interactions, buses);
+            let sh = ArgueShape::of(&st);
+            kinds.insert(kind.name().into(), (width, l.len(), g.len(), sh.degree, sh.shifted));
+        }
+        for path in std::env::var("B1_FILES").expect("B1_FILES").split(':') {
+            let bytes = std::fs::read(path).expect("file");
+            let st = crate::lfm::levels_file::statement_of_any_version(&bytes).expect("statement");
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let multilinear::whir_chain::ArgueFormat::Batched { bin_log_cells, pack, .. } =
+                frame.config.format.argue
+            else {
+                panic!("batched")
+            };
+            println!("B1 FORMAT {bin_log_cells} {pack:?}");
+            let refs = frame.airs.air_refs();
+            let classes = frame_classes(&frame);
+            let mut at = 0;
+            for (g, &size) in frame.sizes.iter().enumerate() {
+                let (mut local, mut global) = (Vec::new(), Vec::new());
+                for &air in &frame.order[at..at + size] {
+                    let (w, v) = frame.shapes[air];
+                    let layout =
+                        crate::multilinear_prove::layout_of(refs[air], w, v).expect("layout");
+                    let s = layout.statement();
+                    let (l, r) = batched::split_by_class(s.interactions, buses);
+                    let sh = ArgueShape::of(&s);
+                    let row = (w, l.len(), r.len(), sh.degree, sh.shifted);
+                    let old = kinds.insert(kind_of(refs[air].name()), row);
+                    assert!(old.is_none_or(|o| o == row), "{}", refs[air].name());
+                    let of = |m: usize| ArgueShape {
+                        num_vars: v,
+                        input_vars: multilinear::logup::input_layer_vars(m, v),
+                        degree: sh.degree,
+                        shifted: sh.shifted,
+                        interactions: m,
+                    };
+                    if !l.is_empty() {
+                        local.push(of(l.len()));
+                    }
+                    if !(r.is_empty() && !l.is_empty()) {
+                        global.push(of(r.len()));
+                    }
+                }
+                at += size;
+                for (name, shapes) in [("local", local), ("global", global)] {
+                    let p = argue_plan_packed(&shapes, bin_log_cells, pack);
+                    let chunks: Vec<_> = p.chunks.iter().map(|c| c.count).collect();
+                    println!(
+                        "B1 PLAN {path} {g} {:?} {name} chunks {chunks:?} bins {:?}",
+                        classes[g], p.bins
+                    );
+                }
+            }
+        }
+        for (k, v) in &kinds {
+            println!("B1 KIND {k} {} {} {} {} {}", v.0, v.1, v.2, v.3, v.4);
+        }
+    }
+}
