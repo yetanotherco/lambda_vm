@@ -410,6 +410,12 @@ impl LfmFilled {
         &self.public_words
     }
 
+    /// The program's lean BLAKE3 tables, as held.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn b3l(&self) -> Option<&super::b3l_tables::B3lTraces> {
+        self.b3l.as_ref()
+    }
+
     /// The chips held as their records, for the levels' upload tally.
     pub(crate) fn chips(&self) -> Option<&super::chip_records::LfmChipValues> {
         self.chips.as_ref()

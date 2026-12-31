@@ -8449,6 +8449,10 @@ fn prove_levels_from_level1(
         let (filled, fill) = match execution {
             Level1Ready::Filled(filled, fill) => (filled, fill),
         };
+        // J-1 (scratch): level 1 kept for the arms run after the block's proof.
+        if super::wlfm::l1_cover::on() {
+            super::wlfm::l1_cover::keep(&levels[0].program, &levels[0].build, &filled)?;
+        }
         // Level 1's program let go: here, or under the knob on the purge's
         // thread below, beside the prove.
         let t_release = std::time::Instant::now();

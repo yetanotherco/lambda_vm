@@ -403,6 +403,8 @@ mod format_height_tests;
 
 /// Design B PoC: the canonical tier rule (feature `canon-tiers`).
 pub(crate) mod canon_tiers;
+/// J-1 (scratch, a measurement): level 1 fetched and chained line to line.
+pub mod l1_cover;
 
 /// The padded rows of each table an LFM chip of `real_rows` rows (padded to
 /// `padded_rows` as one table) takes under a `2^chunk_log` cap: the one table

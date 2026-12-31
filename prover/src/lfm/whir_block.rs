@@ -3893,6 +3893,7 @@ fn emit_leaf_over(
     let front = emit_leaf_front(b, plan, &mut at)?;
     if let Some(m) = marks.as_deref_mut() {
         m.front = b.instrs().len();
+        super::wlfm::l1_cover::note_part_end(b.instrs().len(), true);
         m.arena_ends.push(at);
     }
     super::verify_stamps::mark_part_end(b.emitted());
@@ -3916,6 +3917,7 @@ fn emit_leaf_over(
         }
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
+            super::wlfm::l1_cover::note_part_end(b.instrs().len(), false);
         }
         super::verify_stamps::mark_part_end(b.emitted());
     }

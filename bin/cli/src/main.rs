@@ -1331,6 +1331,10 @@ fn prove_block_to(
     use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
+    if let Ok(dir) = std::env::var("LAMBDA_VM_J1_EXPORT") {
+        prover::lfm::wlfm::l1_cover::export(&dir)?;
+        return Err("J1: the covered programs are exported, nothing is proved".into());
+    }
     if let ProofOutput::New(output) = output {
         cluster_runner::ensure_absent(output).map_err(|e| e.to_string())?;
     }
@@ -1381,6 +1385,10 @@ fn prove_block_to(
     };
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
     println!("Output: {}", hex(&file.statement.public_output));
+    // J-1 (scratch): the arms over the level 1 this proof kept.
+    if prover::lfm::wlfm::l1_cover::on() {
+        prover::lfm::wlfm::l1_cover::run_kept()?;
+    }
     if digest {
         println!(
             "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
