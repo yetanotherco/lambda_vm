@@ -4385,9 +4385,10 @@ pub(super) enum At {
 
 impl At {
     /// ★ The one rule of which refusals a second pass decides, given that the first pass took something by
-    /// key alone: the layer relation's. A record that does not fit its group and leaves level 1's shape and
-    /// premises whole gives another digest, so it is refused there. One that moves level 1's rows is refused
-    /// earlier ([`Self::Levels`]) and gets no second pass.
+    /// key alone: the layer relation's. A record that does not fit its group gives level 1 another digest,
+    /// so it is refused there, also when it changes the rows by chip or the tier entry. It is refused
+    /// earlier ([`Self::Levels`]), with no second pass, only when the file's points or its last proof no
+    /// longer have the shape that follows from those rows, or a premise breaks.
     fn decided_by_a_second_pass(self) -> bool {
         matches!(self, Self::Relation)
     }
@@ -4464,8 +4465,8 @@ pub(super) fn with_second_pass(
         kc.and_then(KcPin::second_pass),
     );
     #[cfg(feature = "blake2b-320")]
-    let (taken, second): (Option<[usize; 3]>, Option<KcPin>) = (None, None);
-    let Some([groups, pieces, leaves]) = taken else {
+    let (taken, second): (Option<([usize; 3], bool)>, Option<KcPin>) = (None, None);
+    let Some(([groups, pieces, leaves], open)) = taken else {
         return Err(refused.why);
     };
     let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -4473,8 +4474,13 @@ pub(super) fn with_second_pass(
     crate::REFUSED_AFTER_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     eprintln!(
         "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {pieces} pieces \
-         ({leaves} leaves) were taken by key alone: {}",
+         ({leaves} leaves) were taken by key alone{}: {}",
         refused.at,
+        if open {
+            ", in a walk that takes them and did not end"
+        } else {
+            ""
+        },
         match (refused.at, second) {
             (_, Some(_)) => "a second pass decides, with every group emitted",
             (At::LastProof, None) =>
@@ -4533,7 +4539,8 @@ mod second_pass_tests {
                 "only the first has another"
             );
             if made == 1 {
-                kc.took().add(taken);
+                kc.took().walk_begins();
+                kc.took().walk_ends(taken);
                 Err(refused(at, "first"))
             } else {
                 then.map_err(|at| refused(at, "second"))
@@ -4595,7 +4602,7 @@ mod second_pass_tests {
     }
 
     /// Where a refusal is from: only the last proof's layer relation is [`At::Relation`]; words alone are of
-    /// the levels, and so is a panic, which is refused and counted like any other.
+    /// the levels, and so is a panic, which is refused and counted like any other, inside a walk too.
     #[test]
     fn a_refusal_says_where_it_is_from() {
         let of = |why: &str| Refused::by_check(why, String::new()).at;
@@ -4605,10 +4612,10 @@ mod second_pass_tests {
         assert_eq!(Refused::from("no tier entry").at, At::Levels);
         assert_eq!(Refused::from("no tier entry".to_string()).at, At::Levels);
         let took = ByKey::default();
-        let mut made = 0;
+        let (mut made, counted) = (0, crate::refused_after_records());
         let verdict = with_second_pass(Some(KcPin::for_test(&took)), &[7; 32], |kc| {
             made += 1;
-            kc.expect("a pin").took().add([1, 0, 0]);
+            kc.expect("a pin").took().walk_begins();
             panic!("a test's panic")
         });
         let why = verdict.expect_err("a panic is a refusal");
@@ -4616,6 +4623,12 @@ mod second_pass_tests {
             made == 1 && why.contains("panicked") && why.contains("a test's panic"),
             "{why}"
         );
+        assert_eq!(
+            took.taken(),
+            Some(([0; 3], true)),
+            "a walk that did not end"
+        );
+        assert!(crate::refused_after_records() > counted, "counted");
     }
 }
 

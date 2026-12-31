@@ -347,22 +347,38 @@ pub(crate) struct KcPin<'a>(Pass, &'a ByKey);
 
 /// What a verify's walks took by key alone, with nothing of the group's own to hold it to: the K / C groups
 /// replayed from the pinned bundle's records, the piece calls stamped from its templates and the leaves
-/// stamped. Written once a walk has walked its groups, so that every refusal after that can say so.
+/// stamped. Written once a walk has walked its groups, so that every refusal after that can say so. A walk
+/// that a panic ends has no count: it stays open.
 #[derive(Debug, Default)]
-pub(crate) struct ByKey([std::sync::atomic::AtomicUsize; 3]);
+pub(crate) struct ByKey {
+    taken: [std::sync::atomic::AtomicUsize; 3],
+    open: std::sync::atomic::AtomicUsize,
+}
 
 impl ByKey {
     #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
-    pub(crate) fn add(&self, taken: [usize; 3]) {
-        for (n, more) in self.0.iter().zip(taken) {
-            n.fetch_add(more, std::sync::atomic::Ordering::SeqCst);
-        }
+    pub(crate) fn walk_begins(&self) {
+        self.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The groups, the piece calls and the leaves; `None`: nothing was taken.
-    pub(crate) fn taken(&self) -> Option<[usize; 3]> {
-        let taken = std::array::from_fn(|i| self.0[i].load(std::sync::atomic::Ordering::SeqCst));
-        (taken != [0; 3]).then_some(taken)
+    /// The walk that began has walked its groups, or refused one, and took `taken`.
+    #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
+    pub(crate) fn walk_ends(&self, taken: [usize; 3]) {
+        for (n, more) in self.taken.iter().zip(taken) {
+            n.fetch_add(more, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The groups, the piece calls and the leaves taken, and whether a walk that takes them never ended;
+    /// `None`: nothing was taken by key and every walk ended.
+    pub(crate) fn taken(&self) -> Option<([usize; 3], bool)> {
+        let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
+        let (taken, open) = (
+            std::array::from_fn(|i| of(&self.taken[i])),
+            of(&self.open) > 0,
+        );
+        (taken != [0; 3] || open).then_some((taken, open))
     }
 }
 
@@ -1743,14 +1759,20 @@ fn walk_on(
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
     let with_units = Some((&key.rom, &key.facts, &state.preps));
+    // Under the full check nothing is taken by key alone: each group is held to its emission.
+    #[cfg(feature = "parallel")]
+    let took = pin
+        .filter(|_| matches!(kc, sched2::KcWalk::Replay(_)) && !super::full_check())
+        .map(KcPin::took);
+    #[cfg(not(feature = "parallel"))]
+    let took: Option<&ByKey> = None;
+    if let Some(took) = took {
+        took.walk_begins();
+    }
     let ws = sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units);
-    // Before a refusal of the walk's own: what it took by key alone (under the full check nothing, each
-    // group is held to its emission), and the groups it found not to fit.
-    if let Some(pin) = pin
-        && !super::full_check()
-    {
-        pin.took()
-            .add([st.kc_replayed, st.stamped, st.stamped_leaves]);
+    // Before a refusal of the walk's own: what it took by key alone, and the groups it found not to fit.
+    if let Some(took) = took {
+        took.walk_ends([st.kc_replayed, st.stamped, st.stamped_leaves]);
     }
     #[cfg(feature = "parallel")]
     if !st.misfits.is_empty() {
