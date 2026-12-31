@@ -270,8 +270,11 @@ fn j2_bulk() {
                         }
                     };
                     let mask = std::env::var("J2_SINK").map_or(112, |v| v.parse().unwrap());
-                    let mut p = j2::sink(&prog(&instrs, &marks), mask);
+                    let raw = prog(&instrs, &marks);
                     drop((instrs, marks));
+                    writeln!(out.lock().unwrap(), "M {tag} groups {} cells [written, read] of release constants, constants, hints, computed {:?}", st.groups.len(), j2::cells(&raw)).unwrap();
+                    let mut p = j2::sink(&raw, mask);
+                    drop(raw);
                     let nodes = j2::tree(&p);
                     for (k, d) in ds.iter().enumerate() {
                         j2::FIRSTS.with(|f| *f.borrow_mut() = Some(firsts[k].clone()));

@@ -894,6 +894,11 @@ pub fn lcensus_with(p: &Prog, nodes: &[Node], on: &[bool], mode: &Mode<'_>, tag:
             }
         }
         let body = fold(items, min);
+        LOOPS.with(|l| {
+            if let Some(l) = l.borrow_mut().as_mut() {
+                loops_of(&body, 0, l);
+            }
+        });
         if mode.glue.is_some_and(|f| f(x)) {
             // Straight rows and loops with no call in them; a loop around calls is its passes, one by one.
             fn calls(v: &[It]) -> bool {
@@ -1252,5 +1257,282 @@ pub fn lby_label(list: &LList, top: usize) -> String {
     for (l, e) in v.into_iter().take(top) {
         o += &format!("{l:<34}{:>9}{:>10}{:>10}{:>10}{:>11}{:>7}\n", e[0], e[1], e[2], e[3], e[4], e[5]);
     }
+    o
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The machine designs' counts.
+
+const NONE: u32 = u32::MAX;
+fn producers(p: &Prog) -> Vec<u32> {
+    let mut prod = vec![NONE; p.reads.iter().chain(&p.writes).copied().max().unwrap_or(0) as usize + 1];
+    (0..p.len()).for_each(|i| p.w(i).iter().for_each(|&a| prod[a as usize] = i as u32));
+    prod
+}
+
+/// Memory cells: (written, read at least once) for the release constants, other constants, hints, computed ones.
+pub fn cells(p: &Prog) -> [[u64; 2]; 4] {
+    let mut o = [[0u64; 2]; 4];
+    let mut read = vec![false; p.reads.iter().chain(&p.writes).copied().max().unwrap_or(0) as usize + 1];
+    p.reads.iter().for_each(|&a| read[a as usize] = true);
+    for i in 0..p.len() {
+        let k = match p.ops[i] & 0xff {
+            0 if (i as u32) < p.release => 0,
+            0 => 1,
+            6 => 2,
+            _ => 3,
+        };
+        for &a in p.w(i) {
+            o[k][0] += 1;
+            o[k][1] += read[a as usize] as u64;
+        }
+    }
+    o
+}
+
+/// What a pass over a loop body reads outside itself, distinct cells a pass, summed over every pass of every nest:
+/// the same cell every pass; the pass before's; a cell outside the loop that moves with the pass; the first pass's
+/// starting values; an older pass's. Then the passes, and the rows inside the outermost loops.
+pub type Split = [u64; 7];
+pub fn split_outside(p: &Prog, nodes: &[Node], on: &[bool], min: u32) -> Split {
+    let prod = producers(p);
+    let mut got: Vec<(u32, u32, u32)> = vec![];
+    LOOPS.with(|l| *l.borrow_mut() = Some(vec![]));
+    lcensus_with(p, nodes, on, &Mode { min, ..Mode::default() }, "", &mut LList::new());
+    LOOPS.with(|l| got = l.borrow_mut().take().unwrap());
+    let mut o = [0u64; 7];
+    let mut seen = vec![0u32; prod.len()];
+    let mut stamp = 0;
+    let mut cover = 0;
+    got.sort_unstable_by_key(|g| (g.0, NONE - g.1 * g.2));
+    for (at, n, step) in got {
+        let end = at + n * step;
+        if end > cover {
+            o[6] += (at.max(cover)..end).map(|i| p.lines[i as usize] as u64).sum::<u64>();
+            cover = end;
+        }
+        for t in 0..n {
+            o[5] += 1;
+            stamp += 1;
+            let (lo, hi) = (at + t * step, at + (t + 1) * step);
+            let (a, b) = (p.r_at[lo as usize] as usize, p.r_at[hi as usize] as usize);
+            let other = if t > 0 { p.r_at[(lo - step) as usize] } else { p.r_at[hi as usize] } as usize;
+            for k in 0..b - a {
+                let x = p.reads[a + k];
+                let q = prod[x as usize];
+                if x == 0 || q >= lo && q < hi || q < p.release && p.ops[q as usize] & 0xff == 0 || seen[x as usize] == stamp {
+                    continue;
+                }
+                seen[x as usize] = stamp;
+                let y = p.reads[other + k];
+                let c = if q >= at && q < end {
+                    if q + step >= lo { 1 } else { 4 }
+                } else if x == y {
+                    0
+                } else if t == 0 && prod[y as usize] >= lo && prod[y as usize] < hi {
+                    3
+                } else {
+                    2
+                };
+                o[c] += 1;
+            }
+        }
+    }
+    o
+}
+thread_local! { static LOOPS: std::cell::RefCell<Option<Vec<(u32, u32, u32)>>> = const { std::cell::RefCell::new(None) }; }
+fn loops_of(v: &[It], shift: u32, out: &mut Vec<(u32, u32, u32)>) {
+    for it in v {
+        if let It::Loop { body, n, step, pos, .. } = it {
+            out.push((pos + shift, *n, *step));
+            (0..*n).for_each(|t| loops_of(body, shift + t * step, out));
+        }
+    }
+}
+
+/// The two calling rules and the pointer slot, on a design's tree.
+#[derive(Default, Debug, Clone)]
+pub struct Rules {
+    pub rows: u64,
+    pub runs: u64,
+    /// Outside cells a run's own rows read, distinct a run (no passing through).
+    pub cells: u64,
+    /// Release constants a run's own rows read, distinct a run.
+    pub consts: u64,
+    /// Fixed offsets around the callee: written in place by the caller for its first reader; a value handed to
+    /// a further call; the caller reading a result; the same routine's run before; the composite's own rows;
+    /// a routine's result handed to another routine; another composite's.
+    pub fable: [u64; 7],
+    /// Previous frame free: read from the span before; from an older one.
+    pub astra: [u64; 2],
+    pub spans: u64,
+    /// Rows by outside operands: none, one, two, three, four or more.
+    pub by_n: [u64; 5],
+    /// Rows served by the slot; copies left; (run, source) pairs, each source a run / the glue of one composite one source.
+    pub slot: u64,
+    pub copies: u64,
+    pub ptrs: [u64; 2],
+    /// Most pointers a run needs, and the runs that need 0, 1, 2, 3, 4, more (the second way).
+    pub most: u32,
+    pub need: [u64; 6],
+    /// Rows on the chips with a slot.
+    pub slot_chip_rows: u64,
+    pub copies_by: [u64; 13],
+}
+/// `nodes`: the program's own scopes; `tree`: the design's ([`design_tree`]); `d.glue` scopes are the composites.
+pub fn rules(p: &Prog, nodes: &[Node], tree: &[Node], d: &Design) -> Rules {
+    let prod = producers(p);
+    let n = p.len();
+    let lab = |x: u32| if x == NONE { "" } else { p.labels[x as usize].as_str() };
+    // The composite each row belongs to.
+    let mut comp = vec![0u32; n];
+    for (i, k) in nodes.iter().enumerate().skip(1) {
+        if d.glue.iter().any(|g| g == lab(k.label)) {
+            comp[k.lo as usize..k.hi as usize].fill(i as u32);
+        }
+    }
+    let hole: Vec<bool> = tree.iter().map(|k| d.hole.iter().any(|g| g == lab(k.label))).collect();
+    let glue: Vec<bool> = tree.iter().map(|k| lab(k.label).starts_with("g:")).collect();
+    let mut own = vec![0u32; n];
+    for (i, k) in tree.iter().enumerate().skip(1) {
+        if !hole[i] {
+            own[k.lo as usize..k.hi as usize].fill(i as u32);
+        }
+    }
+    let mut o = Rules { rows: p.lines.iter().map(|x| *x as u64).sum(), ..Rules::default() };
+    o.runs = (1..tree.len()).filter(|&x| !hole[x]).count() as u64;
+    // The run before, of the same routine, under the same parent.
+    let mut before = vec![NONE; tree.len()];
+    for k in tree {
+        for w in k.kids.windows(2) {
+            if tree[w[0] as usize].label == tree[w[1] as usize].label && !glue[w[1] as usize] {
+                before[w[1] as usize] = w[0];
+            }
+        }
+    }
+    // Spans in order of execution.
+    let mut span = vec![0u32; n];
+    for i in 1..n {
+        span[i] = span[i - 1] + (own[i] != own[i - 1]) as u32;
+    }
+    o.spans = span[n - 1] as u64 + 1;
+    let absolute = |a: u32| a == 0 || prod[a as usize] < p.release && p.ops[prod[a as usize] as usize] & 0xff == 0;
+    let mut seen: std::collections::HashSet<(u32, u32)> = Default::default();
+    let mut cseen: std::collections::HashSet<(u32, u32)> = Default::default();
+    let mut sseen: std::collections::HashSet<(u32, u32)> = Default::default();
+    let mut placed: std::collections::HashSet<u32> = Default::default();
+    let mut copied: std::collections::HashSet<(u32, u32)> = Default::default();
+    // Position of an operand the slot can take.
+    let slotted = |i: usize, at: usize| -> bool {
+        match (p.ops[i] & 0xff, p.ops[i] >> 8) {
+            (2, 0 | 1 | 2) => at < 2,
+            (2, 4) => at < 2,
+            (2, 3 | 5) => at == 0,
+            (3 | 9, _) => at == 0,
+            (5, 1) => true,
+            _ => false,
+        }
+    };
+    let mut lanes_ok = vec![false; n];
+    for pass in 0..2 {
+        for i in 0..n {
+            let x = own[i];
+            let kind = (p.ops[i] & 0xff) as usize;
+            if pass == 0 && matches!(kind, 2 | 3 | 5 | 9) {
+                o.slot_chip_rows += 1;
+            }
+            let out = |a: u32| -> bool {
+                let q = prod[a as usize];
+                !absolute(a) && !(q >= tree[x as usize].lo && q < tree[x as usize].hi && x > 0)
+            };
+            let far: Vec<usize> = (0..p.r(i).len()).filter(|&k| out(p.r(i)[k])).collect();
+            if pass == 1 {
+                if lanes_ok[i] {
+                    o.slot += 1;
+                    let y = own[prod[p.r(i)[far[0]] as usize] as usize];
+                    sseen.insert((x, y));
+                    continue;
+                }
+                let left: Vec<u32> = far.iter().map(|&k| p.r(i)[k]).filter(|a| !copied.contains(&(x, *a))).collect();
+                if let Some((&a, rest)) = left.split_first() {
+                    o.slot += 1;
+                    sseen.insert((x, own[prod[a as usize] as usize]));
+                    for &b in rest {
+                        if copied.insert((x, b)) {
+                            o.copies_by[kind] += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            o.by_n[far.len().min(4)] += 1;
+            for &a in p.r(i) {
+                if a != 0 && absolute(a) && cseen.insert((x, a)) {
+                    o.consts += 1;
+                }
+                // Astra's rule goes by spans: a run cut by a call reads its own older rows too.
+                let q = prod[a as usize];
+                if !absolute(a) && span[q as usize] != span[i] && seen.insert((span[i] | 1 << 31, a)) {
+                    o.astra[(span[q as usize] + 1 != span[i]) as usize] += 1;
+                }
+            }
+            for &k in &far {
+                let a = p.r(i)[k];
+                if !seen.insert((x, a)) {
+                    continue;
+                }
+                o.cells += 1;
+                let q = prod[a as usize] as usize;
+                let y = own[q];
+                let mut up = tree[x as usize].parent;
+                while hole[up as usize] {
+                    up = tree[up as usize].parent;
+                }
+                let same = comp[q] == comp[i];
+                let c = if glue[x as usize] {
+                    if !same { 6 } else if glue[y as usize] { 4 } else { 2 }
+                } else if y == before[x as usize] {
+                    3
+                } else if up != 0 && y == up || up == 0 && same && glue[y as usize] {
+                    if placed.insert(a) { 0 } else { 1 }
+                } else if same {
+                    5
+                } else {
+                    6
+                };
+                o.fable[c] += 1;
+            }
+            // Copies no slot can avoid.
+            if kind == 5 && p.ops[i] >> 8 == 0 && !far.is_empty() {
+                let y = own[prod[p.r(i)[far[0]] as usize] as usize];
+                lanes_ok[i] = (0..4).all(|k| p.r(i)[k] == 0 || far.contains(&k) && own[prod[p.r(i)[k] as usize] as usize] == y);
+            }
+            if !lanes_ok[i] {
+                for &k in &far {
+                    if !slotted(i, k) && copied.insert((x, p.r(i)[k])) {
+                        o.copies_by[kind] += 1;
+                    }
+                }
+            }
+        }
+    }
+    o.copies = copied.len() as u64;
+    // Sources: the copies' too (a copy reads through a pointer).
+    for &(x, a) in &copied {
+        sseen.insert((x, own[prod[a as usize] as usize]));
+    }
+    o.ptrs[0] = sseen.len() as u64;
+    let merged: std::collections::HashSet<(u32, u32)> = sseen
+        .iter()
+        .map(|&(x, y)| (x, if glue[y as usize] { 1 << 31 | comp[tree[y as usize].lo as usize] } else { y }))
+        .collect();
+    o.ptrs[1] = merged.len() as u64;
+    let mut per: HashMap<u32, u32> = HashMap::new();
+    merged.iter().for_each(|m| *per.entry(m.0).or_default() += 1);
+    per.values().for_each(|v| {
+        o.most = o.most.max(*v);
+        o.need[(*v).min(5) as usize] += 1;
+    });
+    o.need[0] = o.runs - per.len() as u64;
     o
 }
