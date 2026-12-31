@@ -229,10 +229,11 @@ const TWO_CARD_RARE: [usize; 20] = [
 /// double, and the one-card sizes for Ethereum blocks but the rare ones. A leaf has a public word more than a
 /// whole run, its share of the sum.
 ///
-/// The list ends where two cards do: a size is in it only if its wrap joins the smallest one within four
-/// levels, the most the pair file states. The next one, [`TWO_CARD_GROUPS_END`] groups, does not, nor does
-/// [`MOST_ROWS`]. So a leaf larger than the largest size has no entry, and its block is to be proved on one
-/// card. `sizes_past_the_two_card_list_join_nothing` checks the end.
+/// The list ends before the first size whose wrap needs a chain of five levels even beside the smallest one:
+/// [`TWO_CARD_GROUPS_END`] groups, and [`MOST_ROWS`] past it. A leaf that no size has room for in every chip
+/// has no entry, and its block is to be proved on one card.
+/// `sizes_past_the_two_card_list_take_five_levels` checks the end. No test that runs by itself does: run it
+/// by hand after any change of how a wrap or a join is built.
 #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
 pub(crate) fn two_card_sizes() -> Vec<Rows> {
     let kept = |(i, rows)| (!TWO_CARD_RARE.contains(&i)).then_some(rows);
@@ -317,18 +318,12 @@ const TWO_CARDS: TwoCardFiles = TwoCardFiles {
     pairs: (
         include_bytes!("ladder/two-cards-3.pairs"),
         [
-            0x08, 0x5e, 0xb6, 0x06, 0x46, 0x9a, 0x78, 0x5a, 0xc0, 0xd2, 0xfc, 0x8d, 0x06, 0x9c,
-            0x88, 0x92, 0x9c, 0x9c, 0x22, 0x53, 0xa3, 0x15, 0xce, 0x83, 0x52, 0x84, 0x0d, 0x69,
-            0xdc, 0x6a, 0x06, 0x57,
+            0x90, 0x48, 0xee, 0x8a, 0xdc, 0x78, 0x83, 0x8a, 0xe5, 0x37, 0x38, 0xc5, 0xb1, 0x9f,
+            0x12, 0x73, 0x3d, 0xd3, 0xa8, 0xfd, 0xc2, 0x4d, 0x40, 0x7a, 0x0c, 0xea, 0x84, 0x22,
+            0x2f, 0x69, 0x22, 0x04,
         ],
     ),
 };
-
-/// The pairs the pair file leaves out: their chain needs a fifth level, and its builder makes four. A block
-/// whose two leaves give one is to be proved on one card. The pair follows from the two leaves' tiers, so it
-/// is known as soon as both leaves' shapes are, before a leaf is proved.
-#[cfg(test)]
-const TWO_CARD_LEFT_OUT: usize = 3;
 
 /// The bytes of the VM's own list and pair file.
 #[derive(Clone, Copy)]
@@ -668,7 +663,7 @@ fn two_card_rare_sizes() {
 #[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
 #[test]
 #[ignore = "builds two wraps past the list: about 88 GB, some minutes"]
-fn sizes_past_the_two_card_list_join_nothing() {
+fn sizes_past_the_two_card_list_take_five_levels() {
     use super::cluster_levels::{WList, WPlanBits, leaf_of_rows, w_release_wrap};
     use super::designb_tier::tier_rows;
     use super::whir_block::lean_plan::TwoCardBuilder;
@@ -686,7 +681,7 @@ fn sizes_past_the_two_card_list_join_nothing() {
         let (large, _) = w_release_wrap(&bits, &leaf).unwrap();
         for pair in [[*smallest, &large], [&large, *smallest]] {
             let entry = builder.pair_entry(&list, pair).unwrap();
-            assert!(entry.is_none(), "{} rows join", tier_rows(&large.last));
+            assert_eq!(entry.levels, 5, "{} rows", tier_rows(&large.last));
         }
     }
 }
@@ -707,8 +702,8 @@ fn an_entry_does_not_depend_on_the_leafs_statement() {
     assert!(a.1 == b.1);
 }
 
-/// ★ The two-card files are the ones their pins name, and hold a pair of the list's wrap shapes an entry but
-/// for the ones left out. In every posture.
+/// ★ The two-card files are the ones their pins name, and the pair file has as many entries as the list's
+/// wrap shapes have ordered pairs. In every posture.
 ///
 /// Where the build's chains are the files', the identity each entry states is the one a verifier of this
 /// build makes from the entry's shape and closing roots, for every entry: one with a wrong shape, root or
@@ -729,7 +724,7 @@ fn the_two_card_files_have_their_digests() {
         .collect();
     shapes.sort();
     shapes.dedup();
-    assert_eq!(shapes.len().pow(2), pairs.entries.len() + TWO_CARD_LEFT_OUT);
+    assert_eq!(shapes.len().pow(2), pairs.entries.len());
     if !is_for_this_build() {
         return;
     }
@@ -745,14 +740,13 @@ fn the_two_card_files_have_their_digests() {
 /// ★ The two-card files are the ones this source makes.
 /// - Every size has its entry in the list and no other is there. At least three entries share the wrap shape
 ///   of each size for Ethereum blocks.
-/// - The pair file is this list's and this build's by its rule, and holds every pair of the wraps of sizes for
-///   Ethereum blocks: each pair it leaves out has the wrap of a size for any mix of tables in it. Every
-///   size has a pair with the smallest.
+/// - The pair file is this list's and this build's by its rule, and holds every ordered pair of the list's
+///   wrap shapes and no other.
 /// - The smallest entries, built again, are the files': of the list, and of the pairs whose chain ends at
-///   level 3 and at level 4. So is the entry in the middle of the list, and a pair of two shapes, the first
-///   with more than one closing root, as only the largest wraps have.
+///   level 3 and at level 4. So is the entry in the middle of the list, and a pair of the two largest
+///   shapes, whose chain ends at level 5. The first of them has more than one closing root.
 ///
-/// A file made before a change of the wrap, the join or level 4 is caught here: make both files again.
+/// A file made before a change of the wrap, the join or a level above is caught here: make both files again.
 #[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
 #[test]
 fn the_two_card_files_are_this_sources() {
@@ -808,14 +802,7 @@ fn the_two_card_files_are_this_sources() {
         held += shapes.iter().filter(|b| of_pair([a, b]).is_some()).count();
     }
     assert_eq!(held, pairs.entries.len(), "an entry of no pair");
-    assert_eq!(shapes.len().pow(2) - held, TWO_CARD_LEFT_OUT);
-    for a in &of_blocks {
-        assert!(of_blocks.iter().all(|b| of_pair([a, b]).is_some()));
-    }
-    let smallest = shapes.iter().min_by_key(|e| tier_rows(&e.last)).unwrap();
-    for a in &shapes {
-        assert!(of_pair([a, smallest]).is_some() && of_pair([smallest, a]).is_some());
-    }
+    assert_eq!(shapes.len().pow(2), held, "a pair without an entry");
 
     for i in [0, entries.len() / 2] {
         let again = builder.wrap_entry(i).expect("the wrap builds");
@@ -828,19 +815,77 @@ fn the_two_card_files_are_this_sources() {
         let ends = |e: &&&TierEntry| of_pair([**e, **e]).is_some_and(|p| p.levels == levels);
         let e = shapes.iter().find(ends).expect("a pair of these levels");
         let again = builder.pair_entry(&list, [*e, *e]);
-        let again = again.expect("the pair builds").expect("its levels");
+        let again = again.expect("the pair builds");
         assert!(
             again == *of_pair([*e, *e]).expect("its entry"),
             "{levels} levels: make the pair file again"
         );
     }
-    let large = shapes.iter().rfind(|e| e.last_roots.len() > 1).unwrap();
-    let pair = [*large, shapes[0]];
+    let [.., second, largest] = shapes[..] else {
+        panic!("two shapes")
+    };
+    assert!(largest.last_roots.len() > 1);
+    let pair = [largest, second];
     let again = builder.pair_entry(&list, pair).expect("the pair builds");
+    assert_eq!(again.levels, 5);
     assert!(
-        again.as_ref() == of_pair(pair),
-        "a pair of two shapes: make the pair file again"
+        Some(&again) == of_pair(pair),
+        "5 levels: make the pair file again"
     );
+}
+
+/// ★ A verifier takes a pair's entry of five levels: the file reads, the pair is found by its two shapes and
+/// the last level is made from the entry. With a level cut off its end, or one added there, the last
+/// identity is another level's and the entry is refused; a level count that is not that of the identities
+/// does not even read.
+#[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
+#[test]
+fn an_entry_of_five_levels_is_taken_whole_and_no_other_way() {
+    use super::cluster_levels::{WList, w_pair_key};
+    use super::designb_tier::{TierEntry, tier_rows};
+    use super::levels::tier_last_artifacts;
+    let files = two_card_files().unwrap().expect("this build's");
+    let pairs = TierFile::from_bytes(files.pairs).expect("a pair file");
+    let list = WList::from_bytes(files.list).expect("a list");
+    let mut shapes = list.shapes();
+    shapes.sort_by_key(|e| tier_rows(&e.last));
+    let [.., second, largest] = shapes[..] else {
+        panic!("two shapes")
+    };
+    let last = ProofCompression::Three.last();
+    let one = |entry: &TierEntry| {
+        let file = TierFile::new_at(2, pairs.rule.clone(), vec![entry.clone()]);
+        TierFile::from_bytes(&file.map(|f| f.to_bytes())?)
+    };
+    let mut five = 0;
+    for pair in [[second, largest], [largest, second], [largest, largest]] {
+        let key = w_pair_key(&pair.map(|e| e.last.clone()));
+        let entry = pairs.lookup(&key).expect("the pair's entry");
+        assert_eq!((entry.levels, entry.upper_ids.len()), (5, 3));
+        let read = one(entry).expect("it reads");
+        tier_last_artifacts(read.lookup(&key).unwrap(), last).expect("taken");
+        five += 1;
+
+        let mut cut = entry.clone();
+        cut.upper_ids.pop();
+        cut.levels -= 1;
+        let mut added = entry.clone();
+        added.upper_ids.push([7; 32]);
+        added.levels += 1;
+        for other in [cut, added] {
+            let read = one(&other).expect("as many identities as levels");
+            let e = tier_last_artifacts(&read.entries[0], last).err().unwrap();
+            assert!(e.contains("last identity is not the one"), "{e}");
+        }
+        for levels in [4, 6] {
+            let mut other = entry.clone();
+            other.levels = levels;
+            let e = one(&other).expect_err("another count");
+            assert!(e.contains("upper identities"), "{e}");
+        }
+    }
+    let stated = pairs.entries.iter().filter(|e| e.levels == 5).count();
+    assert_eq!(five, stated, "no other pair takes five");
 }
 
 /// ★ The plan bits the two-card files are made under are those of a two-card statement's plan, whatever the

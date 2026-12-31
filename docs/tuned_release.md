@@ -161,23 +161,18 @@ files, at compression 3 only, pinned in `ladder.rs` beside the others:
 | File in `prover/src/lfm/ladder/` | An entry for | Entries | Bytes | BLAKE3 |
 |---|---|---:|---:|---|
 | `two-cards-3.list` | each size of a leaf | 745 | 333,445 | `4d4d18a52b61fec6d6267144082a07f0aad8fb6350adadf0497252bb5ba5ff55` |
-| `two-cards-3.pairs` | each ordered pair of the list's 49 wrap shapes | 2,398 | 1,293,779 | `085eb606469a785ac0d2fc8d069c88929c9c2253a315ce8352840d69dc6a0657` |
+| `two-cards-3.pairs` | each ordered pair of the list's 49 wrap shapes | 2,401 | 1,296,782 | `9048ee8adc78838ae53738c5b19f12733dd3a8fdc24d407a0cea84222f692204` |
 
 `program-key` puts both in every package, whatever its one-card compression, and its key pins the pair file, whose rule names
 the list. The list has the dense sizes below but for 20, whose wraps have a shape that at most two
 sizes give, since the pair file grows with the square of the shapes; and a coarse size each time the groups double, to
 512 groups, 468 M rows. No block and no program is behind an entry.
 
-**Two cards do not cover every block.** The builder makes a chain of four levels. Two kinds of block need more, and have
-to be proved on one card:
-
-- A leaf larger than the largest size. The next size, and the largest run, need a fifth level even beside the smallest
-  wrap, so the list has neither.
-- Three pairs of the 2,401. With A the wrap over the leaf of 235 M rows and B the one over the leaf of 468 M: (A, B),
-  (B, A) and (B, B). The pair file leaves them out.
-
-Both follow from the shapes of the two leaves, so a prover can know before it proves a leaf. One that looks for the pair
-only at the end proves the whole block, and the verifier refuses the proof for want of an entry.
+**What two cards do not cover.** The pair file is complete over the list: every ordered pair of its wrap shapes has an
+entry. What has none is a leaf that no size has room for in every chip, and its block has to be proved on one card. The
+largest size has 468 M rows, but a leaf with fewer can be past it in one chip. The next size, and the largest run, are left
+out: their wraps need a chain of five levels even beside the smallest one. That is checked only by a test run by hand,
+`sizes_past_the_two_card_list_take_five_levels`: run it after any change of how a wrap or a join is built.
 
 The list comes first, since the rule of the pair file names its digest:
 
@@ -191,14 +186,12 @@ lp-v two-cards pair two-cards-3.list <index> pairs/<index>.tiers   # each index 
 lp-v tiermerge two-cards-3.pairs new pairs/*.tiers
 ```
 
-For a pair it leaves out the tool says `LEFT OUT`, writes no file and ends with code 0.
-
 On a machine with 16 cores, 32 threads and 125 GB the list took about 9 hours of processor time, with up to 32 GB for
 the largest entry, and the pairs 55, with up to 16 GB: about two and a half hours in all.
 
 **The derivation on another machine is still owed for these two files.** No release may take them before it gives the same
 bytes. CI checks the identity every entry states, and builds five again: the smallest wrap, the middle one, the smallest
-join that ends at level 3 and at level 4, and a join of two shapes, one of them among the largest.
+join that ends at level 3 and at level 4, and a join of the two largest shapes, which ends at level 5.
 
 **How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
 format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no

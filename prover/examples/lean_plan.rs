@@ -1038,7 +1038,7 @@ fn main() {
             // `lean_plan two-cards wrap <index|count> <out file>`: entry <index> of the list, the smallest
             // first, a list of that one entry; `count` prints how many there are, and their leaves' rows.
             // `lean_plan two-cards pair <list> <index|count> <out file>`: the same of the pair file, from the
-            // whole list. A pair whose chain needs a fifth level has no entry: it says so, writes none.
+            // whole list.
             // Then `tiermerge <file> new <entries>` for each.
             let builder = lean_plan::TwoCardBuilder::new().expect("the sizes");
             let t = std::time::Instant::now();
@@ -1061,12 +1061,10 @@ fn main() {
                         println!("PAIRS {} rows of the shapes {rows:?}", rows.len().pow(2));
                         return;
                     }
-                    let (rows, file) = builder.pair(&list, index(4)).expect("the pair builds");
-                    match file {
-                        Some(file) => std::fs::write(&args[5], &file).expect("the entry writes"),
-                        None => println!("PAIR {at} LEFT OUT: its chain needs a fifth level"),
-                    }
-                    println!("PAIR {at} rows {rows:?} in {:.1}s", secs());
+                    let (rows, levels, file) =
+                        builder.pair(&list, index(4)).expect("the pair builds");
+                    std::fs::write(&args[5], &file).expect("the entry writes");
+                    println!("PAIR {at} rows {rows:?} levels {levels} in {:.1}s", secs());
                 }
                 _ => panic!("two-cards wrap <index> <out file> | pair <list> <index> <out file>"),
             }

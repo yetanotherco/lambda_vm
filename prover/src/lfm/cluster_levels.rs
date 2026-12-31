@@ -5066,7 +5066,7 @@ fn w_prove_alone(
 }
 
 /// W under compression 4: the closing join proved with level 4 streamed beside it, as
-/// [`prove_filled_join`] streams today's wrap (level 4's program [`w_level4_program`]'s).
+/// [`prove_filled_join`] streams today's wrap (level 4's program [`w_level_above`]'s).
 fn w_prove_join_streaming(
     level: &Level,
     filled: LfmFilled,
@@ -5200,19 +5200,21 @@ pub(crate) fn w_rule(
     rule
 }
 
-/// W's level above a closing join: its program, as the prover's prepared level 4 ([`w_prove`]).
-fn w_level4_program(
+/// W's level `index` above a closing level `below` (the join, or a level above it): its program, as the
+/// prover's, streamed at level 4 ([`w_prove`]) and prepared whole above ([`prove_range_wrap`]).
+fn w_level_above(
     bits: &WPlanBits,
-    join: &WlfmArtifacts,
+    below: &WlfmArtifacts,
     leaves: usize,
+    index: usize,
 ) -> Result<(WlfmChild, LfmProgram), String> {
     let child = WlfmChild {
-        artifacts: join.without_columns(),
+        artifacts: below.without_columns(),
         num_public_words: bits.join_words(leaves),
         cap_mux: bits.cap_mux,
     };
-    // The streamed level 4's program ([`levels::stream_next_level_beside`] at index 4).
-    let (program, _) = levels::next_program(&child, 4, false)?;
+    // As the streamed level 4's program ([`levels::stream_next_level_beside`] at index 4).
+    let (program, _) = levels::next_program(&child, index, false)?;
     Ok((child, program))
 }
 
@@ -5319,15 +5321,14 @@ pub(crate) fn w_release_anchor(
 
 /// Design W's range tier file entry over the wraps `wraps` (leaf order; their list `list`): the
 /// join of catalog legs and the levels above it built on the host as the prover's, keyed by the
-/// wraps' shapes. `None` for a pair whose chain goes on past level 4: no entry states one. With `old`, a
-/// rebuild of that entry: its last level is held to it.
+/// wraps' shapes. With `old`, a rebuild of that entry: its last level is held to it.
 pub(crate) fn w_release_join(
     bits: &WPlanBits,
     wraps: &[WlfmArtifacts],
     list: &WList,
     compression: ProofCompression,
     old: Option<super::designb_tier::OldEntry<'_>>,
-) -> Result<Option<super::designb_tier::TierEntry>, String> {
+) -> Result<super::designb_tier::TierEntry, String> {
     let (stop, last) = (compression.stop(), compression.last());
     let children: Vec<WlfmChild> = wraps.iter().map(|a| w_wrap_child(bits, a)).collect();
     let key = w_wraps_key(wraps);
@@ -5353,38 +5354,38 @@ pub(crate) fn w_release_join(
         holds_old(&join.program, 3, levels::ChainKind::TierClosing)?;
     }
     drop(join);
-    let mut levels_n = 3u8;
-    if top.prep == WlfmPrep::Closing {
-        let (child, program) = w_level4_program(bits, &top, wraps.len())?;
-        let level = levels::build_level_admitting(
-            program,
-            bits.rounds,
-            (stop, 4),
-            last,
-            levels::ChainKind::after(&child.artifacts),
-        )?;
+    // Level after level, as the prover makes them ([`prove_range_wrap`]), up to the one that is the last.
+    let mut index = 3;
+    while top.prep == WlfmPrep::Closing {
+        index += 1;
+        if index > levels::MAX_LEVELS {
+            return Err(format!(
+                "the W chain does not end within the format's {} levels: refused",
+                levels::MAX_LEVELS
+            ));
+        }
+        let (child, program) = w_level_above(bits, &top, wraps.len(), index)?;
+        let kind = levels::ChainKind::after(&child.artifacts);
+        let level = levels::build_level_admitting(program, bits.rounds, (stop, index), last, kind)?;
         eprintln!(
-            "W RELEASE level 4: {}",
+            "W RELEASE level {index}: {}",
             levels::chain_census(&level.build.artifacts)?
         );
-        if level.build.artifacts.prep == WlfmPrep::Closing {
-            return Ok(None);
+        if level.build.artifacts.prep != WlfmPrep::Closing {
+            holds_old(&level.program, index, kind)?;
         }
-        let kind = levels::ChainKind::after(&child.artifacts);
-        holds_old(&level.program, 4, kind)?;
         upper_ids.push(level.build.artifacts.program_id);
         top = level.build.artifacts.without_columns();
-        levels_n = 4;
     }
     if top.prep != WlfmPrep::ClosingHost {
         return Err(format!(
-            "the W chain's level {levels_n} is under {:?}, not host-verified on its roots",
+            "the W chain's level {index} is under {:?}, not host-verified on its roots",
             top.prep
         ));
     }
-    Ok(Some(super::designb_tier::TierEntry {
+    Ok(super::designb_tier::TierEntry {
         l1: key,
-        levels: levels_n,
+        levels: index as u8,
         upper_ids,
         last: super::l1_key::LastShape::of(&top),
         last_roots: top
@@ -5392,7 +5393,7 @@ pub(crate) fn w_release_join(
             .iter()
             .flat_map(|s| s.roots.iter().copied())
             .collect(),
-    }))
+    })
 }
 
 /// The wraps the list entries `entries` state, each held to its identity: from its shape and closing roots.
@@ -5435,8 +5436,7 @@ pub(crate) fn w_range_entry_of_list(
         .flat_map(|a| shapes.iter().map(move |b| (*a, *b)))
         .find(|(a, b)| w_pair_key(&[a.last.clone(), b.last.clone()]) == old.entry.l1)
         .ok_or("no pair of the W list's wraps has the entry's key")?;
-    w_release_join(bits, &w_wraps_of(&[a, b])?, list, compression, Some(old))?
-        .ok_or_else(|| "the pair's chain goes on past level 4".into())
+    w_release_join(bits, &w_wraps_of(&[a, b])?, list, compression, Some(old))
 }
 
 /// Design W's verifier after the leaves: each leaf's identity after the leaves' digests (as the
