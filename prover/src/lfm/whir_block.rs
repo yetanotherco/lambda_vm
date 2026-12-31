@@ -3127,6 +3127,15 @@ impl WhirBlockPlan {
         )
     }
 
+    /// Each prepared stack's group and roots, as a prover hands them to its statement observer.
+    #[cfg(test)]
+    pub(crate) fn prepared_roots(&self) -> Vec<crate::block_whir::PreparedRoots> {
+        self.prepared
+            .iter()
+            .map(|p| (p.group, p.roots.clone()))
+            .collect()
+    }
+
     pub(crate) fn r2_classes(&self) -> Option<&str> {
         self.route2_leaf.as_ref().map(|l| l.classes.as_str())
     }

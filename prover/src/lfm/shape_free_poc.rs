@@ -530,6 +530,98 @@ mod stream {
         Ok(filled)
     }
 
+    /// A base another prover made: its proof and its prepared stacks' roots.
+    pub(super) struct SavedBase {
+        pub(super) proof: BlockWhirProof,
+        pub(super) roots: Vec<crate::block_whir::PreparedRoots>,
+    }
+
+    impl SavedBase {
+        pub(super) fn read(path: &Path) -> Result<BlockWhirProof, String> {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            rkyv::from_bytes::<BlockWhirProof, rkyv::rancor::Error>(&bytes)
+                .map_err(|e| format!("the saved base: {e}"))
+        }
+
+        /// The prepared stacks' roots, derived here: its prover holds them and would send them.
+        pub(super) fn roots_of(
+            proof: &BlockWhirProof,
+            elf: &[u8],
+        ) -> Result<Vec<crate::block_whir::PreparedRoots>, String> {
+            let (format, options, _) = default_block_base()?;
+            let plan = level_plan_with(
+                elf.into(),
+                &options,
+                &format,
+                proof.statement(),
+                PreparedRootsFrom::KeyBuild,
+                None,
+                false,
+            )?;
+            Ok(plan.prepared_roots())
+        }
+
+        /// Hands the statement and every group on, as the prover that made them would.
+        fn replay(
+            &self,
+            on_statement: crate::block_whir::StatementObserver<'_>,
+            on_group: crate::block_whir::GroupObserver<'_>,
+        ) -> Result<BlockWhirProof, String> {
+            let base = &self.proof;
+            let groups = base.groups.len();
+            if [
+                base.proof.columns.len(),
+                base.argues.len(),
+                base.local.len(),
+            ] != [groups; 3]
+                || base.prepared.len() != self.roots.len()
+            {
+                return Err("the saved base is short of a group's parts".into());
+            }
+            on_statement(base.statement(), &self.roots);
+            let open = |g: usize| {
+                on_group(stark::multilinear_block::GroupOpened {
+                    group: g,
+                    roots: &base.proof.roots,
+                    commit_ood: &base.commit_ood,
+                    argue: base.argues.get(g),
+                    local: base.local.get(g),
+                    tables: &[],
+                    opening: &base.proof.columns[g],
+                    prepared: self
+                        .roots
+                        .iter()
+                        .position(|(group, _)| *group == g)
+                        .map(|at| &base.prepared[at]),
+                    claim_points: &[],
+                    claim_values: &[],
+                });
+            };
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        loop {
+                            let g = next.fetch_add(1, Ordering::Relaxed);
+                            if g >= groups {
+                                break;
+                            }
+                            open(g);
+                        }
+                    });
+                }
+            });
+            Ok(base.clone())
+        }
+    }
+
+    /// Where the leaves' base comes from: proved here from the block's input, or saved.
+    #[derive(Clone, Copy)]
+    pub(super) enum BaseFrom<'a> {
+        Input(&'a [u8]),
+        Saved(&'a SavedBase),
+    }
+
     pub(super) struct StreamedBase {
         pub(super) proof: BlockWhirProof,
         pub(super) plan: WhirBlockPlan,
@@ -541,7 +633,7 @@ mod stream {
     pub(super) fn collect(
         family: &FamilyProver,
         elf: &[u8],
-        input: &[u8],
+        from: BaseFrom<'_>,
         started: Instant,
     ) -> Result<StreamedBase, String> {
         let (format, options, block_options) = default_block_base()?;
@@ -566,13 +658,9 @@ mod stream {
                 let first = fill(family, id, pieces, started)?;
                 Ok::<_, String>((first, receivers))
             });
-            let base = crate::block_whir::prove_block_whir_local_observed_groups(
-                elf,
-                input,
-                &options,
-                &format,
-                &block_options,
-                &|statement, roots| {
+            let on_statement =
+                |statement: crate::block_whir::BlockStatement<'_>,
+                 roots: &[crate::block_whir::PreparedRoots]| {
                     let result = fixed_level_plan(
                         elf.into(),
                         &options,
@@ -590,59 +678,74 @@ mod stream {
                         let _ =
                             failure.set("the first leaf stopped waiting for admission".to_owned());
                     }
-                },
-                &|opened| {
-                    let land = || -> Result<(), String> {
-                        let route = routed
-                            .get()
-                            .ok_or("a base group opened before its statement")?
-                            .as_ref()
-                            .map_err(String::clone)?;
-                        front
-                            .get_or_init(|| -> Result<(), String> {
-                                let words = Arc::new(ceiling_front(
-                                    &family.ceiling,
-                                    &route.plan,
-                                    opened.roots,
-                                    &route.plan.r2_front_answers(opened.commit_ood)?,
-                                    &route.placement,
-                                    &route.host.arena,
-                                )?);
-                                for &id in route.ids {
-                                    senders[id]
-                                        .send((0, Words::Front(Arc::clone(&words))))
-                                        .map_err(|_| "a leaf stopped taking its front")?;
-                                }
-                                Ok(())
-                            })
-                            .as_ref()
-                            .map_err(String::clone)?;
-                        let g = opened.group;
-                        let &(leaf, piece) =
-                            route.destinations.get(g).ok_or("unexpected base group")?;
-                        if route.seen[g].swap(true, Ordering::Relaxed) {
-                            return Err("base opened a group twice".into());
-                        }
-                        let words = group_arena_words(
-                            &route.plan,
-                            g,
-                            opened.argue,
-                            opened.local,
-                            opened.opening,
-                            opened.prepared,
-                        )?;
-                        senders[leaf]
-                            .send((piece, Words::Body(words)))
-                            .map_err(|_| "a leaf stopped taking its base groups".into())
-                    };
-                    if let Err(error) = land() {
-                        let _ = failure.set(error);
+                };
+            let on_group = |opened: stark::multilinear_block::GroupOpened<'_, _, _>| {
+                let land = || -> Result<(), String> {
+                    let route = routed
+                        .get()
+                        .ok_or("a base group opened before its statement")?
+                        .as_ref()
+                        .map_err(String::clone)?;
+                    front
+                        .get_or_init(|| -> Result<(), String> {
+                            let words = Arc::new(ceiling_front(
+                                &family.ceiling,
+                                &route.plan,
+                                opened.roots,
+                                &route.plan.r2_front_answers(opened.commit_ood)?,
+                                &route.placement,
+                                &route.host.arena,
+                            )?);
+                            for &id in route.ids {
+                                senders[id]
+                                    .send((0, Words::Front(Arc::clone(&words))))
+                                    .map_err(|_| "a leaf stopped taking its front")?;
+                            }
+                            Ok(())
+                        })
+                        .as_ref()
+                        .map_err(String::clone)?;
+                    let g = opened.group;
+                    let &(leaf, piece) =
+                        route.destinations.get(g).ok_or("unexpected base group")?;
+                    if route.seen[g].swap(true, Ordering::Relaxed) {
+                        return Err("base opened a group twice".into());
                     }
-                },
-            );
+                    let words = group_arena_words(
+                        &route.plan,
+                        g,
+                        opened.argue,
+                        opened.local,
+                        opened.opening,
+                        opened.prepared,
+                    )?;
+                    senders[leaf]
+                        .send((piece, Words::Body(words)))
+                        .map_err(|_| "a leaf stopped taking its base groups".into())
+                };
+                if let Err(error) = land() {
+                    let _ = failure.set(error);
+                }
+            };
+            let base = match from {
+                BaseFrom::Input(input) => {
+                    crate::block_whir::prove_block_whir_local_observed_groups(
+                        elf,
+                        input,
+                        &options,
+                        &format,
+                        &block_options,
+                        &on_statement,
+                        &on_group,
+                    )
+                    .map(|(base, _)| base)
+                    .map_err(|e| e.to_string())
+                }
+                BaseFrom::Saved(saved) => saved.replay(&on_statement, &on_group),
+            };
             eprintln!("E2 BASE OPENED secs={:.3}", started.elapsed().as_secs_f64());
             drop((senders, selected));
-            let (base, _) = base.map_err(|e| e.to_string())?;
+            let base = base?;
             if let Some(error) = failure.into_inner() {
                 return Err(error);
             }
@@ -683,7 +786,7 @@ fn prove(
     elf: &[u8],
     work: &Path,
     block: &str,
-    input: &[u8],
+    from: stream::BaseFrom<'_>,
 ) -> Result<(), String> {
     use super::super::giant_leaf_poc::Fallbacks;
     use crate::lfm::{
@@ -706,7 +809,7 @@ fn prove(
         ids,
         first: mut filled,
         mut receivers,
-    } = stream::collect(family, elf, input, started)?;
+    } = stream::collect(family, elf, from, started)?;
     let statement = base.statement().to_owned();
     drop(base);
     let branch = usize::from(family.selector && ids == JOIN7);
@@ -901,7 +1004,7 @@ fn shape_free_box() -> Result<(), String> {
             for sample in 0..repeats {
                 let started = Instant::now();
                 let input = std::fs::read(&input_path).map_err(|e| e.to_string())?;
-                prove(&family, &elf, work, &block, &input)?;
+                prove(&family, &elf, work, &block, stream::BaseFrom::Input(&input))?;
                 eprintln!(
                     "E2 REQUEST block={block} sample={sample} wall={:.3}",
                     started.elapsed().as_secs_f64()

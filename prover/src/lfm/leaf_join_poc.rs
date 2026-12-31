@@ -385,7 +385,7 @@ fn leaf_join_box() -> Result<(), String> {
             for sample in 0..3 {
                 family.probe = (sample == 2).then_some(wrong_cases as JoinProbe);
                 let started = Instant::now();
-                prove(&family, &elf, work, BLOCK, &input)?;
+                prove(&family, &elf, work, BLOCK, stream::BaseFrom::Input(&input))?;
                 eprintln!(
                     "B2 REQUEST sample={sample} timed={} wall={:.3}",
                     sample < 2,
@@ -393,6 +393,43 @@ fn leaf_join_box() -> Result<(), String> {
                 );
             }
             Ok(())
+        }
+        // The leaves, the join and the rest over a base another prover made: the clock is from the
+        // read of its file to the written proof.
+        #[cfg(feature = "cuda")]
+        "prove-saved" => {
+            use stream::{BaseFrom, SavedBase};
+            let path = var("SHAPE_FREE_BASE")?;
+            let path = Path::new(&path);
+            let roots = SavedBase::roots_of(&SavedBase::read(path)?, &elf)?;
+            let mut family = family(&elf, &format, work)?;
+            for sample in 0..4 {
+                family.probe = (sample == 3).then_some(wrong_cases as JoinProbe);
+                let started = Instant::now();
+                let saved = SavedBase {
+                    proof: SavedBase::read(path)?,
+                    roots: roots.clone(),
+                };
+                let read = started.elapsed().as_secs_f64();
+                prove(&family, &elf, work, BLOCK, BaseFrom::Saved(&saved))?;
+                eprintln!(
+                    "B2 SAVED sample={sample} timed={} read={read:.3} wall={:.3}",
+                    sample < 3,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            let mut wrong = SavedBase {
+                proof: SavedBase::read(path)?,
+                roots,
+            };
+            wrong.proof.commit_ood[0] += crate::tables::types::FEE::one();
+            match prove(&family, &elf, work, "wrong-base", BaseFrom::Saved(&wrong)) {
+                Ok(()) => Err("a base with a changed answer was accepted".into()),
+                Err(error) => {
+                    eprintln!("B2 REFUSED a base with a changed answer: {error}");
+                    Ok(())
+                }
+            }
         }
         mode => Err(format!("unknown action {mode}")),
     }
