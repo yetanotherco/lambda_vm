@@ -662,36 +662,16 @@ fn level1_panicked<T>(builder: &Option<Result<T, String>>) -> String {
     }
 }
 
-/// [`tier_cover`]'s rule on `file` for the level named `what`.
-fn cover_in(
-    file: &super::designb_tier::TierFile,
+/// What a tier that covers the level named `what`, of rows `rows`, must hold ([`cover_in`]).
+fn tier_needs(
     what: &str,
     rows: &super::wlfm::ProgramRows,
     levers: &WlfmLevers,
     rounds: Option<u8>,
-    i: usize,
-) -> Result<super::wlfm::canon_tiers::Mode, String> {
+) -> Result<super::designb_tier::TierNeeds, String> {
     use super::compiler::chip;
-    use super::designb_tier::{TierNeeds, tier_bytes};
-    use super::wlfm::canon_tiers::{self as ct, Mode};
-    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
-    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
-    let tier = super::l1_key::LastShape {
-        lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
-        b3l: [
-            v(&b3l.rounds),
-            v(&b3l.heads),
-            v(&b3l.muxes),
-            v(&b3l.caps),
-            v(&b3l.cap_reads),
-            v(b3l.b2l_rounds()),
-            v(b3l.b2l_heads()),
-        ],
-        rounds,
-    };
-    if file.lookup(&tier).is_ok() {
-        return Ok(Mode::Tier(i));
-    }
+    use super::designb_tier::TierNeeds;
+    use super::wlfm::canon_tiers::Mode;
     // What a covering tier must hold: each LFM group's rows (the range group's natural chunks)
     // and each lean family's (the round rows as the natural shape cuts them).
     let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts)?;
@@ -714,7 +694,7 @@ fn cover_in(
         ));
     }
     let sum = |l: &[usize]| l.iter().map(|&n| n as u64).sum::<u64>();
-    let needs = TierNeeds {
+    Ok(TierNeeds {
         lfm: groups
             .iter()
             .zip(&natural_lfm)
@@ -730,12 +710,91 @@ fn cover_in(
             sum(natural_b3l.b2l_heads()),
         ],
         rounds,
+    })
+}
+
+/// Refuses a one-card tier file with no entry that holds the most rows of a run's level 1
+/// ([`super::ladder::MOST_ROWS`]) in every chip at once: a
+/// run could need more of one chip than each entry has, and no proof of it would verify. Asked
+/// only where the chains have the setting those rows were counted for.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn holds_most_rows(
+    file: &super::designb_tier::TierFile,
+    last: LastLevel,
+    stop: LevelStop,
+) -> Result<(), String> {
+    let width = super::compiler::emit_rows(&[], 0, 0).into_array();
+    let rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: false,
+        lean_tail: level_lean_tail(1),
+        real: super::ladder::MOST_ROWS,
+        width: width.map(|group| group.width),
     };
+    let kind = ChainKind::Bound([0; std::mem::size_of::<multilinear::whir_commit::Commitment>()]);
+    let (_, levers) = level_format(1, last, kind, known_last(stop, 1));
+    // The round form is an entry's own: a run's, one for every statement, is the entries'.
+    let forms: std::collections::BTreeSet<_> = file.entries.iter().map(|e| e.l1.rounds).collect();
+    for rounds in forms {
+        let needs = tier_needs("level 1", &rows, &levers, rounds)?;
+        if file.cover(&needs).is_none() {
+            return Err(format!(
+                "no entry of the tier file holds the most rows a run's level 1 can have in every chip \
+                 ({:?}): a run above it would be proved and refused. Leave --tiers out for the VM's own \
+                 file: refused",
+                super::ladder::MOST_ROWS
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`tier_needs`] of `plan`'s level 1 with rows by chip `totals` under `compression`.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn level1_needs(
+    plan: &WhirBlockPlan,
+    totals: [usize; super::compiler::NUM_CHIPS],
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierNeeds, String> {
+    let (rows, _) = on_own_tiers(|| level1_shape_for_tiers(plan, totals, compression))?;
+    let (stop, last) = (compression.stop(), compression.last());
+    let (_, levers) = level_format(1, last, level1_kind(plan), known_last(stop, 1));
+    tier_needs("level 1", &rows, &levers, level_rounds(plan))
+}
+
+/// [`tier_cover`]'s rule on `file` for the level named `what`.
+fn cover_in(
+    file: &super::designb_tier::TierFile,
+    what: &str,
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    use super::designb_tier::tier_bytes;
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
+    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+    let tier = super::l1_key::LastShape {
+        lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
+        b3l: [
+            v(&b3l.rounds),
+            v(&b3l.heads),
+            v(&b3l.muxes),
+            v(&b3l.caps),
+            v(&b3l.cap_reads),
+            v(b3l.b2l_rounds()),
+            v(b3l.b2l_heads()),
+        ],
+        rounds,
+    };
+    if file.lookup(&tier).is_ok() {
+        return Ok(Mode::Tier(i));
+    }
+    let needs = tier_needs(what, rows, levers, rounds)?;
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \
-             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it (a \
-             package of `program-key`: one more --input, or --tier-rungs)",
+             ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)
         )
@@ -6811,7 +6870,7 @@ pub(crate) fn level1_plan(
 /// setup for its pieces ([`level1_arena_pieces`]) made beside the compile's rows and join: it
 /// reads only the instructions, which the first pass leaves. The same program whichever path
 /// lands its arena.
-fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
+pub(crate) fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     use super::builder::census_hook as hook;
     // PoC (design B piece 5): the walk records its census scopes, and the program is paged.
     hook::ON.with(|o| o.set(true));

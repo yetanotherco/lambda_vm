@@ -802,6 +802,46 @@ mod tests {
         }
     }
 
+    /// A file is a package's only if ONE entry holds the most rows of every chip: not an entry a row short
+    /// in one of them, nor two entries that hold them between them.
+    #[cfg(all(
+        feature = "designb-v3",
+        not(any(feature = "test-security", feature = "blake2b-320"))
+    ))]
+    #[test]
+    fn one_entry_holds_the_most_rows_of_every_chip() {
+        use super::super::{ladder::MOST_ROWS as MOST, levels::holds_most_rows};
+        use crate::lfm::last_level::ProofCompression;
+        let level = ProofCompression::Four;
+        let with = |change: &dyn Fn(&mut LastShape)| {
+            let (chip, lean) = (|c: usize| vec![MOST[c] as u32], 1u32 << 28);
+            let mut l1 = LastShape {
+                lfm_chunks: (0..8).map(chip).chain([vec![1 << 16]]).collect(),
+                b3l: std::array::from_fn(|_| vec![lean]),
+                rounds: Some(3),
+            };
+            change(&mut l1);
+            TierEntry { l1, ..entry(8) }
+        };
+        let asked = |entries: Vec<TierEntry>| {
+            let file = TierFile::new(Vec::new(), entries).unwrap();
+            holds_most_rows(&file, level.last(), level.stop())
+        };
+        asked(vec![with(&|_| ())]).expect("the most rows, whole");
+        let short = |c: usize| with(&move |l1| l1.lfm_chunks[c][0] -= 1);
+        let heads = with(&|l1| l1.b3l[1][0] = 1);
+        for file in [
+            vec![short(1)],
+            vec![heads],
+            vec![short(1), short(3)],
+            Vec::new(),
+        ] {
+            let empty = file.is_empty();
+            let e = asked(file);
+            assert_eq!(e.is_err(), !empty, "an empty file is another rule's: {e:?}");
+        }
+    }
+
     /// A file of version 1 is refused by name, and an entry whose last level publishes another
     /// count of words than a block's is refused.
     #[test]

@@ -183,7 +183,7 @@ tunnel to keep inputs confidential.
 machine's `MemTotal`, less 10 GiB. Every table stays in memory until it is opened, so the target does not lower what a
 block takes: a block whose forecast passes it is refused by name, with the forecast, the target and the host's memory,
 and a series goes on with the next block. The forecast grows with the guest's cycles and with every kind of table its
-execution fills, each at a measured cost. Its cycles are checked while the block executes, its tables when the execution has ended and
+execution fills, each at a cost taken from measured proves. Its cycles are checked while the block executes, its tables when the execution has ended and
 before the last of them are built. Later still, if the card has no room for part of a proof, that part is built in host
 memory, tens of GiB at a time; it is refused first when it would pass the target, which can be tens of seconds into the
 block. To leave room for other processes, set the target yourself:
@@ -271,10 +271,13 @@ in one and which digest to compare.
 cli vm-key -o <VM.key> [--prover-stamp <HEX>]          # the VM's key: names no program
 cli build-stamp                                        # a build's stamp, for --prover-stamp
 cli program-key <VM.key> <guest.elf> --digest|--output-len 0|32|192|--ethrex -o <PACKAGE>
-                [--input <FILE>]... [--tier-rungs <N>] | [--tiers <FILE>] [--compression 1|2|3|4]
+                [--input <FILE>]... [--tiers <FILE>] [--compression 1|2|3|4]
                 [--rom <FILE> --macros <FILE>]         # shared by programs; --tiers and --input may go with them
-cli check-package <PACKAGE> [--input <FILE>]...        # derive its roots, tier entries and own bodies again
+cli check-package <PACKAGE> [--input <FILE>]...        # derive its roots, own bodies and a tier file given; the VM's own is compared
+                [--derive-tiers]                       # and the entries of the VM's own tier file
                 [--rom <FILE> --macros <FILE>]         # your copies of the shared files it was made with
+cli plan-check <PACKAGE> --input <FILE>...             # would a proof of these be refused? nothing is proved
+                [--verifier <CLI>] [--chain-config-hash <HEX>] [--full] [--counted] [--files <DIR>]
 cli import-release <VM.key> <guest.elf> --verifier-key <KEY> --compression 1|2|3|4 -o <PACKAGE>
                 [--prover-key <KEY> --prover-bundle <FILE>]
 cli prove-program <PACKAGE> [--input <FILE>] -o <PROOF> [--output-file <FILE>] [--time]
