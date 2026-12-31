@@ -35,6 +35,10 @@ const BLOCKS: [(&str, &str); 3] = [
 ];
 /// Level 1's published words.
 const WORDS: usize = 4;
+/// The words an identity or a digest is published as.
+fn dw_words() -> usize {
+    super::DIGEST_PUBLIC_WORDS
+}
 const ROUNDS: Option<u8> = Some(multilinear::whir_chain::DEFAULT_SHRINK as u8);
 
 struct Table<'a> {
@@ -55,10 +59,27 @@ struct Count {
     closing_polys: usize,
 }
 
+/// The child whose leg is counted.
+#[derive(Clone, Copy)]
+struct Child {
+    /// Level 1, whose identity is hinted cells, or level 2, whose identity is a constant.
+    leaf: bool,
+    words: usize,
+    digest: bool,
+}
+
+fn last() -> super::super::last_level::LastLevel {
+    super::super::last_level::ProofCompression::Three.last()
+}
+
 /// [`emit_wlfm_leg_entry`]'s walk over `tables`, in its order and with its own pieces.
-fn count(tables: &[Table<'_>], digest: bool) -> Result<Count, String> {
-    let last = super::super::last_level::ProofCompression::Three.last();
-    let levers = levels::levers_bound(last, ChainKind::Bound([7u8; 32]), 1, false);
+fn count(tables: &[Table<'_>], child: Child) -> Result<Count, String> {
+    let digest = child.digest;
+    let levers = if child.leaf {
+        levels::levers_bound(last(), ChainKind::Bound([7u8; 32]), 1, false)
+    } else {
+        levels::levers_bound(last(), ChainKind::TierClosing, 2, false)
+    };
     let shapes: Vec<(usize, usize)> = tables.iter().map(|t| t.shape).collect();
     let fixed: Vec<usize> = tables.iter().map(|t| t.fixed).collect();
     let vars: Vec<u8> = shapes.iter().map(|s| s.1 as u8).collect();
@@ -71,7 +92,10 @@ fn count(tables: &[Table<'_>], digest: bool) -> Result<Count, String> {
     let refs: Vec<&DynAir<'_>> = tables.iter().map(|t| t.air).collect();
     let cap = child_planning(&config)?;
 
-    let mut b = wlfm_leg_builder().with_witness_mult();
+    let mut b = wlfm_leg_builder();
+    if child.leaf {
+        b = b.with_witness_mult();
+    }
     let arena = b.declare_arena(0);
     let dw = super::super::edsl::digest_words(&b) as usize;
     let mut parts: Vec<(&'static str, usize)> = Vec::new();
@@ -97,7 +121,7 @@ fn count(tables: &[Table<'_>], digest: bool) -> Result<Count, String> {
             })
             .collect()
     };
-    let publics: Vec<HintedPublicWord> = hint(&mut b, WORDS)
+    let publics: Vec<HintedPublicWord> = hint(&mut b, child.words)
         .into_iter()
         .enumerate()
         .map(|(index, cell)| HintedPublicWord {
@@ -106,15 +130,20 @@ fn count(tables: &[Table<'_>], digest: bool) -> Result<Count, String> {
             lanes: b.unpack(cell).to_vec(),
         })
         .collect();
-    let id = super::super::edsl::WrapDigest::from_cells(&hint(&mut b, dw));
+    let id = child
+        .leaf
+        .then(|| super::super::edsl::WrapDigest::from_cells(&hint(&mut b, dw)));
     let num_roots: usize = layouts.iter().map(|l| trees(l, &config).len()).sum();
     let num_answers: usize = layouts.iter().map(StackedLayout::num_polys).sum();
     let carried = hint(&mut b, num_roots * dw);
     let answers: Vec<Ext> = hint(&mut b, num_answers).iter().map(|c| c.as_ext()).collect();
     let mut transcript = WhirTranscript::for_builder(&mut b);
-    let head = statement_head_for(&[7u8; 32], WORDS);
+    let head = statement_head_for(&[7u8; 32], child.words);
     transcript.absorb_const_bytes(&head[0]);
-    transcript.absorb_root(&mut b, id);
+    match id {
+        Some(id) => transcript.absorb_root(&mut b, id),
+        None => transcript.absorb_const_bytes(&head[1]),
+    }
     transcript.absorb_const_bytes(&head[2]);
     for word in &publics {
         let lanes: [_; 4] = [word.lanes[0], word.lanes[1], word.lanes[2], word.lanes[3]];
@@ -135,7 +164,7 @@ fn count(tables: &[Table<'_>], digest: bool) -> Result<Count, String> {
         let head = digested_columns_head(&[7u8; 32], num_digested);
         let tag = head.len() - 32 - 8;
         d.absorb_const_bytes(&head[..tag]);
-        d.absorb_root(&mut b, id);
+        d.absorb_root(&mut b, id.expect("a leaf's identity"));
         d.absorb_const_bytes(&head[tag + 32..]);
         d
     });
@@ -349,7 +378,7 @@ fn count(tables: &[Table<'_>], digest: bool) -> Result<Count, String> {
         publics,
         z_alpha: (z, alpha),
     };
-    publish_leg(&mut b, &leg, digest, Some(id));
+    publish_leg(&mut b, &leg, digest, id);
     part(&b, "tail");
 
     let source = b.finish();
@@ -367,28 +396,84 @@ fn count(tables: &[Table<'_>], digest: bool) -> Result<Count, String> {
     })
 }
 
-/// Level 2's tables for these rows: `(padded rows, tables, cells, polynomials)` under `m`.
-fn level2(rows: [usize; NUM_CHIPS], m: Mode) -> Result<(usize, usize, usize, usize), String> {
-    let last = super::super::last_level::ProofCompression::Three.last();
-    let levers = levels::levers_bound(last, ChainKind::TierClosing, 2, false);
+/// Level `index`'s tables for a program of `rows` under the canonical mode `m`.
+struct Upper {
+    airs: WlfmAirs,
+    shapes: Vec<(usize, usize)>,
+    counts: Vec<usize>,
+    polys: usize,
+    groups: usize,
+}
+
+fn upper(rows: [usize; NUM_CHIPS], index: usize, m: Mode) -> Result<Upper, String> {
+    let is_last = index == 3;
+    let levers = levels::levers_bound(last(), ChainKind::TierClosing, index, is_last);
+    let rate = if is_last {
+        last().rate
+    } else {
+        levels::LEVEL_RATE
+    };
     let rows = ProgramRows {
         real: rows,
         width: emit_rows(&[], 0, 0).into_array().map(|b| b.width),
         greedy_lean_tail: false,
-        lean_tail: levels::level_lean_tail(2),
+        lean_tail: levels::level_lean_tail(index),
     };
-    let f = ct::trial(m, || {
-        wlfm::wlfm_shape_facts(&rows, levels::LEVEL_RATE, &levers, ROUNDS)
-    })?;
+    let f = ct::trial(m, || wlfm::wlfm_shape_facts(&rows, rate, &levers, ROUNDS))?;
+    let (lfm_chunks, b3l) = wlfm::chunks_under(m, &rows, &levers.cuts)?;
     let stacked = wlfm::stacked_shapes(levers.prep, &f.shapes, &f.counts)?;
-    let (layouts, _) =
-        stacks(&stacked, &f.sizes, &f.config).map_err(|e| format!("{e:?}"))?;
-    Ok((
-        f.shapes.iter().map(|s| 1usize << s.1).sum(),
-        f.shapes.len(),
-        f.shapes.iter().map(|s| s.0 << s.1).sum(),
-        layouts.iter().map(StackedLayout::num_polys).sum(),
-    ))
+    let (layouts, _) = stacks(&stacked, &f.sizes, &f.config).map_err(|e| format!("{e:?}"))?;
+    let airs = WlfmAirs {
+        lfm: wlfm::whir_lfm_airs(&air_options()),
+        lfm_chunks,
+        b3l: B3lAirs::new(&b3l, &air_options()),
+    };
+    let widths: Vec<usize> = airs.air_refs().iter().map(|a| a.trace_layout().0).collect();
+    if widths != f.shapes.iter().map(|s| s.0).collect::<Vec<_>>() {
+        return Err(format!("level {index}: the tables are not the shape's"));
+    }
+    Ok(Upper {
+        airs,
+        polys: layouts.iter().map(StackedLayout::num_polys).sum(),
+        groups: f.sizes.len(),
+        shapes: f.shapes,
+        counts: f.counts,
+    })
+}
+
+impl Upper {
+    fn line(&self) -> String {
+        format!(
+            "{} rows {} tables {} cells {} groups {} polys",
+            self.shapes.iter().map(|s| 1usize << s.1).sum::<usize>(),
+            self.shapes.len(),
+            self.shapes.iter().map(|s| s.0 << s.1).sum::<usize>(),
+            self.groups,
+            self.polys
+        )
+    }
+    /// The level above's program over this one, publishing `words`.
+    fn next(&self, words: usize) -> Result<Count, String> {
+        let refs = self.airs.air_refs();
+        let tables: Vec<Table<'_>> = refs
+            .iter()
+            .zip(self.shapes.iter().zip(&self.counts))
+            .map(|(&air, (&shape, &fixed))| Table {
+                air,
+                shape,
+                fixed,
+                digested: 0,
+            })
+            .collect();
+        count(
+            &tables,
+            Child {
+                leaf: false,
+                words,
+                digest: false,
+            },
+        )
+    }
 }
 
 fn level1_name(name: &str) -> Option<&str> {
@@ -447,27 +532,47 @@ fn j1_level_two_rows() {
                 })
             })
             .collect();
-        let say = |what: &str, tables: usize, c: &Count| {
-            let shown = |m: Mode| match level2(c.rows, m) {
-                Ok((rows, tables, cells, polys)) => {
-                    format!("{rows} rows {tables} tables {cells} cells {polys} polys")
-                }
-                Err(e) => e,
-            };
+        let say = |what: &str, tables: usize, c: &Count, digest: bool| {
             eprintln!(
-                "J1L2 {block} {what}: tables {tables} groups {} closing polys {} | instrs {} rows {:?} \
-                 | natural {} | tier 0 {} | {:?}",
-                c.groups,
-                c.closing_polys,
-                c.instrs,
-                c.rows,
-                shown(Mode::Natural),
-                shown(Mode::Tier(0)),
-                c.parts
+                "J1L2 {block} {what}: level 1 {tables} tables {} groups {} closing polys | instrs {} \
+                 rows {:?} | {:?}",
+                c.groups, c.closing_polys, c.instrs, c.rows, c.parts
             );
+            match upper(c.rows, 2, Mode::Natural) {
+                Ok(l) => eprintln!("J1L2 {block} {what}: level 2 natural {}", l.line()),
+                Err(e) => eprintln!("J1L2 {block} {what}: level 2 natural: {e}"),
+            }
+            let two = match upper(c.rows, 2, Mode::Tier(0)) {
+                Ok(l) => l,
+                Err(e) => return eprintln!("J1L2 {block} {what}: level 2: {e}"),
+            };
+            eprintln!("J1L2 {block} {what}: level 2 primary {}", two.line());
+            let words = WORDS + dw_words() + if digest { dw_words() } else { 0 };
+            match two.next(words) {
+                Ok(c) => {
+                    eprintln!(
+                        "J1L2 {block} {what}: level 3 instrs {} rows {:?} | {:?}",
+                        c.instrs, c.rows, c.parts
+                    );
+                    for (name, m) in [("natural", Mode::Natural), ("primary", Mode::Tier(0))] {
+                        match upper(c.rows, 3, m) {
+                            Ok(l) => eprintln!("J1L2 {block} {what}: level 3 {name} {}", l.line()),
+                            Err(e) => eprintln!("J1L2 {block} {what}: level 3 {name}: {e}"),
+                        }
+                    }
+                }
+                Err(e) => eprintln!("J1L2 {block} {what}: level 3: {e}"),
+            }
         };
-        say("today", old.len(), &count(&old, true).expect("today's leg"));
-        say("today, no digest", old.len(), &count(&old, false).expect("a leg"));
+        let leaf = |digest: bool| Child {
+            leaf: true,
+            words: WORDS,
+            digest,
+        };
+        let c = count(&old, leaf(true)).expect("today's leg");
+        say("today", old.len(), &c, true);
+        let c = count(&old, leaf(false)).expect("a leg");
+        say("today, no digest", old.len(), &c, false);
 
         let run = |what: &str, plan: &dyn Fn(&str, usize) -> Option<(BoxAir, usize)>| {
             let own: Vec<(Option<BoxAir>, &str, usize)> = list
@@ -497,7 +602,8 @@ fn j1_level_two_rows() {
                     }
                 })
                 .collect();
-            say(what, tables.len(), &count(&tables, false).expect("a leg"));
+            let c = count(&tables, leaf(false)).expect("a leg");
+            say(what, tables.len(), &c, false);
         };
         let is_list = |name: &str| name.ends_with("_LINES");
         run("measured arm, own list", &|name, log| {
