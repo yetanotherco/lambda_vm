@@ -347,8 +347,8 @@ pub(crate) struct KcPin<'a>(Pass, &'a ByKey);
 
 /// What a verify's walks took by key alone, with nothing of the group's own to hold it to: the K / C groups
 /// replayed from the pinned bundle's records, the piece calls stamped from its templates and the leaves
-/// stamped. Written once a walk has walked its groups, so that every refusal after that can say so. A walk
-/// that a panic ends has no count: it stays open.
+/// stamped, those of hint runs too. Written once a walk has walked its groups, or one of them failed, so
+/// that every refusal after that can say so. A walk that a panic ends has no count: it stays open.
 #[derive(Debug, Default)]
 pub(crate) struct ByKey {
     taken: [std::sync::atomic::AtomicUsize; 3],
@@ -371,14 +371,15 @@ impl ByKey {
     }
 
     /// The groups, the piece calls and the leaves taken, and whether a walk that takes them never ended;
-    /// `None`: nothing was taken by key and every walk ended.
+    /// `None`: nothing was taken by key and every walk ended. Leaves with no piece call are hint runs', which
+    /// come from the group's own first hint and not from the release.
     pub(crate) fn taken(&self) -> Option<([usize; 3], bool)> {
         let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
         let (taken, open) = (
             std::array::from_fn(|i| of(&self.taken[i])),
             of(&self.open) > 0,
         );
-        (taken != [0; 3] || open).then_some((taken, open))
+        (taken[..2] != [0; 2] || open).then_some((taken, open))
     }
 }
 

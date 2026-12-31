@@ -854,14 +854,18 @@ fn bundle_with_a_misfit(bundle: &[u8], case: usize) -> Vec<u8> {
 /// ★ A valid file (`TAMPER_PROOF`, one card or two, of a block that uses K / C records and pieces) verifies
 /// under a bundle that does not fit it, for each kind of misfit of [`MISFITS`]: the groups are counted, and a
 /// second pass is made only where the walk cannot tell. A changed file is still refused, with one second
-/// pass at most, and the full check refuses every such bundle with none. Each case is a process of its own,
-/// this test again, since a process reads one bundle. Run by hand with the release's words, like the runs of
+/// pass at most, and the full check refuses every such bundle with none. When a group that the walk itself
+/// named then fails, the file is refused and announced, every group still named. Each case is a process of its
+/// own, this test again, since a process reads one bundle. Run by hand with the release's words, like the runs of
 /// this file's header, before a release and on the final version of a change to the walk.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 #[test]
 #[ignore = "needs a release file: TAMPER_PROOF, TAMPER_ELF, TAMPER_KEY and the release's words"]
 fn a_record_that_does_not_fit_is_survived_and_named() {
-    use super::designb_host::{FULL_CHECK, sched2::FAIL_STAMPED_RUNS};
+    use super::designb_host::{
+        FULL_CHECK,
+        sched2::{FAIL_A_NAMED_GROUP, FAIL_STAMPED_RUNS},
+    };
     use super::kc_bundle::KC_BUNDLE_ENV;
     use std::sync::atomic::Ordering::SeqCst;
     const CASE: &str = "TAMPER_MISFIT";
@@ -916,6 +920,16 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
     assert_eq!(verdict, Ok(()), "{what}");
     assert_eq!(passes, usize::from(!at_once), "{what}");
     assert_eq!(named > 0, wrong, "{what}");
+    if wrong && at_once {
+        FAIL_A_NAMED_GROUP.store(true, SeqCst);
+        let announced = crate::refused_after_records();
+        let (verdict, passes, still) = run(&parts);
+        println!("MISFIT {what}, a named group fails: {verdict:?}, {still} groups named");
+        assert!(verdict.is_err_and(|e| e.contains("failed by a test")));
+        assert!(!FAIL_A_NAMED_GROUP.load(SeqCst), "{what}: a group failed");
+        assert_eq!((passes, still), (0, named), "{what}");
+        assert_eq!(crate::refused_after_records(), announced + 1, "{what}");
+    }
     // A changed point: the last proof is then read against another digest.
     let changed = changed_point(&parts, 0).file;
     let (verdict, passes, _) = run(&changed);
