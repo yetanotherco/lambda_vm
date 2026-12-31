@@ -2222,8 +2222,7 @@ fn check_range_compression(
                 drop(join_child);
                 super::last_level::check_block_form(&final_artifacts)?;
                 let (words, state) = tight_public_words(&plan, &digests);
-                let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)
-                    .map_err(Refused::at_last_proof)?;
+                let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
                 lap.stamp("range decode final proof");
                 verify_wlfm(&final_artifacts, &proof, &proof.public_words)
                     .map_err(range_wrap_refused)?;
@@ -2250,8 +2249,7 @@ fn check_range_compression(
                     }
                     super::last_level::check_block_form(&artifacts)?;
                     let (words, state) = tight_public_words(&plan, &digests);
-                    let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)
-                        .map_err(Refused::at_last_proof)?;
+                    let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;
                     lap.stamp("range decode final proof");
                     verify_wlfm(&artifacts, &proof, &proof.public_words)
                         .map_err(range_wrap_refused)?;
@@ -5482,8 +5480,7 @@ fn check_w_range(
     lap.stamp("range W lookup");
     super::last_level::check_block_form(&final_artifacts)?;
     let (words, state) = tight_public_words(plan, &digests);
-    let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)
-        .map_err(Refused::at_last_proof)?;
+    let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
     lap.stamp("range decode final proof");
     verify_wlfm(&final_artifacts, &proof, &proof.public_words).map_err(range_wrap_refused)?;
     lap.stamp("range check final proof");

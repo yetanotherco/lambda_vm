@@ -1583,8 +1583,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         for (&call, artifacts) in calls.iter().zip(artifacts) {
             let words = format!(
                 "let (words, state) = tight_public_words({plan}, &digests); let proof = \
-                 decode_tight(wire, &TightShape::of({artifacts})?, words, state) \
-                 .map_err(Refused::at_last_proof)?; \
+                 decode_tight(wire, &TightShape::of({artifacts})?, words, state)?; \
                  lap.stamp(\"range decode final proof\"); "
             );
             assert!(
