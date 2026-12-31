@@ -6214,9 +6214,7 @@ mod one_card_tests {
         // ★ The look said yes and a leaf then is another one, on no entry or in no pair: whichever machine
         // finds it, the block goes to one card and is not lost.
         assert_eq!(why([a, a]), None);
-        let alone = leaf_on_the_list(&bits, keccak, ZERO)
-            .err()
-            .expect("no entry");
+        let alone = leaf_on_the_list(&bits, keccak, ZERO).expect_err("no entry");
         for late in [e, alone] {
             let late = format!("cluster TCP: {late}");
             for error in [
