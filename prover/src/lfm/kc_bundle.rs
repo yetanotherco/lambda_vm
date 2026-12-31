@@ -2175,6 +2175,11 @@ mod tests {
                     "lfm/designb_host/verify.rs",
                     "a_macro_record_takes_no_body_of_the_programs_own"
                 ),
+                // Another, of the walk in batches.
+                (
+                    "lfm/designb_host/verify.rs",
+                    "batches_give_the_whole_walks_level_1"
+                ),
                 ("lfm/lean_plan.rs", "compare_key_rows"),
                 ("lfm/levels.rs", "keyed_shape"),
                 // A test-only harness, held to no pin below.
@@ -2283,6 +2288,7 @@ mod tests {
             vec![
                 ("lfm/sched2.rs".to_string(), "full_emission".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
+                ("lfm/sched2_batches.rs".to_string(), "span".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
                 (
                     "lfm/sched2_testkit.rs".to_string(),
@@ -2294,6 +2300,35 @@ mod tests {
                 ),
             ]
         );
+        // The walk in batches is the verifier's: its walker is made by `walk_on` for the first sweep
+        // and by `Batches::again` for the second, each on a context of the walk state, and nowhere
+        // else. The second's mode is the one `walk_on` made: `Batches` is made there alone, and `again`
+        // passes on the mode it holds. The batches name no mode and make no context themselves.
+        for needle in [
+            concat!("batches::", "Walker::new("),
+            concat!("state", ".ctx("),
+        ] {
+            assert_eq!(
+                sites(needle, concat!("fn ", "x")),
+                pairs(&[
+                    ("lfm/designb_host/verify.rs", "again"),
+                    ("lfm/designb_host/verify.rs", "walk_on"),
+                ]),
+                "{needle}"
+            );
+        }
+        assert_eq!(
+            sites(concat!("|swept| ", "Batches {"), concat!("fn ", "x")),
+            pairs(&[("lfm/designb_host/verify.rs", "walk_on")])
+        );
+        let text = std::fs::read_to_string(root.join("lfm/designb_host/verify.rs")).unwrap();
+        // Its definition, its `impl` and the one made.
+        assert_eq!(text.matches(concat!(" Batches", " {")).count(), 3);
+        let at = text.find(concat!("impl ", "Batches {")).unwrap();
+        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
+        assert!(body.contains("table, self.kc);") && !body.contains("KcWalk"));
+        let text = std::fs::read_to_string(root.join("lfm/sched2_batches.rs")).unwrap();
+        assert!(!text.contains("KcWalk") && !text.contains("Ctx {"));
         // The full check's second walk takes no record, replay or stamp.
         let text = std::fs::read_to_string(root.join("lfm/sched2.rs")).unwrap();
         let at = text.find(concat!("fn ", "full_emission(")).unwrap();
