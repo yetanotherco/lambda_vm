@@ -710,6 +710,7 @@ fn verify(
             }),
         };
         let bodies_before = prover::bodies_derived();
+        let second = super::SecondPass::before();
         let verdict = if time {
             let (verdict, stamps, census) = verify_stamps::record_with_census(check);
             print_verify_steps(read, &stamps);
@@ -720,6 +721,7 @@ fn verify(
         } else {
             check()
         };
+        let misfits = second.found(path);
         let (key, program, said) = verdict.map_err(|e| format!("Verification failed: {e}"))?;
         let s = start.elapsed().as_secs_f64();
         println!(
@@ -733,6 +735,7 @@ fn verify(
             "Level-1 bodies in no file of the package, derived here: {}",
             prover::bodies_derived() - bodies_before
         );
+        println!("{misfits}");
     }
     Ok(())
 }

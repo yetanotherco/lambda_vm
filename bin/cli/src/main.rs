@@ -1628,6 +1628,7 @@ fn cmd_verify_block_levels(
         };
         let chains_before = prover::chains_verified();
         let bodies_before = prover::bodies_derived();
+        let second = SecondPass::before();
         let verdict = if time {
             let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
             print_verify_steps(read, &stamps);
@@ -1638,6 +1639,7 @@ fn cmd_verify_block_levels(
         } else {
             verify()
         };
+        let misfits = second.found(proof);
         let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
         eprintln!("Verification succeeded!");
         println!(
@@ -1648,6 +1650,7 @@ fn cmd_verify_block_levels(
             "Level-1 bodies in no release file, derived here: {}",
             prover::bodies_derived() - bodies_before
         );
+        println!("{misfits}");
         println!("Chain configuration hash: {}", output.chain_config_hash);
         println!("Output: {}", hex(&file.statement.public_output));
         if time {
@@ -1662,6 +1665,46 @@ fn cmd_verify_block_levels(
         }
     }
     Ok(())
+}
+
+/// The process's counts before one verify, for what it says of the records it took by key alone: its second
+/// passes, the groups they found not to fit, its refusals after such records ([`prover::second_passes`],
+/// [`prover::replay_misfits`], [`prover::refused_after_records`]).
+struct SecondPass([usize; 3]);
+
+impl SecondPass {
+    fn before() -> Self {
+        Self([
+            prover::second_passes(),
+            prover::replay_misfits(),
+            prover::refused_after_records(),
+        ])
+    }
+
+    /// Names the file on the error output when a recorded group did not fit, when its verify made a second
+    /// pass, accepted or not, or when it was refused without one after records were taken by key alone.
+    /// Returns the summary's line for one that verifies.
+    fn found(self, file: &Path) -> String {
+        let Self(now) = Self::before();
+        let [passes, misfits, refused] = std::array::from_fn(|i| now[i] - self.0[i]);
+        let file = file.display();
+        if misfits > 0 {
+            eprintln!(
+                "MISFIT on {file}: {misfits} recorded groups did not fit (see DBV REPLAY MISFIT above)"
+            );
+        }
+        if passes > 0 {
+            eprintln!(
+                "SECOND PASS on {file}: every group of level 1 was emitted (see DBV SECOND PASS above)"
+            );
+        } else if refused > 0 {
+            eprintln!(
+                "REFUSED AFTER RECORDS on {file}: a wrong file, or a recorded group that does not fit \
+                 (see DBV BY KEY above)"
+            );
+        }
+        format!("Recorded groups that did not fit, their own runs used here: {misfits}")
+    }
 }
 
 /// `verify --time`'s step lines: the input files read (before the

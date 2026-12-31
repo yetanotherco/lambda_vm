@@ -2035,8 +2035,9 @@ fn checks() -> std::sync::MutexGuard<'static, Vec<Check>> {
 /// ★ The prover's full check of layout v3, on a thread of its own beside the proof: its items expand
 /// to every real leaf of level 1 word for word, and every call the verifier stamps from the pinned
 /// release has its template's leaves at one interface ([`super::stamp::Stamp::stands_for`]). The
-/// verifier takes both from the release without expanding a leaf, so a difference here is a file it
-/// would refuse.
+/// verifier takes both from the release without expanding a leaf. A file with other items is refused by
+/// every verifier. One whose template alone differs is refused by a verifier without a second pass
+/// (`levels::with_second_pass`), so this prover hands out neither.
 fn prover_check(
     v: &V3,
     parts: &[Flat],

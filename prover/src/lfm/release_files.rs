@@ -56,9 +56,15 @@ pub(crate) fn last_proof_refusal(why: String) -> String {
     with_both_causes(why, pinned)
 }
 
+/// Whether the last proof's refusal `why` is its layer relation's: the first check that reads level 1's
+/// digest, so the one that refuses a proof of another program.
+pub(crate) fn reads_another_program(why: &str) -> bool {
+    why.contains("LayerRelationMismatch")
+}
+
 fn with_both_causes(why: String, pinned: Option<&str>) -> String {
     match pinned {
-        Some(name) if why.contains("LayerRelationMismatch") => format!(
+        Some(name) if reads_another_program(&why) => format!(
             "{why}: the proof does not match the program this key rebuilds. Either the proof is \
              wrong, or it was made with another K / C and piece bundle than the one this key pins \
              ({name})"
