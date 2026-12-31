@@ -672,8 +672,58 @@ pub(crate) fn layout_items(items: &[Item]) -> Vec<Vec<Page>> {
         .collect()
 }
 
-/// [`layout_items`] of chip `c`.
-pub(crate) fn layout_items_chip(items: &[Item], c: usize) -> Vec<Page> {
+/// How many pages of each size a layout has, by bucket ([`page_buckets`]).
+pub(crate) type PageCounts = [u64; 64];
+
+/// Adds the pages of `items` in chip `c` to `counts`.
+#[cfg(any(test, feature = "canon-tiers"))]
+pub(crate) fn count_pages(items: &[Item], c: usize, counts: &mut PageCounts) {
+    for it in items {
+        let r = it.rows[c] as usize;
+        if r == 0 || it.count == 0 {
+            continue;
+        }
+        for (_, d) in bits_desc(r) {
+            for (_, k) in bits_desc(it.count as usize) {
+                counts[63 - (k + d)] += 1;
+            }
+        }
+    }
+}
+
+/// Where each bucket's pages start in the layout of a program with `counts` pages.
+#[cfg(any(test, feature = "canon-tiers"))]
+pub(crate) fn page_starts(counts: &PageCounts) -> Result<PageCounts, String> {
+    let mut at = 0u64;
+    let mut starts = [0u64; 64];
+    for (b, (start, &n)) in starts.iter_mut().zip(counts).enumerate() {
+        *start = at;
+        at = n
+            .checked_mul(1 << (63 - b))
+            .and_then(|rows| at.checked_add(rows))
+            .ok_or("design B verify: level 1's pages overflow")?;
+    }
+    Ok(starts)
+}
+
+/// The pages of `items`, a stretch of a program's, in chip `c`: [`layout_items_chip`]'s of the whole
+/// program for them, `next` being where the next page of each bucket goes ([`page_starts`], moved past
+/// the pages of the items before).
+#[cfg(any(test, feature = "canon-tiers"))]
+pub(crate) fn layout_stretch_chip(items: &[Item], c: usize, next: &mut PageCounts) -> Vec<Page> {
+    let mut pages = Vec::new();
+    for (b, at) in page_buckets(items, c).into_iter().zip(next) {
+        for mut p in b {
+            p.offset = *at;
+            *at += 1u64 << (p.k + p.d);
+            pages.push(p);
+        }
+    }
+    pages
+}
+
+/// Chip `c`'s pages over `items` with no offsets, by size, the largest first.
+fn page_buckets(items: &[Item], c: usize) -> Vec<Vec<Page>> {
     let mut buckets: Vec<Vec<Page>> = vec![Vec::new(); 64];
     for it in items {
         let r = it.rows[c] as usize;
@@ -693,6 +743,12 @@ pub(crate) fn layout_items_chip(items: &[Item], c: usize) -> Vec<Page> {
             }
         }
     }
+    buckets
+}
+
+/// [`layout_items`] of chip `c`.
+pub(crate) fn layout_items_chip(items: &[Item], c: usize) -> Vec<Page> {
+    let buckets = page_buckets(items, c);
     let mut pages = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
     let mut at = 0u64;
     for b in buckets {
@@ -2120,6 +2176,56 @@ pub(crate) use testkit::*;
 pub(crate) mod tests {
     use super::*;
     use std::sync::RwLock;
+
+    /// ★ The pages of a program laid out a stretch of its items at a time, from the counts of all, are the
+    /// pages of the whole program: every one, at its row, wherever the stretches are cut.
+    #[test]
+    fn a_layout_in_stretches_is_the_whole_layout() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let sorted = |mut p: Vec<Page>| {
+            p.sort_by_key(|p| p.offset);
+            format!("{p:?}")
+        };
+        for case in 0..200 {
+            let n = 1 + rng() as usize % 40;
+            let items: Vec<Item> = (0..n)
+                .map(|e| {
+                    let mut rows = [0u64; NUM_CHIPS];
+                    rows[3] = rng() % 50;
+                    Item {
+                        rows,
+                        count: (rng() % 9) as u32,
+                        e: e as u32,
+                    }
+                })
+                .collect();
+            let whole = layout_items_chip(&items, 3);
+            let mut counts = [0; 64];
+            let cut = [0, rng() as usize % (n + 1), rng() as usize % (n + 1), n];
+            let mut cut = cut.to_vec();
+            cut.sort_unstable();
+            let stretches: Vec<&[Item]> = cut.windows(2).map(|w| &items[w[0]..w[1]]).collect();
+            // The counts in any order, the pages in the program's.
+            for s in stretches.iter().rev() {
+                count_pages(s, 3, &mut counts);
+            }
+            let mut next = page_starts(&counts).expect("in range");
+            let pages: Vec<Page> = stretches
+                .iter()
+                .flat_map(|s| layout_stretch_chip(s, 3, &mut next))
+                .collect();
+            assert_eq!(sorted(pages), sorted(whole), "case {case}");
+        }
+        let mut counts = [0; 64];
+        counts[0] = 2;
+        assert!(page_starts(&counts).unwrap_err().contains("overflow"));
+    }
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
         let bytes = std::fs::read(path).expect("proof file");
