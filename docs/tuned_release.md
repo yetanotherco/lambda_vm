@@ -278,12 +278,22 @@ added. What a miss does:
 | A body the ROM lacks | Nothing is refused: the verifier derives it itself, and prints how many it took (`DBV LOCAL BODIES`). With 3 missing, no time difference was measured; with 35, about 6 ms on a first verify at 1 thread. The release gate fails on one | Add a statement that has it for the next release |
 | A macro record or a recorded piece | Nothing is refused: that part is derived in full, and the verify is slower | Record more blocks |
 
-A bundle record or piece is taken by its key alone. If one is held but does not fit its group, nothing is
-refused either: the last proof's first check fails, and the verifier checks the file once more with every
-group of level 1 derived in full. It prints `DBV REPLAY MISFIT` with the group, both keys and what differed,
-and `cli verify` and `cli verify-program` print how many groups did not fit (`prover::replay_misfits()`). No
-block is known that does this. One is a fault of the release: report it. A wrong proof can cost a second
-pass too, and is refused by it again.
+**A record or piece that is held but does not fit its group** is another matter: the verifier takes both by
+their key alone. No block is known that does this: 2,071 blocks that no record was made from had none. One is a
+fault of the release, so report it. The verifier says so where it can tell, with a line `DBV REPLAY MISFIT` that
+names the group, both keys and what differed, and the commands print the count (`prover::replay_misfits()`).
+
+| What does not fit | A valid proof is |
+|---|---|
+| A K / C record of another structure than its macro record, or whose recipes do not give its lanes | Accepted: the group's own capture is used |
+| A piece whose stamped run fails | Accepted: the group is derived in full |
+| Any other, if level 1 keeps its tier entry, its points and its memory premises | Accepted by a second pass: the last proof's layer relation fails, and the file is checked once more with every group derived in full |
+| One that moves level 1 to another tier entry or other points, breaks a memory premise, an item or the evaluation, or makes the check panic | **Refused**, with a line `DBV BY KEY` that says how many records were taken by key. `DBV_CROSS=1` before the same command names the group |
+| Any piece, at the prover | **Not proved:** the prover holds every piece to its template and hands out no proof that differs (`the prover's check beside its proof`) |
+
+A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof can
+get one too, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
+The full check and the release gate have no second pass and refuse every record that does not fit.
 
 ## The ROM and macro library that programs share
 
