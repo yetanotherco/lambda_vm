@@ -4,7 +4,10 @@
 //! to recover their constants and coefficients. A nonlinear term would be
 //! lost by this recovery.
 
-use math::field::{element::FieldElement, traits::IsField};
+use math::field::{
+    element::FieldElement,
+    traits::{IsField, IsSubFieldOf},
+};
 use multilinear::{
     Error as MlError,
     logup::{Affine, Interaction},
@@ -118,6 +121,59 @@ where
                 z - fingerprint_at(bus, &alpha_powers, column)
             })?;
             Ok(Interaction::new(numerator, denominator))
+        })
+        .collect()
+}
+
+/// The powers of `alpha` a fingerprint of `buses` reads: `alpha^0` up to the widest interaction's.
+pub fn alpha_powers<'a, E: IsField>(
+    buses: impl IntoIterator<Item = &'a BusInteraction>,
+    alpha: &FieldElement<E>,
+) -> Vec<FieldElement<E>> {
+    let width = buses
+        .into_iter()
+        .map(BusInteraction::num_bus_elements)
+        .max()
+        .unwrap_or(0);
+    multilinear::challenge_powers(alpha, width + 1)
+}
+
+/// Every interaction's two sides at one point, `(signed multiplicity, z − fingerprint)`, given each
+/// main column's value there: [`interactions`]' affine forms evaluated, without recovering them.
+///
+/// The challenges stay factored out of the bus elements ([`InteractionShape`]'s form), so an
+/// interaction costs one extension product per bus element; its integer coefficients are scalars of
+/// `F`. A column past `columns` reads as zero, as [`interactions`] pins it. `powers` are
+/// [`alpha_powers`] of these buses, or of a list that contains them.
+pub fn sides_at<F, E>(
+    buses: &[BusInteraction],
+    columns: &[FieldElement<E>],
+    z: &FieldElement<E>,
+    powers: &[FieldElement<E>],
+) -> Vec<(FieldElement<E>, FieldElement<E>)>
+where
+    F: IsSubFieldOf<E>,
+    E: IsField,
+{
+    let column = |c: usize| columns.get(c).cloned().unwrap_or_else(FieldElement::zero);
+    buses
+        .iter()
+        .map(|bus| {
+            let multiplicity = bus.multiplicity.evaluate_over::<F, E, _>(column);
+            let numerator = if bus.is_sender {
+                multiplicity
+            } else {
+                -multiplicity
+            };
+            let mut denominator = z - FieldElement::<E>::from(bus.bus_id);
+            let elements = bus
+                .values
+                .iter()
+                .flat_map(|value| value.combine_from_over::<F, E, _>(column));
+            for (p, element) in elements.enumerate() {
+                denominator = denominator - &powers[p + 1] * element;
+            }
+            (numerator, denominator)
         })
         .collect()
 }

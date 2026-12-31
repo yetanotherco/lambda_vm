@@ -402,6 +402,15 @@ impl Packing {
     /// # Panics
     /// If `columns.len() != self.num_columns()`
     pub fn combine<E: IsField>(&self, columns: &[FieldElement<E>]) -> Vec<FieldElement<E>> {
+        self.combine_over::<E, E>(columns)
+    }
+
+    /// [`combine`](Self::combine) with the packing's powers of two in `S`, a subfield of the
+    /// columns' field: the same elements, each shift a product by a scalar.
+    pub fn combine_over<S: IsSubFieldOf<E>, E: IsField>(
+        &self,
+        columns: &[FieldElement<E>],
+    ) -> Vec<FieldElement<E>> {
         assert_eq!(
             columns.len(),
             self.num_columns(),
@@ -421,20 +430,20 @@ impl Packing {
 
             Packing::Word2L => {
                 // h₀ + 2¹⁶·h₁
-                let shift_16 = FieldElement::<E>::from(65536u64);
-                vec![&columns[0] + &columns[1] * &shift_16]
+                let shift_16 = FieldElement::<S>::from(65536u64);
+                vec![&columns[0] + &shift_16 * &columns[1]]
             }
 
             Packing::Word4L => {
                 // b₀ + 2⁸·b₁ + 2¹⁶·b₂ + 2²⁴·b₃
-                let shift_8 = FieldElement::<E>::from(256u64);
-                let shift_16 = FieldElement::<E>::from(65536u64);
+                let shift_8 = FieldElement::<S>::from(256u64);
+                let shift_16 = FieldElement::<S>::from(65536u64);
                 let shift_24 = &shift_8 * &shift_16;
                 vec![
                     &columns[0]
-                        + &columns[1] * &shift_8
-                        + &columns[2] * &shift_16
-                        + &columns[3] * &shift_24,
+                        + &shift_8 * &columns[1]
+                        + &shift_16 * &columns[2]
+                        + &shift_24 * &columns[3],
                 ]
             }
 
@@ -444,54 +453,54 @@ impl Packing {
             // =================================================================
             Packing::DWordWL => {
                 // 2× Direct
-                let mut result = Packing::Direct.combine(&columns[0..1]);
-                result.extend(Packing::Direct.combine(&columns[1..2]));
+                let mut result = Packing::Direct.combine_over::<S, E>(&columns[0..1]);
+                result.extend(Packing::Direct.combine_over::<S, E>(&columns[1..2]));
                 result
             }
 
             Packing::DWordHHW => {
                 // Direct + Word2L
-                let mut result = Packing::Direct.combine(&columns[0..1]);
-                result.extend(Packing::Word2L.combine(&columns[1..3]));
+                let mut result = Packing::Direct.combine_over::<S, E>(&columns[0..1]);
+                result.extend(Packing::Word2L.combine_over::<S, E>(&columns[1..3]));
                 result
             }
 
             Packing::DWordWHH => {
                 // Word2L + Direct
-                let mut result = Packing::Word2L.combine(&columns[0..2]);
-                result.extend(Packing::Direct.combine(&columns[2..3]));
+                let mut result = Packing::Word2L.combine_over::<S, E>(&columns[0..2]);
+                result.extend(Packing::Direct.combine_over::<S, E>(&columns[2..3]));
                 result
             }
 
             Packing::DWordHL => {
                 // 2× Word2L
-                let mut result = Packing::Word2L.combine(&columns[0..2]);
-                result.extend(Packing::Word2L.combine(&columns[2..4]));
+                let mut result = Packing::Word2L.combine_over::<S, E>(&columns[0..2]);
+                result.extend(Packing::Word2L.combine_over::<S, E>(&columns[2..4]));
                 result
             }
 
             Packing::DWordBL => {
                 // 2× Word4L
-                let mut result = Packing::Word4L.combine(&columns[0..4]);
-                result.extend(Packing::Word4L.combine(&columns[4..8]));
+                let mut result = Packing::Word4L.combine_over::<S, E>(&columns[0..4]);
+                result.extend(Packing::Word4L.combine_over::<S, E>(&columns[4..8]));
                 result
             }
 
             Packing::QuadHL => {
                 // 4× Word2L
-                let mut result = Packing::Word2L.combine(&columns[0..2]);
-                result.extend(Packing::Word2L.combine(&columns[2..4]));
-                result.extend(Packing::Word2L.combine(&columns[4..6]));
-                result.extend(Packing::Word2L.combine(&columns[6..8]));
+                let mut result = Packing::Word2L.combine_over::<S, E>(&columns[0..2]);
+                result.extend(Packing::Word2L.combine_over::<S, E>(&columns[2..4]));
+                result.extend(Packing::Word2L.combine_over::<S, E>(&columns[4..6]));
+                result.extend(Packing::Word2L.combine_over::<S, E>(&columns[6..8]));
                 result
             }
 
             Packing::QuadWL => {
                 // 4× Direct
-                let mut result = Packing::Direct.combine(&columns[0..1]);
-                result.extend(Packing::Direct.combine(&columns[1..2]));
-                result.extend(Packing::Direct.combine(&columns[2..3]));
-                result.extend(Packing::Direct.combine(&columns[3..4]));
+                let mut result = Packing::Direct.combine_over::<S, E>(&columns[0..1]);
+                result.extend(Packing::Direct.combine_over::<S, E>(&columns[1..2]));
+                result.extend(Packing::Direct.combine_over::<S, E>(&columns[2..3]));
+                result.extend(Packing::Direct.combine_over::<S, E>(&columns[3..4]));
                 result
             }
         }
@@ -730,6 +739,17 @@ impl BusValue {
         &self,
         get_column: F,
     ) -> Vec<FieldElement<E>> {
+        self.combine_from_over::<E, E, F>(get_column)
+    }
+
+    /// [`combine_from`](Self::combine_from) with the value's integer coefficients in `S`, a
+    /// subfield of the columns' field: the same elements, each coefficient a scalar.
+    pub fn combine_from_over<S, E, F>(&self, get_column: F) -> Vec<FieldElement<E>>
+    where
+        S: IsSubFieldOf<E>,
+        E: IsField,
+        F: Fn(usize) -> FieldElement<E>,
+    {
         match self {
             BusValue::Packed {
                 start_column,
@@ -738,7 +758,7 @@ impl BusValue {
                 let columns: Vec<_> = (*start_column..*start_column + packing.num_columns())
                     .map(&get_column)
                     .collect();
-                packing.combine(&columns)
+                packing.combine_over::<S, E>(&columns)
             }
             BusValue::Linear(terms) => {
                 let mut result = FieldElement::<E>::zero();
@@ -748,16 +768,16 @@ impl BusValue {
                             coefficient,
                             column,
                         } => {
-                            let coeff = FieldElement::<E>::from(*coefficient);
-                            result += get_column(*column) * coeff;
+                            let coeff = FieldElement::<S>::from(*coefficient);
+                            result += coeff * get_column(*column);
                         }
                         LinearTerm::ColumnUnsigned {
                             coefficient,
                             column,
                         } => {
                             // Unsigned coefficient (for large field elements)
-                            let coeff = FieldElement::<E>::from(*coefficient);
-                            result += get_column(*column) * coeff;
+                            let coeff = FieldElement::<S>::from(*coefficient);
+                            result += coeff * get_column(*column);
                         }
                         LinearTerm::Constant(value) => {
                             result += FieldElement::<E>::from(*value);
@@ -1419,6 +1439,18 @@ impl Multiplicity {
         F: IsField,
         G: Fn(usize) -> FieldElement<F>,
     {
+        self.evaluate_over::<F, F, G>(get_col)
+    }
+
+    /// [`evaluate_with`](Self::evaluate_with) with the integer coefficients in `S`, a subfield of
+    /// the columns' field: the same value, each coefficient a scalar.
+    #[inline]
+    pub fn evaluate_over<S, F, G>(&self, get_col: G) -> FieldElement<F>
+    where
+        S: IsSubFieldOf<F>,
+        F: IsField,
+        G: Fn(usize) -> FieldElement<F>,
+    {
         match self {
             Multiplicity::One => FieldElement::one(),
             Multiplicity::Column(col) => get_col(*col),
@@ -1433,11 +1465,11 @@ impl Multiplicity {
                         LinearTerm::Column {
                             coefficient,
                             column,
-                        } => result += get_col(column) * FieldElement::<F>::from(coefficient),
+                        } => result += FieldElement::<S>::from(coefficient) * get_col(column),
                         LinearTerm::ColumnUnsigned {
                             coefficient,
                             column,
-                        } => result += get_col(column) * FieldElement::<F>::from(coefficient),
+                        } => result += FieldElement::<S>::from(coefficient) * get_col(column),
                         LinearTerm::Constant(value) => result += FieldElement::<F>::from(value),
                     }
                 }
