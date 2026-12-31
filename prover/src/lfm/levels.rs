@@ -820,6 +820,41 @@ pub(crate) fn publish_canon_tier(
     canon_choose(at.0, at.1, last, kind, rate, levers)
 }
 
+/// The rows of level 1's tables as `program` alone cuts them, and those they take past that under
+/// the tier it is proved at, chosen and published here ([`publish_canon_tier`]): the canonical
+/// tier's, and the padding up to the entry of a release's tier file that covers it. No padding
+/// without canonical tiers.
+fn level1_rows(
+    program: &LfmProgram,
+    rounds: Option<u8>,
+    stop: LevelStop,
+    last: LastLevel,
+    kind: ChainKind,
+) -> Result<(u64, u64), String> {
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    publish_canon_tier(program, rounds, (stop, 1), last, kind)?;
+    let rows = super::wlfm::ProgramRows::of(program);
+    let (rate, levers) = level_format(1, last, kind, known_last(stop, 1));
+    let config = canon_config(stop, 1, last, kind, rate, levers, rounds, &rows);
+    let total = |mode| -> Result<u64, String> {
+        let (lfm, b3l) = super::wlfm::chunks_under(mode, &rows, &levers.cuts)?;
+        let lean = [
+            &b3l.rounds[..],
+            &b3l.heads,
+            &b3l.muxes,
+            &b3l.caps,
+            &b3l.cap_reads,
+            b3l.b2l_rounds(),
+            b3l.b2l_heads(),
+        ];
+        let rows = lfm.iter().map(Vec::as_slice).chain(lean).flatten();
+        Ok(rows.map(|&n| n as u64).sum())
+    };
+    let own = total(Mode::Natural)?;
+    let proved = ct::chosen_mode(&rows, &config).map_or(Ok(own), total)?;
+    Ok((own, proved.saturating_sub(own)))
+}
+
 /// Tests only: the canonical tier [`prepare_as_level_bound`] takes for a level of `rows` (the
 /// process's cache as it stands).
 #[cfg(all(test, feature = "canon-tiers"))]
@@ -7331,6 +7366,9 @@ pub(crate) fn prove_levels_with_base<T>(
             let plan = plan_ref.get().ok_or("the plan is set")?;
             let _ = program_ref.set(program);
             let program = program_ref.get().ok_or("the program is set")?;
+            // Its tier, chosen here so that a level 1 the host cannot hold stops before it runs.
+            let (rows, padding) = level1_rows(program, level_rounds(plan), stop, last, level1_kind(plan))?;
+            crate::block_whir::regen::admit_level1(rows, padding)?;
             let _ = btx.send(());
             // The admission validator runs beside the execution; level 1 is
             // refused at the execution's end if it fails.

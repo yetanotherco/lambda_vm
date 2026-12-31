@@ -8976,6 +8976,7 @@ fn prove_streamed_on_host<'a>(
     // A tree the card declines is charged only where a plan prices the block:
     // two cards and ranges have none, and build every tree.
     multilinear::logup::set_host_tree_admission(planned_auto.then_some(regen::admit_host_tree));
+    regen::plan_level1(None);
     let regen_ahead = match deviations.regen_windows {
         Some((streamed, _)) => regen::AheadPolicy::Fixed(streamed),
         None => match (planned_auto, regen::ahead_policy()) {
@@ -10144,6 +10145,11 @@ fn prove_streamed_on_host<'a>(
                     );
                     if planned_auto {
                         memory.check_target(target)?;
+                        if header.is_some() {
+                            regen::plan_level1(Some(regen::Level1Plan::new(
+                                work, mapped_pool, locked_pool, target,
+                            )));
+                        }
                         if let Some(spill) = &walk_spill {
                             planned_drops_at_walk.store(memory.drop_bytes, Relaxed);
                             spill.plan_drops(memory.drop_bytes);
