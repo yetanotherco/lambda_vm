@@ -786,8 +786,8 @@ pub struct Created {
 
 /// The statement of a run of `program`, whose ELF is `elf`: as counted
 /// ([`counted_statement`](estimate::counted_statement)), or as the prove packs it where the count passes
-/// the block's cap on groups. A prove of such a run packs its tables again, another way, which the count
-/// does not do; the prove's own packing is run then, up to its commitments ([`packed_statement`]).
+/// the block's cap on groups or its call tables leave the slot plan. A prove of such a run packs its
+/// tables another way, which the count does not do; the prove's own packing is run then, up to its commitments ([`packed_statement`]).
 fn counted(program: &Elf, elf: &[u8], input: Vec<u8>) -> Result<OwnedBlockStatement, String> {
     let e = match estimate::counted_statement(program, input.clone()) {
         Ok(statement) => return Ok(statement),

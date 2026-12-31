@@ -327,8 +327,8 @@ impl Planner {
         {
             out.differ.push(format!("count / prove: {what}"));
         }
-        // A run past the cap on groups as counted, which the prove packs again: no proof of it is refused
-        // for that. Every other failure of the count is one of the run.
+        // A run past the cap on groups as counted, or whose call tables leave the slot plan, which the
+        // prove packs another way: no proof of it is refused for that. Every other failure of the count is one of the run.
         let past = |r: &Refusal| r.step == "count" && r.said.contains(GROUP_CAP_REFUSAL);
         if let Some(i) = out.refusals.iter().position(past) {
             match &packed {
