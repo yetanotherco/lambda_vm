@@ -6126,9 +6126,9 @@ mod one_card_tests {
     /// lookup each, and of calls.
     const STATEMENTS: [&str; 4] = [
         "KECCAK_RND:16:8",
-        "CPU:21:3,LT:21:2,SHIFT:21:2,BYTEWISE:21:2,MEMW_R:21:2,BRANCH:21:2",
-        "SHA256_ROUND:17:6,SHA256_SCHEDULE:17:4,SHA256:17:2",
-        "KECCAK_W:17:3,KECCAK_RND:16:5,COPY_W:20:4",
+        "CPU:21:8,LT:21:6,SHIFT:21:6,BYTEWISE:21:6,MEMW_R:21:4,BRANCH:21:4",
+        "SHA256_ROUND:17:32,SHA256_SCHEDULE:17:32,SHA256:17:4",
+        "KECCAK_W:17:6,KECCAK_RND:16:8,COPY_W:20:12",
     ];
 
     /// Runs the test `name` in a process of its own that reads the VM's two files; `true` in it.
