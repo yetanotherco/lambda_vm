@@ -149,8 +149,9 @@ fn cap_for(log: usize) -> u64 {
 /// The chips' heights: the cap's, whatever N and M are.
 fn heights(cap: u64) -> [usize; CHIPS] {
     let cap = cap as usize;
-    // One pass over the cap fits too: a forger's rows are never short of room.
-    let rows = [3 + 2 * cap, 1 + 3 * cap, XALU_A_PASS * cap, 4 + cap, 2 + 3 * cap, 4, 7 + 3 * cap];
+    // One pass over the cap fits too, and a second run's public words: a
+    // forger's rows are never short of room.
+    let rows = [3 + 2 * cap, 1 + 3 * cap, XALU_A_PASS * cap, 4 + cap, 2 + 3 * cap, 8, 7 + 3 * cap];
     rows.map(|r| r.next_power_of_two().trailing_zeros() as usize)
 }
 
@@ -470,4 +471,692 @@ fn rom_refuses_rows_that_are_no_instruction() {
     assert_eq!(validate_rom(&rom), Err(RomError::BadTarget { line }));
     let e = changed(MAIN, 14, Src::I(Op::Public { a: p.acc_fin, index: 2 }));
     assert_eq!(e, Err(RomError::BadPublic { line: at(&good, MAIN, 14) }));
+}
+
+// -------------------------------- honest runs --------------------------------
+
+/// The verifier's key for these words, and the same key as the prover's.
+fn verifier(cap: u64, words: &[Word]) -> Key {
+    key(&checked(cap), words, heights(cap))
+}
+
+#[test]
+fn honest_runs_are_accepted() {
+    let rom = checked(CAP);
+    let mut shapes = None;
+    for (n, m) in [(1, 1), (5, 4), (17, 9), (30, 30), (CAP, CAP), (5, 0), (0, 0)] {
+        let input = Inputs::new(n, m);
+        let r = run(&rom, &input.hints(), None).expect("an honest run");
+        assert_eq!(r.words, input.native(), "N {n} M {m}: the machine against the native values");
+        let v = verifier(CAP, &input.native());
+        let t = trace(&v, &r);
+        assert_eq!(diagnose(&v, &t), Vec::<String>::new(), "N {n} M {m}");
+        assert_eq!(*shapes.get_or_insert(v.shapes()), v.shapes(), "one set of heights");
+        let start = std::time::Instant::now();
+        let verdict = judge(&v, &t);
+        eprintln!("J3 HONEST N={n} M={m} -> {verdict:?} ({:.2} s)", start.elapsed().as_secs_f64());
+        assert_eq!(verdict, Verdict::Accepted, "N {n} M {m}");
+    }
+    // A loop's count over its cap, and a load of a cell no pass wrote, stop
+    // the honest interpreter.
+    assert!(run(&rom, &Inputs::new(CAP + 1, 1).hints(), None).is_err());
+    assert!(run(&rom, &Inputs::new(3, 4).hints(), None).is_err());
+}
+
+// --------------------------------- forgeries ---------------------------------
+
+/// A forged trace and what the verifier is asked to believe.
+struct Forgery {
+    name: String,
+    /// The verifier's key: the true program, the forger's claimed words.
+    v: Key,
+    t: Trace,
+    /// The only rules the trace breaks, as [`diagnose`] names them.
+    breaks: Vec<&'static str>,
+    /// The error the verifier must give.
+    error: &'static str,
+}
+
+const BUS: &str = "BusImbalance";
+const BATCH: &str = "BatchMismatch";
+const FIXED: &str = "PreprocessedMismatch";
+
+/// Frame bases and lines of the program at [`CAP`].
+struct At {
+    rom: Rom,
+    p: Places,
+}
+
+impl At {
+    fn line(&self, r: usize, k: u64) -> u64 {
+        at(&self.rom, r, k)
+    }
+    fn pass1(&self, i: u64) -> u64 {
+        FP0 + H1 as u64 + i * S1 as u64
+    }
+    fn pass2(&self, i: u64) -> u64 {
+        FP0 + self.p.h2 as u64 + i * S2 as u64
+    }
+    fn q(&self, i: u64) -> u64 {
+        self.pass2(i) + HC as u64
+    }
+    fn acc(&self) -> u64 {
+        self.line(BODY2, 63)
+    }
+    fn honest(&self, i: &Inputs) -> Run {
+        run(&self.rom, &i.hints(), None).expect("an honest run")
+    }
+    fn bent(&self, i: &Inputs, bend: Bend<'_>) -> Run {
+        run(&self.rom, &i.hints(), Some(bend)).expect("a forged run")
+    }
+    /// The trace of `r` against its own words, with the true program.
+    fn claim(&self, r: &Run) -> (Key, Trace) {
+        let v = key(&self.rom, &r.words, heights(CAP));
+        let t = trace(&v, r);
+        (v, t)
+    }
+}
+
+fn plus_one(w: Word) -> Word {
+    let mut w = w;
+    w[0] = canon(&(FE::from(w[0]) + FE::one()));
+    w
+}
+
+/// Copies rows of a run, changed by `edit`.
+fn copy(r: &mut Run, chip: usize, rows: &[usize], edit: impl Fn(&mut [FE])) {
+    for &k in rows {
+        let mut row = r.rows[chip].row(k).to_vec();
+        edit(&mut row);
+        r.rows[chip].push(&row);
+    }
+}
+
+fn drop_rows(r: &mut Run, chip: usize, mut rows: Vec<usize>) {
+    rows.sort_unstable();
+    for k in rows.into_iter().rev() {
+        r.rows[chip].remove(k);
+    }
+}
+
+fn set(row: &mut [FE], at: usize, w: &[u64]) {
+    for (k, v) in w.iter().enumerate() {
+        row[at + k] = FE::from(*v);
+    }
+}
+
+fn forgeries() -> Vec<Forgery> {
+    let x = At { rom: checked(CAP), p: places(CAP) };
+    let input = Inputs::new(5, 4);
+    let mut out: Vec<Forgery> = vec![];
+    let mut add = |name: &str, (v, t): (Key, Trace), breaks: &[&'static str], error| {
+        out.push(Forgery { name: name.into(), v, t, breaks: breaks.to_vec(), error });
+    };
+    let loop1 = x.line(MAIN, 7);
+    let loop2 = x.line(MAIN, 8);
+    use c::ctrl;
+
+    // 1. A pass of loop 1 runs twice, with two hints: the sum takes one, loop 2
+    // the other.
+    {
+        let (i, other) = (2u64, some(77));
+        let site = x.line(BODY2, 5);
+        let cell = x.pass1(i);
+        let read = |s: Site, a: u64, _: Option<Word>| {
+            (s.line == site && s.slot == 1 && a == cell).then_some(other)
+        };
+        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let pass: Vec<usize> = r
+            .at(CTRL, loop1..loop1 + 1, FP0)
+            .into_iter()
+            .filter(|&k| {
+                let row = r.rows[CTRL].row(k);
+                row[ctrl::ITER] == FE::one() && canon(&row[ctrl::PREV]) == cell - S1 as u64
+            })
+            .collect();
+        assert_eq!(pass.len(), 1);
+        copy(&mut r, CTRL, &pass, |_| {});
+        let hint_row = r.one(HINT, x.line(BODY1, 0), cell);
+        copy(&mut r, HINT, &[hint_row], |row| set(row, hint::cols::V0, &other));
+        let sum_row = r.one(XALU, x.line(BODY1, 1), cell);
+        copy(&mut r, XALU, &[sum_row], |row| {
+            use xalu::cols as l;
+            set(row, l::B0, &other[..3]);
+            for k in 0..3 {
+                row[l::OUT0 + k] = row[l::A0 + k] + row[l::B0 + k];
+            }
+        });
+        add("1 a pass run twice", x.claim(&r), &["loop bus"], BUS);
+    }
+
+    // 2. Loop 2 skips a pass: M is published, M - 1 passes ran.
+    {
+        let passes = |l: u64, n: u64| (l == loop2).then(|| (vec![n, n - 1, n - 3], 0));
+        let r = x.bent(&input, Bend { passes: Some(&passes), ..Bend::default() });
+        add("2 a pass skipped", x.claim(&r), &["loop bus"], BUS);
+    }
+
+    // 3. N one over the cap: the last pass's hint lands on w's cell. The first
+    // pass of loop 2 reads w, the others the hint.
+    {
+        let over = Inputs::new(CAP + 1, 4);
+        let (site, first) = (x.line(BODY2, 6), x.pass2(0));
+        assert_eq!(x.pass1(CAP), FP0 + x.p.w as u64, "the frames overlap at w");
+        let w = over.w;
+        let read =
+            |s: Site, _: u64, _: Option<Word>| {
+                (s.line == site && s.slot == 1 && s.fp == first).then_some(w)
+            };
+        let r = x.bent(&over, Bend { read: Some(&read), ..Bend::default() });
+        add("3 N over the cap, frames overlapping", x.claim(&r), &["range bus"], BUS);
+    }
+
+    // 4. Loop 2 ends with a pass left.
+    let early = |l: u64, n: u64| (l == loop2).then(|| ((2..=n).rev().collect(), 1));
+    let r = x.bent(&input, Bend { passes: Some(&early), ..Bend::default() });
+    add("4a EXIT at n = 1", x.claim(&r), &["constraint 5 of CTRL"], BATCH);
+    let early = |l: u64, n: u64| (l == loop2).then(|| ((2..=n).rev().collect(), 0));
+    let r = x.bent(&input, Bend { passes: Some(&early), ..Bend::default() });
+    add("4b EXIT that says n = 0 where 1 is left", x.claim(&r), &["loop bus"], BUS);
+
+    // 5. One more pass of loop 1, at n = 0.
+    let mut more = Inputs::new(6, 4);
+    more.n = 5;
+    let late = |l: u64, n: u64| (l == loop1).then(|| ((0..=n).rev().collect(), 0));
+    let r = x.bent(&more, Bend { passes: Some(&late), ..Bend::default() });
+    add("5a a pass at n = 0, then EXIT at 0", x.claim(&r), &["loop bus"], BUS);
+    let minus_one = canon(&(FE::zero() - FE::one()));
+    let late = |l: u64, n: u64| (l == loop1).then(|| ((0..=n).rev().collect(), minus_one));
+    let r = x.bent(&more, Bend { passes: Some(&late), ..Bend::default() });
+    add("5b a pass at n = 0, then EXIT at -1", x.claim(&r), &["constraint 5 of CTRL"], BATCH);
+
+    // 6. A call row and its callee's rows, twice.
+    {
+        let mut r = x.honest(&input);
+        let call = r.one(CTRL, x.line(BODY2, 62), x.pass2(1));
+        copy(&mut r, CTRL, &[call], |_| {});
+        let body = r.at(XALU, x.line(Q, 0)..x.line(Q, 32), x.q(1));
+        assert_eq!(body.len(), 32);
+        copy(&mut r, XALU, &body, |_| {});
+        add("6 a call row doubled", x.claim(&r), &["step bus"], BUS);
+    }
+
+    // 7. A callee that never runs; a hint row nobody entered writes its result.
+    {
+        let (acc, fp, forged) = (x.acc(), x.pass2(1), some(99));
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == acc && s.fp == fp && s.slot == 2).then_some(forged)
+        };
+        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let body = r.at(XALU, x.line(Q, 0)..x.line(Q, 32), x.q(1));
+        drop_rows(&mut r, XALU, body);
+        let any = r.one(HINT, x.line(BODY1, 0), x.pass1(0));
+        let result = x.q(1) + R as u64;
+        copy(&mut r, HINT, &[any], |row| {
+            set(row, hint::cols::V0, &forged);
+            set(row, c::PC[HINT] + 1, &[result]);
+        });
+        add("7 a call whose callee never runs", x.claim(&r), &["step bus"], BUS);
+    }
+
+    // 8. The caller reads the result as another value.
+    {
+        let (acc, fp) = (x.acc(), x.pass2(1));
+        let read = |s: Site, _: u64, v: Option<Word>| {
+            (s.line == acc && s.fp == fp && s.slot == 2).then(|| plus_one(v.expect("r")))
+        };
+        let r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        add("8 a callee's result read as another value", x.claim(&r), &["memory bus"], BUS);
+    }
+
+    // 9. The carry of pass i - 2.
+    {
+        let (acc, fp) = (x.acc(), x.pass2(2));
+        let h = x.honest(&input);
+        let old = h.rows[XALU].row(h.one(XALU, acc, x.pass2(0)));
+        let old: Word = std::array::from_fn(|k| {
+            if k < 3 { canon(&old[xalu::cols::OUT0 + k]) } else { 0 }
+        });
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == acc && s.fp == fp && s.slot == 0).then_some(old)
+        };
+        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        add("9a carry of pass i-2 at the address of i-1", x.claim(&r), &["memory bus"], BUS);
+        let k = r.one(XALU, acc, fp);
+        let off = field(ACC - 2 * S2);
+        set(r.rows[XALU].row_mut(k), xalu::cols::A_ADDR, &[off]);
+        add("9b carry of pass i-2 at its own address", x.claim(&r), &["fetch XALU bus"], BUS);
+    }
+
+    // 10. A pointer read as another value: the owner's, then the exit's.
+    {
+        let (site, fp) = (x.line(BODY2, 6), x.pass2(1));
+        // Such that pointer + W is a_0's cell: w is read as a_0.
+        let to = x.pass1(0) - x.p.w as u64;
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == site && s.fp == fp && s.slot == 0).then_some([to, 0, 0, 0])
+        };
+        let r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        add("10a the owner's pointer read as another", x.claim(&r), &["memory bus"], BUS);
+        let (site, to) = (x.line(MAIN, 10), x.pass2(1));
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == site && s.slot == 0).then_some([to, 0, 0, 0])
+        };
+        let r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        add("10b the exit pointer read as an earlier pass", x.claim(&r), &["memory bus"], BUS);
+    }
+
+    // 11 and 13, on a second program whose pointers are hints, so that nothing
+    // but the load's own order rule stands in the way.
+    {
+        let toy = toy();
+        validate_rom(&toy).expect("the checker takes a hinted pointer");
+        let v_free = some(55);
+        let (l, d) = (at(&toy, 0, 2), at(&toy, 0, 3));
+        let mut case = |name: &str, p: Off, q: Off, bent: bool| {
+            let read = |s: Site, _: u64, _: Option<Word>| {
+                let forged = s.slot == 1 && (s.line == l || (s.line == d && q == 2));
+                forged.then_some(v_free)
+            };
+            let hints = [p, q].map(|o| [FP0 + o as u64, 0, 0, 0]);
+            let bend = Bend { read: Some(&read), limbs_out_of_range: bent, ..Bend::default() };
+            let r = run(&toy, &hints, Some(bend)).expect("a forged run");
+            let v = key(&toy, &r.words, heights(CAP));
+            let t = trace(&v, &r);
+            let (breaks, error): (&[&'static str], _) = if bent {
+                (&["range bus"], BUS)
+            } else {
+                (&["constraint 3 of LOAD"], BATCH)
+            };
+            add(name, (v, t), breaks, error);
+        };
+        // c = [p] and d = [q]: p at d, q at c, any value.
+        case("11a two loads that feed each other, limbs past 16 bits", 3, 2, true);
+        case("11b two loads that feed each other, limbs in range", 3, 2, false);
+        // e = c + 0 and c = [e].
+        case("13a a load above its destination, limbs past 16 bits", 5, 0, true);
+        case("13b a load above its destination, limbs in range", 5, 0, false);
+    }
+
+    // 12. M = N + 1: the first pass loads a_N, which nobody wrote.
+    {
+        let short = Inputs::new(5, 6);
+        let (site, cell) = (x.line(BODY2, 5), x.pass1(5));
+        let read = |s: Site, a: u64, v: Option<Word>| {
+            (s.line == site && s.slot == 1 && a == cell && v.is_none()).then_some(some(66))
+        };
+        let r = x.bent(&short, Bend { read: Some(&read), ..Bend::default() });
+        add("12 a load of a cell nobody writes", x.claim(&r), &["memory bus"], BUS);
+    }
+
+    // 14 and 15. Rows that are not real: M is published as M + 1, and the
+    // forged word is offered by a padding row.
+    {
+        let site = x.line(MAIN, 12);
+        let read = |s: Site, _: u64, v: Option<Word>| {
+            (s.line == site).then(|| plus_one(v.expect("M")))
+        };
+        let r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let m = FP0 + M as u64;
+        let v = input.m + 1;
+        let neg = minus_one;
+        let mut pad = |name: &str, chip: usize, cells: &[(usize, u64)], breaks: &[&'static str], error| {
+            let (k, mut t) = x.claim(&r);
+            let row = r.rows[chip].len();
+            for &(col, v) in cells {
+                assert_eq!(t.tables[chip][col][row], FE::zero(), "a padding row");
+                t.tables[chip][col][row] = FE::from(v);
+            }
+            add(name, (k, t), breaks, error);
+        };
+        use c::load;
+        pad(
+            "14a padding CONST row with MULT = 1",
+            CONST,
+            &[(const_::cols::ADDR, m), (const_::cols::V0, v), (const_::cols::MULT, 1)],
+            &["constraint 1 of CONST"],
+            BATCH,
+        );
+        {
+            use balu::cols as l;
+            pad(
+                "14b padding BALU row with MULT = 1",
+                BALU,
+                &[(l::OUT_ADDR, m), (l::OUT, v), (l::MULT, 1)],
+                &["constraint 11 of BALU"],
+                BATCH,
+            );
+            pad(
+                "15a padding BALU row, ADD = 1, MULADD = -1",
+                BALU,
+                &[
+                    (l::SEL_ADD, 1),
+                    (l::SEL_MULADD, neg),
+                    (l::A, v),
+                    (l::OUT, v),
+                    (l::C_ADDR, m),
+                    (l::C, v),
+                ],
+                &["constraint 10 of BALU", "constraint 6 of BALU"],
+                BATCH,
+            );
+        }
+        {
+            use xalu::cols as l;
+            pad(
+                "14c padding XALU row with MULT = 1",
+                XALU,
+                &[(l::OUT_ADDR, m), (l::OUT0, v), (l::MULT, 1)],
+                &["constraint 27 of XALU"],
+                BATCH,
+            );
+            pad(
+                "15b padding XALU row, ADD = 1, MULADD = -1",
+                XALU,
+                &[
+                    (l::SEL_ADD, 1),
+                    (l::SEL_MULADD, neg),
+                    (l::A0, v),
+                    (l::OUT0, v),
+                    (l::C_ADDR, m),
+                    (l::C0, v),
+                ],
+                &["constraint 21 of XALU", "constraint 25 of XALU"],
+                BATCH,
+            );
+        }
+        pad(
+            "14d padding HINT row with MULT = 1",
+            HINT,
+            &[(hint::cols::OUT_ADDR, m), (hint::cols::V0, v), (hint::cols::MULT, 1)],
+            &["constraint 1 of HINT"],
+            BATCH,
+        );
+        pad(
+            "14e padding LOAD row with MULT = 1",
+            LOAD,
+            &[(load::OFF_W, m), (load::V0, v), (load::MULT, 1)],
+            &["constraint 2 of LOAD"],
+            BATCH,
+        );
+        pad(
+            "15c padding LOAD row, IS_PTR = -1",
+            LOAD,
+            &[(load::IS_PTR, neg), (load::X, v), (load::FP, v), (load::OFF_P, m - v)],
+            &["constraint 1 of LOAD"],
+            BATCH,
+        );
+        pad(
+            "14f padding CTRL row that writes an owner pointer",
+            CTRL,
+            &[(ctrl::PREV, m + 1), (ctrl::FP, v), (ctrl::ENV_MULT, 1)],
+            &["constraint 6 of CTRL"],
+            BATCH,
+        );
+        pad(
+            "14g padding CTRL row that writes an exit pointer",
+            CTRL,
+            &[(ctrl::OFF_PTR, m), (ctrl::PREV, v), (ctrl::PTR_MULT, 1)],
+            &["constraint 7 of CTRL"],
+            BATCH,
+        );
+    }
+
+    // 16. The base ALU serves a line of the extension ALU, on base values.
+    {
+        let mut low = Inputs::new(5, 4);
+        low.w = [low.w[0], 0, 0, 0];
+        low.a.iter_mut().for_each(|a| *a = [a[0], 0, 0, 0]);
+        let mut r = x.honest(&low);
+        let k = r.one(XALU, x.acc(), x.pass2(1));
+        let from = r.rows[XALU].row(k).to_vec();
+        drop_rows(&mut r, XALU, vec![k]);
+        let mut row = vec![FE::zero(); c::WIDTH[BALU]];
+        {
+            use balu::cols as l;
+            use xalu::cols as e;
+            row[..4].copy_from_slice(&from[..4]);
+            row[l::SEL_MULADD] = FE::one();
+            for (to, at) in [(l::A, e::A0), (l::B, e::B0), (l::C, e::C0), (l::OUT, e::OUT0)] {
+                row[to] = from[at];
+            }
+            row[c::PC[BALU]] = from[c::PC[XALU]];
+            row[c::PC[BALU] + 1] = from[c::PC[XALU] + 1];
+        }
+        r.rows[BALU].push(&row);
+        add("16 the base ALU serving an extension line", x.claim(&r), &["fetch BALU bus"], BUS);
+    }
+
+    // 17. A second run of main at another frame.
+    {
+        let one = x.honest(&input);
+        let mut far = x.rom.clone();
+        far.fp0 = FP0 + (1 << 30);
+        let mut i2 = Inputs::new(5, 4);
+        i2.w = some(5555);
+        let two = run(&far, &i2.hints(), None).expect("the second run");
+        let join = |a: &Run, b: &Run| {
+            let mut r = a.clone();
+            for k in 0..CHIPS {
+                r.rows[k].data.extend_from_slice(&b.rows[k].data);
+            }
+            r
+        };
+        add(
+            "17a a whole second run at another FP",
+            x.claim(&join(&one, &two)),
+            &["public bus", "step bus"],
+            BUS,
+        );
+        // N, M and s of the first run, acc of the second.
+        let (mut a, mut b) = (one, two);
+        let k = a.one(PUBLIC, x.line(MAIN, 14), FP0);
+        drop_rows(&mut a, PUBLIC, vec![k]);
+        let ks = b.at(PUBLIC, x.line(MAIN, 11)..x.line(MAIN, 14), far.fp0);
+        drop_rows(&mut b, PUBLIC, ks);
+        let mut r = join(&a, &b);
+        r.words[3] = b.words[3];
+        add("17b two runs, each publishing a part", x.claim(&r), &["step bus"], BUS);
+        // The same with a boot table that starts and ends both.
+        let (v, mut t) = x.claim(&r);
+        let main = &x.rom.routines[MAIN];
+        let rows = [
+            [main.first, x.line(MAIN, 14), FP0, 1],
+            [main.first, x.line(MAIN, 11), far.fp0, 1],
+            [x.line(MAIN, 14), main.past(), far.fp0, 1],
+        ];
+        for (k, row) in rows.iter().enumerate() {
+            for (col, v) in row.iter().enumerate() {
+                t.tables[BOOT_AT][col][k] = FE::from(*v);
+            }
+        }
+        add("17c the same, the boot table changed to match", (v, t), &["fixed"], FIXED);
+    }
+
+    // 18. A row past Q's last line, which writes another result.
+    {
+        let (acc, fp, forged) = (x.acc(), x.pass2(1), some(98));
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == acc && s.fp == fp && s.slot == 2).then_some(forged)
+        };
+        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let any = r.one(HINT, x.line(BODY1, 0), x.pass1(0));
+        let past = x.rom.routines[Q].past();
+        copy(&mut r, HINT, &[any], |row| {
+            set(row, hint::cols::OUT_ADDR, &[R as u64]);
+            set(row, hint::cols::V0, &forged);
+            set(row, c::PC[HINT], &[past, x.q(1)]);
+        });
+        add(
+            "18 a run past a routine's end",
+            x.claim(&r),
+            &["fetch HINT bus", "step bus"],
+            BUS,
+        );
+    }
+
+    // 19. One cell of a fixed table changed, and everything run by it.
+    {
+        let mut cell = |name: &str, chip: usize, line: u64, f: usize, v: u64, i: &Inputs| {
+            let mut rom = x.rom.clone();
+            let row = rom.chips[chip].iter_mut().find(|l| l.line == line).expect("the line");
+            assert_ne!(row.f[f], v);
+            row.f[f] = v;
+            let r = run(&rom, &i.hints(), Some(Bend::default())).expect("a run of the other ROM");
+            let t = trace(&key(&rom, &r.words, heights(CAP)), &r);
+            add(name, (key(&x.rom, &r.words, heights(CAP)), t), &["fixed"], FIXED);
+        };
+        cell("19a CONST: acc starts at 7", CONST, x.line(MAIN, 6), 1, 7, &input);
+        cell("19b BALU: loop 2 counts down from N", BALU, x.line(MAIN, 5), 0, N as u64, &input);
+        cell("19c XALU: y_5 subtracts a, not w", XALU, x.line(BODY2, 12), 1, 5, &input);
+        cell("19d LOAD: s is the last hint", LOAD, x.line(MAIN, 9), 1, 0, &input);
+        cell("19e PUBLIC: s published for acc", PUBLIC, x.line(MAIN, 14), 0, x.p.s_fin as u64, &input);
+        cell("19f CTRL: loop 1's cap one higher", CTRL, loop1, 8, CAP + 1, &Inputs::new(CAP + 1, 4));
+        // Forgery 3 with a range table that holds -1.
+        let r = x.bent(&Inputs::new(CAP + 1, 4), Bend::default());
+        let (v, mut t) = x.claim(&r);
+        let spare = (0..1 << 16)
+            .rev()
+            .find(|&k| t.tables[RANGE_AT][1][k] == FE::zero())
+            .expect("an unused value");
+        t.tables[RANGE_AT][0][spare] = FE::zero() - FE::one();
+        t.tables[RANGE_AT][1][spare] = FE::one();
+        add("19g RANGE: a row holds -1, N over the cap", (v, t), &["fixed"], FIXED);
+    }
+
+    // 20. One published word changed.
+    {
+        let r = x.honest(&input);
+        let mut words = r.words.clone();
+        words[3] = plus_one(words[3]);
+        let (_, t) = x.claim(&r);
+        let v = key(&x.rom, &words, heights(CAP));
+        add("20a a word changed, the prover keeps the true one", (v, t), &["fixed"], FIXED);
+        let v = key(&x.rom, &words, heights(CAP));
+        let t = trace(&v, &r);
+        add("20b a word changed on both sides", (v, t), &["public bus"], BUS);
+    }
+
+    // 21. Q's rows at a frame nobody entered: its arguments are Q's own first
+    // cells, one of its cells sits on Q's result.
+    {
+        let (acc, fp) = (x.acc(), x.pass2(1));
+        let h = x.honest(&input);
+        let body = h.at(XALU, x.line(Q, 0)..x.line(Q, 32), x.q(1));
+        let out_of = |k: usize| -> Word {
+            let row = h.rows[XALU].row(body[k]);
+            std::array::from_fn(|j| if j < 3 { canon(&row[xalu::cols::OUT0 + j]) } else { 0 })
+        };
+        let (a, w) = (ext(&out_of(1)), ext(&out_of(0)));
+        let chain = native_q(&a, &w);
+        let forged = word(&chain[R as usize - 2]);
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == acc && s.fp == fp && s.slot == 2).then_some(forged)
+        };
+        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        for (j, &k) in body.iter().enumerate() {
+            copy(&mut r, XALU, &[k], |row| {
+                use xalu::cols as l;
+                let mut operand = |addr: usize, lanes: usize| {
+                    let v = match canon(&row[addr]) {
+                        o if o == field(-1) => a,
+                        o if o == field(-2) => w,
+                        o => chain[o as usize],
+                    };
+                    set(row, lanes, &word(&v)[..3]);
+                };
+                operand(l::A_ADDR, l::A0);
+                operand(l::B_ADDR, l::B0);
+                if row[l::SEL_MULADD] == FE::one() {
+                    let mut operand = |addr: usize, lanes: usize| {
+                        let v = match canon(&row[addr]) {
+                            o if o == field(-1) => a,
+                            o => chain[o as usize],
+                        };
+                        set(row, lanes, &word(&v)[..3]);
+                    };
+                    operand(l::C_ADDR, l::C0);
+                }
+                set(row, l::OUT0, &word(&chain[j])[..3]);
+                set(row, c::PC[XALU] + 1, &[x.q(1) + 2]);
+            });
+        }
+        add("21 a routine at a frame nobody entered", x.claim(&r), &["step bus"], BUS);
+    }
+
+    // 22. N = -1, no pass: N passes the cap's look-up.
+    {
+        let mut none = Inputs::new(0, 0);
+        none.n = minus_one;
+        let zero = |l: u64, _: u64| (l == loop1).then(|| (vec![], 0));
+        let r = x.bent(&none, Bend { passes: Some(&zero), ..Bend::default() });
+        add("22a N = -1, EXIT at 0", x.claim(&r), &["loop bus"], BUS);
+        let same = |l: u64, _: u64| (l == loop1).then(|| (vec![], minus_one));
+        let r = x.bent(&none, Bend { passes: Some(&same), ..Bend::default() });
+        add("22b N = -1, EXIT at -1", x.claim(&r), &["constraint 5 of CTRL"], BATCH);
+    }
+    out
+}
+
+/// c = [p], d = [q], e = c + 0; p and q are hints; every chip has a line.
+fn toy() -> Rom {
+    let i = Src::I;
+    let lines = vec![
+        i(Op::Hint { out: 0 }),
+        i(Op::Hint { out: 1 }),
+        i(Op::Load { p: Some(0), r: 0, w: 2 }),
+        i(Op::Load { p: Some(1), r: 0, w: 3 }),
+        i(Op::Const { out: 4, v: [0; 4] }),
+        i(Op::Xalu { op: ADD, a: 2, b: 4, c: 0, out: 5 }),
+        i(Op::Balu { op: ADD, a: 0, b: 4, c: 0, out: 6 }),
+        Src::Call { h: 7, callee: 1 },
+        i(Op::Public { a: 2, index: 0 }),
+        i(Op::Public { a: 5, index: 1 }),
+    ];
+    let one = vec![i(Op::Const { out: 0, v: [1, 0, 0, 0] })];
+    layout(&[Source { n_args: 0, lines }, Source { n_args: 0, lines: one }], FP0)
+}
+
+#[test]
+fn the_pointer_program_is_accepted_when_its_pointers_look_down() {
+    let toy = toy();
+    // c = [1] and d = [2]: each source below its destination.
+    let hints = [[FP0 + 1, 0, 0, 0], [FP0 + 2, 0, 0, 0]];
+    let r = run(&toy, &hints, None).expect("an honest run");
+    assert_eq!(r.words, [[FP0 + 2, 0, 0, 0]; 2]);
+    let v = key(&toy, &r.words, heights(CAP));
+    let t = trace(&v, &r);
+    assert_eq!(diagnose(&v, &t), Vec::<String>::new());
+    assert_eq!(judge(&v, &t), Verdict::Accepted);
+}
+
+/// Every wrong trace breaks exactly the rules it is meant to break, and the
+/// VERIFIER refuses it, with the error those rules give.
+#[test]
+fn every_wrong_trace_is_refused_by_the_verifier() {
+    let mut bad = vec![];
+    for f in forgeries() {
+        let found = diagnose(&f.v, &f.t);
+        let mut want: Vec<&str> = f.breaks.clone();
+        want.sort_unstable();
+        let mut got: Vec<&str> = found.iter().map(String::as_str).collect();
+        got.sort_unstable();
+        let as_meant = !got.is_empty()
+            && want.iter().all(|w| got.iter().any(|g| g.starts_with(w)))
+            && got.iter().all(|g| want.iter().any(|w| g.starts_with(w)));
+        let verdict = judge(&f.v, &f.t);
+        eprintln!("J3 FORGERY {} | breaks: {} | {verdict:?}", f.name, found.join(", "));
+        match &verdict {
+            Verdict::Accepted => bad.push(format!("ACCEPTED: {}", f.name)),
+            Verdict::NoEvidence(e) => bad.push(format!("no evidence: {} ({e})", f.name)),
+            Verdict::Refused(e) if !e.contains(f.error) => {
+                bad.push(format!("another refusal: {} ({e}, not {})", f.name, f.error))
+            }
+            Verdict::Refused(_) => {}
+        }
+        if !as_meant {
+            bad.push(format!("{}: breaks {found:?}, meant {:?}", f.name, f.breaks));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
