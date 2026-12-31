@@ -231,8 +231,9 @@ const TWO_CARD_RARE: [usize; 20] = [
 ///
 /// The list ends where two cards do: a size is in it only if its wrap joins the smallest one within four
 /// levels, the most the pair file states. The next one, [`TWO_CARD_GROUPS_END`] groups, does not, nor does
-/// [`MOST_ROWS`]. So a leaf larger than the largest size has no entry, and its block is to be proved on one
-/// card. `sizes_past_the_two_card_list_join_nothing` checks the end.
+/// [`MOST_ROWS`]. A leaf that no size has room for in every chip has no entry, and its block is to be proved
+/// on one card. `sizes_past_the_two_card_list_join_nothing` checks the end. No test that runs by itself does:
+/// run it by hand after any change of how a wrap or a join is built.
 #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
 pub(crate) fn two_card_sizes() -> Vec<Rows> {
     let kept = |(i, rows)| (!TWO_CARD_RARE.contains(&i)).then_some(rows);
@@ -324,8 +325,9 @@ const TWO_CARDS: TwoCardFiles = TwoCardFiles {
     ),
 };
 
-/// The pairs the pair file leaves out: their chain needs a fifth level, and its builder makes four. A block
-/// whose two leaves give one is to be proved on one card. The pair follows from the two leaves' tiers, so it
+/// The pairs the pair file leaves out: their chain needs a fifth level, and its builder makes four. They are of
+/// the two largest leaves, of 234 and 460 tables, and a worker's leaf may have 140 at most: with an entry they
+/// would prove nothing on two cards either. A block whose two leaves give one is to be proved on one card. The pair follows from the two leaves' tiers, so it
 /// is known as soon as both leaves' shapes are, before a leaf is proved.
 #[cfg(test)]
 const TWO_CARD_LEFT_OUT: usize = 3;
@@ -737,6 +739,8 @@ fn the_two_card_files_have_their_digests() {
         super::cluster_levels::WList::check_entry(e).unwrap_or_else(|e| panic!("size {i}: {e}"));
     }
     let last = ProofCompression::Three.last();
+    let words = super::cluster_levels::range_file_words(true, 2);
+    pairs.holds_words(words).expect("a two-card join's words");
     for (i, e) in pairs.entries.iter().enumerate() {
         super::levels::tier_last_artifacts(e, last).unwrap_or_else(|e| panic!("pair {i}: {e}"));
     }

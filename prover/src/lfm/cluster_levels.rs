@@ -5312,13 +5312,16 @@ pub(crate) fn leaf_of_rows(
             .into_array()
             .map(|b| b.width),
     };
-    let build = levels::build_level_shape(
-        &rows,
-        bits.rounds,
-        (LevelStop::DEFAULT, 1),
-        LastLevel::pinned(),
-        Some(bound),
-    )?;
+    // On its own tier, whatever list this process reads.
+    let build = levels::on_own_tiers(|| {
+        levels::build_level_shape(
+            &rows,
+            bits.rounds,
+            (LevelStop::DEFAULT, 1),
+            LastLevel::pinned(),
+            Some(bound),
+        )
+    })?;
     Ok(WlfmChild {
         artifacts: build.artifacts.without_columns(),
         num_public_words: bits.child_layout.total(),

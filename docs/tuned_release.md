@@ -168,16 +168,18 @@ the list. The list has the dense sizes below but for 20, whose wraps have a shap
 sizes give, since the pair file grows with the square of the shapes; and a coarse size each time the groups double, to
 512 groups, 468 M rows. No block and no program is behind an entry.
 
-**Two cards do not cover every block.** The builder makes a chain of four levels. Two kinds of block need more, and have
-to be proved on one card:
+**Two cards do not cover every block.** Two kinds of block have no entry, and have to be proved on one card:
 
-- A leaf larger than the largest size. The next size, and the largest run, need a fifth level even beside the smallest
-  wrap, so the list has neither.
-- Three pairs of the 2,401. With A the wrap over the leaf of 235 M rows and B the one over the leaf of 468 M: (A, B),
-  (B, A) and (B, B). The pair file leaves them out.
+- One with a leaf that no size has room for in every chip. The largest size has 468 M rows, but a leaf with fewer can be
+  past it in one chip. The next size, and the largest run, are left out: they need a chain of five levels even beside the
+  smallest wrap, and the builder makes four. That is checked only by a test run by hand,
+  `sizes_past_the_two_card_list_join_nothing`: run it after any change of how a wrap or a join is built.
+- One whose leaves give one of three pairs of the 2,401. With A the wrap over the leaf of 235 M rows and B the one over the
+  leaf of 468 M: (A, B), (B, A) and (B, B). They too need a fifth level. An entry would not help today: the two leaves have
+  234 and 460 tables, and a worker's leaf may have 140.
 
-Both follow from the shapes of the two leaves, so a prover can know before it proves a leaf. One that looks for the pair
-only at the end proves the whole block, and the verifier refuses the proof for want of an entry.
+Both follow from the shapes of the two leaves, so a prover can know before it proves a leaf. One that looks for the entries
+only at the end proves the whole block, and the verifier refuses the proof for want of one.
 
 The list comes first, since the rule of the pair file names its digest:
 

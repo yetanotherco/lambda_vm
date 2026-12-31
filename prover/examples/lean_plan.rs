@@ -1061,9 +1061,10 @@ fn main() {
                         println!("PAIRS {} rows of the shapes {rows:?}", rows.len().pow(2));
                         return;
                     }
+                    let out = args.get(5).expect("an out file");
                     let (rows, file) = builder.pair(&list, index(4)).expect("the pair builds");
                     match file {
-                        Some(file) => std::fs::write(&args[5], &file).expect("the entry writes"),
+                        Some(file) => std::fs::write(out, &file).expect("the entry writes"),
                         None => println!("PAIR {at} LEFT OUT: its chain needs a fifth level"),
                     }
                     println!("PAIR {at} rows {rows:?} in {:.1}s", secs());

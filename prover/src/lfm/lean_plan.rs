@@ -2609,7 +2609,7 @@ impl TwoCardBuilder {
             return Err("a size does not have a leaf's public words".into());
         }
         let bound = crate::b2h::from32([0; 32]);
-        crate::lfm::levels::on_own_tiers(|| cl::leaf_of_rows(bits, rows, bound))
+        cl::leaf_of_rows(bits, rows, bound)
     }
 
     /// The tier of the leaf of rows by chip `rows`.
