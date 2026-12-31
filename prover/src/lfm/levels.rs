@@ -4399,7 +4399,8 @@ impl At {
     /// What the last proof's other checks refuse ([`Self::LastProof`]) is a wrong file's alone, and has no
     /// second pass. This leans on the order of those checks: before the relation the last proof compares
     /// counts, which follow from the shape and not from the digest, so nothing there can fail for another
-    /// digest. A check of a value put before the relation would need a second pass too.
+    /// digest, except by chance (a public word whose fingerprint is zero at a random point). A check of a
+    /// value put before the relation would need a second pass too.
     /// `a_package_is_made_proved_and_verified` holds a real proof to it.
     fn decided_by_a_second_pass(self) -> bool {
         matches!(self, Self::Levels | Self::Relation)
@@ -4455,9 +4456,9 @@ impl From<&str> for Refused {
 /// The verdict is then the second pass's own: it runs every check again, on nothing the first one derived
 /// but the kept bodies, each derived and checked by a walk. Its level 1 holds no record in place of an
 /// emission. What it still reads of the bundle is the pieces' cuts and the closed items, which it checks
-/// like those of a search. So it accepts what a walk without records accepts, and only that. It names the
-/// groups that did not fit; a comparison that fails or panics is such a name, never a refusal. A second
-/// pass has none after it.
+/// like those of a search. So it accepts what a walk without records accepts, given the closed items that
+/// the release gate checks, and only that. It names the groups that did not fit; a comparison that fails or
+/// panics is such a name, never a refusal. A second pass has none after it.
 ///
 /// Every refusal of a first pass that took something by key is printed and counted
 /// ([`crate::refused_after_records`]), wherever it comes from.

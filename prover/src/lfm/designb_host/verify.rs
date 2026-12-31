@@ -372,7 +372,8 @@ impl ByKey {
 
     /// The groups, the piece calls and the leaves taken, and whether a walk that takes them never ended;
     /// `None`: nothing was taken by key and every walk ended. Leaves with no piece call are hint runs', which
-    /// come from the group's own first hint and not from the release.
+    /// do not count: a run's length and first hint are the group's own, and its leaves have one body, since
+    /// a hint's structure leaves its index out, so no record that does not fit can make one wrong.
     pub(crate) fn taken(&self) -> Option<([usize; 3], bool)> {
         let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
         let (taken, open) = (
