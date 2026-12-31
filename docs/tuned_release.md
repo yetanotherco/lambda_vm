@@ -328,6 +328,30 @@ added. What a miss does:
 | A body the ROM lacks | Nothing is refused: the verifier derives it itself, and prints how many it took (`DBV LOCAL BODIES`). With 3 missing, no time difference was measured; with 35, about 6 ms on a first verify at 1 thread. The release gate fails on one | Add a statement that has it for the next release |
 | A macro record or a recorded piece | Nothing is refused: that part is derived in full, and the verify is slower | Record more blocks |
 
+**A record or piece that is held but does not fit its group** is another matter: the verifier takes both by
+their key alone. No block is known that does this: 2,071 blocks that no record was made from had none. One is a
+fault of the release, so report it. The verifier says so where it can tell, with a line `DBV REPLAY MISFIT` that
+names the group, both keys and what differed, and the commands print the count (`prover::replay_misfits()`).
+
+| What does not fit | A valid proof is |
+|---|---|
+| A K / C record of another structure than its macro record, or whose recipes do not give its lanes | Accepted: the group's own capture is used |
+| A piece whose stamped run fails | Accepted: the group is derived in full |
+| Any other that is not in the next row, a changed count of rows included | Accepted by a second pass: the last proof's layer relation fails, and the file is checked once more with every group derived in full |
+| One that changes the number or the heights of level 1's points, or the shape of the last level; that breaks a memory premise, an item or the evaluation; or that makes the check panic | **Refused**, with a line `DBV BY KEY` that says how many records were taken by key. `DBV_CROSS=1` before the same command names the group |
+| Any piece, at the prover | **Not proved:** the prover holds every piece to its template and hands out no proof that differs (`the prover's check beside its proof`) |
+
+How many rows a misfit can add or lose before it is refused depends on the chip and the block. Under the VM's own tier
+file, over 203 mainnet blocks, the chip nearest its edge had room for 37,000 rows more in the median, 0.4 % of level 1.
+In the tightest block it was 490 rows more, or 62 fewer.
+
+`DBV_CROSS=1` derives every group in full beside the ordinary walk and holds both, so it needs much more memory:
+10 GB for the two-card file of an ordinary block, and up to 30 GB for the heaviest of 2,200 blocks (at 6 threads).
+
+A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof can
+get one too, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
+The full check and the release gate have no second pass and refuse every record that does not fit.
+
 ## The ROM and macro library that programs share
 
 The generic path's `--rom` and `--macros` files are made by steps 3 and 4 and then gated with two guests or

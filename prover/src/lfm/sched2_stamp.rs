@@ -120,24 +120,31 @@ pub(crate) fn same_record(a: &GroupRec, b: &GroupRec) -> Result<(), String> {
             y.get(k)
         ));
     }
+    for (ok, what) in [
+        (a.slots == b.slots, "literal lanes"),
+        ((a.addrs, a.b3, a.b2) == (b.addrs, b.b3, b.b2), "sizes"),
+        (a.outputs == b.outputs, "outputs"),
+    ] {
+        if !ok {
+            return Err(format!("other {what}"));
+        }
+    }
+    other_reads(a, b).map_or(Ok(()), |what| Err(format!("other {what}")))
+}
+
+/// Which of two records' reads differ, if any: the selects they leave unread, or the front's cells they
+/// read (as a set).
+pub(super) fn other_reads(a: &GroupRec, b: &GroupRec) -> Option<&'static str> {
     let set = |r: &GroupRec| {
         let mut v: Vec<(u8, u64)> = r.front_reads.iter().map(rc_payload).collect();
         v.sort_unstable();
         v.dedup();
         v
     };
-    for (ok, what) in [
-        (a.slots == b.slots, "literal lanes"),
-        ((a.addrs, a.b3, a.b2) == (b.addrs, b.b3, b.b2), "sizes"),
-        (a.outputs == b.outputs, "outputs"),
-        (a.unread == b.unread, "unread selects"),
-        (set(a) == set(b), "front reads"),
-    ] {
-        if !ok {
-            return Err(format!("other {what}"));
-        }
+    if a.unread != b.unread {
+        return Some("unread selects");
     }
-    Ok(())
+    (set(a) != set(b)).then_some("front reads")
 }
 
 impl StampCall {
@@ -245,6 +252,15 @@ impl Stamp {
     #[cfg(all(test, feature = "designb-v3"))]
     pub(super) fn has_lanes(&self) -> bool {
         !self.lits.is_empty()
+    }
+
+    /// This form with its first literal lane one off; `None` without one.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(crate) fn with_another_literal(&self) -> Option<Self> {
+        let mut s = self.clone();
+        let x = s.lits.first_mut()?;
+        *x = x.checked_sub(1).unwrap_or(1);
+        Some(s)
     }
 
     /// Whether a call with these port addresses has this form's leaves (`abs`: a release constant
@@ -553,6 +569,16 @@ impl CallPart {
     /// The leaves it stands for.
     pub(super) fn leaves(&self) -> usize {
         self.n * self.info.prep.leaves
+    }
+
+    /// Whether its first leaf in the group is leaf `k` or one before it.
+    pub(super) fn starts_by(&self, k: usize) -> bool {
+        self.leaf <= k
+    }
+
+    /// Its template's key digest.
+    pub(super) fn template(&self) -> [u8; 32] {
+        self.info.digest
     }
 }
 
