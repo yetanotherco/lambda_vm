@@ -29,7 +29,7 @@
 use multilinear::whir_commit::Commitment;
 
 use super::l1_key::{LastShape, MAX_KEY_CHUNKS, MAX_STATED_TABLES};
-use super::verifier_key::KeyDigest;
+use super::verifier_key::{KeyDigest, SUITE, other_suite};
 use super::wire::Reader;
 use super::wlfm::{WlfmArtifacts, WlfmPrep};
 use super::word::LfmWord;
@@ -261,11 +261,13 @@ fn recut_from(
 }
 
 /// The tier file's magic and version (2: the public words hold the block's id and not its output, so
-/// an entry serves every output).
-const MAGIC: &[u8; 8] = b"DBTIER02";
+/// an entry serves every output), of the 128-bit suite and of the 160-bit one, whose nodes are 40 bytes.
+const MAGICS: [&[u8; 8]; 2] = [b"DBTIER02", b"DBT160\x00\x02"];
+const MAGIC: &[u8; 8] = MAGICS[SUITE];
 /// ★ Design B change U on two cards: the RANGE tier file's magic. Its entries are keyed by the
 /// range join's tier (level 2, [`TierFile::first`] = 2) and state the chain above the join.
-const MAGIC_RANGE: &[u8; 8] = b"DBTIERR2";
+const MAGICS_RANGE: [&[u8; 8]; 2] = [b"DBTIERR2", b"DBT160R\x02"];
+const MAGIC_RANGE: &[u8; 8] = MAGICS_RANGE[SUITE];
 /// The files of version 1, whose entries were made for one length of public output.
 const MAGICS_OF_ONE_OUTPUT: [&[u8; 8]; 2] = [b"DBTIER01", b"DBTIERR1"];
 /// The most entries a tier file holds.
@@ -410,6 +412,8 @@ impl TierFile {
         if bytes.len() < MAGIC.len() + 32 {
             return Err("not a design B tier file (magic)".into());
         }
+        other_suite("tier file", &bytes[..MAGIC.len()], MAGICS)?;
+        other_suite("range tier file", &bytes[..MAGIC.len()], MAGICS_RANGE)?;
         let first = match &bytes[..MAGIC.len()] {
             m if m == MAGIC => 1,
             m if m == MAGIC_RANGE => 2,
@@ -882,6 +886,24 @@ mod tests {
             e.last.lfm_chunks = vec![vec![rows]; 8];
             let file = TierFile::new(b"rule".to_vec(), vec![e]).unwrap();
             assert_eq!(file.holds_public_words().is_ok(), takes, "{rows}");
+        }
+    }
+
+    /// ★ A tier file of the other key suite is refused by name, before anything of it is read.
+    #[test]
+    fn a_tier_file_of_the_other_suite_is_refused_by_name() {
+        let theirs = ["32-byte", "40-byte"][1 - SUITE];
+        for (first, magics) in [(1, MAGICS), (2, MAGICS_RANGE)] {
+            let mut e = entry(64);
+            e.levels = first + 2;
+            let mut bytes = TierFile::new_at(first, b"rule".to_vec(), vec![e])
+                .unwrap()
+                .to_bytes();
+            assert_eq!(&bytes[..8], magics[SUITE]);
+            TierFile::from_bytes(&bytes).expect("this suite's");
+            bytes[..8].copy_from_slice(magics[1 - SUITE]);
+            let e = TierFile::from_bytes(&bytes).unwrap_err();
+            assert!(e.contains("tier file of the") && e.contains(theirs), "{e}");
         }
     }
 

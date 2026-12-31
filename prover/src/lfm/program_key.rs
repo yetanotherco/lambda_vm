@@ -37,7 +37,9 @@ use super::ladder;
 use super::last_level::ProofCompression;
 use super::levels_file::BlockLevelsFile;
 use super::output_slot::{self, OutputDigest, SLOT_BYTES};
-use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, VerifierKey, derived_digest, key_digest};
+use super::verifier_key::{
+    KEY_DIGEST_BYTES, KeyDigest, SUITE, VerifierKey, derived_digest, key_digest, other_suite,
+};
 use super::whir_block::lean_plan::{TierBuilder, release_table};
 use super::wire::Reader;
 use crate::block_whir::{OwnedBlockStatement, packed_statement};
@@ -50,8 +52,6 @@ const VM_MAGICS: [&[u8; 8]; 2] = [b"LVVMKEY\x02", b"LVVM160\x02"];
 /// Version 2: the flags byte with bit 1, the pin of the program's own bodies beside a shared ROM.
 const PROGRAM_MAGIC: &[u8; 8] = PROGRAM_MAGICS[SUITE];
 const PROGRAM_MAGICS: [&[u8; 8]; 2] = [b"LVPROGK\x02", b"LVPR160\x02"];
-/// This build's key suite, by its place in the magics.
-const SUITE: usize = if cfg!(feature = "blake2b-320") { 1 } else { 0 };
 
 /// The most machines a range tier file is looked up for.
 const MOST_MACHINES: usize = 16;
@@ -127,19 +127,6 @@ fn hex(d: &[u8]) -> String {
 /// The next `N` bytes: a digest of the key suite, or a build's stamp (32 bytes in both suites).
 fn array<const N: usize>(r: &mut Reader<'_>) -> Result<[u8; N], String> {
     Ok(r.take(N)?.try_into().expect("N bytes"))
-}
-
-/// Refuses the other key suite's `what` by name: `magic` is one of `magics` and not this build's.
-fn other_suite(what: &str, magic: &[u8], magics: [&[u8; 8]; 2]) -> Result<(), String> {
-    const NAMES: [&str; 2] = ["128-bit suite (32-byte digests)", "160-bit suite (40-byte digests)"];
-    if magic == magics[1 - SUITE] {
-        return Err(format!(
-            "a {what} of the {}, and this build is of the {}: refused",
-            NAMES[1 - SUITE],
-            NAMES[SUITE]
-        ));
-    }
-    Ok(())
 }
 
 /// The generic half of a verifying key: the format, the VM's own files and the two builds that read
@@ -1546,7 +1533,10 @@ mod tests {
         let mut key = program(b"elf", |k| k).to_bytes();
         key[..8].copy_from_slice(PROGRAM_MAGICS[1 - SUITE]);
         let e = ProgramKey::from_bytes(&key).unwrap_err();
-        assert!(e.contains("a program key of the") && e.contains(theirs), "{e}");
+        assert!(
+            e.contains("a program key of the") && e.contains(theirs),
+            "{e}"
+        );
     }
 
     /// The joined key pins every file a verifier reads: the program's own where it has one, else the

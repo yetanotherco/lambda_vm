@@ -71,6 +71,25 @@ pub const KEY_HASH: &str = if cfg!(feature = "blake2b-320") {
     "blake3"
 };
 
+/// This build's key suite, by its place in the magics.
+pub(crate) const SUITE: usize = if cfg!(feature = "blake2b-320") { 1 } else { 0 };
+
+/// Refuses the other key suite's `what` by name: `magic` is one of `magics` and not this build's.
+pub(crate) fn other_suite(what: &str, magic: &[u8], magics: [&[u8; 8]; 2]) -> Result<(), String> {
+    const NAMES: [&str; 2] = [
+        "128-bit suite (32-byte digests)",
+        "160-bit suite (40-byte digests)",
+    ];
+    if magic == magics[1 - SUITE] {
+        return Err(format!(
+            "a {what} of the {}, and this build is of the {}: refused",
+            NAMES[1 - SUITE],
+            NAMES[SUITE]
+        ));
+    }
+    Ok(())
+}
+
 /// A digest of the key's suite ([`KEY_DIGEST_BYTES`], [`key_digest`]).
 pub type KeyDigest = [u8; KEY_DIGEST_BYTES];
 
@@ -1097,11 +1116,26 @@ mod tests {
         let e = key().verify(elf, &empty, level, false).unwrap_err();
         assert!(e.contains("truncated LVLF compression header"), "{e}");
         for (what, pinned) in [
-            ("the release macros", key().with_designb_macros([1; KEY_DIGEST_BYTES])),
-            ("a tier file", key().with_designb_tiers([2; KEY_DIGEST_BYTES])),
-            ("a range tier file", key().with_designb_range_tiers([3; KEY_DIGEST_BYTES])),
-            ("the level-1 ROM", key().with_designb_rom([4; KEY_DIGEST_BYTES])),
-            ("a K / C bundle", key().with_designb_kc_bundle([5; KEY_DIGEST_BYTES])),
+            (
+                "the release macros",
+                key().with_designb_macros([1; KEY_DIGEST_BYTES]),
+            ),
+            (
+                "a tier file",
+                key().with_designb_tiers([2; KEY_DIGEST_BYTES]),
+            ),
+            (
+                "a range tier file",
+                key().with_designb_range_tiers([3; KEY_DIGEST_BYTES]),
+            ),
+            (
+                "the level-1 ROM",
+                key().with_designb_rom([4; KEY_DIGEST_BYTES]),
+            ),
+            (
+                "a K / C bundle",
+                key().with_designb_kc_bundle([5; KEY_DIGEST_BYTES]),
+            ),
         ] {
             let want = format!(
                 "a design B verifier key (it pins {what}): this build has no design B and verifies \
