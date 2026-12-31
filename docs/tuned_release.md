@@ -364,9 +364,9 @@ the second is for.
 - **Today's prover refuses long SHA-256 runs before it proves.** One of 160 million cycles (inputs of 1,024 bytes) passes the
   cap of 1,024 groups as planned first, and the prove packs it again into 56 or 58 groups, which the tier file covers. But the
   prover's memory forecast prices each table by its kind, whatever the packing, and comes to 341.6 GiB, so no host of less
-  than about 350 GiB takes it. The runs are provable and verifiable under the VM's tier file: an earlier build without that
-  forecast (`5c105eca7`) proved two of them on one card in 40.4 and 50.6 s, with 65.0 and 77.3 GiB of memory, and a verifier
-  with these files (`de06dffaa`) took both proofs.
+  than about 350 GiB takes it, until the forecast is corrected (#1142). The runs are provable and verifiable under the VM's
+  tier file: an earlier build of the prover, without that forecast (`5c105eca7`), proved two of them on one card in 40.4 and
+  50.6 s, with 65.0 and 77.3 GiB of memory, and a verifier with these files (`de06dffaa`) took both proofs.
 - The memory forecast does not count the rows a block is padded up to its tier entry, so a block padded by many percent can
   peak above its forecast. The reserve between the target and the host's limit still holds.
 - A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
