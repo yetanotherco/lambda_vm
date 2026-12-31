@@ -1224,6 +1224,8 @@ fn open(package: &Path, prover: bool) -> Result<Bound, String> {
 pub struct Prover {
     program: ProgramKey,
     elf: Vec<u8>,
+    /// The compression of the package's range tier file, if it has one.
+    ranges: Option<ProofCompression>,
 }
 
 impl Prover {
@@ -1233,7 +1235,29 @@ impl Prover {
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, true)?;
         super::release_files::hold_program(&key)?;
-        Ok(Self { program, elf })
+        // Its pin was held just now.
+        let ranges = match key.designb_range_tiers() {
+            Some(_) => Some(super::designb_tier::required_range_tiers()?.range_compression()?),
+            None => None,
+        };
+        Ok(Self {
+            program,
+            elf,
+            ranges,
+        })
+    }
+
+    /// The compression of a cluster's proofs that the package's verifier takes: a block proved as one range
+    /// has the package's own, and one proved as several has its pair file's. Refused for a package without
+    /// one.
+    pub fn cluster_compressions(&self) -> Result<cluster_levels::Compressions, String> {
+        let ranges = self.ranges.ok_or(
+            "the package has no files for two cards, so its verifier takes no proof made on them: refused",
+        )?;
+        Ok(cluster_levels::Compressions {
+            one_range: self.program.compression,
+            ranges,
+        })
     }
 
     pub fn elf(&self) -> &[u8] {

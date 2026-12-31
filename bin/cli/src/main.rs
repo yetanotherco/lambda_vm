@@ -322,6 +322,13 @@ enum Commands {
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "runs")]
         guest: Option<PathBuf>,
 
+        /// Serve a coordinator that proves from this package (`prove-program --topology`), block after
+        /// block until the process is stopped: the coordinator's own package, whose files the two compare
+        /// when they connect
+        #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+        #[arg(long, value_hint = ValueHint::DirPath, conflicts_with_all = ["runs", "guest"])]
+        package: Option<PathBuf>,
+
         /// Look up inputs as DIR/<lowercase BLAKE3 digest in hex>.
         ///
         /// Set this to a directory you control and populate only with files
@@ -730,6 +737,19 @@ fn main() -> ExitCode {
             eprintln!("prove: give --output, or --inputs with --output-dir");
             ExitCode::FAILURE
         }
+        #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+        Commands::Worker {
+            topology,
+            id,
+            package: Some(package),
+            input_dir,
+            ..
+        } => report_runner(cluster_runner::resident_package_worker(
+            &topology,
+            id,
+            &package,
+            input_dir.as_deref(),
+        )),
         Commands::Worker {
             topology,
             id,
@@ -1130,13 +1150,32 @@ fn cmd_prove_cluster_series(
     // Read once, within the cluster's limit.
     let elf =
         cluster_runner::read_guest_elf(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
+    // Read before the coordinator starts: a bad list is refused at once.
+    let series = series_blocks(inputs, output_dir)?;
     let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
-    let mut coordinator =
+    let coordinator =
         cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards, key.as_ref())
             .map_err(|e| format!("cluster: {e}"))?;
+    prove_series_blocks(coordinator, series, output_dir)
+}
+
+/// [`cmd_prove_cluster_series`]' blocks by a coordinator that is ready.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+fn prove_cluster_series(
+    coordinator: cluster_runner::ResidentCoordinator,
+    inputs: &Path,
+    output_dir: &Path,
+) -> Result<(), String> {
+    prove_series_blocks(coordinator, series_blocks(inputs, output_dir)?, output_dir)
+}
+
+fn prove_series_blocks(
+    mut coordinator: cluster_runner::ResidentCoordinator,
+    (stdin, total, blocks): (bool, String, SeriesBlocks<'_>),
+    output_dir: &Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
     prove_cluster_blocks(&mut coordinator, blocks, &total, || {
         flush_series_line(stdin)
     })

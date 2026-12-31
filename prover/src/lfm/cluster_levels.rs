@@ -3601,6 +3601,23 @@ pub(crate) fn prove_cluster_block_compression(
     )?)
 }
 
+/// The compression of a cluster's proofs, by their form. A run that names one has it for both; a package
+/// has its own for a block proved as one range and its pair file's for one proved as several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compressions {
+    pub one_range: ProofCompression,
+    pub ranges: ProofCompression,
+}
+
+impl From<ProofCompression> for Compressions {
+    fn from(compression: ProofCompression) -> Self {
+        Self {
+            one_range: compression,
+            ranges: compression,
+        }
+    }
+}
+
 /// Assemble a range shipment under the selected published compression profile. `keyed`: the
 /// caller held this process's release files to a verifier key, so a refused worker's block may be
 /// proved locally.
@@ -3617,7 +3634,7 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
         input,
         options,
         topology,
-        compression,
+        compression.into(),
         keyed,
     )
 }
@@ -3627,7 +3644,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
     input: &[u8],
     options: &BlockOptions,
     topology: &Topology,
-    compression: ProofCompression,
+    compression: Compressions,
     keyed: bool,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     // Before the attempt: an error inside it may be answered by a local proof.
@@ -3653,7 +3670,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             &opts,
             &format,
             options,
-            compression,
+            compression.ranges,
         )
     };
     let (outcome, clock, cycles) = match retry_disconnected(resident, run) {
@@ -3696,7 +3713,8 @@ pub(crate) fn prove_cluster_attempt<'elf>(
         Err(error) => return Err(error.to_string()),
     };
     let cluster_tcp::RangeOutcome::Levels(levels) = outcome else {
-        return prove_one_range(program, input, &opts, &format, options, compression, clock);
+        let one = compression.one_range;
+        return prove_one_range(program, input, &opts, &format, options, one, clock);
     };
     let (statement, map, proof, points, join_level, plan) = *levels;
     compressed_join_shipment(
@@ -3704,7 +3722,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
         statement,
         plan.as_deref().ok_or("missing range wrap plan")?,
         map,
-        compression,
+        compression.ranges,
         proof,
         points,
         join_level,
@@ -3851,7 +3869,7 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
     cuts: &[usize],
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    prove_reference_for_program(elf.into(), input, options, cuts, compression)
+    prove_reference_for_program(elf.into(), input, options, cuts, compression.into())
 }
 
 fn prove_reference_for_program<'elf>(
@@ -3859,7 +3877,10 @@ fn prove_reference_for_program<'elf>(
     input: &[u8],
     options: &BlockOptions,
     cuts: &[usize],
-    compression: ProofCompression,
+    Compressions {
+        one_range,
+        ranges: compression,
+    }: Compressions,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     crate::base_only::refuse_recursion()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
@@ -3873,7 +3894,7 @@ fn prove_reference_for_program<'elf>(
             &opts,
             &format,
             options,
-            compression,
+            one_range,
             Clock::default(),
         );
     }
@@ -3886,7 +3907,7 @@ fn prove_reference_for_program<'elf>(
     let Some(map) = map else {
         drop(base);
         drop(prepared);
-        return prove_one_range(program, input, &opts, &format, options, compression, clock);
+        return prove_one_range(program, input, &opts, &format, options, one_range, clock);
     };
     let plan = cluster_plan_from(
         program,
