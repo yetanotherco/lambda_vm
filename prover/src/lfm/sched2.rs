@@ -1627,6 +1627,10 @@ struct Args {
 #[cfg(test)]
 pub(crate) static FAIL_STAMPED_RUNS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Tests only: the next group that names a misfit fails after its own run.
+#[cfg(test)]
+pub(crate) static FAIL_A_NAMED_GROUP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// A missed group, emitted on `b` (just sealed) and recorded.
 fn record_group(
@@ -2764,7 +2768,7 @@ fn walk_parts(
         None
     };
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Result<(GroupOut, Stats, f64), String>>>> =
+    let results: Mutex<Vec<Option<Walked<GroupOut>>>> =
         Mutex::new((0..groups.len()).map(|_| None).collect());
     let absolute_ref = &absolute;
     // Each key's first emitted record ([`one_record`]).
@@ -2778,7 +2782,7 @@ fn walk_parts(
                 let front = match plan.s2_emit_front_of(of, &mut b, &mut at) {
                     Ok(f) => f,
                     Err(e) => {
-                        results.lock().unwrap()[0] = Some(Err(e));
+                        results.lock().unwrap()[0] = Some((Err(e), Stats::default(), 0.0));
                         return;
                     }
                 };
@@ -3319,18 +3323,19 @@ fn walk_parts(
                         }
                         Ok(GroupOut::Rec(rec, args, false, None))
                     })();
+                    #[cfg(test)]
+                    let r = r.and_then(|o| {
+                        let fails = !gst.misfits.is_empty()
+                            && FAIL_A_NAMED_GROUP.swap(false, Ordering::SeqCst);
+                        (!fails).then_some(o).ok_or("failed by a test".into())
+                    });
                     let ms = tg.elapsed().as_secs_f64() * 1e3 - gst.strip_total;
-                    results.lock().unwrap()[i] = Some(r.map(|o| (o, gst, ms)));
+                    results.lock().unwrap()[i] = Some((r, gst, ms));
                 }
             });
         }
     });
-    let results: Vec<(GroupOut, Stats, f64)> = results
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|r| r.unwrap_or_else(|| Err("a group without a result".into())))
-        .collect::<Result<_, _>>()?;
+    let results = groups_walked(results.into_inner().unwrap(), st)?;
     st.groups_ms = t.elapsed().as_secs_f64() * 1e3;
     let classes = classes_of;
     // True bases.
@@ -3366,13 +3371,9 @@ fn walk_parts(
         st.kc_ineligible += gst.kc_ineligible;
         st.kc_shadow_equal += gst.kc_shadow_equal;
         st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
-        st.kc_replayed += gst.kc_replayed;
         st.kc_hits.extend(gst.kc_hits.iter().copied());
         st.shared += gst.shared;
-        st.misfits.extend(gst.misfits.iter().cloned());
         st.v3_calls += gst.v3_calls;
-        st.stamped += gst.stamped;
-        st.stamped_leaves += gst.stamped_leaves;
         st.stamp_fallback += gst.stamp_fallback;
         for (a, b) in [
             (&mut st.ran_missed, gst.ran_missed),
@@ -4269,6 +4270,31 @@ fn stamped_misfit(
         .or_else(|| (stamped.v3_cut != *cut).then(|| (None, "another cut".into())))?;
     let of = leaf.and_then(|k| stamped.calls.iter().rev().find(|c| c.starts_by(k)));
     Some((of.map(stamp::CallPart::template), what))
+}
+
+/// One group's walk: its result, its counts and its ms.
+type Walked<T> = (Result<T, String>, Stats, f64);
+
+/// The walked groups in their order, or the first one's error. What each took by key alone and the misfits
+/// it named are added to `st` in either case, a failed group's own too: the refusal is announced with them
+/// ([`super::verify`]'s `ByKey`).
+fn groups_walked<T>(
+    results: Vec<Option<Walked<T>>>,
+    st: &mut Stats,
+) -> Result<Vec<(T, Stats, f64)>, String> {
+    for (_, gst, _) in results.iter().flatten() {
+        st.kc_replayed += gst.kc_replayed;
+        st.stamped += gst.stamped;
+        st.stamped_leaves += gst.stamped_leaves;
+        st.misfits.extend(gst.misfits.iter().cloned());
+    }
+    results
+        .into_iter()
+        .map(|r| {
+            let (out, gst, ms) = r.ok_or("a group without a result")?;
+            Ok((out?, gst, ms))
+        })
+        .collect()
 }
 
 /// Refuses a walk that took anything from the release: `calls` stamped calls in its groups, `closed`
@@ -5609,6 +5635,47 @@ mod tests {
         assert!(differ(&|f| f.words[0] = 9).contains("part 1, leaf 0"));
         assert!(differ(&|f| f.push(8, &[3])).contains("leaf 2 of 2 against 3"));
         assert!(same_leaves(&a, &a[..1]).is_err());
+    }
+
+    /// A walk that one group's error ends keeps what the others took by key alone and every misfit named, the
+    /// failed group's own too, and returns that error; a walk with no error adds the same counts.
+    #[test]
+    fn a_groups_error_keeps_what_the_walk_took_by_key() {
+        let misfit = |group| Misfit {
+            group,
+            class: 'K',
+            key: [0; 32],
+            record: None,
+            what: "it is another".into(),
+        };
+        let walked = |last: Result<u8, String>, st: &mut Stats| {
+            let of = |kc_replayed, stamped, misfits| Stats {
+                kc_replayed,
+                stamped,
+                stamped_leaves: 7 * stamped,
+                misfits,
+                ..Stats::default()
+            };
+            let groups = vec![
+                Some((Ok(0), of(1, 0, vec![]), 0.0)),
+                Some((Ok(1), of(0, 0, vec![misfit(1)]), 0.0)),
+                Some((Ok(2), of(0, 3, vec![]), 0.0)),
+                Some((last, of(0, 0, vec![misfit(3)]), 0.0)),
+            ];
+            groups_walked(groups, st).map(|g| g.into_iter().map(|g| g.0).collect::<Vec<_>>())
+        };
+        for (last, want) in [
+            (Ok(3), Ok(vec![0, 1, 2, 3])),
+            (Err("its own".to_string()), Err("its own".to_string())),
+        ] {
+            let mut st = Stats::default();
+            assert_eq!(walked(last, &mut st), want);
+            assert_eq!([st.kc_replayed, st.stamped, st.stamped_leaves], [1, 3, 21]);
+            let named: Vec<usize> = st.misfits.iter().map(|m| m.group).collect();
+            assert_eq!(named, [1, 3]);
+        }
+        let none = groups_walked::<u8>(vec![None], &mut Stats::default());
+        assert!(none.is_err_and(|e| e.contains("without a result")));
     }
 
     /// A toy group part on a uniform-literal builder after a one-constant release prologue (the
