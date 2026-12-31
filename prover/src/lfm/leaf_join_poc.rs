@@ -609,3 +609,106 @@ fn the_join_refuses_wrong_children_on_small_proofs() {
         "the join accepted a forged statement"
     );
 }
+
+/// How the front every leaf repeats grows with the ceiling: the rows of its descriptor, of its
+/// transcript's roots and answers (one root and four answers a group) and of its CPU and page
+/// cells, for ceilings K-C-W-E-F-P, per profile. No statement and no program file enters.
+/// The largest ceiling takes the process past 10 GB.
+#[test]
+#[ignore = "a count, not a check"]
+fn front_rows_by_ceiling() {
+    use crate::lfm::{
+        compiler::chip_rows_of,
+        edsl::NODE_WORDS,
+        route2_ceiling::classes_of_tuple,
+        route2_descriptor::slots_of,
+        route2_front::{V5Mutation, emit_descriptor_v5_cells_ceiling},
+        route2_phase_c::{emit_cpu_ts_bases, emit_page_base_halves},
+        route2_routing::R2Profile,
+        whir_block::{R2_FIXED_LEAF_MODE, leaf_geometry},
+        whir_transcript::WhirTranscript,
+    };
+    let stair = leaf_geometry(R2_FIXED_LEAF_MODE) == "stair";
+    for profile in [R2Profile::Tight, R2Profile::Overflow] {
+        for tuple in [
+            [12u8, 8, 2, 0, 22, 1],
+            [13, 8, 2, 0, 22, 1],
+            [12, 9, 2, 0, 22, 1],
+            [12, 8, 3, 0, 22, 1],
+            [12, 8, 2, 1, 22, 1],
+            [12, 8, 2, 0, 23, 1],
+            [16, 16, 5, 1, 22, 1],
+            [16, 16, 5, 1, 8, 1],
+            [49, 36, 12, 1, 40, 1],
+            [96, 48, 12, 1, 180, 1],
+        ] {
+            let classes = classes_of_tuple(&tuple);
+            let mut b = wlfm_leg_builder();
+            let arena = b.declare_arena(0);
+            let mut at = 0u32;
+            let groups = classes.len();
+            let roots: Vec<Vec<_>> = (0..groups)
+                .map(|_| {
+                    (0..NODE_WORDS)
+                        .map(|_| {
+                            at += 1;
+                            b.hint_word(arena, at - 1)
+                        })
+                        .collect()
+                })
+                .collect();
+            let answers: Vec<_> = (0..4 * groups)
+                .map(|_| {
+                    at += 1;
+                    b.hint_word(arena, at - 1).as_ext()
+                })
+                .collect();
+            let desc = emit_descriptor_v5_cells_ceiling(
+                &mut b,
+                arena,
+                at,
+                &classes,
+                profile.byte(),
+                profile.caps(stair),
+                V5Mutation::Honest,
+                true,
+            )
+            .expect("the ceiling's descriptor");
+            let rows = |b: &crate::lfm::builder::LfmBuilder| {
+                b.instrs().iter().map(|i| chip_rows_of(i).1).sum::<usize>()
+            };
+            let descriptor = rows(&b);
+            let presence = desc.presence.clone().expect("a ceiling's presence");
+            let mut transcript = WhirTranscript::seeded(desc.front);
+            for (root, &p) in roots.iter().zip(&presence) {
+                transcript.absorb_root_if(
+                    &mut b,
+                    p,
+                    crate::lfm::edsl::WrapDigest::from_cells(root),
+                );
+            }
+            for (answers, &p) in answers.chunks(4).zip(&presence) {
+                transcript.absorb_exts_if(&mut b, p, answers);
+            }
+            for _ in 0..3 {
+                transcript.sample_ext(&mut b);
+            }
+            transcript.state_digest_wide(&mut b);
+            let sponge = rows(&b) - descriptor;
+            let slots = &desc.v4.v3.v2.slots;
+            emit_cpu_ts_bases(&mut b, &classes, slots).expect("the CPU cells");
+            for (kind, cells) in slots_of(&classes).expect("the slots").iter().zip(slots) {
+                let name = crate::block_whir::slot_plan::RECORD_KINDS[kind.1 as usize];
+                if name.starts_with("PAGE_") {
+                    emit_page_base_halves(&mut b, cells.aux);
+                }
+            }
+            let all = rows(&b);
+            eprintln!(
+                "B2 FRONT {profile:?} {tuple:?} positions={groups} descriptor={descriptor} \
+                 transcript={sponge} rest={} rows={all}",
+                all - descriptor - sponge
+            );
+        }
+    }
+}
