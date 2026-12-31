@@ -355,7 +355,15 @@ by a verifier whose second pass follows the layer relation alone.
 Run it without `--memory-mode low`: a walk in batches is not held leaf by leaf, so a K / C record with a wrong value is
 refused by level 1's columns alone, which name a count of tables and no group.
 
-A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof gets
+A second pass costs time and memory: about what a generic verify costs, on top of the first. Measured on the
+one-card file of mainnet block 25481021 with a piece that does not fit, against the same file under the right bundle:
+
+| Threads | In one pass | With `--memory-mode low` |
+|---|---|---|
+| 1 | 1.9 s and 1.3 GB, against 0.55 s and 0.95 GB | 3.7 s and 1.1 GB, against 0.74 s and 0.8 GB |
+| 32 | 1.0 s and 4.9 GB, against 0.36 s and 1.3 GB | 1.9 s and 4.8 GB, against 0.48 s and 1.5 GB |
+
+A wrong proof gets
 one too when it is refused after the walk took a record by key and before the last proof's checks that follow the
 layer relation, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
 The full check and the release gate have no second pass and refuse every record that does not fit. A failed
