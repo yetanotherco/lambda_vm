@@ -380,6 +380,8 @@ pub struct WhirBlockPlan {
     /// (`l1_counts::ladder_caps`: F groups), derived from the admitted statement; empty when
     /// the form is off (today's straight ladders).
     ladder_caps: Vec<Option<usize>>,
+    /// How a verifier's walk of level 1 takes memory; nothing derived reads it.
+    pub(crate) memory: super::verifier_key::VerifyMemory,
 }
 
 /// A stacked layout's `Debug` text, written without the formatter.
@@ -1229,6 +1231,7 @@ impl WhirBlockPlan {
             id,
             local,
             ladder_caps,
+            memory: Default::default(),
         };
         // Under local lookups, the static receiver check over every group, by
         // the routes the leaves check the fixed columns with.

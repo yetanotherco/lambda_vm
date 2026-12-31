@@ -16,10 +16,12 @@
 use super::super::PageCounts;
 use super::super::verify::ReleaseKey;
 use super::*;
+use crate::lfm::verifier_key::VerifyMemory;
 
-/// The most leaves a walk holds at once: over the largest of 224 blocks of mainnet (6.3 M), so that a
-/// block is walked once.
-pub(crate) const MOST_LEAVES: usize = 7_000_000;
+/// The most leaves a walk holds at once, when the verifier's memory is left to it
+/// ([`VerifyMemory::Auto`]): half as many again as the largest of 224 blocks of mainnet (6.67 M), so that
+/// a block is walked once.
+pub(crate) const MOST_LEAVES: usize = 10_000_000;
 
 /// The leaves of a batch, about: at least this many, and enough for each thread to have some groups.
 const BATCH_LEAVES: usize = 1 << 20;
@@ -43,16 +45,25 @@ pub(crate) struct Limits {
 }
 
 /// [`Limits`] of a walk of `of` on `workers` threads. A range file's leaves are derived beside each other:
-/// they share the most. The full check holds a whole walk to the full emission's.
+/// they share the most. The full check holds a whole walk to the full emission's. The plan says what the
+/// verifier may take ([`VerifyMemory`]).
 pub(crate) fn limits(plan: &WhirBlockPlan, of: PartsOf, workers: usize) -> Result<Limits, String> {
     #[cfg(test)]
     if let Some(given) = *FOR_TEST.lock().unwrap() {
         return Ok(given);
     }
+    let (most, batch) = match plan.memory {
+        _ if items::full_check() => (usize::MAX, 0),
+        VerifyMemory::OnePass => (usize::MAX, 0),
+        VerifyMemory::Low => (BATCH_LEAVES, BATCH_LEAVES),
+        VerifyMemory::Auto => {
+            let a_thread = workers.saturating_mul(BATCH_LEAVES_A_THREAD);
+            (MOST_LEAVES, BATCH_LEAVES.max(a_thread))
+        }
+    };
     let most = match of {
-        _ if items::full_check() => usize::MAX,
-        PartsOf::Closed => MOST_LEAVES,
-        _ => MOST_LEAVES / plan.partition().num_leaves().max(1),
+        PartsOf::Closed => most,
+        _ => most / plan.partition().num_leaves().max(1),
     };
     let groups = plan.s2_groups_of(of)?;
     let tables: usize = groups.iter().map(|&g| plan.tables_of_group(g)).sum();
@@ -60,7 +71,7 @@ pub(crate) fn limits(plan: &WhirBlockPlan, of: PartsOf, workers: usize) -> Resul
     Ok(Limits {
         most,
         begin_whole: least <= most,
-        batch: BATCH_LEAVES.max(workers.saturating_mul(BATCH_LEAVES_A_THREAD)),
+        batch,
     })
 }
 

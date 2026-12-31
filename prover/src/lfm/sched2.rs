@@ -3500,7 +3500,7 @@ fn group_parts(results: Vec<(GroupOut, Stats, f64)>, bases: Vec<Bases>) -> Vec<G
 
 /// The most leaves in the groups that a walk's threads have begun and not finished, by the estimates of
 /// [`Taking`]: a group's emission takes several times its record.
-const MOST_BEGUN: usize = batches::MOST_LEAVES;
+const MOST_BEGUN: usize = 7_000_000;
 
 /// A table's leaves in its group, about: a statement of 52,282 small tables has 2,850 a table. It only
 /// paces the threads.

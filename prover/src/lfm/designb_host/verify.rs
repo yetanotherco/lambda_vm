@@ -2969,7 +2969,7 @@ pub(crate) mod tests {
         use crate::lfm::levels::level1_shape_for_tiers;
         const TEST: &str = "lfm::designb_host::verify::tests::batches_give_the_whole_walks_level_1";
         let elf = crate::lfm::output_slot::tests::digest_guest();
-        let plan = plan_with_macro_groups(&elf);
+        let mut plan = plan_with_macro_groups(&elf);
         let path = std::env::temp_dir().join(format!("batches-{}", std::process::id()));
         if std::env::var_os(MACROS_ENV).is_none() {
             std::fs::write(&path, macros_of(&plan).0).unwrap();
@@ -2995,6 +2995,20 @@ pub(crate) mod tests {
             path: "test".into(),
         };
         let of = crate::lfm::whir_block::PartsOf::Closed;
+        // Who runs the verifier decides which way, and nothing else does.
+        use crate::lfm::verifier_key::VerifyMemory;
+        for (memory, most, batch) in [
+            (VerifyMemory::Low, 1 << 20, 1 << 20),
+            (VerifyMemory::OnePass, usize::MAX, 0),
+            (VerifyMemory::Auto, batches::MOST_LEAVES, 64 << 16),
+        ] {
+            plan.memory = memory;
+            let limits = batches::limits(&plan, of, 64).unwrap();
+            assert_eq!((limits.most, limits.batch), (most, batch), "{memory:?}");
+            // Under the small limit the number of groups may tell already.
+            let whole = limits.begin_whole || memory == VerifyMemory::Low;
+            assert!(whole, "{memory:?}: a small program");
+        }
         // The schedule of a walk that holds at most `most` leaves, else batches of about `batch`.
         let walk = |most: usize, batch: usize| {
             *batches::FOR_TEST.lock().unwrap() = Some(batches::Limits {
@@ -3030,6 +3044,10 @@ pub(crate) mod tests {
             level1_values(&plan, &key, s, a, &rows, lean, &tables, &points).map(|v| v.0)
         };
         let want = values(&whole).expect("the whole walk's values");
+        let digest = |v: &[Vec<FEE>]| {
+            crate::lfm::wlfm::digest_of_values(a, &tables, &points, v).expect("a digest")
+        };
+        let want_digest = digest(&want);
         assert!(whole.batches.is_none() && want.iter().flatten().any(|x| *x != FEE::zero()));
 
         let units = whole.v2.as_ref().unwrap();
@@ -3053,8 +3071,9 @@ pub(crate) mod tests {
                 _ => assert!(n > 1 && n < groups, "{n} batches of {groups} groups"),
             }
             assert_eq!((s.totals(&key).unwrap(), s.leaves), (totals, whole.leaves));
+            let got = values(&s).expect("the batches' values");
             assert!(
-                values(&s).expect("the batches' values") == want,
+                got == want && digest(&got) == want_digest,
                 "{most} {leaves}"
             );
         }

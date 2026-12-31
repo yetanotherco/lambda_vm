@@ -3886,8 +3886,10 @@ pub(super) fn verify_blake3_block_compression_using(
             _ => None,
         };
         lap.stamp("release shape table");
+        let memory = key.verifier_key().map(|key| key.memory());
         let mut plan =
             verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key, release)?;
+        plan.memory = memory.unwrap_or_default();
         stamp_plan(lap.take());
         // The process never returns freed pages on its own (the prover's
         // allocator posture). Pages kept across blocks are reused by the next

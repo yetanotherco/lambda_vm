@@ -1590,6 +1590,8 @@ pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan
         cost_parts: _,
         loads: _,
         front: _,
+        // The verifier's own choice.
+        memory: _,
         #[cfg(test)]
             interned_literals_for_test: _,
     } = today;

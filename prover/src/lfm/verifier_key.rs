@@ -72,6 +72,21 @@ impl KeyMode<'_> {
     }
 }
 
+/// How much memory a verifier takes for level 1 of a heavy statement, against its time: a choice of who
+/// runs the verifier ([`VerifierKey::with_memory`]). Never read from a proof or a key file, and it decides
+/// no verdict: each way derives the same level 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerifyMemory {
+    /// A statement larger than any block we have met is derived in batches, twice; every other in one pass.
+    #[default]
+    Auto,
+    /// In batches from about a million leaves on, whatever the number of threads: the least memory, about
+    /// twice the time.
+    Low,
+    /// Every statement in one pass: the least time, and memory that grows with the statement.
+    OnePass,
+}
+
 /// A key file is trusted like the verifier binary and the guest ELF. A
 /// wrong root can let a proof for another program pass. Never take roots
 /// from a proof file. A key entry is found by its stack's inputs (the ELF,
@@ -108,6 +123,8 @@ pub struct VerifierKey {
     /// pins: the bytes the verifier parses are held to it
     /// ([`super::designb_host::verify::check_kc_pin`]); `None`: no bundle is accepted with it.
     designb_kc_bundle: Option<[u8; 32]>,
+    /// The reader's own choice, in no key's bytes.
+    memory: VerifyMemory,
 }
 
 /// Both published envelopes and compression profiles use the same base
@@ -250,7 +267,18 @@ impl VerifierKey {
             designb_range_tiers: None,
             designb_rom: None,
             designb_kc_bundle: None,
+            memory: VerifyMemory::default(),
         }
+    }
+
+    /// This key, for verifies that take memory as `memory` says.
+    pub fn with_memory(mut self, memory: VerifyMemory) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    pub(crate) fn memory(&self) -> VerifyMemory {
+        self.memory
     }
 
     /// The digest of the design B K / C bundle file this key pins, if any.
@@ -495,6 +523,7 @@ impl VerifierKey {
             designb_range_tiers,
             designb_rom,
             designb_kc_bundle,
+            memory: VerifyMemory::default(),
         })
     }
 
@@ -907,6 +936,7 @@ mod tests {
             designb_range_tiers: None,
             designb_rom: None,
             designb_kc_bundle: None,
+            memory: VerifyMemory::default(),
         };
         let bytes = key.to_bytes();
         assert_eq!(

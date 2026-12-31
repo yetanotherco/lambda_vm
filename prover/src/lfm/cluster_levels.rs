@@ -1970,6 +1970,8 @@ fn check_range_compression(
         let key_path = super::designb_host::verify::release_key()?.is_some();
         #[cfg(feature = "blake2b-320")]
         let key_path = false;
+        let memory = key.verifier_key().map(|key| key.memory());
+        let memory = memory.unwrap_or_default();
         let roots = if key_path {
             super::whir_block::PreparedRootsFrom::VerifierLean(
                 key,
@@ -1980,6 +1982,7 @@ fn check_range_compression(
         };
         lap.stamp("range release shape table");
         let mut plan = cluster_plan_from(program, &options, &format, statement, roots, Some(&map))?;
+        plan.memory = memory;
         let bounds = cluster_bounds(&plan)?;
         lap.stamp("range derive plan");
         let mut digests = Vec::new();
