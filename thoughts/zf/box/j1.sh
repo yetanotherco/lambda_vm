@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# J-1 on card 0. j1.sh build | j1.sh run <control|all> <block> [forge]
+# J-1 on card 0. j1.sh build | j1.sh run <control|all|small> <block> [forge]
 # Env: EXPECT_HEAD (the sha the tree must be at), J1_ELF, J1_IN (a folder with input_<block>.bin).
 set -euo pipefail
 SELF=$(readlink -f "$0"); W=/root/zf/j1; SRC=$W/src; LG=$W/lg; mkdir -p "$LG" "$W/bin" "$W/out"
@@ -45,10 +45,18 @@ run)
   mode=$2; b=$3; tag=$mode-$b-$(date -u +%H%M%S)
   idle
   rm -f "$W/out/$b.proof"
-  LAMBDA_VM_J1=$mode LAMBDA_VM_J1_CUT=$W/cut/cut_$b.bin LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove-program "$W/pkg/c4.pkg" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --time > "$LG/$tag.log" 2>&1 && rc=0 || rc=$?
+  LAMBDA_VM_J1=$mode LAMBDA_VM_J1_CUT=$W/cut/cut_$b.bin LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove-program "$W/pkg/c4.pkg" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --time > "$LG/$tag.log" 2>&1 &
+  # Its host memory, twice a second; over the limit this run (and nothing else) stops.
+  pid=$!; peak=0; over=
+  while s=$(grep -s '^Vm[HR]' "/proc/$pid/status") && [ -n "$s" ]; do
+    peak=$(awk '/VmHWM/{print int($2/1048576*10)/10}' <<< "$s"); now=$(awk '/VmRSS/{print int($2/1048576)}' <<< "$s")
+    [ "$now" -lt "${J1_MAX_GB:-55}" ] || { over=" · STOPPED, over ${J1_MAX_GB:-55} GB of host memory"; kill "$pid"; break; }
+    sleep 0.5
+  done
+  wait "$pid" && rc=0 || rc=$?
   grep -a "^G0 LEVEL 1\|^G2 PROVE prep Digested\|^J1 " "$LG/$tag.log" | cut -c1-420 || true
   own=$(grep -ao "^G0 LEVEL 1: .* prove [0-9.]*" "$LG/$tag.log" | grep -o "[0-9.]*$" || echo none)
-  echo "VERDICT: rc $rc block $b own level 1 $own s · log $LG/$tag.log"
+  echo "VERDICT: rc $rc block $b own level 1 $own s · host memory $peak GB$over · log $LG/$tag.log"
   exit "$rc"
   ;;
 esac
