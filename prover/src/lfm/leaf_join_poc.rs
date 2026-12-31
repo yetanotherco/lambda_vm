@@ -402,6 +402,10 @@ fn leaf_join_box() -> Result<(), String> {
             let path = var("SHAPE_FREE_BASE")?;
             let path = Path::new(&path);
             let roots = SavedBase::roots_of(&SavedBase::read(path)?, &elf)?;
+            // A base prove locks the page-locked pool at its entry; no base is proved here.
+            if let Some(pool) = multilinear::pinned::lock_pool() {
+                eprintln!("B2 POOL LOCKED {} of {} bytes", pool.locked, pool.bytes);
+            }
             let mut family = family(&elf, &format, work)?;
             for sample in 0..4 {
                 family.probe = (sample == 3).then_some(wrong_cases as JoinProbe);
