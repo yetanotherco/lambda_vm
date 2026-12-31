@@ -1687,6 +1687,8 @@ pub struct Code {
     pub entered: u64,
     /// The control text: per composite scope its order of parts, every count erased.
     pub text: HashMap<String, HashMap<u64, u64>>,
+    /// The parts those orders are made of, order and count erased.
+    pub parts: HashMap<String, std::collections::BTreeSet<u64>>,
 }
 /// `routine`: a scope that is a call of its own. `inside[x]`: within a routine, not the glue's.
 pub fn code_cut(p: &Prog, nodes: &[Node], routine: &[bool], skip: &[bool], known: &Known, learn: Option<&mut Known>, size: u32, full: Full) -> Code {
@@ -1750,7 +1752,14 @@ pub fn code_cut(p: &Prog, nodes: &[Node], routine: &[bool], skip: &[bool], known
         for t in v {
             let (lo, hi) = span(w.nodes, t);
             match t {
-                Tok::Row(..) => w.add(lo, hi),
+                Tok::Row(..) => {
+                    // Lane packs are a unit of their own: how many stand before a hash block is data.
+                    let pack = |i: u32| w.p.ops[i as usize] & 0xff == 5;
+                    if w.buf.is_some_and(|b| b.1 == lo && pack(b.1 - 1) != pack(lo)) {
+                        w.flush();
+                    }
+                    w.add(lo, hi)
+                }
                 Tok::Kid(k, _) if w.routine[*k as usize] => {
                     w.flush();
                     // What it leaves to its caller.
@@ -1842,6 +1851,17 @@ pub fn code_cut(p: &Prog, nodes: &[Node], routine: &[bool], skip: &[bool], known
         let v = runs(v, w.known.bodies.get(&l));
         let text = v.iter().fold(3, |h, t| mix(h, t.key()));
         *w.o.text.entry(l.clone()).or_default().entry(text).or_default() += 1;
+        fn parts(v: &[Tok], o: &mut std::collections::BTreeSet<u64>) {
+            for t in v {
+                match t {
+                    Tok::Rep(b, _) => b.iter().for_each(|b| parts(b, o)),
+                    _ => {
+                        o.insert(t.key());
+                    }
+                }
+            }
+        }
+        parts(&v, w.o.parts.entry(l.clone()).or_default());
         if let Some(n) = &mut w.learn {
             // A loop of rows alone, or of anything: this scope is not of one size.
             fn note(v: &[Tok], n: &mut Known, l: &str) {
