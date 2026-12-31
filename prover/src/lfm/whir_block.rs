@@ -2449,10 +2449,14 @@ pub(crate) fn tight_public_words(
 
 // ================================ the leaf ================================
 
-/// Some tables' layouts and buses, owned, for [`TableShape`]s to borrow.
+/// A table's interactions laid out: its own, or its kind's of the release shape table, borrowed. A plan
+/// holds one for every table of the statement.
+pub(crate) type BusShapes = std::borrow::Cow<'static, [InteractionShape<GoldilocksExtension>]>;
+
+/// Some tables' layouts and buses, for [`TableShape`]s to borrow.
 pub(crate) struct Shapes<'a> {
     pub(crate) layouts: Vec<TableLayout<'a, GoldilocksField, GoldilocksExtension>>,
-    buses: Vec<Vec<InteractionShape<GoldilocksExtension>>>,
+    buses: Vec<BusShapes>,
 }
 
 type DynAir<'a> = dyn stark::traits::AIR<
@@ -2493,7 +2497,7 @@ impl<'a> Shapes<'a> {
             )
             .map_err(|e| format!("{}: bus: {e:?}", air.name()))?;
             layouts.push(layout);
-            buses.push(bus);
+            buses.push(bus.into());
         }
         Ok(Self { layouts, buses })
     }
@@ -2502,7 +2506,7 @@ impl<'a> Shapes<'a> {
     #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn from_parts(
         layouts: Vec<TableLayout<'a, GoldilocksField, GoldilocksExtension>>,
-        buses: Vec<Vec<InteractionShape<GoldilocksExtension>>>,
+        buses: Vec<BusShapes>,
     ) -> Self {
         Self { layouts, buses }
     }
@@ -2532,7 +2536,7 @@ impl<'a> Shapes<'a> {
     /// Each table's bus, by reference.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn buses_ref(&self) -> Vec<&[InteractionShape<GoldilocksExtension>]> {
-        self.buses.iter().map(Vec::as_slice).collect()
+        self.buses.iter().map(|bus| &**bus).collect()
     }
 
     /// The batched argue's plan over these tables, the host's own
@@ -6321,7 +6325,7 @@ mod d10_tests {
         let bus_of = |a: &crate::VmAir| -> Vec<InteractionShape<GoldilocksExtension>> {
             let mut s =
                 Shapes::build(&[&**a as &DynAir<'_>], &[(width, vars)], &[0]).expect("a CPU shape");
-            s.buses.swap_remove(0)
+            s.buses.swap_remove(0).into_owned()
         };
         let cb = bus_of(&canon);
         // Review R-ROUTE2-D10 L2: `δ` and the extras from the emission's own code paths

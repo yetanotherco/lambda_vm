@@ -445,7 +445,7 @@ impl ShapeTable {
                 };
                 let shared = std::sync::Arc::new(KindShape {
                     layout: one.layouts.into_iter().next().ok_or("a layout")?,
-                    buses: one.buses.into_iter().next().ok_or("a bus")?,
+                    buses: one.buses.into_iter().next().ok_or("a bus")?.into_owned(),
                     preprocessed,
                     family,
                 });
@@ -545,9 +545,9 @@ impl ShapeTable {
             };
             layouts.push(entry.layout().clone());
             if R2_INSTANCE_KINDS.contains(&kind) {
-                buses.push(instance_bus(entry, air, name)?);
+                buses.push(instance_bus(entry, air, name)?.into());
             } else {
-                buses.push(entry.kind.buses.clone());
+                buses.push(entry.kind.buses.as_slice().into());
             }
         }
         Ok(Shapes::from_parts(layouts, buses))
