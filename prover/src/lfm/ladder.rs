@@ -226,23 +226,32 @@ const TWO_CARD_RARE: [usize; 20] = [
 
 /// The sizes the two-card list has an entry for, by rows a chip of ONE card's level 1, a range leaf, which
 /// verifies its own groups and reads the roots of all: for any mix of tables a size each time the groups
-/// double, the one-card sizes for Ethereum blocks but the rare ones, and [`MOST_ROWS`]. A leaf has a public
-/// word more than a whole run, its share of the sum.
+/// double, and the one-card sizes for Ethereum blocks but the rare ones. A leaf has a public word more than a
+/// whole run, its share of the sum.
 ///
-/// That no leaf passes [`MOST_ROWS`] is not proved, as for a whole run. A leaf counted has fewer rows in
-/// every chip than the whole run it is a part of, for 12 statements at the format's caps and 61 planned runs,
-/// each split at up to 5 places, down to one group on a card.
+/// The list ends where two cards do: a size is in it only if its wrap joins the smallest one within four
+/// levels, the most the pair file states. The next one, [`TWO_CARD_GROUPS_END`] groups, does not, nor does
+/// [`MOST_ROWS`]. So a leaf larger than the largest size has no entry, and its block is to be proved on one
+/// card. `sizes_past_the_two_card_list_join_nothing` checks the end.
 #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
 pub(crate) fn two_card_sizes() -> Vec<Rows> {
     let kept = |(i, rows)| (!TWO_CARD_RARE.contains(&i)).then_some(rows);
-    let mut out = sizes_by_groups(|s| s % 8 == 0, &[(4, 5)]);
+    let mut out = sizes_by_groups(
+        |s| s % 8 == 0 && 1 << (s / 8) < TWO_CARD_GROUPS_END,
+        TWO_CARD_MIX,
+    );
     out.extend(block_sizes().into_iter().enumerate().filter_map(kept));
-    out.push(MOST_ROWS);
     for rows in &mut out {
         rows[PUBLIC] = LEAF_PUBLIC;
     }
     out
 }
+
+/// The groups, a power of two, of the first size for any mix of tables past the two-card list.
+const TWO_CARD_GROUPS_END: usize = 1024;
+
+/// The polynomials a group and the eighths of the tables' part of those sizes.
+const TWO_CARD_MIX: &[(usize, usize)] = &[(4, 5)];
 
 /// A range leaf's public words: the four of a whole run's level 1 and the leaf's share of the sum.
 const LEAF_PUBLIC: usize = PARTS.once[PUBLIC] + 1;
@@ -300,17 +309,17 @@ const TWO_CARDS: TwoCardFiles = TwoCardFiles {
     list: (
         include_bytes!("ladder/two-cards-3.list"),
         [
-            0xc2, 0x1b, 0xc6, 0xb0, 0x3b, 0x5a, 0x44, 0x0c, 0xaf, 0xaf, 0x90, 0x33, 0xb7, 0x2c,
-            0xf7, 0x3e, 0x38, 0x19, 0x95, 0x5b, 0xd4, 0x39, 0x0c, 0x84, 0x70, 0x96, 0xed, 0x41,
-            0x0e, 0x0e, 0x01, 0x31,
+            0x4d, 0x4d, 0x18, 0xa5, 0x2b, 0x61, 0xfe, 0xc6, 0xd6, 0x26, 0x71, 0x44, 0x08, 0x2a,
+            0x07, 0xf0, 0xaa, 0xd8, 0xfb, 0x63, 0x50, 0xad, 0xad, 0xf0, 0x49, 0x72, 0x52, 0xbb,
+            0x5b, 0xa5, 0xff, 0x55,
         ],
     ),
     pairs: (
         include_bytes!("ladder/two-cards-3.pairs"),
         [
-            0xe0, 0xb1, 0xb5, 0x7d, 0x3d, 0x53, 0xbf, 0x69, 0xf6, 0xf0, 0x80, 0xbe, 0xdb, 0xfa,
-            0x42, 0xba, 0x6c, 0x03, 0x1b, 0xe6, 0xe4, 0xa5, 0x38, 0xcd, 0x81, 0x4e, 0xdf, 0xc3,
-            0x7d, 0xaf, 0xd3, 0x26,
+            0x08, 0x5e, 0xb6, 0x06, 0x46, 0x9a, 0x78, 0x5a, 0xc0, 0xd2, 0xfc, 0x8d, 0x06, 0x9c,
+            0x88, 0x92, 0x9c, 0x9c, 0x22, 0x53, 0xa3, 0x15, 0xce, 0x83, 0x52, 0x84, 0x0d, 0x69,
+            0xdc, 0x6a, 0x06, 0x57,
         ],
     ),
 };
@@ -319,7 +328,7 @@ const TWO_CARDS: TwoCardFiles = TwoCardFiles {
 /// whose two leaves give one is to be proved on one card. The pair follows from the two leaves' tiers, so it
 /// is known as soon as both leaves' shapes are, before a leaf is proved.
 #[cfg(test)]
-const TWO_CARD_LEFT_OUT: usize = 203;
+const TWO_CARD_LEFT_OUT: usize = 3;
 
 /// The VM's own list and pair file for `compression` in this build: `None` for one it has none for, and
 /// where [`file`] has none.
@@ -426,17 +435,19 @@ pub(crate) fn is_for_this_build() -> bool {
     here() == MADE_FOR
 }
 
-/// The digest of the pins of all the VM's tier files, for the VM key.
+/// The digest of the pins of all the VM's tier files, for the VM key: each with its kind, one card's (1), two
+/// cards' list (2) or pair file (3), and its compression.
 pub(crate) fn digest() -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key("lambda-vm VM tier files v2");
+    let mut add = |kind: u8, compression: ProofCompression, pin: &[u8; 32]| {
+        hasher.update(&[kind, compression.code()]).update(pin);
+    };
     for (compression, _, pin) in &FILES {
-        hasher.update(&[compression.code()]).update(pin);
+        add(1, *compression, pin);
     }
-    let TwoCardFiles { list, pairs } = &TWO_CARDS;
-    hasher
-        .update(b"two cards")
-        .update(&[ProofCompression::Three.code()]);
-    hasher.update(&list.1).update(&pairs.1);
+    // The two-card files' compression is the pair file's; one list serves any.
+    add(2, ProofCompression::Three, &TWO_CARDS.list.1);
+    add(3, ProofCompression::Three, &TWO_CARDS.pairs.1);
     *hasher.finalize().as_bytes()
 }
 
@@ -642,6 +653,34 @@ fn two_card_rare_sizes() {
     }
 }
 
+/// ★ The two-card list ends where its rule says: the wrap of the next size for any mix of tables, and the
+/// wrap of [`MOST_ROWS`], need a fifth level even beside the smallest wrap.
+#[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
+#[test]
+#[ignore = "builds the two largest wraps: about 73 GB, some minutes"]
+fn sizes_past_the_two_card_list_join_nothing() {
+    use super::cluster_levels::{WList, WPlanBits, leaf_of_rows, w_release_wrap};
+    use super::designb_tier::tier_rows;
+    use super::whir_block::lean_plan::TwoCardBuilder;
+    let list = WList::from_bytes(TWO_CARDS.list.0).expect("a list");
+    let shapes = list.shapes();
+    let smallest = shapes.iter().min_by_key(|e| tier_rows(&e.last)).unwrap();
+    let builder = TwoCardBuilder::new().expect("the sizes");
+    let next = |s: usize| 1 << (s / 8) == TWO_CARD_GROUPS_END && s.is_multiple_of(8);
+    let past = sizes_by_groups(next, TWO_CARD_MIX);
+    assert_eq!(past.len(), 1);
+    for mut rows in past.into_iter().chain([MOST_ROWS]) {
+        rows[PUBLIC] = LEAF_PUBLIC;
+        let bits = WPlanBits::of_format();
+        let leaf = leaf_of_rows(&bits, rows, crate::b2h::from32([0; 32])).unwrap();
+        let (large, _) = w_release_wrap(&bits, &leaf).unwrap();
+        for pair in [[*smallest, &large], [&large, *smallest]] {
+            let entry = builder.pair_entry(&list, pair).unwrap();
+            assert!(entry.is_none(), "{} rows join", tier_rows(&large.last));
+        }
+    }
+}
+
 /// ★ A wrap's entry is a function of its leaf's tables alone: the same for two statements the leaf could
 /// be bound to, and the leaf itself is not.
 #[cfg(all(test, feature = "designb-v3", not(feature = "blake2b-320")))]
@@ -683,7 +722,8 @@ fn the_two_card_files_have_their_digests() {
 /// - Every size has its entry in the list and no other is there. At least three entries share the wrap shape
 ///   of each size for Ethereum blocks.
 /// - The pair file is this list's and this build's by its rule, and holds every pair of the wraps of sizes for
-///   Ethereum blocks: each pair it leaves out has the wrap of a size for any mix of tables in it.
+///   Ethereum blocks: each pair it leaves out has the wrap of a size for any mix of tables in it. Every
+///   size has a pair with the smallest.
 /// - The smallest entries, built again, are the files': of the list, and of the pairs whose chain ends at
 ///   level 3 and at level 4. So is the entry in the middle of the list.
 ///
@@ -745,6 +785,10 @@ fn the_two_card_files_are_this_sources() {
     assert_eq!(shapes.len().pow(2) - held, TWO_CARD_LEFT_OUT);
     for a in &of_blocks {
         assert!(of_blocks.iter().all(|b| of_pair([a, b]).is_some()));
+    }
+    let smallest = shapes.iter().min_by_key(|e| tier_rows(&e.last)).unwrap();
+    for a in &shapes {
+        assert!(of_pair([a, smallest]).is_some() && of_pair([smallest, a]).is_some());
     }
 
     for i in [0, entries.len() / 2] {

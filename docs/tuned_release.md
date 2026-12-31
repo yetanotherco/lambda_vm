@@ -160,34 +160,39 @@ files, at compression 3 only, pinned in `ladder.rs` beside the others:
 
 | File in `prover/src/lfm/ladder/` | An entry for | Entries | Bytes | BLAKE3 |
 |---|---|---:|---:|---|
-| `two-cards-3.list` | each size of a leaf | 747 | 343,715 | `c21bc6b03b5a440cafaf9033b72cf73e3819955bd4390c847096ed410e0e0131` |
-| `two-cards-3.pairs` | each ordered pair of the list's 51 wrap shapes | 2,398 | 1,293,779 | `e0b1b57d3d53bf69f6f080bedbfa42ba6c031be6e4a538cd814edfc37dafd326` |
+| `two-cards-3.list` | each size of a leaf | 745 | 333,445 | `4d4d18a52b61fec6d6267144082a07f0aad8fb6350adadf0497252bb5ba5ff55` |
+| `two-cards-3.pairs` | each ordered pair of the list's 49 wrap shapes | 2,398 | 1,293,779 | `085eb606469a785ac0d2fc8d069c88929c9c2253a315ce8352840d69dc6a0657` |
 
 No command reads them yet. The list has the dense sizes below but for 20, whose wraps have a shape that at most two
-sizes give, since the pair file grows with the square of the shapes; a coarse size each time the groups double; and
-the largest run. No block and no program is behind an entry.
+sizes give, since the pair file grows with the square of the shapes; and a coarse size each time the groups double, to
+512 groups, 469 M rows. No block and no program is behind an entry.
 
-**The pair file leaves out 203 of the 2,601 pairs.** Their chain needs a fifth level and the builder makes four. In
-each the wrap of a coarse size, or of the largest run, is one of the two; the two largest sizes give no pair at all. A block whose leaves give such a pair has
-to be proved on one card. The pair follows from the shapes of the two leaves, so a prover can know it before it proves
-a leaf; if it does not look, it proves the whole block and the verifier refuses the proof for want of an entry.
+**Two cards do not cover every block.** The builder makes a chain of four levels. Two kinds of block need more, and have
+to be proved on one card:
+
+- A leaf larger than the largest size. The next size, and the largest run, need a fifth level even beside the smallest
+  wrap, so the list has neither.
+- Three pairs of the 2,401, among the two largest shapes. The pair file leaves them out.
+
+Both follow from the shapes of the two leaves, so a prover can know before it proves a leaf. One that looks for the pair
+only at the end proves the whole block, and the verifier refuses the proof for want of an entry.
 
 The list comes first, since the rule of the pair file names its digest:
 
 ```sh
 mkdir wraps pairs
-lp-v two-cards wrap count                                  # 747 and the rows of each leaf, the smallest first
-lp-v two-cards wrap <index> wraps/<index>.tiers            # each index from 0 to 746
+lp-v two-cards wrap count                                  # 745 and the rows of each leaf, the smallest first
+lp-v two-cards wrap <index> wraps/<index>.tiers            # each index from 0 to 744
 lp-v tiermerge two-cards-3.list new wraps/*.tiers
-lp-v two-cards pair two-cards-3.list count                 # 2,601 and the rows of each of the 51 wrap shapes
-lp-v two-cards pair two-cards-3.list <index> pairs/<index>.tiers   # each index from 0 to 2,600
+lp-v two-cards pair two-cards-3.list count                 # 2,401 and the rows of each of the 49 wrap shapes
+lp-v two-cards pair two-cards-3.list <index> pairs/<index>.tiers   # each index from 0 to 2,400
 lp-v tiermerge two-cards-3.pairs new pairs/*.tiers
 ```
 
 For a pair it leaves out the tool says `LEFT OUT`, writes no file and ends with code 0.
 
-On a machine with 16 cores, 32 threads and 125 GB the list took 7.8 hours of processor time, with up to 73 GB for the
-largest entry, and the pairs 62.5, with up to 27 GB; about 3 hours in all. CI builds again the smallest wrap, the
+On a machine with 16 cores, 32 threads and 125 GB the list took about 9 hours of processor time, with up to 32 GB for
+the largest entry, and the pairs 55, with up to 16 GB: about two and a half hours in all. CI builds again the smallest wrap, the
 middle one, and the smallest join that ends at level 3 and at level 4.
 
 
