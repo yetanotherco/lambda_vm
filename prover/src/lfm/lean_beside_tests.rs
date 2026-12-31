@@ -262,6 +262,61 @@ fn the_lean_fill_beside_is_the_records_fill_column_for_column() {
     }
 }
 
+/// A range leaf runs in emission order and is filled from its paged program: its lean tables filled
+/// beside the execution are those filled after it, whatever order paging gives the other chips.
+#[cfg(not(feature = "blake2b-320"))]
+#[test]
+fn a_paged_leafs_lean_fill_beside_is_the_fill_after_it() {
+    use super::compiler::chip;
+    let _records = test_hold::set(B3lHold::Records);
+    let program = program();
+    crate::lfm::wlfm::canon_tiers::publish_natural(&program);
+    let words = arena();
+    let groups = program.groups.as_array();
+    let order = groups
+        .iter()
+        .enumerate()
+        .map(|(c, g)| {
+            let rows = 0..g.real_rows as u32;
+            if c == chip::B3L {
+                rows.collect()
+            } else {
+                rows.rev().collect()
+            }
+        })
+        .collect();
+    let paged = super::designb_host::paged_copy(&program, order);
+    let leaf = |beside: bool| {
+        let _beside = test_format::set_lean_beside(beside);
+        let landed = pieces().into_iter().enumerate().map(|(i, p)| {
+            let (start, len) = (p.start as usize, p.len as usize);
+            Ok((i, words[start..start + len].to_vec()))
+        });
+        let (mut filled, _) = super::levels::stream_level_over_arenas_filled_by(
+            &program,
+            || Ok(&paged),
+            pieces(),
+            HASHER,
+            landed,
+            std::time::Instant::now(),
+            super::levels::StreamOpts {
+                fill_parts: true,
+                in_order: true,
+                paged: true,
+            },
+            |_| {},
+        )
+        .expect("the leaf streams");
+        assert_eq!(
+            filled.lean_prefilled(),
+            beside,
+            "where the tables come from"
+        );
+        filled.take_b3l().expect("lean tables")
+    };
+    assert_tables_equal("a paged leaf", &leaf(false), &leaf(true));
+}
+
 /// A prefill of another program's compressions is not taken: the caller
 /// fills as usual.
 #[test]

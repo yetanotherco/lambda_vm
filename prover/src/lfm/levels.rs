@@ -3490,84 +3490,113 @@ pub(super) fn stream_level_over_arenas_filled_by<'p>(
         from,
         ..NextStream::default()
     };
-    let execution = {
-        let mut ex = StreamedExecution::new_pieced_in_order(
-            program,
-            arena_pieces,
-            false,
-            // Bucketed waves and the fast setup: the same execution and proofs.
-            true,
-            true,
-            opts.in_order,
-        )
-        .map_err(|e| format!("the streamed execution: {e:?}"))?;
-        times.setup = now();
-        let mut landed = 0usize;
-        for piece in pieces {
-            let (i, words) = piece?;
-            let slot = held.get(i).ok_or("a piece the arena does not have")?;
-            slot.set(words)
-                .map_err(|_| "a piece landed twice".to_string())?;
-            let words = slot.get().ok_or("the piece")?;
-            let want = lens[i];
-            if words.len() != want as usize {
-                return Err(format!(
-                    "piece {i} has {} words, its mark {want}",
-                    words.len()
-                ));
+    // A range leaf's lean round tables are filled beside its execution, as level 1's are on one
+    // card. The fill reads the program's compressions only, which paging leaves in place.
+    let lean_beside = opts.paged
+        && super::wlfm::lean_beside()
+        && super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
+    std::thread::scope(|scope| {
+        let (lean_tx, lean_fill) = spawn_lean_fill(scope, program, None, lean_beside);
+        let execution = {
+            let mut ex = StreamedExecution::new_pieced_in_order(
+                program,
+                arena_pieces,
+                lean_beside,
+                // Bucketed waves and the fast setup: the same execution and proofs.
+                true,
+                true,
+                opts.in_order,
+            )
+            .map_err(|e| format!("the streamed execution: {e:?}"))?;
+            hand_on_lean(&mut ex, lean_tx.as_ref());
+            times.setup = now();
+            let mut landed = 0usize;
+            for piece in pieces {
+                let (i, words) = piece?;
+                let slot = held.get(i).ok_or("a piece the arena does not have")?;
+                slot.set(words)
+                    .map_err(|_| "a piece landed twice".to_string())?;
+                let words = slot.get().ok_or("the piece")?;
+                let want = lens[i];
+                if words.len() != want as usize {
+                    return Err(format!(
+                        "piece {i} has {} words, its mark {want}",
+                        words.len()
+                    ));
+                }
+                ex.land_piece(i, words)
+                    .map_err(|e| format!("piece {i}: {e:?}"))?;
+                hand_on_lean(&mut ex, lean_tx.as_ref());
+                landed_piece(i);
+                landed += 1;
+                if landed == 1 {
+                    times.first = now();
+                }
+                times.last = now();
+                if landed == npieces {
+                    break;
+                }
             }
-            ex.land_piece(i, words)
-                .map_err(|e| format!("piece {i}: {e:?}"))?;
-            landed_piece(i);
-            landed += 1;
-            if landed == 1 {
-                times.first = now();
+            if landed != npieces {
+                return Err(format!("the pieces stopped at {landed} of {npieces}"));
             }
-            times.last = now();
-            if landed == npieces {
-                break;
-            }
-        }
-        if landed != npieces {
-            return Err(format!("the pieces stopped at {landed} of {npieces}"));
-        }
-        ex.finish().map_err(|e| format!("the execution: {e:?}"))?
-    };
-    let t_wait = std::time::Instant::now();
-    let fill_program = fill_program()?;
-    if opts.paged {
-        eprintln!(
-            "PAGED LEAF: waited {:.3}s for the paged program after the execution",
-            t_wait.elapsed().as_secs_f64()
-        );
-    }
-    // PoC (design B piece 5 on two cards): a paged range leaf's records gathered by its order.
-    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
-    let execution = {
-        let mut execution = execution;
-        let paged_s = if opts.paged {
-            super::designb_host::page_records(&mut execution.records, fill_program.page.as_ref())?
-        } else {
-            0.0
+            ex.finish().map_err(|e| format!("the execution: {e:?}"))?
         };
-        if paged_s > 0.0 {
-            eprintln!("PAGED LEAF: records gathered in {paged_s:.3}s");
+        drop(lean_tx);
+        let t_wait = std::time::Instant::now();
+        let fill_program = fill_program()?;
+        if opts.paged {
+            eprintln!(
+                "PAGED LEAF: waited {:.3}s for the paged program after the execution",
+                t_wait.elapsed().as_secs_f64()
+            );
         }
-        execution
-    };
-    times.executed = now();
-    let t = std::time::Instant::now();
-    let filled = super::proof::lfm_fill_executed_parts(
-        fill_program,
-        execution,
-        hasher,
-        times.executed - from,
-        super::wlfm::chip_records(),
-        None,
-        opts.fill_parts,
-    );
-    times.fill = t.elapsed().as_secs_f64();
-    Ok((filled, times))
+        // PoC (design B piece 5 on two cards): a paged range leaf's records gathered by its order.
+        #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+        let execution = {
+            let mut execution = execution;
+            let paged_s = if opts.paged {
+                super::designb_host::page_records(
+                    &mut execution.records,
+                    fill_program.page.as_ref(),
+                )?
+            } else {
+                0.0
+            };
+            if paged_s > 0.0 {
+                eprintln!("PAGED LEAF: records gathered in {paged_s:.3}s");
+            }
+            execution
+        };
+        let lean = match lean_fill {
+            Some(fill) => {
+                let t_lean = std::time::Instant::now();
+                let (prefilled, stats) =
+                    fill.join().map_err(|_| "the leaf's lean fill panicked")?;
+                eprintln!(
+                    "PAGED LEAF: lean fill beside the execution {:.3}s over {} waves, waited {:.3}s",
+                    stats.secs,
+                    stats.waves,
+                    t_lean.elapsed().as_secs_f64()
+                );
+                Some(prefilled?)
+            }
+            None => None,
+        };
+        times.executed = now();
+        let t = std::time::Instant::now();
+        let filled = super::proof::lfm_fill_executed_parts(
+            fill_program,
+            execution,
+            hasher,
+            times.executed - from,
+            super::wlfm::chip_records(),
+            lean,
+            opts.fill_parts,
+        );
+        times.fill = t.elapsed().as_secs_f64();
+        Ok((filled, times))
+    })
 }
 
 /// [`stream_level_over_arenas_filled_by`] over whole arenas: `program` executed as it is, its
@@ -6923,7 +6952,7 @@ type LeanFillOutcome = (
 );
 
 /// Fill each wave's lean records while the next base groups land.
-fn spawn_level1_lean_fill<'scope, 'env>(
+fn spawn_lean_fill<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     program: &'env LfmProgram,
     pool: Option<&'env rayon::ThreadPool>,
@@ -6947,7 +6976,7 @@ fn spawn_level1_lean_fill<'scope, 'env>(
     (Some(tx), Some(worker))
 }
 
-/// The compressions level 1's waves wrote since the last call, handed to the
+/// The compressions the execution's waves wrote since the last call, handed to the
 /// lean fill beside the execution (`to`, when it runs).
 fn hand_on_lean(
     ex: &mut super::executor::StreamedExecution<'_, '_>,
@@ -7718,7 +7747,7 @@ pub(crate) fn prove_levels_with_base<T>(
                 setup: now() - execute_from,
                 ..Level1Landing::default()
             };
-            let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, pool, lean_beside);
+            let (lean_tx, lean_fill) = spawn_lean_fill(scope, program, pool, lean_beside);
             hand_on_lean(&mut ex, lean_tx.as_ref());
             let mut landed = vec![false; npieces];
             let (mut waves_before, mut wave_secs_before) = (0usize, 0.0f64);

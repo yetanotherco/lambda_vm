@@ -874,13 +874,13 @@ fn prepare_range_leaf_paged(
     input: LeafInput<impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>>,
     cuts: impl FnOnce() -> Result<Option<super::designb_host::V3Cuts>, String> + Send,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
-    let (program, marks, census) = range_leaf_program_deferred(plan, leaf, clock)?;
+    let (unpaged, marks, census) = range_leaf_program_deferred(plan, leaf, clock)?;
     let rounds = level_rounds(plan);
     let format = JoinFormat::leaf();
     let bound = range_leaf_bound(plan, leaf)?;
     let paged: std::sync::OnceLock<Result<LfmProgram, String>> = std::sync::OnceLock::new();
     let (pre, arena) = std::thread::scope(|scope| -> Result<(WlfmPrebuild, LeafArena), String> {
-        let program = &program;
+        let program = &unpaged;
         let paged = &paged;
         let census = &census;
         let prebuild = scope.spawn(move || -> Result<WlfmPrebuild, String> {
@@ -926,6 +926,8 @@ fn prepare_range_leaf_paged(
     let program = paged
         .into_inner()
         .ok_or_else(|| "no paged leaf program".to_string())??;
+    // Nothing reads the unpaged program any more: it is freed off this path.
+    std::thread::spawn(move || drop((unpaged, marks, census)));
     Ok((LeafPrebuild { program, pre }, arena))
 }
 
