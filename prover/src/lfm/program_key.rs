@@ -2044,6 +2044,61 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A tool: packages beside `TWO_CARD_PACKAGE` whose two-card files lack what a block needs, each pinned
+    /// again, so that a coordinator and a worker meet a block two cards cannot prove. `TWO_CARD_ROWS` has the
+    /// rows by chip of the block's two leaves, a line each. The VM's two files are named by the environment.
+    /// - `no-pair`: the pair file without the entry of those two leaves' wraps.
+    /// - `no-size`: the list with its first sizes alone, too small for them, and the pairs of those.
+    #[cfg(not(feature = "test-security"))]
+    #[test]
+    #[ignore = "a tool: writes packages for a run on a card"]
+    fn packages_that_lack_an_entry() {
+        use super::super::designb_tier::tier_rows;
+        let path = |name: &str| PathBuf::from(std::env::var(name).expect("a path"));
+        let made = path("TWO_CARD_PACKAGE");
+        let vms = ladder::two_card_files().unwrap().unwrap();
+        let list = cluster_levels::WList::from_bytes(vms.list).unwrap();
+        let pairs = TierFile::from_bytes(vms.pairs).unwrap();
+        let bits = cluster_levels::WPlanBits::of_format();
+        let rows = String::from_utf8(read(&path("TWO_CARD_ROWS")).unwrap()).unwrap();
+        let rows = rows.lines().map(|line| {
+            let rows: Vec<usize> = line.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            rows.try_into().expect("13 chips")
+        });
+        let rows: Vec<[usize; 13]> = rows.collect();
+        let gone = cluster_levels::pair_of_rows(rows.try_into().expect("two leaves")).unwrap();
+        let write = |name: &str, list: Vec<u8>, pairs: TierFile| {
+            let package = made.with_file_name(name);
+            std::fs::create_dir_all(package.join("files")).unwrap();
+            for file in std::fs::read_dir(made.join("files")).unwrap().flatten() {
+                let to = package.join("files").join(file.file_name());
+                std::fs::copy(file.path(), to).unwrap();
+            }
+            std::fs::copy(made.join("guest.elf"), package.join("guest.elf")).unwrap();
+            let pairs = pairs.to_bytes();
+            std::fs::write(package.join("files").join(NAMES[W_LIST]), list).unwrap();
+            std::fs::write(package.join("files").join(NAMES[RANGE_TIERS]), &pairs).unwrap();
+            let mut key =
+                ProgramKey::from_bytes(&read(&made.join("program.key")).unwrap()).unwrap();
+            key.key = key.key.with_designb_range_tiers(TierFile::digest(&pairs));
+            std::fs::write(package.join("program.key"), key.to_bytes()).unwrap();
+        };
+        let mut kept = pairs.entries.clone();
+        kept.retain(|e| e.l1 != gone);
+        assert_eq!(kept.len() + 1, pairs.entries.len());
+        let kept = TierFile::new_at(2, pairs.rule.clone(), kept).unwrap();
+        write("no-pair.pkg", vms.list.to_vec(), kept);
+
+        let mut entries = list.entries().to_vec();
+        entries.sort_by_key(|e| tier_rows(&e.l1));
+        entries.truncate(2);
+        let few = cluster_levels::WList::new(entries).unwrap();
+        let three = ProofCompression::Three;
+        let rule = cluster_levels::w_rule(three.stop(), three.last(), 2, &few.digest(), &bits);
+        let kept = TierFile::new_at(2, rule, pairs.entries[..1].to_vec()).unwrap();
+        write("no-size.pkg", few.to_bytes(), kept);
+    }
+
     /// ★ The verify of a real two-card proof under its package makes no join program: it takes the last level
     /// from the pair's entry. The proof with another compression in its header, or with a byte changed
     /// anywhere, is refused. `TWO_CARD_PACKAGE` is the ethrex guest's package, `TWO_CARD_PROOF` a proof.

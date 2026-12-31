@@ -764,6 +764,9 @@ pub(crate) fn level1_needs(
     tier_needs("level 1", &rows, &levers, level_rounds(plan))
 }
 
+/// How [`cover_in`] says that a level has no entry: any other refusal of it is a fault of the files.
+pub(crate) const NO_ENTRY: &str = "no entry covers its rows";
+
 /// [`tier_cover`]'s rule on `file` for the level named `what`.
 fn cover_in(
     file: &super::designb_tier::TierFile,
@@ -796,7 +799,7 @@ fn cover_in(
     let needs = tier_needs(what, rows, levers, rounds)?;
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
-            "{what}'s tier is not in the release's tier file and no entry covers its rows \
+            "{what}'s tier is not in the release's tier file and {NO_ENTRY} \
              ({} entries; tier rows {}): refused, the release needs a ceiling tier above it",
             file.entries.len(),
             super::designb_tier::tier_rows(&tier)

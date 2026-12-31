@@ -3687,6 +3687,14 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             }
             result
         }
+        // First: it is no failure of a worker, and `fallback local` would prove the same ranges again.
+        Err(error) if one_card_reason(&error).is_some() => {
+            forget();
+            eprintln!("CLUSTER ONE CARD: {error}; proving the block on this card alone");
+            let one = compression.one_range;
+            let clock = Clock::default();
+            return prove_one_range(program, input, &opts, &format, options, one, clock);
+        }
         // The handshake cannot tell which side's files or build are the wrong ones. Only a
         // coordinator held to the release's key knows that its own proof will be taken.
         Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
@@ -3736,6 +3744,19 @@ pub(crate) fn prove_cluster_attempt<'elf>(
         clock,
         cycles,
     )
+}
+
+/// Why the block of an attempt that ended in `error` is to be proved on one card: the coordinator found that
+/// two cannot ([`crate::Error::OneCard`]), or a worker's own range passed a cap of the whole block, which
+/// it reports in words. A worker can so make its coordinator prove the block alone, as it can by leaving.
+fn one_card_reason(error: &crate::Error) -> Option<&str> {
+    match error {
+        crate::Error::OneCard(why) => Some(why),
+        crate::Error::ClusterFailed(_, why) if why.contains(crate::block_whir::BLOCK_CAP) => {
+            Some(why)
+        }
+        _ => None,
+    }
 }
 
 /// The errors a resident coordinator with `fallback local` answers with its own proof: the worker
@@ -3906,10 +3927,18 @@ fn prove_reference_for_program<'elf>(
         );
     }
     let clock = Clock::reference();
-    let (base, prepared, (map, owners), cycles) = crate::block_whir::prove_range_reference_program(
-        program, input, &opts, &format, options, cuts, clock,
-    )
-    .map_err(|e| e.to_string())?;
+    let one_card = |why: &str| {
+        eprintln!("CLUSTER ONE CARD: {why}; proving the block as one range");
+        prove_one_range(program, input, &opts, &format, options, one_range, clock)
+    };
+    let (base, prepared, (map, owners), cycles) =
+        match crate::block_whir::prove_range_reference_program(
+            program, input, &opts, &format, options, cuts, clock,
+        ) {
+            Ok(proved) => proved,
+            Err(crate::Error::OneCard(why)) => return one_card(&why),
+            Err(e) => return Err(e.to_string()),
+        };
     let statement = base.statement();
     let Some(map) = map else {
         drop(base);
@@ -3925,6 +3954,13 @@ fn prove_reference_for_program<'elf>(
         Some(&map),
     )?;
     clock.mark("leaf-plan-done");
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+    if let Some(why) = no_two_card_entries(&plan, |_, _| None)? {
+        drop(plan);
+        drop(base);
+        drop(prepared);
+        return one_card(&why);
+    }
     let mut retained = None;
     let bounds = cluster_bounds(&plan)?;
     // Design W: the first leaf's leg pieces, kept for its wrap's streamed execution.
@@ -5297,9 +5333,20 @@ pub(crate) fn w_release_leaf_of_rows(
 
 /// The range leaf of rows by chip `rows` with no block behind it, as the child a wrap is built over: the
 /// format's plan bits, and `bound` for the statement a block's leaf is bound to, which no upper level's
-/// program reads.
+/// program reads. On its own tier, whatever list this process reads.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 pub(crate) fn leaf_of_rows(
+    bits: &WPlanBits,
+    rows: [usize; super::compiler::NUM_CHIPS],
+    bound: Commitment,
+) -> Result<WlfmChild, String> {
+    levels::on_own_tiers(|| leaf_on_the_list(bits, rows, bound))
+}
+
+/// The range leaf of rows by chip `rows` bound to `bound`, on the tier a prover and a verifier choose: the
+/// list's entry that covers it. Refused with [`levels::NO_ENTRY`] where none does.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+fn leaf_on_the_list(
     bits: &WPlanBits,
     rows: [usize; super::compiler::NUM_CHIPS],
     bound: Commitment,
@@ -5312,20 +5359,89 @@ pub(crate) fn leaf_of_rows(
             .into_array()
             .map(|b| b.width),
     };
-    // On its own tier, whatever list this process reads.
-    let build = levels::on_own_tiers(|| {
-        levels::build_level_shape(
-            &rows,
-            bits.rounds,
-            (LevelStop::DEFAULT, 1),
-            LastLevel::pinned(),
-            Some(bound),
-        )
-    })?;
+    let build = levels::build_level_shape(
+        &rows,
+        bits.rounds,
+        (LevelStop::DEFAULT, 1),
+        LastLevel::pinned(),
+        Some(bound),
+    )?;
     Ok(WlfmChild {
         artifacts: build.artifacts.without_columns(),
         num_public_words: bits.child_layout.total(),
         cap_mux: bits.cap_mux,
+    })
+}
+
+/// The pair file's key for two leaves of these rows by chip, under the list this process reads.
+#[cfg(all(test, feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn pair_of_rows(
+    leaves: [[usize; super::compiler::NUM_CHIPS]; 2],
+) -> Result<super::l1_key::LastShape, String> {
+    let bits = WPlanBits::of_format();
+    let leaves = leaves.map(|rows| leaf_on_the_list(&bits, rows, [0; 32]));
+    let leaves: Result<Vec<_>, _> = leaves.into_iter().collect();
+    w_list()?.pair_key(&leaves?)
+}
+
+/// Why the files for two cards that this process reads have no entries for the block of `plan`, or `None`
+/// where they have: asked before a leaf is proved, from the rows the count pass gives each leaf, by the
+/// functions a prover and a verifier choose a leaf's entry and look a pair up with. `too_large`: why leaf
+/// `k` of so many tables cannot be taken, if it cannot. An error is a fault of the files, not of the block.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn no_two_card_entries(
+    plan: &WhirBlockPlan,
+    too_large: impl Fn(usize, usize) -> Option<String>,
+) -> Result<Option<String>, String> {
+    if !w_on() {
+        return Ok(None);
+    }
+    let bounds = cluster_bounds(plan)?;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = workers.div_ceil(bounds.leaves.len());
+    let count = |leaf| {
+        let counts = plan.count_parts(super::whir_block::PartsOf::Leaf(leaf), workers)?;
+        let lean = plan.closed_block_builder().b3_lean();
+        Ok::<_, String>(super::pieces::plan_pieces(&counts, lean)?.totals)
+    };
+    let leaves = std::thread::scope(|scope| {
+        let leaves = bounds.leaves.iter().enumerate();
+        let counted: Vec<_> = leaves
+            .map(|(leaf, &bound)| scope.spawn(move || Ok((count(leaf)?, bound))))
+            .collect();
+        let counted = counted.into_iter().map(|leaf| {
+            let leaf = leaf.join();
+            leaf.unwrap_or_else(|_| Err("a leaf's count panicked".into()))
+        });
+        counted.collect::<Result<Vec<_>, String>>()
+    })?;
+    no_entries_for(&WPlanBits::of(plan), &leaves, too_large)
+}
+
+/// [`no_two_card_entries`] for leaves of these rows by chip, each bound to its statement.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+fn no_entries_for(
+    bits: &WPlanBits,
+    leaves: &[([usize; super::compiler::NUM_CHIPS], Commitment)],
+    too_large: impl Fn(usize, usize) -> Option<String>,
+) -> Result<Option<String>, String> {
+    let mut children = Vec::with_capacity(leaves.len());
+    for (k, &(rows, bound)) in leaves.iter().enumerate() {
+        let child = match leaf_on_the_list(bits, rows, bound) {
+            Ok(child) => child,
+            Err(e) if e.contains(levels::NO_ENTRY) => return Ok(Some(format!("leaf {k}: {e}"))),
+            Err(e) => return Err(e),
+        };
+        if let Some(why) = too_large(k, child.artifacts.table_num_vars.len()) {
+            return Ok(Some(why));
+        }
+        children.push(child);
+    }
+    let pair = w_list()?.pair_key(&children)?;
+    let pairs = super::designb_tier::required_range_tiers()?;
+    Ok(match pairs.lookup(&pair) {
+        Ok(_) => None,
+        Err(_) => Some("the pair file has no entry for the wraps of its two leaves".into()),
     })
 }
 
@@ -5928,5 +6044,150 @@ mod w_tests {
         assert!(earlier_format_refusal(CLUSTER_COMPRESSION_FILE_VERSION_W).is_none());
         let refusal = earlier_format_refusal(0x97).expect("the PoC version is refused by name");
         assert!(refusal.contains("design W PoC"), "{refusal}");
+    }
+}
+
+/// The choice of one card for a block that two cards cannot prove, with the VM's own files read as a prover
+/// reads a package's.
+#[cfg(all(
+    test,
+    feature = "designb-v3",
+    not(feature = "blake2b-320"),
+    not(feature = "test-security")
+))]
+mod one_card_tests {
+    use super::super::{bound_files, designb_tier::tier_rows, ladder};
+    use super::*;
+
+    const ZERO: Commitment = [0; 32];
+
+    /// Runs the test `name` in a process of its own that reads the VM's two files; `true` in it.
+    fn with_the_vms_files(name: &str) -> bool {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/lfm/ladder/two-cards-3.");
+        let [pairs, list] = ["pairs", "list"].map(|file| format!("{dir}{file}"));
+        let name = format!("lfm::cluster_levels::one_card_tests::{name}");
+        let vars = [
+            ("LAMBDA_DESIGNB_RANGE_TIERS", pairs.as_ref()),
+            ("LAMBDA_DESIGNB_W_LIST", list.as_ref()),
+        ];
+        bound_files::alone(&name, &vars)
+    }
+
+    /// ★ One result for each reason, and none where there is none.
+    /// - A leaf whose rows are fewer than the largest size's in all, and more in one chip: no entry. It is a
+    ///   half of a statement at the format's cap on Keccak rounds.
+    /// - The wraps of the two largest sizes: no pair, in either order and of the largest with itself.
+    /// - A worker's leaf of too many tables, whose pair has an entry.
+    #[test]
+    fn a_block_without_entries_is_named_before_a_leaf_is_proved() {
+        if !with_the_vms_files("a_block_without_entries_is_named_before_a_leaf_is_proved") {
+            return;
+        }
+        assert!(w_on());
+        let bits = WPlanBits::of_format();
+        let any = |_, _| None;
+        let why = |leaves: [[usize; super::super::compiler::NUM_CHIPS]; 2]| {
+            no_entries_for(&bits, &leaves.map(|rows| (rows, ZERO)), any).expect("the files read")
+        };
+        let sizes = ladder::two_card_sizes();
+        // The first ten are for any mix of tables, each twice the groups of the one before.
+        let (small, block, a, b) = (sizes[0], sizes[200], sizes[8], sizes[9]);
+        for leaves in [
+            [small, small],
+            [small, block],
+            [block, block],
+            [b, small],
+            [small, b],
+            [a, a],
+        ] {
+            assert_eq!(why(leaves), None);
+        }
+
+        let keccak = [
+            3353319, 30481384, 113364448, 4070480, 26067329, 39381474, 35015025, 5, 9972344,
+            36954690, 0, 0, 0,
+        ];
+        let rows = |rows| {
+            let leaf = leaf_of_rows(&bits, rows, ZERO).unwrap();
+            tier_rows(&super::super::designb_tier::level1_tier(&leaf.artifacts))
+        };
+        assert!(rows(keccak) < rows(b));
+        for (leaves, k) in [([keccak, small], 0), ([small, keccak], 1)] {
+            let why = why(leaves).expect("no entry");
+            assert!(why.starts_with(&format!("leaf {k}: ")), "{why}");
+            assert!(why.contains(levels::NO_ENTRY), "{why}");
+        }
+
+        for leaves in [[a, b], [b, a], [b, b]] {
+            let why = why(leaves).expect("no pair");
+            assert!(why.contains("the pair file has no entry"), "{why}");
+        }
+
+        let worker_is_first =
+            |leaf, tables| (leaf == 0 && tables > 140).then(|| "too large".into());
+        let of = |leaves: [_; 2]| {
+            let leaves = leaves.map(|rows| (rows, ZERO));
+            no_entries_for(&bits, &leaves, worker_is_first).unwrap()
+        };
+        assert_eq!(of([a, small]), Some("too large".into()));
+        assert_eq!(of([small, a]), None, "the coordinator's own");
+    }
+
+    /// ★ The rows the count gives a real statement's two leaves are the ones their proofs would have, bound to
+    /// that statement: its entries are found, and it is asked in the plan's own words.
+    #[test]
+    fn a_two_card_statement_is_looked_up_by_its_plan() {
+        if !with_the_vms_files("a_two_card_statement_is_looked_up_by_its_plan") {
+            return;
+        }
+        use super::super::designb_host::tests as designb;
+        let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = super::super::proof::block_base_options_under(&format.zf);
+        let statement = designb::listed_statement(elf, "KECCAK_RND:16:8").expect("a statement");
+        let map = designb::two_card_map(statement.groups.len()).expect("two leaves");
+        let view = statement.view();
+        let plan = cluster_plan_from(elf.into(), &opts, &format, view, None.into(), Some(&map));
+        let plan = plan.expect("a plan");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let too_large = |leaf, tables| {
+            seen.borrow_mut().push((leaf, tables));
+            None
+        };
+        assert_eq!(no_two_card_entries(&plan, too_large), Ok(None));
+        let bounds = cluster_bounds(&plan).unwrap();
+        for (leaf, tables) in seen.into_inner() {
+            let program = plan.leaf_program(leaf).expect("its program");
+            let made = levels::build_level_shape(
+                &super::super::wlfm::ProgramRows::of(&program),
+                level_rounds(&plan),
+                (LevelStop::DEFAULT, 1),
+                LastLevel::pinned(),
+                Some(bounds.leaves[leaf]),
+            );
+            let made = made.expect("the leaf its prover makes");
+            assert_eq!(made.artifacts.table_num_vars.len(), tables);
+        }
+    }
+
+    /// ★ What sends a block to one card: the coordinator's own finding, and a worker's range that passed a cap
+    /// of the whole block. A worker that failed, was refused or left is not that.
+    #[test]
+    fn only_a_cap_or_a_missing_entry_sends_a_block_to_one_card() {
+        use crate::Error;
+        let cap = format!("1025 groups — {} 1024", crate::block_whir::BLOCK_CAP);
+        let of_worker = Error::ClusterFailed(Some(0), format!("cluster TCP: {cap}"));
+        for yes in [Error::OneCard("a reason".into()), of_worker] {
+            assert!(one_card_reason(&yes).is_some(), "{yes}");
+        }
+        for no in [
+            Error::ClusterFailed(Some(0), "out of memory".into()),
+            Error::ClusterTransport("a block takes at most".into()),
+            Error::ClusterRefused("another build".into()),
+            Error::ClusterStalled(None, "no receipt".into()),
+            Error::Prover("a fault".into()),
+        ] {
+            assert!(one_card_reason(&no).is_none(), "{no}");
+        }
     }
 }

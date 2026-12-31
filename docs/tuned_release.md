@@ -168,7 +168,7 @@ the list. The list has the dense sizes below but for 20, whose wraps have a shap
 sizes give, since the pair file grows with the square of the shapes; and a coarse size each time the groups double, to
 512 groups, 468 M rows. No block and no program is behind an entry.
 
-**Two cards do not cover every block.** Two kinds of block have no entry, and have to be proved on one card:
+**Two cards do not cover every block.** Two kinds of block have no entry:
 
 - One with a leaf that no size has room for in every chip. The largest size has 468 M rows, but a leaf with fewer can be
   past it in one chip. The next size, and the largest run, are left out: they need a chain of five levels even beside the
@@ -178,8 +178,10 @@ sizes give, since the pair file grows with the square of the shapes; and a coars
   leaf of 468 M: (A, B), (B, A) and (B, B). They too need a fifth level. An entry would not help today: the two leaves have
   234 and 460 tables, and a worker's leaf may have 140.
 
-Both follow from the shapes of the two leaves, so a prover can know before it proves a leaf. One that looks for the entries
-only at the end proves the whole block, and the verifier refuses the proof for want of one.
+Both follow from the rows of the two leaves. The coordinator counts them beside the commitments, before a leaf is proved,
+looks the entries up as a verifier does, and proves such a block alone at the package's own compression. It does the same
+where a worker's leaf has too many tables, or where the block passes a cap only because it is cut in ranges. That one card
+can prove the largest of these blocks is not shown: nothing above an entry of 306 M rows has been.
 
 The list comes first, since the rule of the pair file names its digest:
 
