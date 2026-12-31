@@ -2248,11 +2248,6 @@ mod tests {
             callers("keyed_shape"),
             pairs(&[
                 ("lfm/cluster_levels.rs", "check_range_compression"),
-                // A test's, under a bundle that does not fit its plan's groups.
-                (
-                    "lfm/designb_host/verify.rs",
-                    "a_second_pass_decides_level_1s_refusal"
-                ),
                 ("lfm/levels.rs", "level1_shape"),
             ])
         );

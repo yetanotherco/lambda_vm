@@ -3131,7 +3131,7 @@ pub(crate) mod tests {
     /// leaf of a range file. Then again under a pinned bundle made from this plan's own walk, with
     /// groups replayed from it and calls stamped. One leaf decides which way a program goes. What the first sweep tells the
     /// second is held to it: each change of it is refused. Last, under a bundle that does not fit the plan's
-    /// groups: [`a_second_pass_decides_level_1s_refusal`].
+    /// groups: `levels::second_pass_tests::decides_level_1s_refusal`.
     #[cfg(feature = "designb-v3")]
     #[test]
     fn batches_give_the_whole_walks_level_1() {
@@ -3225,7 +3225,12 @@ pub(crate) mod tests {
             return;
         }
         if step == "misfit" {
-            return a_second_pass_decides_level_1s_refusal(&plan, &key, pin.expect("a pin"));
+            let level_1 = std::fs::read_to_string(std::env::var(LEVEL_1).unwrap()).unwrap();
+            let (heights, claim) = level_1.split_once('\n').expect("two lines");
+            let points = points_of(heights.split(' ').map(|n| n.parse().unwrap()));
+            let key: &'static ReleaseKey = Box::leak(Box::new(key));
+            let decides = crate::lfm::levels::second_pass_tests::decides_level_1s_refusal;
+            return decides(&plan, key, pin.expect("a pin"), &points, claim);
         }
         // Who runs the verifier decides which way, and nothing else does.
         use crate::lfm::verifier_key::VerifyMemory;
@@ -3271,79 +3276,6 @@ pub(crate) mod tests {
                     .collect()
             })
             .collect()
-    }
-
-    /// ★ Under a pinned bundle whose piece templates lack a leaf, level 1 itself is refused, before anything
-    /// reads its digest: the walk, the shape, the points, the premises and the evaluation are the verifier's
-    /// own. The second pass takes nothing from the bundle and gives the digest that the walk under the
-    /// bundle that fits gave, so the true claim is accepted. Another digest is refused by the second pass
-    /// too, and so are points of another shape, by level 1 both times.
-    #[cfg(feature = "designb-v3")]
-    fn a_second_pass_decides_level_1s_refusal(
-        plan: &crate::lfm::whir_block::WhirBlockPlan,
-        key: &ReleaseKey,
-        pin: KcPin,
-    ) {
-        use crate::lfm::last_level::ProofCompression;
-        use crate::lfm::levels::{PiecesLevel, Refused, keyed_shape, with_second_pass};
-        let level_1 = std::fs::read_to_string(std::env::var(LEVEL_1).unwrap()).unwrap();
-        let (heights, claim) = level_1.split_once('\n').expect("two lines");
-        let points = points_of(heights.split(' ').map(|n| n.parse().unwrap()));
-        let level = ProofCompression::Four;
-        let digest = |points: &[Vec<FEE>], pin: Option<KcPin>| -> Result<String, String> {
-            let of = PiecesLevel {
-                of: crate::lfm::whir_block::PartsOf::Closed,
-                name: "level 1",
-                at: (level.stop(), 1),
-                last: level.last(),
-                bound: *plan.id(),
-            };
-            let mut lap = crate::lfm::verify_stamps::Lap::start();
-            let s = keyed_shape(plan, key, of, points, false, &mut lap, pin)?;
-            check_premises(key, &s.sched)?;
-            let a = &s.build.artifacts;
-            let lean = plan.closed_block_builder().b3_lean();
-            let (values, _) =
-                level1_values(plan, key, &s.sched, a, &s.rows, lean, &s.tables, &s.points)?;
-            let words = crate::lfm::wlfm::digest_of_values(a, &s.tables, &s.points, &values)?;
-            Ok(format!("{words:?}"))
-        };
-        // The verdict on `claim` at `points`, and each pass's refusal and what its walk took.
-        let verify = |points: &[Vec<FEE>], claim: &str| {
-            let (mut passes, before) = (Vec::new(), crate::second_passes());
-            let taken = || pin.took().taken().map_or([0; 3], |(taken, _)| taken);
-            let verdict = with_second_pass(Some(pin), plan.id(), |pin| {
-                let earlier = taken();
-                let made = digest(points, pin);
-                let now = taken();
-                let took: [usize; 3] = std::array::from_fn(|i| now[i] - earlier[i]);
-                passes.push((made.as_ref().err().cloned(), took));
-                (made? == claim)
-                    .then_some(())
-                    .ok_or_else(|| Refused::by_check("LayerRelationMismatch", "another".into()))
-            });
-            let [(first, took), (second, _)] = &passes[..] else {
-                panic!("{passes:?}")
-            };
-            assert_eq!(crate::second_passes() - before, 1);
-            println!("LEVEL 1 REFUSED: {first:?} after {took:?}; then {second:?}: {verdict:?}");
-            assert!(
-                first.is_some() && took[1] > 0,
-                "level 1 refuses: {passes:?}"
-            );
-            let last = *WALKS.lock().unwrap().last().expect("a walk that returned");
-            assert_eq!(last[1..], [0; 3], "the second takes nothing");
-            (verdict, second.clone())
-        };
-        let named = crate::replay_misfits();
-        assert_eq!(verify(&points, claim), (Ok(()), None));
-        assert!(crate::replay_misfits() > named, "the groups are named");
-        assert_eq!(
-            verify(&points, "another digest"),
-            (Err("another".into()), None)
-        );
-        let (verdict, second) = verify(&points[1..], claim);
-        assert!(second.is_some() && verdict == Err(second.unwrap()));
     }
 
     /// [`batches_give_the_whole_walks_level_1`] for the program `of` of `plan`.

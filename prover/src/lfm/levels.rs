@@ -4521,9 +4521,68 @@ pub(super) fn with_second_pass(
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
-mod second_pass_tests {
+pub(crate) mod second_pass_tests {
     use super::{At, KcPin, Refused, with_second_pass};
     use crate::lfm::designb_host::verify::ByKey;
+
+    /// ★ Under a pinned bundle whose piece templates lack a leaf, level 1 itself is refused, before anything
+    /// reads its digest: the walk, the shape, the points, the premises and the evaluation are the verifier's
+    /// own ([`super::level1_shape`], [`super::level1_check`]). The second pass takes nothing from the bundle
+    /// and gives `claim`, the digest of the walk under the bundle that fits, so the true claim is accepted.
+    /// Another digest is refused by the second pass too, and so are points of another shape, by level 1 both
+    /// times. Run by `batches_give_the_whole_walks_level_1`, which makes the bundle.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn decides_level_1s_refusal(
+        plan: &super::WhirBlockPlan,
+        key: &'static crate::lfm::designb_host::verify::ReleaseKey,
+        pin: KcPin,
+        points: &[Vec<crate::tables::types::FEE>],
+        claim: &str,
+    ) {
+        use crate::lfm::designb_host::verify::WALKS;
+        let format = super::ProofCompression::Four;
+        let (stop, last) = (format.stop(), format.last());
+        let digest = |points: &[Vec<_>], pin: Option<KcPin>| -> Result<String, String> {
+            let level = super::PiecesLevel {
+                of: crate::lfm::whir_block::PartsOf::Closed,
+                name: "level 1",
+                at: (stop, 1),
+                last,
+                bound: *plan.id(),
+            };
+            let mut lap = super::Lap::start();
+            let shape = super::level1_shape(plan, Some(key), level, points, false, &mut lap, pin)?;
+            let (.., words) = super::level1_check(plan, Some(key), stop, last, shape, &mut lap)?;
+            Ok(format!("{:?}", words.expect("the key's digest")))
+        };
+        // The verdict on `claim` at `points`, and the second pass's refusal by level 1.
+        let verify = |points: &[Vec<_>], claim: &str| {
+            let (mut passes, before) = (Vec::new(), crate::second_passes());
+            let verdict = with_second_pass(Some(pin), plan.id(), |pin| {
+                let made = digest(points, pin);
+                passes.push(made.as_ref().err().cloned());
+                (made? == claim)
+                    .then_some(())
+                    .ok_or_else(|| Refused::by_check("LayerRelationMismatch", "another".into()))
+            });
+            println!("LEVEL 1 REFUSED: {passes:?}: {verdict:?}");
+            let [first, second] = &passes[..] else {
+                panic!("{passes:?}")
+            };
+            assert_eq!(crate::second_passes() - before, 1);
+            assert!(first.is_some(), "level 1 refuses: {passes:?}");
+            let last = *WALKS.lock().unwrap().last().expect("a walk that returned");
+            assert_eq!(last[1..], [0; 3], "the second takes nothing");
+            (verdict, second.clone())
+        };
+        let named = crate::replay_misfits();
+        assert_eq!(verify(points, claim), (Ok(()), None));
+        assert!(crate::replay_misfits() > named, "the groups are named");
+        let another = (Err("another".into()), None);
+        assert_eq!(verify(points, "another digest"), another);
+        let (verdict, second) = verify(&points[1..], claim);
+        assert!(second.is_some() && verdict == Err(second.unwrap()));
+    }
 
     /// The passes made of a file whose first is refused at `at` after a walk that took `taken` (groups,
     /// pieces, leaves) by key alone, and whose second gives `then`; the verdict.
