@@ -292,6 +292,16 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     made.own_bodies
                 );
             }
+            match made.two_cards {
+                Some(two) => println!(
+                    "Two cards: {} sizes of a card's level 1 and {} pairs of them, the VM's own. A proof \
+                     made on two cards has compression {}, one made on one card {compression}",
+                    two.sizes, two.pairs, two.compression
+                ),
+                None => println!(
+                    "One card only: the VM's files for two cards are for another chain setting"
+                ),
+            }
             if compression == ProofCompression::One {
                 println!(
                     "Compression 1 proves small runs only: its final proof holds one chain, and a run that \
@@ -344,6 +354,13 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     "Its tier file ({} entries) is the VM's own, the one in this program's source, and was \
                      not derived again: `--derive-tiers` does it",
                     held.tiers
+                );
+            }
+            if let Some(two) = held.two_cards {
+                println!(
+                    "Its files for two cards ({} sizes, {} pairs) are the VM's own too, and were not derived \
+                     again: `--derive-tiers` is for the one-card file alone",
+                    two.sizes, two.pairs
                 );
             }
             if shared.is_some() {

@@ -109,7 +109,7 @@ pub(crate) fn hold_program(key: &VerifierKey) -> Result<(), String> {
 }
 
 /// The profiles a tier file can be built for.
-const PROFILES: [ProofCompression; 6] = [
+pub(super) const PROFILES: [ProofCompression; 6] = [
     ProofCompression::One,
     ProofCompression::Two,
     ProofCompression::Three,
@@ -223,7 +223,7 @@ fn rule_from_the_difference(rule: &[u8], other: &[u8]) -> String {
 }
 
 /// The most machines a range tier file is looked up for, to name the count it was built for.
-const MOST_MACHINES: usize = 16;
+pub(super) const MOST_MACHINES: usize = 16;
 
 /// Parses the header of the release macros given, if any: a file cut short stops a process at its
 /// start, not at its first block.

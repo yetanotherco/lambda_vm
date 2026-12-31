@@ -27,6 +27,7 @@ fn a_package_is_made_proved_and_verified() {
             "prove shared" => prove(&dir),
             "verify shared" => verify(&dir, "shared.pkg"),
             "verify" => verify(&dir, "guest.pkg"),
+            "verify without the two-card files" => verify_without_two_cards(&dir),
             "import" => import_it(&dir),
             "import a library that does not fit" => import_unfit(&dir),
             "verify the import" => verify(&dir, "imported.pkg"),
@@ -47,6 +48,7 @@ fn a_package_is_made_proved_and_verified() {
         "prove shared",
         "verify shared",
         "verify",
+        "verify without the two-card files",
         "import a library that does not fit",
         "import",
         "verify the import",
@@ -234,6 +236,22 @@ fn prove(dir: &Path) {
     assert_eq!(format!("{counted:?}"), format!("{:?}", file.statement));
     let proof = file.to_published_bytes(level).unwrap();
     write(&dir.join("proof"), &proof).unwrap();
+}
+
+/// A one-card proof verifies under a key that pins a file for two cards, with neither of the two files
+/// there: only a range proof reads them.
+fn verify_without_two_cards(dir: &Path) {
+    let (made, bare) = (dir.join("guest.pkg"), dir.join("bare.pkg"));
+    std::fs::create_dir_all(bare.join("files")).unwrap();
+    for file in std::fs::read_dir(made.join("files")).unwrap().flatten() {
+        std::fs::copy(file.path(), bare.join("files").join(file.file_name())).unwrap();
+    }
+    std::fs::copy(made.join("guest.elf"), bare.join("guest.elf")).unwrap();
+    let mut key = ProgramKey::from_bytes(&read(&made.join("program.key")).unwrap()).unwrap();
+    key.key = key.key.with_designb_range_tiers([7; 32]);
+    write(&bare.join("program.key"), &key.to_bytes()).unwrap();
+    assert!(!bare.join("files").join(NAMES[RANGE_TIERS]).exists());
+    verify(dir, "bare.pkg");
 }
 
 /// Verifies the proof under `package`, then every output and slot that is not the proof's.

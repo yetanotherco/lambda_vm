@@ -163,7 +163,8 @@ files, at compression 3 only, pinned in `ladder.rs` beside the others:
 | `two-cards-3.list` | each size of a leaf | 745 | 333,445 | `4d4d18a52b61fec6d6267144082a07f0aad8fb6350adadf0497252bb5ba5ff55` |
 | `two-cards-3.pairs` | each ordered pair of the list's 49 wrap shapes | 2,398 | 1,293,779 | `085eb606469a785ac0d2fc8d069c88929c9c2253a315ce8352840d69dc6a0657` |
 
-No command reads them yet. The list has the dense sizes below but for 20, whose wraps have a shape that at most two
+`program-key` puts both in every package, whatever its one-card compression, and its key pins the pair file, whose rule names
+the list. The list has the dense sizes below but for 20, whose wraps have a shape that at most two
 sizes give, since the pair file grows with the square of the shapes; and a coarse size each time the groups double, to
 512 groups, 468 M rows. No block and no program is behind an entry.
 
@@ -195,7 +196,7 @@ For a pair it leaves out the tool says `LEFT OUT`, writes no file and ends with 
 On a machine with 16 cores, 32 threads and 125 GB the list took about 9 hours of processor time, with up to 32 GB for
 the largest entry, and the pairs 55, with up to 16 GB: about two and a half hours in all.
 
-**The derivation on another machine is still owed for these two files.** Nothing may read them before it gives the same
+**The derivation on another machine is still owed for these two files.** No release may take them before it gives the same
 bytes. CI checks the identity every entry states, and builds five again: the smallest wrap, the middle one, the smallest
 join that ends at level 3 and at level 4, and a join of two shapes, one of them among the largest.
 

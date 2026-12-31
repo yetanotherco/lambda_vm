@@ -330,13 +330,20 @@ const TWO_CARDS: TwoCardFiles = TwoCardFiles {
 #[cfg(test)]
 const TWO_CARD_LEFT_OUT: usize = 3;
 
-/// The VM's own list and pair file for `compression` in this build: `None` for one it has none for, and
-/// where [`file`] has none.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn two_card_files(
-    compression: ProofCompression,
-) -> Result<Option<[&'static [u8]; 2]>, String> {
-    if compression != ProofCompression::Three || !is_for_this_build() {
+/// The bytes of the VM's own list and pair file.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) struct TwoCardBytes {
+    pub(crate) list: &'static [u8],
+    pub(crate) pairs: &'static [u8],
+}
+
+/// The VM's own list and pair file in this build, `None` where [`file`] has none: the one way to their
+/// bytes. They serve a package of any one-card compression: a proof made on two cards has the pair file's
+/// ([`TierFile::range_compression`]).
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn two_card_files() -> Result<Option<TwoCardBytes>, String> {
+    if !is_for_this_build() {
         return Ok(None);
     }
     let TwoCardFiles { list, pairs } = TWO_CARDS;
@@ -344,7 +351,10 @@ pub(crate) fn two_card_files(
         .iter()
         .all(|(b, pin)| TierFile::digest(b) == *pin)
     {
-        true => Ok(Some([list.0, pairs.0])),
+        true => Ok(Some(TwoCardBytes {
+            list: list.0,
+            pairs: pairs.0,
+        })),
         false => {
             Err("the VM's own two-card files are not the ones this source pins: refused".into())
         }
@@ -749,10 +759,11 @@ fn the_two_card_files_are_this_sources() {
     use super::cluster_levels::{WList, w_pair_key};
     use super::designb_tier::{TierEntry, tier_bytes, tier_rows};
     use super::whir_block::lean_plan::TwoCardBuilder;
-    let files = two_card_files(ProofCompression::Three);
-    let [list, pairs] = files.expect("the pinned files").expect("this build's");
-    let list = WList::from_bytes(list).expect("a list");
-    let pairs = TierFile::from_bytes(pairs).expect("a pair file");
+    let files = two_card_files().expect("the pinned files");
+    let files = files.expect("this build's");
+    let list = WList::from_bytes(files.list).expect("a list");
+    let pairs = TierFile::from_bytes(files.pairs).expect("a pair file");
+    assert_eq!(pairs.range_compression(), Ok(ProofCompression::Three));
     let builder = TwoCardBuilder::new().expect("the sizes");
 
     let mut sizes = std::collections::BTreeMap::new();
@@ -830,4 +841,24 @@ fn the_two_card_files_are_this_sources() {
         again.as_ref() == of_pair(pair),
         "a pair of two shapes: make the pair file again"
     );
+}
+
+/// ★ The plan bits the two-card files are made under are those of a two-card statement's plan, whatever the
+/// statement: the pair file's rule states them, and a verifier compares them with its plan's.
+#[cfg(all(test, feature = "designb-v3", not(feature = "blake2b-320")))]
+#[test]
+fn a_two_card_plans_bits_are_the_formats() {
+    use super::cluster_levels::{WPlanBits, cluster_plan_from};
+    use super::designb_host::tests as designb;
+    let elf: &[u8] = include_bytes!("testdata/basic-program.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    for spec in ["KECCAK_RND:16:8", "ECDAS:17:32,COPY_W:20:4"] {
+        let statement = designb::listed_statement(elf, spec).expect("a statement");
+        let map = designb::two_card_map(statement.groups.len()).expect("two leaves");
+        let view = statement.view();
+        let plan = cluster_plan_from(elf.into(), &opts, &format, view, None.into(), Some(&map));
+        let plan = plan.expect("a plan");
+        assert_eq!(WPlanBits::of(&plan), WPlanBits::of_format(), "{spec}");
+    }
 }
