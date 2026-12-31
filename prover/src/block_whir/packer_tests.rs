@@ -224,11 +224,11 @@ fn the_packer_hands_phase_a_its_groups_in_order() {
 }
 
 /// ★ The packer takes the packing that the memory forecast priced. At the first table of the rest a
-/// run whose call tables ask for 193 slot groups leaves the slot plan, and one of 192 stays. A packer
-/// that stayed all the same is refused at its flush, by the refusal that packs the run again.
+/// run whose call tables ask for 129 slot groups leaves the slot plan, and one of 128 stays. A packer
+/// that stayed all the same is refused at its flush, in words of its own that pack the run again.
 #[test]
 fn the_packer_is_held_to_the_choice_the_forecast_made() {
-    use super::{GROUP_CAP_REFUSAL, SlotBuf, slot_plan};
+    use super::{GROUP_CAP_REFUSAL, LOST_CHOICE_REFUSAL, SlotBuf, slot_plan};
     use crate::call_tables::CallTable;
     let opts = ProofOptions::default_test_options();
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
@@ -245,10 +245,10 @@ fn the_packer_is_held_to_the_choice_the_forecast_made() {
     let cap = StackVars::new(27).expect("a valid stack");
     let mut counts = no_tables();
     (counts.cpu, counts.lt) = (1, 1);
-    for (schedules, leaves) in [(82, false), (83, true)] {
+    for (schedules, leaves) in [(58, false), (59, true)] {
         let calls = [
             [CallTable::Sha256.id(), 1],
-            [CallTable::Sha256Round.id(), 110],
+            [CallTable::Sha256Round.id(), 70],
             [CallTable::Sha256Schedule.id(), schedules],
             [CallTable::Sha256K.id(), 1],
         ];
@@ -323,12 +323,16 @@ fn the_packer_is_held_to_the_choice_the_forecast_made() {
             match packer.flush_slots() {
                 Err(why) if leaves && lost => {
                     let why = why.to_string();
-                    assert!(why.contains("192 slot groups"), "{why}");
-                    assert!(why.contains(GROUP_CAP_REFUSAL), "packed again: {why}");
+                    assert!(why.contains(LOST_CHOICE_REFUSAL), "{why}");
+                    assert!(why.contains("more than 128 groups"), "{why}");
+                    assert!(!why.contains(GROUP_CAP_REFUSAL), "in its own words: {why}");
                 }
                 flushed => {
                     assert!(!(leaves && lost), "not held to the choice");
                     flushed.expect("flushed");
+                    // The table left either packing in a group of its own.
+                    assert_eq!(packer.group_keys.len(), 1);
+                    assert!(matches!(packer.group_keys[0][..], [Key::Air(i)] if i == lt));
                 }
             }
         }

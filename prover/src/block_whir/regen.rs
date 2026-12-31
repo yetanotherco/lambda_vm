@@ -485,10 +485,14 @@ const FIRST_HELD: [&str; 4] = ["BN254", "ECREC_W", "JUMPDEST", "KECCAK_W"];
 /// of 1 KiB, 1,474 and 1,556 of these tables in 56 groups. Level 1 walks their groups in
 /// 15.1 k instructions a table; 17 k holds it with no help from the other kinds' lines.
 /// The held columns (13.6 to 13.8 MiB) and the finish (3.3 to 4.6 MiB) are what the other
-/// kinds' lines leave of the readings: read them again when those lines change. The other
-/// kinds keep their line, which is a slot group's.
-const ORDINARY_COSTS: [(&str, u64, u64, u64); 2] =
-    [("SHA256_ROUND", 14, 17, 5), ("SHA256_SCHEDULE", 14, 17, 5)];
+/// kinds' lines leave of the readings: read them again when those lines change. A BSWAP64
+/// table took at most 10 k instructions on a block of 60 M gas of PUSH32, which has 144 of
+/// them: an ordinary group takes 102. The other kinds keep their line, a slot group's.
+const ORDINARY_COSTS: [(&str, u64, u64, u64); 3] = [
+    ("SHA256_ROUND", 14, 17, 5),
+    ("SHA256_SCHEDULE", 14, 17, 5),
+    ("BSWAP64", 31, 12, 18),
+];
 
 /// The cost of a kind no run measured, or without a line in [`TABLE_COSTS`]
 /// (the tests refuse one): the most a measured call kind takes of each.
@@ -1807,14 +1811,14 @@ fn a_header_is_forecast_on_the_packing_its_run_is_proved_in() {
 }
 
 /// ★ The packer and the forecast take the same packing, on both sides of the threshold: a run of
-/// 191 or 192 groups by the replay stays in the slot plan, one of 193 leaves it. The packer reads
+/// 127 or 128 groups by the replay stays in the slot plan, one of 129 leaves it. The packer reads
 /// its tables' AIRs, the forecast the header.
 #[test]
 fn the_packer_and_the_forecast_leave_the_slot_plan_together() {
     use super::SlotPacking::{Ordinary, Plan};
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let program = Elf::load(&elf).expect("the ELF loads");
-    for (rounds, schedules, leaves) in [(110, 81, false), (110, 82, false), (110, 83, true)] {
+    for (rounds, schedules, leaves) in [(70, 57, false), (70, 58, false), (70, 59, true)] {
         let tables = format!(
             "CPU 7, KECCAK_RND 20, LT 2, MUL 9, DVRM 9, ECDAS 2, SHA256 1, SHA256_ROUND {rounds}, SHA256_SCHEDULE {schedules}, SHA256_K 1"
         );

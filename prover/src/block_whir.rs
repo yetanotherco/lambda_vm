@@ -118,7 +118,12 @@ fn skip_group_cap_choice(_deviations: &Deviations) -> bool {
 /// The packer's group-cap refusal, as its message words it ([`Packer::send`], `PackPlan::closed`).
 pub(crate) const GROUP_CAP_REFUSAL: &str = "groups; this one reached";
 
-/// The refusal of a slot plan that the run's call tables leave ([`slot_plan::leaves_slots`]).
+/// The packer's refusal of its own slot plan where the run should have left it
+/// ([`Packer::held_to_the_choice`]), as its message words it.
+pub(crate) const LOST_CHOICE_REFUSAL: &str = "the packer stayed in the slot plan";
+
+/// The refusal of a slot plan that the run's call tables leave ([`slot_plan::leaves_slots`]), where
+/// the plan alone is counted.
 fn call_groups_refusal() -> Error {
     Error::InvalidTableCounts(format!(
         "a block takes at most {} slot {GROUP_CAP_REFUSAL} more by its call tables",
@@ -4953,10 +4958,21 @@ fn prove_block_whir_body(
     let proof = match prove(&mut stamps, SlotPacking::Plan) {
         // The group-cap retry ([`SlotPacking::Ordinary`]): the slot plan passed the cap, the
         // ordinary packing may not. A slow path for rare blocks; a block that fits is untouched.
-        Err(e) if ROUTE2_SLOT_GROUPS && e.to_string().contains(GROUP_CAP_REFUSAL) => {
+        Err(e)
+            if ROUTE2_SLOT_GROUPS
+                && [GROUP_CAP_REFUSAL, LOST_CHOICE_REFUSAL]
+                    .iter()
+                    .any(|refusal| e.to_string().contains(refusal)) =>
+        {
+            let lost = e.to_string().contains(LOST_CHOICE_REFUSAL);
             eprintln!(
-                "ROUTE2 SLOT FALLBACK: the slot plan passed the group cap ({e}); proving again \
-                 with the ordinary packing (the slot plan's page group kept)"
+                "ROUTE2 SLOT FALLBACK: {} ({e}); proving again with the ordinary packing (the slot \
+                 plan's page group kept)",
+                if lost {
+                    "the packer lost the choice of the packing, a fault of this prover"
+                } else {
+                    "the slot plan passed the group cap"
+                }
             );
             stamps = BlockStamps::default();
             prove(&mut stamps, SlotPacking::Ordinary)?
@@ -6480,15 +6496,19 @@ impl<'a> Packer<'a, '_> {
 
     /// The memory forecast prices a run whose call tables leave the slot plan as packed the
     /// ordinary way, so one that stayed in it is refused: it would take a level 1 of hundreds of
-    /// groups more than it was admitted with. The refusal is the group cap's, which the prove
-    /// answers by packing the run again the ordinary way.
+    /// groups more than it was admitted with. The prove answers by packing the run again the
+    /// ordinary way, as past the group cap, and says why.
     fn held_to_the_choice(&self) -> Result<(), Error> {
         let slot = self.slot.as_ref().filter(|slot| !slot.ordinary);
         let Some(airs) = slot.and_then(|slot| slot.run_airs.get()) else {
             return Ok(());
         };
         if slot_plan::names_leave_slots(airs.air_refs().iter().map(|air| air.name())) {
-            return Err(call_groups_refusal());
+            return Err(Error::Prover(format!(
+                "{LOST_CHOICE_REFUSAL} with more than {} groups of call tables, which the memory \
+                 forecast priced in the ordinary packing: refused",
+                slot_plan::MOST_CALL_GROUPS
+            )));
         }
         Ok(())
     }
@@ -6501,6 +6521,11 @@ impl<'a> Packer<'a, '_> {
         }
         self.drain_slots(true)?;
         self.held_to_the_choice()?;
+        // A table the drain gave to the ordinary packing is in the main open group.
+        if !self.open_keys.is_empty() {
+            self.open_shapes.clear();
+            self.close()?;
+        }
         let slot = self.slot.as_mut().expect("slot packing");
         let at = self.start.elapsed().as_secs_f64();
         let open_at_last = slot.stream.open_groups();
