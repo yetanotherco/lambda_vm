@@ -1258,6 +1258,22 @@ fn plan(kept: &Kept, specs: &[Spec]) -> Result<Plan, String> {
             }
         }
     });
+    // What a design with a fixed program would still do for a block: a row's
+    // line is its routine's first line plus its place, its frame the call's.
+    let t3 = Instant::now();
+    segs.par_iter().for_each(|seg| {
+        let first = seg.line0 + seg.imports.len() as u32;
+        for (j, &(c, row)) in seg.rows.iter().enumerate() {
+            let plan = chips[c as usize].as_ref().expect("a chip");
+            plan.line[row as usize].store(first + j as u32, Relaxed);
+            plan.frame[row as usize].store(seg.frame, Relaxed);
+        }
+    });
+    eprintln!(
+        "J1 LINES AND FRAMES ALONE: {:.4}s on {} threads",
+        t3.elapsed().as_secs_f64(),
+        rayon::current_num_threads()
+    );
     if wrong.load(Relaxed) != 0 {
         return Err(format!(
             "J1: {} write counts are not the reads",
@@ -1401,6 +1417,7 @@ fn covered<'a>(
     let refs = airs.air_refs();
     let mut own: Vec<AirRef<'a>> = Vec::new();
     let mut tables: Vec<ArmTable> = Vec::new();
+    let mut two_columns = 0f64;
     for (t, air) in refs.iter().enumerate() {
         let log = kept.artifacts.table_num_vars[t] as usize;
         let Some(c) = chip_of_table(air.name()) else {
@@ -1445,8 +1462,11 @@ fn covered<'a>(
                 kept.artifacts.evaluated[t][col].evals().to_vec()
             })
             .collect();
-        columns.push(from(&cp.line));
-        columns.push(from(&cp.frame));
+        let t2 = Instant::now();
+        let two: Vec<Vec<FE>> = [&cp.line, &cp.frame].into_par_iter().map(|v| from(v)).collect();
+        std::hint::black_box(narrow(&two)?);
+        two_columns += t2.elapsed().as_secs_f64();
+        columns.extend(two);
         if spec.real.is_empty() {
             let mut flag = vec![FE::one(); real];
             flag.resize(rows, FE::zero());
@@ -1671,7 +1691,10 @@ fn covered<'a>(
         });
         at += rows_in;
     }
-    eprintln!("J1 COVERED BUILT: {:.2}s", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "J1 COVERED BUILT: {:.2}s, the line and frame columns alone {two_columns:.3}s",
+        t0.elapsed().as_secs_f64()
+    );
     Ok(Arm {
         airs: own,
         tables,
@@ -1981,6 +2004,30 @@ pub fn run_kept() -> Result<(), String> {
         return Ok(());
     }
     let specs = specs();
+    for spec in &specs {
+        let distinct = |sends: bool| {
+            let mut seen: Vec<Vec<(i64, usize)>> = Vec::new();
+            for i in spec.inter.iter().filter(|i| i.is_sender == sends) {
+                let t = terms_of(&i.multiplicity);
+                if !seen.contains(&t) {
+                    seen.push(t);
+                }
+            }
+            seen
+        };
+        let gates = spec.gates();
+        let held = |c: &[Vec<(i64, usize)>]| c.iter().filter(|t| gates.contains(t)).count();
+        let (send, receive) = (distinct(true), distinct(false));
+        eprintln!(
+            "J1 GATES {}: {} gates, the row's flag and {} of {} send counts, {} of {} receive counts",
+            spec.name,
+            gates.len(),
+            held(&send),
+            send.len(),
+            held(&receive),
+            receive.len()
+        );
+    }
     let plan = plan(kept, &specs)?;
     let cov = covered(kept, &airs, &specs, &plan)?;
     let all = frame(kept, &cov, true)?;

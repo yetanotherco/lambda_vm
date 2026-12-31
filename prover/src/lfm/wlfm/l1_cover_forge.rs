@@ -1,4 +1,4 @@
-//! J-1's five forgeries: covered traces changed so that memory, fetches and
+//! J-1's eight forgeries: covered traces changed so that memory, fetches and
 //! counts still close wherever the forger can make them, judged by the
 //! unchanged prover and verifier. Each prints which buses its own edits leave
 //! open and how many gates they break, so that what refuses it is known.
@@ -401,11 +401,12 @@ pub(super) fn run(
 
     // 4. A padding row writes a cell in its writer's place.
     let mut e = fresh();
-    let pad = |c: usize| {
+    let pad_at = |c: usize, k: usize| {
         let real = plan.chips[c].as_ref().expect("a chip").real;
-        let (t, r) = probe.at(c, real, false);
+        let (t, r) = probe.at(c, real + k, false);
         (r < 1 << cov.tables[t].log).then_some((t, r))
     };
+    let pad = |c: usize| pad_at(c, 0);
     let c4 = [chip::XALU, chip::BALU]
         .into_iter()
         .find(|&c| pad(c).is_some())
@@ -437,6 +438,94 @@ pub(super) fn run(
     e.bump(addr, -1);
     judge(kept, cov, f, &e, "a count on a padding row");
 
+    // 6. A padding ALU row that writes through its third operand: ADD = 1 and
+    // MULADD = -1 leave the flag 0 and receive that operand -1 times. With
+    // a = c = out and b = 0 the chip's own constraints hold.
+    let mut e = fresh();
+    let minus = P - 1;
+    let mut forged = vec![0u64; cells.len()];
+    let operand = spec.w + spec.extra();
+    for lane in 0..lanes {
+        let v = cells[operand + 3 * lanes + lane];
+        forged[operand + lane] = v;
+        forged[operand + 2 * lanes + lane] = v;
+        forged[operand + 3 * lanes + lane] = v;
+    }
+    let (add, muladd, c_addr) = match c4 {
+        chip::XALU => (
+            layout::xalu::SEL_ADD,
+            layout::xalu::SEL_MULADD,
+            layout::xalu::C_ADDR,
+        ),
+        _ => (
+            layout::balu::SEL_ADD,
+            layout::balu::SEL_MULADD,
+            layout::balu::C_ADDR,
+        ),
+    };
+    forged[add] = 1;
+    forged[muladd] = minus;
+    forged[c_addr] = addr;
+    e.replace(pad(c4).expect("found above"), forged);
+    e.bump(addr, -1);
+    judge(
+        kept,
+        cov,
+        f,
+        &e,
+        "a padding ALU row with ADD = 1, MULADD = -1",
+    );
+
+    // 7. A padding hash head that writes BLAKE3's IV words where it likes:
+    // IVF = 1 and MU = 0 receive the chaining value -1 times (the chip then
+    // forces its value to the IV). A second padding head reads them back, so
+    // that every bus closes and the gate alone is left.
+    let heads = (pad_at(chip::B3L, 0), pad_at(chip::B3L, 1));
+    let head = blake3_head(probe.spec(chip::B3L));
+    if let (Some(first), Some(second)) = heads {
+        let mut e = fresh();
+        for (at, ivf) in [(first, 1), (second, minus)] {
+            e.replace(at, head.iv_row(ivf, [addr, addr + 1]));
+        }
+        judge(
+            kept,
+            cov,
+            f,
+            &e,
+            "a padding hash head with MU = 0, IVF = 1",
+        );
+
+        // 8. The same through the block: MFELTS = -1 writes any two words.
+        let mut e = fresh();
+        let mut victims = (0..len)
+            .filter(|&j| plan.segs[b].rows[j].0 as usize == c4)
+            .filter_map(|j| {
+                let (_, _, cells) = probe.line(b, j);
+                (cells[count] > 0).then(|| {
+                    let mut word = [0u64; 4];
+                    let out = spec.w + spec.extra() + 3 * lanes;
+                    word[..lanes].copy_from_slice(&cells[out..out + lanes]);
+                    (cells[spec.frame()] + cells[addr_col], word)
+                })
+            });
+        let (x, y) = victims
+            .next()
+            .zip(victims.next())
+            .ok_or("J1: no two written cells")?;
+        e.replace(first, head.felts_row(minus, [x, y]));
+        e.bump(x.0, -1);
+        e.bump(y.0, -1);
+        judge(
+            kept,
+            cov,
+            f,
+            &e,
+            "a padding hash head with MU = 0, MFELTS = -1",
+        );
+    } else {
+        eprintln!("J1 FORGERY padding hash heads: NOT RUN (no two padding rows)");
+    }
+
     // 5. A base-field line run by the extension chip.
     match (idle_of(chip::BALU), pad(chip::XALU)) {
         (Some(j), Some(at)) => {
@@ -461,6 +550,65 @@ pub(super) fn run(
         ),
     }
     Ok(())
+}
+
+/// Forged rows of the hash head, over its covered columns.
+struct Head<'k>(&'k Spec);
+
+fn blake3_head(spec: &Spec) -> Head<'_> {
+    Head(spec)
+}
+
+impl Head<'_> {
+    fn put(&self, row: &mut [u64], col: usize, v: u64) {
+        row[self.0.moved(col)] = v;
+    }
+
+    /// A row whose chaining value is BLAKE3's IV at `at`, with `IVF = ivf`.
+    fn iv_row(&self, ivf: u64, at: [u64; 2]) -> Vec<u64> {
+        use blake3_lean::head as h;
+        let mut row = vec![0u64; self.0.width + self.0.extra()];
+        self.put(&mut row, h::IVF, ivf);
+        for (w, a) in at.into_iter().enumerate() {
+            self.put(&mut row, h::HADDR + w, a);
+        }
+        for (i, iv) in crate::lfm::blake3::BLAKE3_IV.into_iter().enumerate() {
+            let iv = iv as u64;
+            if i < 4 {
+                self.put(&mut row, h::HL + 2 * i, iv & 0xffff);
+                self.put(&mut row, h::HL + 2 * i + 1, iv >> 16);
+            } else {
+                for k in 0..4 {
+                    self.put(&mut row, h::HB + 4 * (i - 4) + k, (iv >> (8 * k)) & 0xff);
+                }
+            }
+        }
+        row
+    }
+
+    /// A row whose block is two words of field elements, with `MFELTS = mode`.
+    fn felts_row(&self, mode: u64, words: [(u64, [u64; 4]); 2]) -> Vec<u64> {
+        use blake3_lean::head as h;
+        let mut row = vec![0u64; self.0.width + self.0.extra()];
+        self.put(&mut row, h::MFELTS, mode);
+        for (w, (addr, felts)) in words.into_iter().enumerate() {
+            self.put(&mut row, h::MADDR + w, addr);
+            for (l, v) in felts.into_iter().enumerate() {
+                let f = 4 * w + l;
+                for (k, byte) in v.to_be_bytes().into_iter().enumerate() {
+                    self.put(&mut row, h::MB + 8 * f + k, u64::from(byte));
+                }
+                let gap = 0xFFFF_FFFF - (v >> 32);
+                if gap == 0 {
+                    self.put(&mut row, h::CZ + f, 1);
+                } else {
+                    let inv = FE::from(gap).inv().expect("not zero");
+                    self.put(&mut row, h::CG + f, canon(&inv));
+                }
+            }
+        }
+        row
+    }
 }
 
 fn judge(kept: &Kept, cov: &Arm<'_>, f: &Frame, e: &Edits<'_>, what: &str) {
