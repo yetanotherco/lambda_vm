@@ -130,7 +130,23 @@ pub(crate) fn counted_statement(
     program: &Elf,
     input: Vec<u8>,
 ) -> Result<crate::block_whir::OwnedBlockStatement, Error> {
-    Ok(count_layout(program, input, crate::block_whir::ROUTE2_SLOT_GROUPS)?.1)
+    Ok(counted_block(program, input)?.1)
+}
+
+/// [`counted_statement`] with the count's own table (cycles, rows, calls).
+#[cfg_attr(
+    not(all(
+        feature = "parallel",
+        feature = "designb-v3",
+        not(feature = "blake2b-320")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn counted_block(
+    program: &Elf,
+    input: Vec<u8>,
+) -> Result<(EstimateLayout, crate::block_whir::OwnedBlockStatement), Error> {
+    count_layout(program, input, crate::block_whir::ROUTE2_SLOT_GROUPS)
 }
 
 /// [`estimate_layout`]'s count with the tables grouped by the slot plan (`slots`) or in order.

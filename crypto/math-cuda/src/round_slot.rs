@@ -304,7 +304,7 @@ impl MappedSlot {
 impl Drop for MappedSlot {
     fn drop(&mut self) {
         // Every launch that writes this slot is on this stream.
-        let _ = self.stream.synchronize();
+        crate::device::wait_until_idle(&self.stream);
         if let Ok(mut free) = FREE
             .cell(self.place.card)
             .get_or_init(Mutex::default)

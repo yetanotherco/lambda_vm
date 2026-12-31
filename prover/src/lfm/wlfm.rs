@@ -4016,7 +4016,7 @@ pub(crate) fn derive_digest_words(
 
 /// Heights of the digested tables in each group. A shifted factor would
 /// require its own reduced point and cannot use the group-point encoding.
-fn group_point_shape(a: &WlfmArtifacts) -> Result<Vec<Vec<usize>>, String> {
+pub(crate) fn group_point_shape(a: &WlfmArtifacts) -> Result<Vec<Vec<usize>>, String> {
     check_digested_binding(a)?;
     let airs = a.airs();
     let shapes = a.shapes(&airs);

@@ -37,8 +37,8 @@ pub enum ProgramCommand {
 
     /// Make a program's package from its ELF: its key, its ELF and its tier entries
     ///
-    /// The program is run on each input (the empty one if none is given) to size its entries; nothing
-    /// is proved. A proof whose shape no entry covers is refused by name.
+    /// The entries are the VM's own, the same for every program, up to the largest run it can prove.
+    /// Nothing is proved.
     ProgramKey {
         /// The VM key
         #[arg(value_hint = ValueHint::FilePath)]
@@ -56,18 +56,15 @@ pub enum ProgramCommand {
         /// The output is the ethrex guest's, verified under a chain configuration
         #[arg(long, conflicts_with = "digest")]
         ethrex: bool,
-        /// An input the program is run on (repeatable)
+        /// An input the program is run on (repeatable): its output must have the form named above, and
+        /// with `--rom` the bodies the run needs that the ROM lacks go in the package
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Vec<PathBuf>,
-        /// Tier entries above the largest run: exactly this many, at most 64, in steps of 2^(1/4) more
-        /// rows. With several inputs the shapes that hold the smaller ones together get entries too
-        #[arg(long, default_value = "0")]
-        tier_rungs: u32,
-        /// Take this tier file, made before for any program and output, and do not run the program
-        /// (with `--rom` it is still run, for its own bodies).
+        /// Take this tier file in place of the VM's own. A file with no entry that holds the largest run is
+        /// refused, and an `--input` that no entry covers.
         /// Its entries are trusted as the ELF is: a wrong one lets a false proof verify.
         /// Take only a file you made, or build its entries again with `check-package`
-        #[arg(long, conflicts_with = "tier_rungs", value_hint = ValueHint::FilePath)]
+        #[arg(long, value_hint = ValueHint::FilePath)]
         tiers: Option<PathBuf>,
         /// Take this ROM of level-1 bodies, made once for every program, in place of the VM's empty
         /// one. The bodies the program's runs need and the ROM lacks go in a file of the package; one
@@ -85,18 +82,20 @@ pub enum ProgramCommand {
         output: PathBuf,
     },
 
-    /// Derive a package's prepared roots, tier entries and own level-1 bodies again, and compare
+    /// Derive a package's prepared roots and own level-1 bodies again, and hold its tier file
     ///
     /// A verify trusts them. Run it on a package someone else made, or on one made with someone
-    /// else's `--tiers` file: a difference is refused by name. A package over a shared ROM needs every
-    /// input it was made with: a body that no run given here derives is refused. Nothing is proved; an
-    /// entry takes some seconds. The package of a tuned release is refused: its files are not made
+    /// else's `--tiers` file: a difference is refused by name. The VM's own tier file is compared with the
+    /// one in this program's source, byte for byte; the entries of any other are derived again. A package over a shared ROM needs every
+    /// input it was made with: a body that no run given here derives is refused. Nothing is proved. The package of a tuned release is refused: its files are not made
     /// from the ELF.
     CheckPackage {
         /// The program's package
         #[arg(value_hint = ValueHint::DirPath)]
         package: PathBuf,
-        /// An input the program is run on (repeatable; default: the empty one)
+        /// An input the program is run on (repeatable). Without one the program is run on the empty input
+        /// where a run is needed: beside a shared ROM, for a tier file that is not the VM's, and with
+        /// `--derive-tiers`
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Vec<PathBuf>,
         /// Your own copy of the shared ROM the package was made with
@@ -105,6 +104,47 @@ pub enum ProgramCommand {
         /// Your own copy of the shared macro library the package was made with
         #[arg(long, requires = "rom", value_hint = ValueHint::FilePath)]
         macros: Option<PathBuf>,
+        /// Derive the entries of the VM's own tier file too, in place of comparing the file with the one
+        /// in this program's source: some hours, one entry after the other, and 78 GB of memory for the
+        /// largest. A program that can not run on the empty input needs one `--input`, any it accepts; the
+        /// ethrex guest is one
+        #[arg(long)]
+        derive_tiers: bool,
+    },
+
+    /// Say whether a package's proofs of some inputs would be refused, with nothing proved
+    ///
+    /// Each input is run, and planned as `prove-program` plans it up to its commitments; then the
+    /// package's verifier derives all it checks a proof against, in a process of its own, from that
+    /// statement in a file with no last proof. One line an input, `PLAN` and a JSON object. Fails if an
+    /// input would be refused, or if the package-time count, the prove and the verifier plan it
+    /// differently. No proof is made or checked. It runs in a host build alone, which plans as a card
+    /// build packs.
+    PlanCheck {
+        /// The program's package
+        #[arg(value_hint = ValueHint::DirPath)]
+        package: PathBuf,
+        /// An input the program is run on (repeatable)
+        #[arg(long, required = true, num_args = 1.., value_hint = ValueHint::FilePath)]
+        input: Vec<PathBuf>,
+        /// The command line program of the build the package's verifier is (default: this one)
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        verifier: Option<PathBuf>,
+        /// The chain configuration hash the verifier is given: needed for an ethrex guest's run on a chain
+        /// it does not know, whose proof `verify-program` takes with it alone
+        #[arg(long, value_name = "HEX")]
+        chain_config_hash: Option<ChainConfigHash>,
+        /// The verifier also derives level 1 whole and compares it with what it took from the files
+        #[arg(long)]
+        full: bool,
+        /// Plan from the package-time count alone, in less time and memory: the prove's own packing and its
+        /// level-1 program are left out, so a difference between the count and the prove is not seen
+        #[arg(long)]
+        counted: bool,
+        /// Keep each input's planned file in this directory, under the input's name without its extension and
+        /// with `.plan`: a published file with no last proof, which `verify-program` refuses. It holds the statement a proof of the input would make
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        files: Option<PathBuf>,
     },
 
     /// Make the package of the ethrex guest from its tuned release files
@@ -208,7 +248,6 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             output_len,
             ethrex,
             input,
-            tier_rungs,
             tiers,
             rom,
             macros,
@@ -232,7 +271,6 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                 output_len,
                 compression,
                 inputs: &inputs,
-                rungs: tier_rungs,
                 tiers: tiers.as_deref(),
                 shared: shared.as_ref(),
             };
@@ -254,6 +292,20 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
                     made.own_bodies
                 );
             }
+            if compression == ProofCompression::One {
+                println!(
+                    "Compression 1 proves small runs only: its final proof holds one chain, and a run that \
+                     no tier entry covers is refused by name. Compressions 2, 3 and 4 have an entry for \
+                     the largest run"
+                );
+            }
+            if compression != ProofCompression::One && !made.holds_every_run {
+                println!(
+                    "This build's chains have another setting than the one the VM's tier files were made \
+                     for, so the file given was not held to the largest run: a run that no entry of it \
+                     covers is refused by name. Give an --input to check one"
+                );
+            }
             if let Some(path) = given {
                 println!(
                     "The tier entries were taken from {}, not derived: `check-package` builds them \
@@ -268,21 +320,32 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             input,
             rom,
             macros,
+            derive_tiers,
         } => {
             let t = Instant::now();
             let inputs = read_inputs(&input)?;
             let shared = shared(rom.zip(macros))?;
-            let held = program_key::check(&package, &inputs, shared.as_ref())?;
+            let held = program_key::check(&package, &inputs, shared.as_ref(), derive_tiers)?;
             println!("Program key: {}", hex(&held.key));
             println!("Program: {} (BLAKE3 of the ELF)", hex(&held.program));
             println!(
-                "Package {}: its {} prepared stacks and {} tier entries were derived again from its \
-                 ELF and are equal, in {:.3}s",
+                "Package {}: its {} prepared stacks{} were derived again from its ELF and are equal, in \
+                 {:.3}s",
                 package.display(),
                 held.stacks,
-                held.tiers,
+                match held.vm_tiers {
+                    true => String::new(),
+                    false => format!(" and {} tier entries", held.tiers),
+                },
                 t.elapsed().as_secs_f64()
             );
+            if held.vm_tiers {
+                println!(
+                    "Its tier file ({} entries) is the VM's own, the one in this program's source, and was \
+                     not derived again: `--derive-tiers` does it",
+                    held.tiers
+                );
+            }
             if shared.is_some() {
                 println!(
                     "Its {} level-1 bodies of its own were derived again from {} run(s) of the ELF and \
@@ -293,6 +356,22 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             }
             Ok(())
         }
+        ProgramCommand::PlanCheck {
+            package,
+            input,
+            verifier,
+            chain_config_hash,
+            full,
+            counted,
+            files,
+        } => crate::plan_check::run(
+            &package,
+            &input,
+            verifier,
+            chain_config_hash,
+            (full, counted),
+            files.as_deref(),
+        ),
         ProgramCommand::ImportRelease {
             vm,
             elf,
@@ -441,7 +520,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// What a verify takes from the package without deriving it again, and what settles it: the key pins it
-/// all, `check-package` derives the roots and the entries. The advice to run it is left out for an ethrex package: it may be a tuned release's, whose files
+/// all, `check-package` derives the roots and holds the tier file. The advice to run it is left out for an ethrex package: it may be a tuned release's, whose files
 /// `check-package` refuses because the ELF alone does not give them.
 fn trusted(app: App) -> String {
     let said = "The package's prepared roots, its tier entries and any ROM, macro library or bundle it \
@@ -450,8 +529,8 @@ fn trusted(app: App) -> String {
     match app {
         App::Ethrex => said.into(),
         App::Raw | App::Digest => format!(
-            "{said}, or derive the roots and the entries with `check-package`, which holds a shared \
-             ROM and macro library to your copies"
+            "{said}, or run `check-package`, which derives the roots, holds the tier file to the VM's own \
+             (`--derive-tiers` derives its entries too) and a shared ROM and macro library to your copies"
         ),
     }
 }

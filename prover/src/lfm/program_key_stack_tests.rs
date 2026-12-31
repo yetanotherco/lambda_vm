@@ -111,7 +111,7 @@ fn pages(n: u32) -> Vec<u8> {
 /// run that writes `n` pages.
 fn derived(elf: &[u8], key: &VerifierKey, n: u32) -> Result<(), String> {
     let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
-    let statement = counted(&program, pages(n))?;
+    let statement = counted(&program, elf, pages(n))?;
     let runtime: u64 = statement.runtime_page_ranges.iter().map(|r| r.count).sum();
     assert_eq!(runtime, u64::from(n), "the pages the run touches");
     let format = crate::block_whir::BlockFormat::DEFAULT;
