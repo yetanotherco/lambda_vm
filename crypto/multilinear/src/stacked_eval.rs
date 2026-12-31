@@ -2097,6 +2097,107 @@ mod tests {
         (0..num_vars).map(|i| FE::from(101 + i as u64)).collect()
     }
 
+    /// [`weight_at`]'s definition, a column at a time: its prefix indicator times its `eq`.
+    fn weight_a_column_at_a_time(
+        layout: &StackedLayout,
+        poly: usize,
+        points: &[Vec<FE>],
+        weights: &[FE],
+        at: &[FE],
+    ) -> FE {
+        columns_in(layout, poly).fold(FE::zero(), |total, (column, place)| {
+            let corner: Vec<FE> = place
+                .prefix_bits()
+                .into_iter()
+                .map(|bit| FE::from(u64::from(bit)))
+                .collect();
+            let (high, low) = at.split_at(corner.len());
+            total
+                + weights[column]
+                    * eq_eval(&corner, high).unwrap()
+                    * eq_eval(&points[column], low).unwrap()
+        })
+    }
+
+    /// The final weight from the shared tree is the sum of the columns' own terms: equal and mixed
+    /// heights, a stack with gaps, a column that fills a stack, one-row columns, a second
+    /// polynomial, shared and distinct claim points, and evaluation points on and off the cube.
+    #[test]
+    fn the_shared_weight_is_the_columns_own_terms() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            FE::from(state >> 1)
+        };
+        let stacks: [(&[usize], usize); 9] = [
+            (&[3; 8], 6),
+            (&[3; 13], 6),
+            (&[4, 3, 3, 2, 2, 5], 6),
+            (&[5, 5], 5),
+            (&[2, 5, 0, 3, 0, 1], 6),
+            (&[0; 7], 3),
+            (&[1, 4, 1, 4, 1], 5),
+            (&[6], 6),
+            (&[0], 9),
+        ];
+        for (heights, n_stack) in stacks {
+            let layout = StackedLayout::build(heights, n_stack).unwrap();
+            let weights: Vec<FE> = heights.iter().map(|_| random()).collect();
+            let shared: Vec<FE> = (0..n_stack).map(|_| random()).collect();
+            let of_a_table: Vec<Vec<FE>> = heights.iter().map(|&h| shared[..h].to_vec()).collect();
+            let own: Vec<Vec<FE>> = heights
+                .iter()
+                .map(|&h| (0..h).map(|_| random()).collect())
+                .collect();
+            let corner = |bit: fn(usize) -> bool| -> Vec<FE> {
+                (0..n_stack).map(|k| FE::from(u64::from(bit(k)))).collect()
+            };
+            let ats = [
+                (0..n_stack).map(|_| random()).collect(),
+                corner(|_| false),
+                corner(|_| true),
+                corner(|k| k % 2 == 1),
+            ];
+            for points in [&of_a_table, &own] {
+                for at in &ats {
+                    for poly in 0..=layout.num_polys() {
+                        let claimed = Claimed::PerColumn(points);
+                        assert_eq!(
+                            weight_at(&layout, poly, &claimed, &weights, at).unwrap(),
+                            weight_a_column_at_a_time(&layout, poly, points, &weights, at),
+                            "heights {heights:?} in 2^{n_stack}, polynomial {poly}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A claim point of another height than its column's is refused, for the first column of a
+    /// shared point and for a later one.
+    #[test]
+    fn a_weight_refuses_a_claim_point_of_another_height() {
+        let layout = StackedLayout::build(&[3, 3, 2], 5).unwrap();
+        let weights = vec![FE::one(); 3];
+        let at = point(5);
+        let good = vec![point(3), point(3), point(2)];
+        assert!(weight_at(&layout, 0, &Claimed::PerColumn(&good), &weights, &at).is_ok());
+        for column in 0..3 {
+            for height in [1, 4] {
+                let mut bad = good.clone();
+                bad[column] = point(height);
+                assert!(weight_at(&layout, 0, &Claimed::PerColumn(&bad), &weights, &at).is_err());
+            }
+        }
+        let mut swapped = good.clone();
+        swapped[2] = point(3);
+        assert!(weight_at(&layout, 0, &Claimed::PerColumn(&swapped), &weights, &at).is_err());
+        assert!(weight_at(&layout, 0, &Claimed::Shared(&at[..3]), &weights, &at).is_err());
+        assert!(weight_at(&layout, 0, &Claimed::PerColumn(&good), &weights, &at[..4]).is_err());
+    }
+
     /// The stack's twin of the chain's zero-variable refusal: one column of
     /// one row stacks to a single polynomial over no variable, whose chain
     /// opens no tree. Whatever the claimed value or the root, the stack's

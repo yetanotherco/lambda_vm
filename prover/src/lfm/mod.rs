@@ -195,6 +195,8 @@ mod exec_identity_tests;
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 pub(crate) mod file_tamper_tests;
 #[cfg(all(test, feature = "parallel"))]
+mod last_check_tests;
+#[cfg(all(test, feature = "parallel"))]
 mod last_level_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod lean_beside_tests;

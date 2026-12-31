@@ -566,6 +566,97 @@ mod tests {
         }
     }
 
+    /// [`sides_at`] is [`interactions`]' affine forms evaluated, for every packing, every
+    /// multiplicity, signed and past-`i64` coefficients, both directions, and columns past the
+    /// main width (which read as zero).
+    #[test]
+    fn the_sides_at_a_point_are_the_affine_forms_evaluated() {
+        use crate::lookup::{BusValue, LinearTerm, Multiplicity, Packing};
+        let column = |coefficient, column| LinearTerm::Column {
+            coefficient,
+            column,
+        };
+        let large = |coefficient, column| LinearTerm::ColumnUnsigned {
+            coefficient,
+            column,
+        };
+        let packings = [
+            Packing::Direct,
+            Packing::Word2L,
+            Packing::Word4L,
+            Packing::DWordWL,
+            Packing::DWordHHW,
+            Packing::DWordWHH,
+            Packing::DWordHL,
+            Packing::DWordBL,
+            Packing::QuadHL,
+            Packing::QuadWL,
+        ];
+        let mut values: Vec<BusValue> = packings
+            .iter()
+            .flat_map(|packing| packing.columns(&[0, 3]))
+            .collect();
+        values.push(BusValue::constant(7));
+        values.push(BusValue::constant(u64::MAX));
+        values.push(BusValue::Linear(vec![
+            column(-3, 1),
+            column(i64::MIN, 4),
+            large(0xFFFF_FFFE_0000_0002, 2),
+            LinearTerm::Constant(-9),
+            column(3, 1),
+        ]));
+        values.push(BusValue::Linear(Vec::new()));
+        let multiplicities = [
+            Multiplicity::One,
+            Multiplicity::Column(5),
+            Multiplicity::Sum(0, 1),
+            Multiplicity::Negated(2),
+            Multiplicity::Diff(3, 3),
+            Multiplicity::Sum3(1, 1, 6),
+            Multiplicity::Linear(vec![
+                column(-1, 7),
+                large(u64::MAX - 5, 0),
+                LinearTerm::Constant(12),
+            ]),
+        ];
+        let buses: Vec<BusInteraction> = multiplicities
+            .iter()
+            .enumerate()
+            .map(|(i, multiplicity)| BusInteraction {
+                is_sender: i % 2 == 0,
+                ..BusInteraction::sender(i as u64 * 11, multiplicity.clone(), values.clone())
+            })
+            .collect();
+        let edge = [ExtE::zero(), ExtE::one(), -ExtE::one()];
+        for width in [11, 4, 0] {
+            for (seed, alpha) in [ExtE::from(5u64), column_values(3, 1)[0], ExtE::zero()]
+                .into_iter()
+                .enumerate()
+            {
+                let z = column_values(9 + seed as u64, 1)[0];
+                let powers = alpha_powers(&buses, &alpha);
+                let lowered = interactions(&buses, width, &z, &alpha, columns_as_factors).unwrap();
+                let rows = [
+                    column_values(77 + seed as u64, width),
+                    (0..width).map(|c| edge[c % 3]).collect(),
+                    vec![ExtE::zero(); width],
+                ];
+                for row in &rows {
+                    let sides = sides_at::<Fp, Ext>(&buses, row, &z, &powers);
+                    assert_eq!(sides.len(), lowered.len());
+                    for (i, (side, lowered)) in sides.iter().zip(&lowered).enumerate() {
+                        assert_eq!(side.0, lowered.numerator.evaluate(row), "{i}: numerator");
+                        assert_eq!(
+                            side.1,
+                            lowered.denominator.evaluate(row),
+                            "{i}: denominator"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The element ORDER and the sign, worked out by hand for this bus.
     ///
     /// `Packing::Direct.columns(&[2, 3, 4])` gives each column its own bus
