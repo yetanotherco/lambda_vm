@@ -2207,7 +2207,8 @@ mod tests {
             concat!("with_second_pass", "(kc"),
             concat!("fn ", "with_second_pass"),
         );
-        // (The one test that makes a pin, by its name, makes no pass.)
+        // (The one test that makes a pin, by its name. Its passes are of level 1 alone, through
+        // `second_pass_tests::decides_level_1s_refusal`.)
         let test = (
             "lfm/designb_host/verify.rs".to_string(),
             "batches_give_the_whole_walks_level_1".to_string(),

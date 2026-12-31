@@ -1631,6 +1631,10 @@ struct Args {
 #[cfg(test)]
 pub(crate) static FAIL_STAMPED_RUNS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Tests only: every run of a group from what is taken by key panics, a stamped one in its emission.
+#[cfg(test)]
+pub(crate) static PANIC_BY_KEY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// Tests only: the next group that names a misfit fails after its own run.
 #[cfg(test)]
 pub(crate) static FAIL_A_NAMED_GROUP: std::sync::atomic::AtomicBool =
@@ -1671,6 +1675,11 @@ fn record_group(
     }
     let mut at = 0u32;
     let r = plan.s2_emit_group(b, front, g, &mut at);
+    #[cfg(test)]
+    assert!(
+        !stamping || !PANIC_BY_KEY.load(std::sync::atomic::Ordering::SeqCst),
+        "a test's panic"
+    );
     hook::ON.with(|o| o.set(false));
     let v3_lib = if v3.is_some() {
         Some(
@@ -2253,6 +2262,11 @@ pub(crate) fn kc_replay(
     let KcVerdict::Eligible(call) = plan.kc_classify(front, g, b, prologue)? else {
         return Ok(None);
     };
+    #[cfg(test)]
+    assert!(
+        !PANIC_BY_KEY.load(std::sync::atomic::Ordering::SeqCst),
+        "a test's panic"
+    );
     let d = call.shape.digest();
     let Some(rec) = bundle.records.get(&d) else {
         return Ok(None);
@@ -2862,16 +2876,19 @@ fn walk_parts(
         for _ in 0..workers.min(groups.len()).max(1) {
             sc.spawn(|| {
                 SHAPES.with(|s| s.set(Some(ctx.table)));
-                let mut b = plan.closed_block_builder();
-                let mut at = 0u32;
-                let front = match plan.s2_emit_front_of(of, &mut b, &mut at) {
-                    Ok(f) => f,
+                let begin = || {
+                    let mut b = plan.closed_block_builder();
+                    let front = plan.s2_emit_front_of(of, &mut b, &mut 0u32)?;
+                    let _ = b.seal();
+                    Ok((b, front))
+                };
+                let (mut b, mut front) = match begin() {
+                    Ok(begun) => begun,
                     Err(e) => {
                         results.lock().unwrap()[0] = Some((Err(e), Stats::default(), 0.0));
                         return;
                     }
                 };
-                let _ = b.seal();
                 let mut spare = ctx.scratch.lock().unwrap().pop();
                 // The release prologue's digest (the K / C classifier's), once a worker.
                 #[cfg(feature = "parallel")]
@@ -2887,6 +2904,8 @@ fn walk_parts(
                     let g = groups[i];
                     let tg = Instant::now();
                     let mut gst = Stats::default();
+                    // Whether a comparison's panic left the builder in the middle of a run.
+                    let mut unwound = false;
                     let r = (|| -> Result<GroupOut, String> {
                         let (carried, answers, hinted_end) = plan.s2_group_args(&front, g)?;
                         let args = Args {
@@ -3284,14 +3303,17 @@ fn walk_parts(
                             && v3_collect.is_some()
                             && stamp::infos().is_some()
                         {
-                            let mut other = Stats::default();
-                            misfit = match run(true, &mut other) {
-                                Ok(_) => {
-                                    stamped_misfit(&other, &gst.v3_cut, &rec, &args, front_end)
-                                }
-                                // The first pass emitted this group in full too, and named it.
-                                Err(_) => None,
-                            };
+                            let compared = super::super::levels::caught(|| {
+                                let mut other = Stats::default();
+                                // One that fails: the first pass emitted this group in full too, and
+                                // named it.
+                                run(true, &mut other).ok()?;
+                                stamped_misfit(&other, &gst.v3_cut, &rec, &args, front_end)
+                            });
+                            unwound = compared.is_err();
+                            misfit = compared.unwrap_or_else(|e| {
+                                Some((None, format!("its run with the pieces stamped panics: {e}")))
+                            });
                         }
                         // The full check (tests, gates, `DBV_CROSS=1`): the group emitted in full
                         // gives the stamped record and cut.
@@ -3408,6 +3430,16 @@ fn walk_parts(
                         }
                         Ok(GroupOut::Rec(rec, args, false, None))
                     })();
+                    // The next group is emitted on a builder as this worker first had it.
+                    let r = if unwound {
+                        hook::ON.with(|o| o.set(false));
+                        begin().and_then(|begun| {
+                            (b, front) = begun;
+                            r
+                        })
+                    } else {
+                        r
+                    };
                     #[cfg(test)]
                     let r = r.and_then(|o| {
                         let fails = !gst.misfits.is_empty()
@@ -4448,8 +4480,8 @@ fn emission_difference(
 
 /// [`Misfit`]'s record and text for K / C group `g` of class `class`, emitted as `own`: `None` when the
 /// first pass did not take its record (it named one that does not fit its macro itself), or the replay is
-/// the emission. An error of the replay is reported as a difference, never as a refusal. `prologue`: the
-/// builder's, once made.
+/// the emission. An error of the replay, or a panic, is reported as a difference, never as a refusal; the
+/// builder is only read. `prologue`: the builder's, once made.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
 fn replay_misfit(
@@ -4482,13 +4514,14 @@ fn replay_misfit(
             KcTaken::Capture(_) | KcTaken::Held(_) => None,
         })
     };
-    match replayed() {
+    super::super::levels::caught(|| match replayed() {
         Err(e) => Some((None, e)),
         Ok(None) => None,
         Ok(Some((d, rec, lanes))) => {
             emission_difference(&rec, &lanes, own, args, front_end).map(|(_, what)| (Some(d), what))
         }
-    }
+    })
+    .unwrap_or_else(|e| Some((None, format!("the replay of its record panics: {e}"))))
 }
 
 /// Whether a K / C group whose bundle record is `kr` and whose lanes from it are `lanes` takes them over

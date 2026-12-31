@@ -372,7 +372,8 @@ impl ByKey {
 
     /// The groups, the piece calls and the leaves taken, and whether a walk that takes them never ended;
     /// `None`: nothing was taken by key and every walk ended. Leaves with no piece call are hint runs', which
-    /// come from the group's own first hint and not from the release.
+    /// do not count: a run's length and first hint are the group's own, and its leaves have one body, since
+    /// a hint's structure leaves its index out, so no record that does not fit can make one wrong.
     pub(crate) fn taken(&self) -> Option<([usize; 3], bool)> {
         let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
         let (taken, open) = (
@@ -3130,7 +3131,8 @@ pub(crate) mod tests {
     /// groups and emitted ones whose templates the walk derives itself; for a closed block and for each
     /// leaf of a range file. Then again under a pinned bundle made from this plan's own walk, with
     /// groups replayed from it and calls stamped. One leaf decides which way a program goes. What the first sweep tells the
-    /// second is held to it: each change of it is refused.
+    /// second is held to it: each change of it is refused. Last, under a bundle that does not fit the plan's
+    /// groups: `levels::second_pass_tests::decides_level_1s_refusal`.
     #[cfg(feature = "designb-v3")]
     #[test]
     fn batches_give_the_whole_walks_level_1() {
@@ -3155,15 +3157,29 @@ pub(crate) mod tests {
         let Ok(step) = std::env::var(STEP) else {
             let dir = std::env::temp_dir().join(format!("batches-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let [macros, rom, bundle] = ["macros", "rom", "bundle"].map(|f| dir.join(f));
+            let [macros, rom, bundle, level_1] =
+                ["macros", "rom", "bundle", "level 1"].map(|f| dir.join(f));
             std::fs::write(&macros, macros_of(&plan).0).unwrap();
             let bodies = derived_bodies(&plan).expect("the bodies");
             let bodies = bodies
                 .iter()
                 .map(|(h, b)| (*h, named_body_bytes(b, ("", 0))));
             std::fs::write(&rom, rom_file_of_bodies(bodies.collect())).unwrap();
-            for (step, named) in [("derive", OUT), ("collect", OUT), ("replay", KC_BUNDLE_ENV)] {
+            for (step, named) in [
+                ("derive", OUT),
+                ("collect", OUT),
+                ("replay", KC_BUNDLE_ENV),
+                ("misfit", KC_BUNDLE_ENV),
+            ] {
+                if step == "misfit" {
+                    let made = std::fs::read(&bundle).unwrap();
+                    let short = crate::lfm::file_tamper_tests::bundle_without_last_leaves;
+                    let misfit = short(&made, &derived_bodies(&plan).expect("the bodies"));
+                    assert!(misfit != made, "a template of several leaves");
+                    std::fs::write(&bundle, misfit).unwrap();
+                }
                 let vars = [
+                    (LEVEL_1, level_1.as_os_str()),
                     (STEP, step.as_ref()),
                     (MACROS_ENV, macros.as_os_str()),
                     (KEY_ENV, rom.as_os_str()),
@@ -3192,7 +3208,7 @@ pub(crate) mod tests {
                 .with_designb_kc_bundle(b.file_digest);
             pin = Some(check_kc_pin(Some(&pins), &took).expect("the pinned bundle"));
         }
-        assert_eq!(pin.is_some(), step == "replay");
+        assert_eq!(pin.is_some(), ["replay", "misfit"].contains(&step.as_str()));
         let key = ReleaseKey {
             facts: rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
             rom,
@@ -3208,6 +3224,14 @@ pub(crate) mod tests {
             println!("{line}");
             std::fs::write(std::env::var(OUT).unwrap(), bundle).unwrap();
             return;
+        }
+        if step == "misfit" {
+            let level_1 = std::fs::read_to_string(std::env::var(LEVEL_1).unwrap()).unwrap();
+            let (heights, claim) = level_1.split_once('\n').expect("two lines");
+            let points = points_of(heights.split(' ').map(|n| n.parse().unwrap()));
+            let key: &'static ReleaseKey = Box::leak(Box::new(key));
+            let decides = crate::lfm::levels::second_pass_tests::decides_level_1s_refusal;
+            return decides(&plan, key, pin.expect("a pin"), &points, claim);
         }
         // Who runs the verifier decides which way, and nothing else does.
         use crate::lfm::verifier_key::VerifyMemory;
@@ -3232,6 +3256,27 @@ pub(crate) mod tests {
         for leaf in 0..2 {
             batches_are_the_whole(&plan, PartsOf::Leaf(leaf), &key, pin);
         }
+    }
+
+    /// The file where the walk under the bundle that fits leaves its tables' heights and level 1's digest.
+    #[cfg(feature = "designb-v3")]
+    const LEVEL_1: &str = "BATCHES_LEVEL_1";
+
+    /// A point for each table of these heights, the same ones every time.
+    #[cfg(feature = "designb-v3")]
+    fn points_of(heights: impl Iterator<Item = usize>) -> Vec<Vec<FEE>> {
+        let mut seed = 7u64;
+        let mut draw = || {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            FE::from(seed >> 1)
+        };
+        heights
+            .map(|n| {
+                (0..n)
+                    .map(|_| FEE::from_raw([draw(), draw(), draw()]))
+                    .collect()
+            })
+            .collect()
     }
 
     /// [`batches_give_the_whole_walks_level_1`] for the program `of` of `plan`.
@@ -3276,18 +3321,7 @@ pub(crate) mod tests {
         let (rows, build) = level1_shape_for_tiers(plan, totals, level).expect("a shape");
         let a = &build.artifacts;
         let tables = a.digested_tables();
-        let mut seed = 7u64;
-        let mut draw = || {
-            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
-            FE::from(seed >> 1)
-        };
-        let points: Vec<Vec<FEE>> = (tables.iter())
-            .map(|t| {
-                (0..t.1)
-                    .map(|_| FEE::from_raw([draw(), draw(), draw()]))
-                    .collect()
-            })
-            .collect();
+        let points = points_of(tables.iter().map(|t| usize::from(t.1)));
         let lean = plan.closed_block_builder().b3_lean();
         let values = |s: &EntrySchedule| {
             check_premises(key, s)?;
@@ -3298,6 +3332,11 @@ pub(crate) mod tests {
             crate::lfm::wlfm::digest_of_values(a, &tables, &points, v).expect("a digest")
         };
         let want_digest = digest(&want);
+        if closed && pin.is_some() {
+            let heights: Vec<String> = tables.iter().map(|t| t.1.to_string()).collect();
+            let level_1 = format!("{}\n{want_digest:?}", heights.join(" "));
+            std::fs::write(std::env::var(LEVEL_1).unwrap(), level_1).unwrap();
+        }
         assert!(whole.batches.is_none() && want.iter().flatten().any(|x| *x != FEE::zero()));
 
         let units = whole.v2.as_ref().unwrap();

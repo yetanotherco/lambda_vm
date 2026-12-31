@@ -4163,19 +4163,23 @@ mod parsed_elf_tests {
 /// verifier answers for a statement on which a part of its derivation (a
 /// frame check, an emitter, a column build) panics.
 pub(super) fn refuse_a_panic<T>(derive: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(derive)) {
-        Ok(verdict) => verdict,
-        Err(panic) => {
-            let why = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("no message");
-            Err(format!(
-                "the verifier's derivation panicked on this statement ({why}): refused"
-            ))
-        }
-    }
+    caught(derive).unwrap_or_else(|why| {
+        Err(format!(
+            "the verifier's derivation panicked on this statement ({why}): refused"
+        ))
+    })
+}
+
+/// What `run` returns, or the message of its panic.
+pub(super) fn caught<T>(run: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).map_err(|panic| {
+        panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no message")
+            .to_string()
+    })
 }
 
 #[cfg(test)]
@@ -4422,12 +4426,19 @@ pub(super) enum At {
 
 impl At {
     /// ★ The one rule of which refusals a second pass decides, given that the first pass took something by
-    /// key alone: the layer relation's. A record that does not fit its group gives level 1 another digest,
-    /// so it is refused there, also when it changes the rows by chip or the tier entry. It is refused
-    /// earlier ([`Self::Levels`]), with no second pass, only when no tier entry covers those rows, when the
-    /// file's points or its last proof no longer have the shape that follows from them, or a premise breaks.
+    /// key alone: every one that a record not fitting its group can give. Such a record gives level 1 another
+    /// digest, which the layer relation refuses, also when it changes the rows by chip or the tier entry. It
+    /// is refused earlier ([`Self::Levels`]) when no tier entry covers those rows, when the file's points or
+    /// its last proof no longer have the shape that follows from them, or when a premise breaks.
+    ///
+    /// What the last proof's other checks refuse ([`Self::LastProof`]) is a wrong file's alone, and has no
+    /// second pass. This leans on the order of those checks: before the relation the last proof compares
+    /// counts, which follow from the shape and not from the digest, so nothing there can fail for another
+    /// digest, except by chance (a public word whose fingerprint is zero at a random point). A check of a
+    /// value put before the relation would need a second pass too.
+    /// `a_package_is_made_proved_and_verified` holds a real proof to it.
     fn decided_by_a_second_pass(self) -> bool {
-        matches!(self, Self::Relation)
+        matches!(self, Self::Levels | Self::Relation)
     }
 }
 
@@ -4479,8 +4490,10 @@ impl From<&str> for Refused {
 ///
 /// The verdict is then the second pass's own: it runs every check again, on nothing the first one derived
 /// but the kept bodies, each derived and checked by a walk. Its level 1 holds no record in place of an
-/// emission, so it accepts what a walk without records accepts. It names the groups that did not fit. A
-/// second pass has none after it.
+/// emission. What it still reads of the bundle is the pieces' cuts and the closed items, which it checks
+/// like those of a search. So it accepts what a walk without records accepts, given the closed items that
+/// the release gate checks, and only that. It names the groups that did not fit; a comparison that fails or
+/// panics is such a name, never a refusal. A second pass has none after it.
 ///
 /// Every refusal of a first pass that took something by key is printed and counted
 /// ([`crate::refused_after_records`]), wherever it comes from.
@@ -4509,6 +4522,11 @@ pub(super) fn with_second_pass(
     let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
     let second = second.filter(|_| refused.at.decided_by_a_second_pass());
     crate::REFUSED_AFTER_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    FIRST_REFUSALS
+        .lock()
+        .unwrap()
+        .push((refused.at, refused.why.clone()));
     eprintln!(
         "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {pieces} pieces \
          ({leaves} leaves, with those of hint runs) were taken by key alone{}: {}",
@@ -4519,13 +4537,19 @@ pub(super) fn with_second_pass(
             ""
         },
         match (refused.at, second) {
-            (_, Some(_)) => "a second pass decides, with every group emitted",
+            // The caller prints the reason of a refusal that stands; this one it never sees.
+            (_, Some(_)) => format!(
+                "{}; a second pass decides, with every group emitted",
+                refused.why
+            ),
             (At::LastProof, None) =>
-                "a wrong file: a record that does not fit its group is refused before this check",
+                "a wrong file: a record that does not fit its group is refused before this check"
+                    .into(),
+            // The full check or the release gate.
             _ =>
-                "a wrong file, or a record that does not fit its group; the same command with \
-                 DBV_CROSS=1, and without --memory-mode low, holds each record to its group and \
-                 tells which",
+                "a wrong file, or a record that does not fit its group: this check makes no second \
+                  pass"
+                    .into(),
         }
     );
     if second.is_none() {
@@ -4554,10 +4578,99 @@ pub(super) fn with_second_pass(
     verdict
 }
 
+/// Tests: where each first pass that took something by key was refused, and why.
+#[cfg(test)]
+pub(super) static FIRST_REFUSALS: std::sync::Mutex<Vec<(At, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(all(test, not(feature = "blake2b-320")))]
-mod second_pass_tests {
+pub(crate) mod second_pass_tests {
     use super::{At, KcPin, Refused, with_second_pass};
     use crate::lfm::designb_host::verify::ByKey;
+
+    /// ★ Under a pinned bundle whose piece templates lack a leaf, level 1 itself is refused, before anything
+    /// reads its digest: the walk, the shape, the points, the premises and the evaluation are the verifier's
+    /// own ([`super::level1_shape`], [`super::level1_check`]). The second pass takes nothing from the bundle
+    /// and gives `claim`, the digest of the walk under the bundle that fits, so the true claim is accepted.
+    /// Another digest is refused by the second pass too, and so are points of another shape, by level 1 both
+    /// times. Run by `batches_give_the_whole_walks_level_1`, which makes the bundle.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn decides_level_1s_refusal(
+        plan: &super::WhirBlockPlan,
+        key: &'static crate::lfm::designb_host::verify::ReleaseKey,
+        pin: KcPin,
+        points: &[Vec<crate::tables::types::FEE>],
+        claim: &str,
+    ) {
+        use crate::lfm::designb_host::verify::WALKS;
+        let format = super::ProofCompression::Four;
+        let (stop, last) = (format.stop(), format.last());
+        let digest = |points: &[Vec<_>], pin: Option<KcPin>| -> Result<String, String> {
+            let level = super::PiecesLevel {
+                of: crate::lfm::whir_block::PartsOf::Closed,
+                name: "level 1",
+                at: (stop, 1),
+                last,
+                bound: *plan.id(),
+            };
+            let mut lap = super::Lap::start();
+            let shape = super::level1_shape(plan, Some(key), level, points, false, &mut lap, pin)?;
+            let (.., words) = super::level1_check(plan, Some(key), stop, last, shape, &mut lap)?;
+            Ok(format!("{:?}", words.expect("the key's digest")))
+        };
+        // The verdict on `claim` at `points`, and the second pass's refusal by level 1. The first stamps
+        // pieces, unless it panics (`stamps`).
+        let verify = |points: &[Vec<_>], claim: &str, stamps: bool| {
+            let (mut passes, before) = (Vec::new(), crate::second_passes());
+            let pieces = || pin.took().taken().map_or(0, |(taken, _)| taken[1]);
+            let earlier = pieces();
+            let verdict = with_second_pass(Some(pin), plan.id(), |pin| {
+                let made = super::refuse_a_panic(|| digest(points, pin));
+                passes.push(made.as_ref().err().cloned());
+                (made? == claim)
+                    .then_some(())
+                    .ok_or_else(|| Refused::by_check("LayerRelationMismatch", "another".into()))
+            });
+            println!("LEVEL 1 REFUSED: {passes:?}: {verdict:?}");
+            let [first, second] = &passes[..] else {
+                panic!("{passes:?}")
+            };
+            assert_eq!(crate::second_passes() - before, 1);
+            assert!(first.is_some(), "level 1 refuses: {passes:?}");
+            assert!(!stamps || pieces() > earlier, "pieces taken by key");
+            let last = *WALKS.lock().unwrap().last().expect("a walk that returned");
+            assert_eq!(last[1..], [0; 3], "the second takes nothing");
+            (verdict, second.clone())
+        };
+        let named = crate::replay_misfits();
+        assert_eq!(verify(points, claim, true), (Ok(()), None));
+        assert!(crate::replay_misfits() > named, "the groups are named");
+        let another = (Err("another".into()), None);
+        assert_eq!(verify(points, "another digest", true), another);
+        let (verdict, second) = verify(&points[1..], claim, true);
+        assert!(second.is_some() && verdict == Err(second.unwrap()));
+        // A record that makes the run from it panic ends the first pass, and is one more misfit named by
+        // the second, which goes on: in K / C groups and in groups with pieces. On one worker each group
+        // comes after the panics before it, and level 1's digest is still the claim's.
+        use crate::lfm::designb_host::{sched2::PANIC_BY_KEY, verify::NAMED};
+        PANIC_BY_KEY.store(true, std::sync::atomic::Ordering::SeqCst);
+        NAMED.lock().unwrap().clear();
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+        let panics = |claim: &str| verify(points, claim, false);
+        let (right, wrong) = one
+            .unwrap()
+            .install(|| (panics(claim), panics("another digest")));
+        assert_eq!(right, (Ok(()), None));
+        assert_eq!(wrong, another);
+        PANIC_BY_KEY.store(false, std::sync::atomic::Ordering::SeqCst);
+        let named = std::mem::take(&mut *NAMED.lock().unwrap());
+        for run in [
+            "the replay of its record panics",
+            "its run with the pieces stamped panics",
+        ] {
+            assert!(named.iter().any(|n| n.contains(run)), "{run}: {named:?}");
+        }
+    }
 
     /// The passes made of a file whose first is refused at `at` after a walk that took `taken` (groups,
     /// pieces, leaves) by key alone, and whose second gives `then`; the verdict.
@@ -4590,10 +4703,10 @@ mod second_pass_tests {
     /// Which refusals a second pass decides, and that it is asked for only when something was taken by key
     /// alone. A wider rule is a change of [`At::decided_by_a_second_pass`] and of this list.
     #[test]
-    fn a_second_pass_decides_the_layer_relation_alone() {
+    fn a_second_pass_decides_what_a_record_can_cause() {
         let first = || Err("first".to_string());
         for (at, decided) in [
-            (At::Levels, false),
+            (At::Levels, true),
             (At::Relation, true),
             (At::LastProof, false),
         ] {
@@ -4610,11 +4723,13 @@ mod second_pass_tests {
     /// there is no second either.
     #[test]
     fn a_second_pass_is_the_last() {
-        for at in [At::Levels, At::Relation, At::LastProof] {
-            assert_eq!(
-                passes(At::Relation, [3, 2, 5], Err(at)),
-                (2, Err("second".to_string()))
-            );
+        for first in [At::Levels, At::Relation] {
+            for at in [At::Levels, At::Relation, At::LastProof] {
+                assert_eq!(
+                    passes(first, [3, 2, 5], Err(at)),
+                    (2, Err("second".to_string()))
+                );
+            }
         }
         let none = |_: Option<KcPin>| Err(Refused::by_check("LayerRelationMismatch", "it".into()));
         assert_eq!(
@@ -4641,7 +4756,8 @@ mod second_pass_tests {
     }
 
     /// Where a refusal is from: only the last proof's layer relation is [`At::Relation`]; words alone are of
-    /// the levels, and so is a panic, which is refused and counted like any other, inside a walk too.
+    /// the levels, and so is a panic, which is refused, counted and given a second pass like any other,
+    /// inside a walk too.
     #[test]
     fn a_refusal_says_where_it_is_from() {
         let of = |why: &str| Refused::by_check(why, String::new()).at;
@@ -4659,7 +4775,7 @@ mod second_pass_tests {
         });
         let why = verdict.expect_err("a panic is a refusal");
         assert!(
-            made == 1 && why.contains("panicked") && why.contains("a test's panic"),
+            made == 2 && why.contains("panicked") && why.contains("a test's panic"),
             "{why}"
         );
         assert_eq!(

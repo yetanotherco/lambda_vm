@@ -89,15 +89,16 @@ pub fn replay_misfits() -> usize {
 }
 pub(crate) static REPLAY_MISFITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-/// The second passes this process's verifies made: files whose last proof was refused after a first pass
-/// that took recorded groups by key alone. A wrong proof has one too, and is refused by it again.
+/// The second passes this process's verifies made: files refused at level 1, above it or by the last proof's
+/// layer relation, after a first pass that took recorded groups by key alone. A wrong proof has one too, and
+/// is refused by it again.
 pub fn second_passes() -> usize {
     SECOND_PASSES.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// The files this process's verifies refused in a first pass that had taken recorded groups by key alone,
 /// wherever the refusal came from. Most are wrong files. A recorded group that does not fit its record gives
-/// such a refusal too, and only the last proof's has a second pass that tells the two apart; for the others
-/// the log line `DBV BY KEY` says how to.
+/// such a refusal too, and a second pass tells the two apart. Where there is none, the file is a wrong one,
+/// or the full check or the release gate refused it: the log line `DBV BY KEY` says which.
 pub fn refused_after_records() -> usize {
     REFUSED_AFTER_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -791,16 +791,25 @@ fn a_file_of_another_bundle_is_refused_with_the_pinned_bundles_name() {
 /// What does not fit in one run of [`a_record_that_does_not_fit_is_survived_and_named`]: its name, and
 /// whether the walk itself can tell (the group's own run is then used at once) or only a second pass.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
-const MISFITS: [(&str, bool); 5] = [
+const MISFITS: [(&str, bool); 6] = [
     ("a literal lane of each K / C record", false),
     ("the structure of each K / C record", true),
     ("the affine source of a lane of each K / C record", true),
     ("a literal lane of each piece template that has one", false),
+    (
+        "the last leaf of each piece template that can lose it",
+        false,
+    ),
     ("every stamped run", true),
 ];
+/// The last two of [`MISFITS`]: one made by [`bundle_without_last_leaves`], and one that changes no byte.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+const SHORT: usize = 4;
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+const FAILS: usize = 5;
 
-/// `bundle` with misfit `case` of [`MISFITS`] in it. Every other byte stays, so it is the bundle of the same
-/// build and release.
+/// `bundle` with misfit `case` of [`MISFITS`] in it, one of the first four; as it is for another. Every other
+/// byte stays, so it is the bundle of the same build and release.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 pub(crate) fn bundle_with_a_misfit(bundle: &[u8], case: usize) -> Vec<u8> {
     use super::kc_bundle::KcBundle;
@@ -851,11 +860,56 @@ pub(crate) fn bundle_with_a_misfit(bundle: &[u8], case: usize) -> Vec<u8> {
     out
 }
 
+/// `bundle` with each piece template that can lose its last leaf without it ([`Stamp::without_its_last_leaf`],
+/// under the ROM `rom`): it parses and loads, and what reads that leaf's cells reads cells that nothing writes.
+///
+/// [`Stamp::without_its_last_leaf`]: super::designb_host::sched2::stamp::Stamp::without_its_last_leaf
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn bundle_without_last_leaves(
+    bundle: &[u8],
+    rom: &super::designb_host::RomMap,
+) -> Vec<u8> {
+    use super::designb_host::sched2::stamp::Stamp;
+    let held = super::kc_bundle::KcBundle::parse(bundle).expect("this build's bundle");
+    // The piece library lies before the last section: a count, then a digest, a length and bytes each.
+    let closed: usize = held.closed.values().map(|b| 36 + b.len()).sum();
+    let end = bundle.len() - 4 - closed;
+    let (head, old) = bundle[..end].split_at(end - held.pieces_len);
+    // A template's leaves come after their length.
+    let framed = |s: &Stamp| {
+        let mut b = vec![0; 4];
+        s.encode(&mut b);
+        let n = u32::try_from(b.len() - 4).unwrap();
+        b[..4].copy_from_slice(&n.to_le_bytes());
+        b
+    };
+    let (mut pieces, mut from) = (Vec::new(), 0);
+    for (.., stamp) in held.pieces.as_ref().expect("a piece library").stamps() {
+        let Some((stamp, new)) = stamp.and_then(|s| Some((s, s.without_its_last_leaf(rom)?)))
+        else {
+            continue;
+        };
+        let was = framed(stamp);
+        let at = old[from..].windows(was.len()).position(|w| w == was);
+        let at = from + at.expect("the template's leaves");
+        pieces.extend_from_slice(&old[from..at]);
+        pieces.extend(framed(&new));
+        from = at + was.len();
+    }
+    pieces.extend_from_slice(&old[from..]);
+    let mut out = head[..head.len() - 4].to_vec();
+    out.extend(u32::try_from(pieces.len()).unwrap().to_le_bytes());
+    out.extend(pieces);
+    out.extend_from_slice(&bundle[end..]);
+    out
+}
+
 /// ★ A valid file (`TAMPER_PROOF`, one card or two, of a block that uses K / C records and pieces) verifies
 /// under a bundle that does not fit it, for each kind of misfit of [`MISFITS`]: the groups are counted, and a
 /// second pass is made only where the walk cannot tell. A changed file is still refused, with one second
 /// pass at most, and the full check refuses every such bundle with none. When a group that the walk itself
-/// named then fails, the file is refused and announced, every group still named. Each case is a process of its
+/// named then fails, the refusal is announced, every group still named, and a second pass accepts the file if
+/// something had been taken by key. Each case is a process of its
 /// own, this test again, since a process reads one bundle. Run by hand with the release's words, like the runs of
 /// this file's header, before a release and on the final version of a change to the walk.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
@@ -890,11 +944,17 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
         let bundle = read(KC_BUNDLE_ENV);
         let dir = std::env::temp_dir().join(format!("misfits-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let rom = super::designb_host::verify::release_key().expect("the release's ROM");
+        let rom = &rom.expect("the release's ROM is named").rom;
         for case in 0..=MISFITS.len() {
-            let altered = bundle_with_a_misfit(&bundle, case);
+            let altered = if case == SHORT {
+                bundle_without_last_leaves(&bundle, rom)
+            } else {
+                bundle_with_a_misfit(&bundle, case)
+            };
             assert_eq!(
                 altered == bundle,
-                case >= 4,
+                case >= FAILS,
                 "case {case} changes the bundle"
             );
             let own = VerifierKey::from_bytes(&read("TAMPER_KEY"))
@@ -919,7 +979,7 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
     let case: usize = case.parse().unwrap();
     let (what, at_once) = MISFITS.get(case).copied().unwrap_or(("nothing", true));
     let wrong = case < MISFITS.len();
-    FAIL_STAMPED_RUNS.store(case == 4, SeqCst);
+    FAIL_STAMPED_RUNS.store(case == FAILS, SeqCst);
     let (bytes, elf) = (read("TAMPER_PROOF"), read("TAMPER_ELF"));
     let parts = Parts::of(&bytes, bytes[8] == CLUSTER_COMPRESSION_FILE_VERSION);
     // The verdict, the second passes made and the groups named.
@@ -949,17 +1009,20 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
         let announced = crate::refused_after_records();
         let (verdict, passes, still) = run(&parts);
         println!("MISFIT {what}, a named group fails: {verdict:?}, {still} groups named");
-        assert!(verdict.is_err_and(|e| e.contains("failed by a test")));
         assert!(!FAIL_A_NAMED_GROUP.load(SeqCst), "{what}: a group failed");
         let of = if batches { LOW_IS_OF } else { "in one pass" };
-        assert_eq!(
-            (passes, still),
-            (0, named),
-            "{what}: passes, groups named: {of}"
-        );
-        // Announced when the walk had taken something by key. One that stops at `low`'s limit has not come to
-        // the groups with stamped pieces: with no K / C record that fits, it had taken nothing.
+        // Announced, and decided by a second pass, when the walk had taken something by key. One that stops at
+        // `low`'s limit has not come to the groups with stamped pieces: with no K / C record that fits, it had
+        // taken nothing.
         let took = !batches || what == "every stamped run";
+        assert_eq!(passes, usize::from(took), "{what}: passes: {of}");
+        if took {
+            assert_eq!(verdict, Ok(()), "{what}: {of}");
+            assert!(still >= named, "{what}: groups named: {of}");
+        } else {
+            assert!(verdict.is_err_and(|e| e.contains("failed by a test")));
+            assert_eq!(still, named, "{what}: groups named: {of}");
+        }
         let more = crate::refused_after_records() - announced;
         assert_eq!(more, usize::from(took), "{what}: refusals announced: {of}");
     }
