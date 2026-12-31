@@ -16,7 +16,12 @@ use crate::lfm::{
 };
 use crate::tables::types::FE;
 
-const REQUEST: ProofCompression = ProofCompression::Five;
+/// The final asked for: compression 5 in the 160-bit build, compression 4 in the 128-bit one.
+const REQUEST: ProofCompression = if cfg!(feature = "blake2b-320") {
+    ProofCompression::Five
+} else {
+    ProofCompression::Four
+};
 const KIND: ChainKind = ChainKind::FixedClosingHost;
 const JOIN_FAMILIES: [&[usize]; 2] = [JOIN5, JOIN7];
 const SELECT_LEVEL: usize = 2;
@@ -126,7 +131,15 @@ fn emit_leaf(plan: &WhirBlockPlan, id: usize) -> Result<(LfmProgram, Vec<u32>), 
     plan.ceiling_run_program(spec.kind, &spec.slots())
 }
 
-fn enroll(elf: &[u8], format: &BlockFormat, out: &Path) -> Result<(), String> {
+type EnrollChain = fn(&[u8], &BlockFormat) -> Result<(FixedChain, Enrollment), String>;
+
+fn enroll(
+    elf: &[u8],
+    format: &BlockFormat,
+    out: &Path,
+    label: &[u8],
+    enroll_chain: EnrollChain,
+) -> Result<(), String> {
     let begun = Instant::now();
     let statement = template(elf, format)?;
     let mut enrollment = None;
@@ -139,7 +152,7 @@ fn enroll(elf: &[u8], format: &BlockFormat, out: &Path) -> Result<(), String> {
         true,
         &[],
         0,
-        b"E2 SOLO CEILING FAMILY",
+        label,
         || {
             eprintln!("E2 KEY TEMPLATE passed admission");
             let (chain, records) = enroll_chain(elf, format)?;
@@ -293,10 +306,20 @@ struct FamilyProver {
     enrollment: Enrollment,
     catalog: ChildCatalog,
     ids: &'static [usize],
+    spec: fn(usize) -> RunSpec,
+    pack: fn(&str) -> Result<&'static [usize], String>,
+    /// Whether the level above the join selects one of two joins.
+    selector: bool,
     leaves: Vec<Option<(CachedClosing, Vec<u32>)>>,
     join: CachedClosing,
     upper: Vec<(LfmProgram, CompactClosingPrebuild)>,
+    /// Run on the join's children before it proves, when set (an untimed request).
+    probe: Option<JoinProbe>,
 }
+
+#[cfg(feature = "cuda")]
+type JoinProbe =
+    fn(&LfmProgram, &ChildCatalog, &[usize], &[(WlfmChild, WlfmProof)]) -> Result<(), String>;
 
 #[cfg(feature = "cuda")]
 impl FamilyProver {
@@ -362,9 +385,13 @@ impl FamilyProver {
             enrollment,
             catalog,
             ids,
+            spec: run_spec,
+            pack,
+            selector: true,
             leaves,
             join,
             upper,
+            probe: None,
         })
     }
 
@@ -431,7 +458,7 @@ mod stream {
             let native = plan
                 .r2_classes()
                 .ok_or("this statement has no admitted route-2 classes")?;
-            let ids = pack(native)?;
+            let ids = (family.pack)(native)?;
             if ids != family.ids {
                 return Err("the admitted statement requires another resident join layout".into());
             }
@@ -446,7 +473,7 @@ mod stream {
             let mut destinations = vec![None; plan.num_groups()];
             for &id in ids {
                 let (_, marks) = family.leaf(id)?;
-                for (piece, slot) in run_spec(id).slots().into_iter().enumerate() {
+                for (piece, slot) in (family.spec)(id).slots().into_iter().enumerate() {
                     let index = piece + 1;
                     if let Some(g) = placement.group_at[slot] {
                         if destinations[g].replace((id, index)).is_some() {
@@ -682,7 +709,7 @@ fn prove(
     } = stream::collect(family, elf, input, started)?;
     let statement = base.statement().to_owned();
     drop(base);
-    let branch = usize::from(ids == JOIN7);
+    let branch = usize::from(family.selector && ids == JOIN7);
     let _ = crate::alloc_purge::purge_now();
     let card = card_settle("shape-free one-card entry").ok_or("a CUDA device is required")?;
     let _budget = BudgetRelease;
@@ -742,6 +769,9 @@ fn prove(
         }
     }
     let rows = join.screen("family join", budget)?;
+    if let Some(probe) = family.probe {
+        probe(&join.program, catalog, ids, &leaves)?;
+    }
     let arenas = catalog.join_arenas(ids, &leaves)?;
     drop(leaves);
     let mut built = commit_level_staged(join.prebuild.for_proof()?, 1, Clock::default())?;
@@ -753,26 +783,29 @@ fn prove(
         "E2 JOIN PROVE block={block} rows={rows} elapsed={:.3}",
         started.elapsed().as_secs_f64()
     );
-    let active = child_of_build(ceiling, &built, 1);
-    let mut active_words = Some(wlfm_leg_arena(&active, &proof)?);
-    drop(built);
-    let (program, pre) = &upper[0];
-    let mut arenas = vec![vec![base_word(FE::from(branch as u64))]];
-    for arm in 0..2 {
-        arenas.push(if arm == branch {
-            active_words
-                .take()
-                .ok_or("family selector witness missing")?
-        } else {
-            vec![base_word(FE::zero()); program.arena_schema.lens[arm + 1] as usize]
-        });
+    if family.selector {
+        let active = child_of_build(ceiling, &built, 1);
+        let mut active_words = Some(wlfm_leg_arena(&active, &proof)?);
+        drop(built);
+        let (program, pre) = &upper[0];
+        let mut arenas = vec![vec![base_word(FE::from(branch as u64))]];
+        for arm in 0..2 {
+            arenas.push(if arm == branch {
+                active_words
+                    .take()
+                    .ok_or("family selector witness missing")?
+            } else {
+                vec![base_word(FE::zero()); program.arena_schema.lens[arm + 1] as usize]
+            });
+        }
+        built = commit_level_staged(pre.for_proof()?, SELECT_LEVEL, Clock::default())?;
+        enrollment.shared[0].check(&built.artifacts)?;
+        let filled = execute_and_fill(program, &arenas, built.artifacts.hasher)?;
+        drop(arenas);
+        proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
     }
-    built = commit_level_staged(pre.for_proof()?, SELECT_LEVEL, Clock::default())?;
-    enrollment.shared[0].check(&built.artifacts)?;
-    let filled = execute_and_fill(program, &arenas, built.artifacts.hasher)?;
-    drop(arenas);
-    proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
-    for (pos, record) in enrollment.shared.iter().enumerate().skip(1) {
+    let first_wrap = usize::from(family.selector);
+    for (pos, record) in enrollment.shared.iter().enumerate().skip(first_wrap) {
         let index = SELECT_LEVEL + pos;
         let child = child_of_build(ceiling, &built, index - 1);
         let arenas = [wlfm_leg_arena(&child, &proof)?];
@@ -847,7 +880,7 @@ fn shape_free_box() -> Result<(), String> {
     let work = Path::new(&work);
     let (format, _, _) = default_block_base()?;
     match var("SHAPE_FREE_ACTION")?.as_str() {
-        "enroll" => enroll(&elf, &format, work),
+        "enroll" => enroll(&elf, &format, work, b"E2 SOLO CEILING FAMILY", enroll_chain),
         "verify" => verify(&elf, work),
         #[cfg(feature = "cuda")]
         "prove" | "prove-resident" => {
@@ -879,3 +912,6 @@ fn shape_free_box() -> Result<(), String> {
         mode => Err(format!("unknown E2 action {mode}")),
     }
 }
+
+#[path = "leaf_join_poc.rs"]
+mod leaf_join;

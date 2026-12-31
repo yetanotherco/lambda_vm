@@ -2442,10 +2442,20 @@ pub struct WlfmPrebuild {
 
 /// A resident Closing prebuild keeps its packed columns and expands only the
 /// current level's wide host view. The device still takes the prebuilt pack.
-#[cfg(all(test, feature = "cuda", feature = "parallel", feature = "route2-160"))]
+#[cfg(all(
+    test,
+    feature = "cuda",
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "route2-160")
+))]
 pub(super) struct CompactClosingPrebuild(WlfmPrebuild);
 
-#[cfg(all(test, feature = "cuda", feature = "parallel", feature = "route2-160"))]
+#[cfg(all(
+    test,
+    feature = "cuda",
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "route2-160")
+))]
 impl CompactClosingPrebuild {
     pub(super) fn new(mut pre: WlfmPrebuild) -> Result<Self, String> {
         if !pre.artifacts.prep.is_closing() {

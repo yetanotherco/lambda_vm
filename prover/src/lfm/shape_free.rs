@@ -18,6 +18,8 @@ struct RunSpec {
     kind: char,
     first: usize,
     capacity: usize,
+    /// Whether a K run ends on the ceiling's last K position.
+    ends_class: bool,
 }
 
 impl RunSpec {
@@ -26,6 +28,15 @@ impl RunSpec {
             kind,
             first,
             capacity,
+            ends_class: true,
+        }
+    }
+
+    /// A run that stops before its class's last position.
+    const fn body(kind: char, first: usize, capacity: usize) -> Self {
+        Self {
+            ends_class: false,
+            ..Self::new(kind, first, capacity)
         }
     }
 
@@ -37,7 +48,7 @@ impl RunSpec {
         let offset: usize = CEILING[..class].iter().map(|&n| usize::from(n)).sum();
         let start = offset + self.first;
         let mut slots: Vec<_> = (start..start + self.capacity).collect();
-        if self.kind == 'K' {
+        if self.kind == 'K' && self.ends_class {
             *slots.last_mut().expect("a nonempty run") = offset + usize::from(CEILING[class]) - 1;
         }
         slots
@@ -244,18 +255,27 @@ fn ceiling_plan(elf: &[u8], format: &BlockFormat) -> Result<WhirBlockPlan, Strin
 
 struct ChildCatalog {
     tree: Catalog,
+    /// Each entry's geometry tag: a join slot takes any entry of its own tag.
+    tags: Vec<u64>,
     children: Vec<WlfmChild>,
 }
 
 impl ChildCatalog {
     fn new(children: Vec<WlfmChild>) -> Self {
+        let tags = (0..children.len() as u64).collect();
+        Self::tagged(children, tags)
+    }
+
+    fn tagged(children: Vec<WlfmChild>, tags: Vec<u64>) -> Self {
+        assert_eq!(children.len(), tags.len(), "one geometry tag a child");
         let leaves: Vec<_> = children
             .iter()
-            .enumerate()
-            .map(|(id, child)| leaf_of(id as u64, &leg_entry_of(&child.artifacts)))
+            .zip(&tags)
+            .map(|(child, &tag)| leaf_of(tag, &leg_entry_of(&child.artifacts)))
             .collect();
         Self {
             tree: Catalog::build(&leaves),
+            tags,
             children,
         }
     }
@@ -270,7 +290,7 @@ impl ChildCatalog {
         for &id in ids {
             let child = self.children.get(id).ok_or("unknown family geometry")?;
             let catalog = LegCatalog {
-                class_tag: id as u64,
+                class_tag: self.tags[id],
                 r1: self.tree.root(),
                 depth: self.tree.depth(),
             };
