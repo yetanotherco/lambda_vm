@@ -1176,6 +1176,8 @@ struct Batches {
     state: &'static WalkState,
     kc: super::sched2::KcWalk,
     of: super::super::whir_block::PartsOf,
+    /// The identity of the plan the first sweep walked.
+    plan: multilinear::whir_commit::Commitment,
 }
 
 impl EntrySchedule {
@@ -1239,6 +1241,10 @@ impl EntrySchedule {
                 .get_or_init(|| v.walk_entries(rayon::current_num_threads()))
                 .as_deref()
                 .map_err(Clone::clone);
+        }
+        #[cfg(feature = "canon-tiers")]
+        if self.batches.is_some() {
+            return Err("design B verify: a schedule in batches holds no entries".into());
         }
         Ok(&self.entries)
     }
@@ -1675,6 +1681,11 @@ impl Kept {
     }
 }
 
+/// Tests: each walk of the process: its batches (0: one pass), its groups captured by the macros, those of
+/// them replayed from the bundle, its stamped calls.
+#[cfg(all(test, feature = "canon-tiers"))]
+pub(crate) static WALKS: std::sync::Mutex<Vec<[usize; 4]>> = std::sync::Mutex::new(Vec::new());
+
 /// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
 #[cfg(feature = "canon-tiers")]
 fn walk_on(
@@ -1691,7 +1702,8 @@ fn walk_on(
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
     // verifier key pinned ([`super::super::kc_bundle::pinned_bundle`]) only when the verify entry
-    // passed its [`KcPin`] down; this is the one place a walk gets one. Replay is the default;
+    // passed its [`KcPin`] down; this is the one place a mode with one is made (a program walked in
+    // batches takes this same mode for its second sweep, [`Batches::again`]). Replay is the default;
     // the release gate's shadow arm, set in code ([`super::super::kc_release::kc_release_gate`]),
     // compares it with capture instead. No pin (a diagnostic walk): no bundle.
     #[cfg(feature = "parallel")]
@@ -1893,6 +1905,13 @@ fn walk_on(
         ),
         sched2::KcWalk::Off | sched2::KcWalk::Apart => {}
     }
+    #[cfg(test)]
+    WALKS.lock().unwrap().push([
+        swept.as_ref().map_or(0, |s| s.batches()),
+        st.captured,
+        st.kc_replayed,
+        st.stamped,
+    ]);
     if let Some(h) = ws.missing.iter().find(|h| key.own.contains(h)) {
         return Err(format!(
             "design B verify: a macro or bundle record names the template {h:032x}, which only the \
@@ -1928,6 +1947,7 @@ fn walk_on(
             state,
             kc,
             of,
+            plan: *plan.id(),
         }),
         shipped,
         lazy: OnceLock::new(),
@@ -1991,6 +2011,8 @@ pub(crate) struct Stamps {
     pub(crate) paged: f64,
     pub(crate) b3l: f64,
     pub(crate) fixed: f64,
+    /// The memory premises' reads checked one by one here: a schedule's in batches ([`check_premises`]).
+    pub(crate) one_by_one: usize,
 }
 
 /// What [`check_entries`] gives a chunk: its entries' bodies, its rows per chip, its leaves.
@@ -2357,11 +2379,12 @@ pub(crate) fn level1_values(
     #[cfg(feature = "canon-tiers")]
     if let Some(b) = &sched.batches {
         sums.page_from(&b.swept.pages)?;
-        b.again(plan, key, |v2, v3| {
+        let one_by_one = b.again(plan, key, |v2, v3| {
             let stretch = Leaves::Units(v2);
             sums.count(&stretch, Some(v3))?;
             sums.add(&stretch, Some(v3))
         })?;
+        sums.stamps.one_by_one = one_by_one;
         sums.check_counts(sched.leaves)?;
         return sums.finish();
     }
@@ -2394,21 +2417,32 @@ enum Leaves<'s> {
 
 #[cfg(feature = "canon-tiers")]
 impl Batches {
-    /// The second sweep ([`super::sched2::batches::Swept::again`]) on a copy of the bodies the walks
-    /// kept: each stretch to `each`.
+    /// The second sweep ([`super::sched2::batches::Swept::again`]) of the plan the first walked: each
+    /// stretch to `each`. Its walks compare every leaf they derive with the bodies of `key`, the ones the
+    /// stretch is evaluated with, whatever the process kept meanwhile. Returns the reads checked one by
+    /// one.
     fn again(
         &self,
         plan: &super::super::whir_block::WhirBlockPlan,
         key: &ReleaseKey,
         mut each: impl FnMut(&Units, &V3) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
+        if *plan.id() != self.plan {
+            return Err(
+                "design B verify: a schedule in batches of another statement: refused".into(),
+            );
+        }
         let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
-        let mine = lock_kept(&self.state.kept).caches();
+        let mut mine = lock_kept(&self.state.kept).caches();
+        let held = key.rom.iter().map(|(h, b)| (*h, Some(Arc::clone(b))));
+        mine.rom
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(held);
         let ctx = self.state.ctx((&mine.rom, &mine.dmap), table, self.kc);
         let walker = super::sched2::batches::Walker::new(&ctx, plan, self.of, &self.state.preps);
         self.swept
             .again(&walker, key, |s| each(&s.v2, &s.v3))
-            .map(drop)
             .map_err(|e| format!("design B verify: {e}"))
     }
 }
@@ -2436,9 +2470,16 @@ struct Level1Sums<'a> {
     stamps: Stamps,
 }
 
-/// Adds a table's columns over more rows to those so far.
-fn add_columns(held: &mut Option<Vec<FEE>>, more: Vec<FEE>) {
+/// Adds a table's columns over more rows to those so far, as many.
+fn add_columns(held: &mut Option<Vec<FEE>>, more: Vec<FEE>) -> Result<(), String> {
     match held {
+        Some(held) if held.len() != more.len() => {
+            return Err(format!(
+                "design B verify: a table of {} columns has {} in another stretch",
+                held.len(),
+                more.len()
+            ));
+        }
         Some(held) => {
             for (h, m) in held.iter_mut().zip(more) {
                 *h += m;
@@ -2446,6 +2487,7 @@ fn add_columns(held: &mut Option<Vec<FEE>>, more: Vec<FEE>) {
         }
         None => *held = Some(more),
     }
+    Ok(())
 }
 
 impl<'a> Level1Sums<'a> {
@@ -2706,7 +2748,7 @@ impl<'a> Level1Sums<'a> {
             })
             .collect();
         for (k, v) in paged {
-            add_columns(&mut self.values[k], v);
+            add_columns(&mut self.values[k], v)?;
         }
         self.stamps.paged += t.elapsed().as_secs_f64();
 
@@ -2751,7 +2793,7 @@ impl<'a> Level1Sums<'a> {
             let leaves = (b3_entries, &bodies[..], &chunks[..]);
             for (t, v) in b3l_sums(leaves, w, real, &b3_tables, &self.frame)? {
                 let k = self.point_of[t].expect("a digested table");
-                add_columns(&mut self.values[k], v);
+                add_columns(&mut self.values[k], v)?;
             }
         }
         self.stamps.b3l += t.elapsed().as_secs_f64();
@@ -2872,9 +2914,17 @@ pub(crate) mod tests {
         spec: &crate::lfm::designb_host::tests::Spec,
     ) -> crate::lfm::whir_block::WhirBlockPlan {
         use crate::lfm::designb_host::tests::spec_statement;
+        plan_of_statement(elf, &spec_statement(elf, spec).expect("a statement"))
+    }
+
+    /// The plan of `statement` of `elf`, its prepared stacks committed here.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn plan_of_statement(
+        elf: &[u8],
+        statement: &crate::block_whir::OwnedBlockStatement,
+    ) -> crate::lfm::whir_block::WhirBlockPlan {
         use crate::lfm::verifier_key::{KeyMode, VerifierKey};
         use crate::lfm::whir_block::PreparedRootsFrom;
-        let statement = spec_statement(elf, spec).expect("a statement");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let key = std::sync::Mutex::new(VerifierKey::from_elf(elf).expect("the key"));
@@ -2960,33 +3010,72 @@ pub(crate) mod tests {
 
     /// ★ Level 1 derived in batches of groups is level 1 walked whole: the rows by chip, the leaves and
     /// every digested column at random points, for a group a batch, a few and all in one, of captured
-    /// groups and emitted ones whose templates the walk derives itself. One leaf decides which way a
-    /// program goes. What the first sweep tells the second is held to it: each change of it is refused.
+    /// groups and emitted ones whose templates the walk derives itself; for a closed block and for each
+    /// leaf of a range file. Then again under a pinned bundle made from this plan's own walk, with
+    /// groups replayed from it and calls stamped. One leaf decides which way a program goes. What the first sweep tells the
+    /// second is held to it: each change of it is refused.
     #[cfg(feature = "designb-v3")]
     #[test]
     fn batches_give_the_whole_walks_level_1() {
         use crate::lfm::designb_host::sched2::{MacroFile, batches, macros_of};
-        use crate::lfm::levels::level1_shape_for_tiers;
+        use crate::lfm::whir_block::PartsOf;
         const TEST: &str = "lfm::designb_host::verify::tests::batches_give_the_whole_walks_level_1";
         let elf = crate::lfm::output_slot::tests::digest_guest();
-        let mut plan = plan_with_macro_groups(&elf);
-        let path = std::env::temp_dir().join(format!("batches-{}", std::process::id()));
-        if std::env::var_os(MACROS_ENV).is_none() {
-            std::fs::write(&path, macros_of(&plan).0).unwrap();
-            assert!(!crate::lfm::bound_files::alone(
-                TEST,
-                &[(MACROS_ENV, path.as_os_str())]
-            ));
-            std::fs::remove_file(&path).unwrap();
+        // Its CPU, KECCAK_RND and ECDAS tables fill slots: C groups, and one K group (`macros_of` records
+        // no more of a key).
+        let spec = crate::lfm::designb_host::tests::Spec::Slot {
+            cpu: 13,
+            krnd: 5,
+            ecdas: 0,
+            h: 0,
+            runtime: &[],
+            private: 0,
+        };
+        let mut plan = plan_of_spec(&elf, &spec);
+        const STEP: &str = "BATCHES_STEP";
+        const OUT: &str = "BATCHES_BUNDLE_OUT";
+        use crate::lfm::kc_bundle::{KC_BUNDLE_ENV, release_bundle};
+        let Ok(step) = std::env::var(STEP) else {
+            let dir = std::env::temp_dir().join(format!("batches-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let [macros, rom, bundle] = ["macros", "rom", "bundle"].map(|f| dir.join(f));
+            std::fs::write(&macros, macros_of(&plan).0).unwrap();
+            let bodies = derived_bodies(&plan).expect("the bodies");
+            let bodies = bodies
+                .iter()
+                .map(|(h, b)| (*h, named_body_bytes(b, ("", 0))));
+            std::fs::write(&rom, rom_file_of_bodies(bodies.collect())).unwrap();
+            for (step, named) in [("derive", OUT), ("collect", OUT), ("replay", KC_BUNDLE_ENV)] {
+                let vars = [
+                    (STEP, step.as_ref()),
+                    (MACROS_ENV, macros.as_os_str()),
+                    (KEY_ENV, rom.as_os_str()),
+                    (named, bundle.as_os_str()),
+                ];
+                assert!(!crate::lfm::bound_files::alone(TEST, &vars), "the parent");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
             return;
-        }
+        };
         let file = MacroFile::open_path(&std::env::var(MACROS_ENV).unwrap()).expect("the macros");
         let named = file.named_templates().expect("the records");
         let mut rom = derived_bodies(&plan).expect("the bodies");
-        rom.retain(|h, _| named.contains(h));
-        let pins =
+        if step == "derive" {
+            rom.retain(|h, _| named.contains(h));
+        }
+        let rom_pin = index_pin(&std::fs::read(std::env::var(KEY_ENV).unwrap()).unwrap()).unwrap();
+        let mut pins =
             crate::lfm::verifier_key::VerifierKey::new(&elf).with_designb_macros(file.digest);
         check_macros_pin(Some(&pins)).expect("the pinned macros");
+        // The pin a verify entry would hand down.
+        let mut pin = None;
+        if let Some((_, b)) = release_bundle().expect("the bundle, if any") {
+            pins = pins
+                .with_designb_rom(rom_pin)
+                .with_designb_kc_bundle(b.file_digest);
+            pin = Some(check_kc_pin(Some(&pins)).expect("the pinned bundle"));
+        }
+        assert_eq!(pin.is_some(), step == "replay");
         let key = ReleaseKey {
             facts: rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
             rom,
@@ -2994,7 +3083,15 @@ pub(crate) mod tests {
             file_digest: [0; 32],
             path: "test".into(),
         };
-        let of = crate::lfm::whir_block::PartsOf::Closed;
+        let of = PartsOf::Closed;
+        if step == "collect" {
+            let walk = || level1_schedule(&plan, of, &key, None).map(drop);
+            let (bundle, line) =
+                crate::lfm::kc_release::bundle_of(&elf, || Ok(rom_pin), 1, walk).expect("a bundle");
+            println!("{line}");
+            std::fs::write(std::env::var(OUT).unwrap(), bundle).unwrap();
+            return;
+        }
         // Who runs the verifier decides which way, and nothing else does.
         use crate::lfm::verifier_key::VerifyMemory;
         for (memory, most, batch) in [
@@ -3009,6 +3106,28 @@ pub(crate) mod tests {
             let whole = limits.begin_whole || memory == VerifyMemory::Low;
             assert!(whole, "{memory:?}: a small program");
         }
+        batches_are_the_whole(&plan, of, &key, pin);
+        // Two cards: the first groups one's, the others the other's.
+        let n = plan.num_groups();
+        let map: Vec<u8> = (0..n).map(|g| u8::from(g >= n / 2)).collect();
+        let map = crate::lfm::cluster_levels::LeafMap::decode(&map, n).expect("a leaf map");
+        let plan = plan.with_cluster_leaf_map(&map).expect("a range plan");
+        for leaf in 0..2 {
+            batches_are_the_whole(&plan, PartsOf::Leaf(leaf), &key, pin);
+        }
+    }
+
+    /// [`batches_give_the_whole_walks_level_1`] for the program `of` of `plan`.
+    #[cfg(feature = "designb-v3")]
+    fn batches_are_the_whole(
+        plan: &crate::lfm::whir_block::WhirBlockPlan,
+        of: crate::lfm::whir_block::PartsOf,
+        key: &ReleaseKey,
+        pin: Option<KcPin>,
+    ) {
+        use crate::lfm::designb_host::sched2::batches;
+        use crate::lfm::levels::level1_shape_for_tiers;
+        let closed = matches!(of, crate::lfm::whir_block::PartsOf::Closed);
         // The schedule of a walk that holds at most `most` leaves, else batches of about `batch`.
         let walk = |most: usize, batch: usize| {
             *batches::FOR_TEST.lock().unwrap() = Some(batches::Limits {
@@ -3016,14 +3135,28 @@ pub(crate) mod tests {
                 begin_whole: true,
                 batch,
             });
-            let mut s = level1_schedule(&plan, of, &key, None).expect("a schedule");
-            s.page_items(&plan, of, &key).expect("the items");
+            let mut s = level1_schedule(plan, of, key, pin).expect("a schedule");
+            s.page_items(plan, of, key).expect("the items");
             s
         };
+        // What the last walk took from the release: its captured groups, those replayed, its stamped calls.
+        let taken = || {
+            let [_, taken @ ..] = *WALKS.lock().unwrap().last().unwrap();
+            taken
+        };
         let whole = walk(usize::MAX, 0);
-        let totals = whole.totals(&key).unwrap();
+        let want_taken = taken();
+        let [captured, replayed, stamped] = want_taken;
+        assert!(captured > 0 || !closed, "K and C groups");
+        match pin {
+            None => assert_eq!([replayed, stamped], [0; 2]),
+            // One card's groups may all be of one sort.
+            Some(_) if !closed => assert!(replayed + stamped > 0, "{want_taken:?}"),
+            Some(_) => assert!(replayed > 0 && stamped > 0, "{want_taken:?}"),
+        }
+        let totals = whole.totals(key).unwrap();
         let level = crate::lfm::last_level::ProofCompression::Four;
-        let (rows, build) = level1_shape_for_tiers(&plan, totals, level).expect("a shape");
+        let (rows, build) = level1_shape_for_tiers(plan, totals, level).expect("a shape");
         let a = &build.artifacts;
         let tables = a.digested_tables();
         let mut seed = 7u64;
@@ -3040,8 +3173,8 @@ pub(crate) mod tests {
             .collect();
         let lean = plan.closed_block_builder().b3_lean();
         let values = |s: &EntrySchedule| {
-            check_premises(&key, s)?;
-            level1_values(&plan, &key, s, a, &rows, lean, &tables, &points).map(|v| v.0)
+            check_premises(key, s)?;
+            level1_values(plan, key, s, a, &rows, lean, &tables, &points).map(|v| v.0)
         };
         let want = values(&whole).expect("the whole walk's values");
         let digest = |v: &[Vec<FEE>]| {
@@ -3064,19 +3197,29 @@ pub(crate) mod tests {
             (1, usize::MAX),
         ] {
             let s = walk(most, leaves);
+            assert_eq!(taken(), want_taken, "{most} {leaves}");
             let n = s.batches.as_ref().expect("batches").swept.batches();
             match leaves {
                 1 => assert!(n > 1 && n <= groups, "{n} batches of {groups} groups"),
                 usize::MAX => assert_eq!(n, 1),
-                _ => assert!(n > 1 && n < groups, "{n} batches of {groups} groups"),
+                // As many as the threads begin at once may be all.
+                _ => assert!(n < groups, "{n} batches of {groups} groups"),
             }
-            assert_eq!((s.totals(&key).unwrap(), s.leaves), (totals, whole.leaves));
+            assert!(s.entries().is_err_and(|e| e.contains("holds no entries")));
+            assert_eq!((s.totals(key).unwrap(), s.leaves), (totals, whole.leaves));
             let got = values(&s).expect("the batches' values");
             assert!(
                 got == want && digest(&got) == want_digest,
                 "{most} {leaves}"
             );
         }
+        if !closed {
+            return;
+        }
+        let mut s = walk(1, 1);
+        s.batches.as_mut().unwrap().plan[0] ^= 1;
+        let e = values(&s).expect_err("another plan");
+        assert!(e.contains("of another statement"), "{e}");
         for (what, change, why) in batches::CHANGES {
             let mut s = walk(1, 1);
             change(&mut s.batches.as_mut().unwrap().swept);

@@ -2118,6 +2118,11 @@ mod tests {
                     "lfm/cluster_levels.rs".into(),
                     "check_range_compression".into()
                 ),
+                // A test's, of the walk in batches under a bundle.
+                (
+                    "lfm/designb_host/verify.rs".into(),
+                    "batches_give_the_whole_walks_level_1".into()
+                ),
                 (
                     "lfm/levels.rs".into(),
                     "verify_blake3_block_compression_using".into()
@@ -2175,7 +2180,8 @@ mod tests {
                     "lfm/designb_host/verify.rs",
                     "a_macro_record_takes_no_body_of_the_programs_own"
                 ),
-                // Another, of the walk in batches.
+                // Others, of the walk in batches: with a pin where it has a bundle.
+                ("lfm/designb_host/verify.rs", "batches_are_the_whole"),
                 (
                     "lfm/designb_host/verify.rs",
                     "batches_give_the_whole_walks_level_1"
@@ -2193,21 +2199,34 @@ mod tests {
                 ("lfm/levels.rs", "level1_shape"),
             ])
         );
-        // The two diagnostics' walks pass no pin, at every call.
-        for f in ["lfm/lean_plan.rs", "lfm/sched2_fpwexp.rs"] {
+        // The two diagnostics' walks and the tests' pass no pin, at every call but one: the test of the
+        // walk in batches under a bundle, whose pin `check_kc_pin` made (above).
+        for f in [
+            "lfm/lean_plan.rs",
+            "lfm/sched2_fpwexp.rs",
+            "lfm/designb_host/verify.rs",
+        ] {
             let text = std::fs::read_to_string(root.join(f)).unwrap();
+            // The verifier's own file: its tests alone call the entry.
+            let text = &text[text.find("pub(crate) mod tests {").unwrap_or(0)..];
             let calls: Vec<usize> = text
                 .match_indices(concat!("level1_schedule", "("))
                 .map(|(at, _)| at)
                 .collect();
             assert!(!calls.is_empty(), "{f}");
-            for at in calls {
-                assert_eq!(
-                    last_argument(&text[at..]),
-                    Some("None"),
-                    "the walk of {f} must pass no K / C pin"
-                );
-            }
+            let pinned = calls
+                .iter()
+                .map(|&at| last_argument(&text[at..]))
+                .filter(|&pin| pin != Some("None"));
+            let allowed: &[Option<&str>] = match f {
+                "lfm/designb_host/verify.rs" => &[Some("pin")],
+                _ => &[],
+            };
+            assert_eq!(
+                pinned.collect::<Vec<_>>(),
+                allowed,
+                "the walks of {f} must pass no K / C pin"
+            );
         }
         for v in [concat!("Self", "::Replay("), concat!("Self", "::Shadow(")] {
             let made = sites(v, concat!("fn ", "x"));
@@ -2329,6 +2348,14 @@ mod tests {
         assert!(body.contains("table, self.kc);") && !body.contains("KcWalk"));
         let text = std::fs::read_to_string(root.join("lfm/sched2_batches.rs")).unwrap();
         assert!(!text.contains("KcWalk") && !text.contains("Ctx {"));
+        // They walk in one place, on the context their walker was made with, and `walk_on` alone begins a
+        // first sweep.
+        assert_eq!(text.matches(concat!("walk_parts", "(")).count(), 1);
+        assert!(text.contains(concat!("walk_parts", "(self.ctx, ")));
+        assert_eq!(
+            sites(concat!("first_sweep", "("), concat!("fn ", "first_sweep")),
+            pairs(&[("lfm/designb_host/verify.rs", "walk_on")])
+        );
         // The full check's second walk takes no record, replay or stamp.
         let text = std::fs::read_to_string(root.join("lfm/sched2.rs")).unwrap();
         let at = text.find(concat!("fn ", "full_emission(")).unwrap();

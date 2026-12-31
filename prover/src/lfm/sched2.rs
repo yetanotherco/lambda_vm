@@ -2644,10 +2644,11 @@ enum Span<'a> {
     Whole { most: usize },
     /// Consecutive groups from the `from`th on, the first at `at` (`None`: the front's end), and
     /// nothing else: up to the `to`th, or, with no `to`, until they have about `leaves` leaves (at
-    /// least one group).
+    /// least one group, `most` at the most).
     Groups {
         from: usize,
         to: Option<usize>,
+        most: usize,
         leaves: usize,
         at: Option<Bases>,
     },
@@ -2746,8 +2747,8 @@ fn walk_parts(
     let mut groups = plan.s2_groups_of(of)?;
     match span {
         Span::Whole { .. } => {}
-        Span::Groups { from, to, .. } => {
-            groups.truncate(to.unwrap_or(usize::MAX));
+        Span::Groups { from, to, most, .. } => {
+            groups.truncate(to.unwrap_or(from.saturating_add(most)));
             groups.drain(..from.min(groups.len()));
         }
         Span::Ends { .. } => groups.clear(),
@@ -6941,6 +6942,7 @@ mod tests {
         let some = |leaves| Span::Groups {
             from: 0,
             to: None,
+            most: usize::MAX,
             leaves,
             at: None,
         };

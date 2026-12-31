@@ -4774,6 +4774,7 @@ fn level1_from_key(
     if super::designb_host::full_check() {
         cross_check_level1(plan, stop, last_level, tables, points, &mine)?;
     }
+    let one_by_one = one_by_one + st.one_by_one;
     let [e0, e1, e2] = verify::take_v3_eval_ms();
     let words = super::wlfm::digest_of_values(artifacts, tables, points, &mine)?;
     lap.stamp("level 1 key: evaluation + digest");
@@ -4947,7 +4948,7 @@ pub(crate) fn keyed_shape<'a>(
     verify_stamps::census(|| format!("{name} rows by chip (the schedule's): {totals:?}"));
     lap.stamp(&format!("{name} shape"));
     // The items last: a statement that no tier entry covers, or whose points are not its shape's, is
-    // refused before they take their memory.
+    // refused before they take their memory. One walked in batches made them a batch at a time.
     let t = std::time::Instant::now();
     sched.page_items(plan, of, key)?;
     sched_s += t.elapsed().as_secs_f64();

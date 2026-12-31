@@ -32,6 +32,9 @@ const BATCH_LEAVES_A_THREAD: usize = 1 << 16;
 const LEAVES_A_GROUP: usize = 30_000;
 const LEAST_LEAVES_A_TABLE: usize = 1_500;
 
+/// The most groups of a batch: a walk makes the key of every group it may take.
+const BATCH_GROUPS: usize = 128;
+
 /// How a program is walked: which way, never the verdict.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -45,17 +48,18 @@ pub(crate) struct Limits {
 }
 
 /// [`Limits`] of a walk of `of` on `workers` threads. A range file's leaves are derived beside each other:
-/// they share the most. The full check holds a whole walk to the full emission's. The plan says what the
-/// verifier may take ([`VerifyMemory`]).
+/// they share the most. The plan says what the verifier may take ([`VerifyMemory`]). The full check holds a
+/// whole walk to the full emission's, so it takes one unless batches are asked for ([`VerifyMemory::Low`]);
+/// level 1's columns are held to the whole program's either way.
 pub(crate) fn limits(plan: &WhirBlockPlan, of: PartsOf, workers: usize) -> Result<Limits, String> {
     #[cfg(test)]
     if let Some(given) = *FOR_TEST.lock().unwrap() {
         return Ok(given);
     }
     let (most, batch) = match plan.memory {
+        VerifyMemory::Low => (BATCH_LEAVES, BATCH_LEAVES),
         _ if items::full_check() => (usize::MAX, 0),
         VerifyMemory::OnePass => (usize::MAX, 0),
-        VerifyMemory::Low => (BATCH_LEAVES, BATCH_LEAVES),
         VerifyMemory::Auto => {
             let a_thread = workers.saturating_mul(BATCH_LEAVES_A_THREAD);
             (MOST_LEAVES, BATCH_LEAVES.max(a_thread))
@@ -79,11 +83,15 @@ pub(crate) fn limits(plan: &WhirBlockPlan, of: PartsOf, workers: usize) -> Resul
 #[cfg(test)]
 pub(crate) static FOR_TEST: Mutex<Option<Limits>> = Mutex::new(None);
 
-/// The derivations of a range file's leaves beside each other hold one batch among them. They run on
-/// threads of their own; a closed block's may run on a pool's, where waiting could wait for itself.
+/// The derivations of a range file's leaves beside each other hold one batch among them.
+///
+/// The guard is held across parallel work, which is safe on a thread outside the pool alone: a pool's
+/// thread that waits for its parallel work may take up another derivation, and wait here for itself. The
+/// leaves derive on threads of their own (`cluster_levels::check_range_compression`). On a pool's thread
+/// nothing is held, which costs memory and never a verdict.
 fn alone(of: PartsOf) -> Option<std::sync::MutexGuard<'static, ()>> {
     static BATCH: Mutex<()> = Mutex::new(());
-    (!matches!(of, PartsOf::Closed)).then(|| {
+    (!matches!(of, PartsOf::Closed) && rayon::current_thread_index().is_none()).then(|| {
         BATCH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -296,6 +304,7 @@ pub(crate) fn first_sweep(
         let span = Span::Groups {
             from,
             to: None,
+            most: BATCH_GROUPS,
             leaves,
             at,
         };
@@ -403,6 +412,7 @@ impl Swept {
             let span = Span::Groups {
                 from: b.from,
                 to: Some(b.to),
+                most: usize::MAX,
                 leaves: 0,
                 at: Some(b.at),
             };
