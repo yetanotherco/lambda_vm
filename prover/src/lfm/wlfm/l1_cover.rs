@@ -1034,8 +1034,10 @@ fn mix(h: &mut [u64; 2], v: u64) {
     h[1] = (h[1].rotate_left(17) ^ v).wrapping_mul(0xD6E8_FEB8_6659_FD93);
 }
 
-fn plan(kept: &Kept, specs: &[Spec]) -> Result<Plan, String> {
-    let t0 = Instant::now();
+type ChipPlans<'k> = (Vec<Option<ChipPlan>>, Vec<Option<Cells<'k>>>);
+
+/// Every chip's empty covered cells, and today's cells to read from.
+fn chip_plans<'k>(kept: &'k Kept, specs: &[Spec]) -> Result<ChipPlans<'k>, String> {
     let airs = kept.artifacts.airs();
     let refs = airs.air_refs();
     let mut chips: Vec<Option<ChipPlan>> = (0..NUM_CHIPS).map(|_| None).collect();
@@ -1095,6 +1097,12 @@ fn plan(kept: &Kept, specs: &[Spec]) -> Result<Plan, String> {
     if let Some(c) = (0..NUM_CHIPS).find(|&c| real[c] > 0 && chips[c].is_none()) {
         return Err(format!("J1 does not cover chip {c}"));
     }
+    Ok((chips, cells))
+}
+
+fn plan(kept: &Kept, specs: &[Spec]) -> Result<Plan, String> {
+    let t0 = Instant::now();
+    let (chips, cells) = chip_plans(kept, specs)?;
     let cell = |c: usize, row: usize, col: usize| cells[c].as_ref().expect("a chip").at(row, col);
     let spec_of = |c: usize| &specs[chips[c].as_ref().expect("a chip").spec];
 
@@ -1407,16 +1415,17 @@ fn narrow(columns: &[Vec<FE>]) -> Result<NarrowColumns, String> {
     pack_prefix(&refs).ok_or_else(|| "J1: columns of two heights".to_string())
 }
 
-fn covered<'a>(
+/// Level 1's tables with each chip's covered columns, by `chips`; the seconds
+/// its line and frame columns alone took.
+fn chip_tables<'a>(
     kept: &Kept,
     airs: &'a super::WlfmAirs,
     specs: &[Spec],
-    plan: &Plan,
-) -> Result<Arm<'a>, String> {
-    let t0 = Instant::now();
+    chips: &[Option<ChipPlan>],
+    own: &mut Vec<AirRef<'a>>,
+    tables: &mut Vec<ArmTable>,
+) -> Result<f64, String> {
     let refs = airs.air_refs();
-    let mut own: Vec<AirRef<'a>> = Vec::new();
-    let mut tables: Vec<ArmTable> = Vec::new();
     let mut two_columns = 0f64;
     for (t, air) in refs.iter().enumerate() {
         let log = kept.artifacts.table_num_vars[t] as usize;
@@ -1432,7 +1441,7 @@ fn covered<'a>(
             });
             continue;
         };
-        let cp = plan.chips[c].as_ref().ok_or("J1: a chip without a plan")?;
+        let cp = chips[c].as_ref().ok_or("J1: a chip without a plan")?;
         let spec = &specs[cp.spec];
         let first = cp
             .tables
@@ -1500,6 +1509,83 @@ fn covered<'a>(
             chip: Some((c, first)),
         });
     }
+    Ok(two_columns)
+}
+
+/// A chip's routine tables: its `lines`, `(chip row that shows it, uses)`.
+fn line_tables<'a>(
+    kept: &Kept,
+    spec: &Spec,
+    cp: &ChipPlan,
+    lines: &[(u32, u32)],
+    own: &mut Vec<AirRef<'a>>,
+    tables: &mut Vec<ArmTable>,
+) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let field = |col: usize, row: usize| -> FE {
+        if let Some(k) = spec.addrs.iter().position(|a| a.col == col) {
+            return load(&cp.addr[k][row]);
+        }
+        let &(t, first) = cp
+            .tables
+            .iter()
+            .rev()
+            .find(|(_, first)| *first <= row)
+            .expect("a table");
+        kept.artifacts.evaluated[t][col].evals()[row - first]
+    };
+    let mut at = 0usize;
+    for rows_in in cut(lines.len()) {
+        let part = &lines[at.min(lines.len())..(at + rows_in).min(lines.len())];
+        let columns: Vec<Vec<FE>> = (0..spec.fetched.len() + 2)
+            .into_par_iter()
+            .map(|c| {
+                let mut col: Vec<FE> = part
+                    .iter()
+                    .map(|&(row, uses)| {
+                        if c == 0 {
+                            load(&cp.line[row as usize])
+                        } else if c <= spec.fetched.len() {
+                            field(spec.fetched[c - 1], row as usize)
+                        } else {
+                            FE::from(u64::from(uses))
+                        }
+                    })
+                    .collect();
+                col.resize(rows_in, FE::zero());
+                col
+            })
+            .collect();
+        own.push(AirRef::Own(routine_air(
+            "J1_ROUTINE",
+            spec.tag(),
+            spec.fetched.len(),
+        )));
+        tables.push(ArmTable {
+            name: format!("{}_LINES", spec.name),
+            air: own.len() - 1,
+            width: spec.fetched.len() + 2,
+            log: rows_in.ilog2() as usize,
+            src: Src::Narrow(Arc::new(narrow(&columns)?)),
+            chip: Some((spec.chip, at)),
+        });
+        at += rows_in;
+    }
+    Ok(())
+}
+
+fn covered<'a>(
+    kept: &Kept,
+    airs: &'a super::WlfmAirs,
+    specs: &[Spec],
+    plan: &Plan,
+) -> Result<Arm<'a>, String> {
+    let t0 = Instant::now();
+    let mut own: Vec<AirRef<'a>> = Vec::new();
+    let mut tables: Vec<ArmTable> = Vec::new();
+    let two_columns = chip_tables(kept, airs, specs, &plan.chips, &mut own, &mut tables)?;
     // The import rows.
     let row_of = |c: usize, row: usize| -> Vec<u64> {
         let cp = plan.chips[c].as_ref().expect("a chip");
@@ -1610,58 +1696,7 @@ fn covered<'a>(
                     .map(move |&(_, row)| (row, uses))
             })
             .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        let field = |col: usize, row: usize| -> FE {
-            if let Some(k) = spec.addrs.iter().position(|a| a.col == col) {
-                return load(&cp.addr[k][row]);
-            }
-            let &(t, first) = cp
-                .tables
-                .iter()
-                .rev()
-                .find(|(_, first)| *first <= row)
-                .expect("a table");
-            kept.artifacts.evaluated[t][col].evals()[row - first]
-        };
-        let mut at = 0usize;
-        for rows_in in cut(lines.len()) {
-            let part = &lines[at.min(lines.len())..(at + rows_in).min(lines.len())];
-            let columns: Vec<Vec<FE>> = (0..spec.fetched.len() + 2)
-                .into_par_iter()
-                .map(|c| {
-                    let mut col: Vec<FE> = part
-                        .iter()
-                        .map(|&(row, uses)| {
-                            if c == 0 {
-                                load(&cp.line[row as usize])
-                            } else if c <= spec.fetched.len() {
-                                field(spec.fetched[c - 1], row as usize)
-                            } else {
-                                FE::from(u64::from(uses))
-                            }
-                        })
-                        .collect();
-                    col.resize(rows_in, FE::zero());
-                    col
-                })
-                .collect();
-            own.push(AirRef::Own(routine_air(
-                "J1_ROUTINE",
-                spec.tag(),
-                spec.fetched.len(),
-            )));
-            tables.push(ArmTable {
-                name: format!("{}_LINES", spec.name),
-                air: own.len() - 1,
-                width: spec.fetched.len() + 2,
-                log: rows_in.ilog2() as usize,
-                src: Src::Narrow(Arc::new(narrow(&columns)?)),
-                chip: Some((spec.chip, at)),
-            });
-            at += rows_in;
-        }
+        line_tables(kept, spec, cp, &lines, &mut own, &mut tables)?;
     }
     let lines: Vec<(u32, u32, u32)> = plan
         .routines
@@ -2028,6 +2063,9 @@ pub fn run_kept() -> Result<(), String> {
             receive.len()
         );
     }
+    if what == "small" {
+        return run_small(kept, &airs, &ctl, &ctl_frame, runs);
+    }
     let plan = plan(kept, &specs)?;
     let cov = covered(kept, &airs, &specs, &plan)?;
     let all = frame(kept, &cov, true)?;
@@ -2080,6 +2118,75 @@ pub fn run_kept() -> Result<(), String> {
     if word("LAMBDA_VM_J1_FORGE").is_some() {
         forge::run(kept, &airs, &specs, &plan, &cov, &all)?;
     }
+    Ok(())
+}
+
+/// The third arm beside the control and the covered arm.
+fn run_small(
+    kept: &Kept,
+    airs: &super::WlfmAirs,
+    ctl: &Arm<'_>,
+    ctl_frame: &Frame,
+    runs: usize,
+) -> Result<(), String> {
+    let path = word("LAMBDA_VM_J1_CUT").ok_or("J1: LAMBDA_VM_J1_CUT names no cut")?;
+    let narrow = small::specs();
+    let arm = small::arm(kept, airs, &narrow, &path)?;
+    let (all, main) = (frame(kept, &arm, true)?, frame(kept, &arm, false)?);
+    for (t, c) in arm.tables.iter().enumerate() {
+        eprintln!(
+            "J1 TABLE {t} {} {} x 2^{} = {} cells{}",
+            c.name,
+            c.width,
+            c.log,
+            c.width << c.log,
+            if t < arm.main { "" } else { " (routine)" }
+        );
+    }
+    let wide = specs();
+    let plan = plan(kept, &wide)?;
+    let cov = covered(kept, airs, &wide, &plan)?;
+    let cov_main = frame(kept, &cov, false)?;
+    let run = prove(kept, ctl, ctl_frame, "warm-control")?;
+    verdict("control", verify(kept, ctl, ctl_frame, &run.proved));
+    let run = prove(kept, &arm, &all, "warm-small")?;
+    verdict("small", verify(kept, &arm, &all, &run.proved));
+    drop(run);
+    let mut secs: [Vec<f64>; 4] = Default::default();
+    let mut peaks = [0f64; 4];
+    for _ in 0..runs {
+        for (k, (a, f, label)) in [
+            (ctl, ctl_frame, "control"),
+            (&cov, &cov_main, "covered-level1"),
+            (&arm, &main, "small-level1"),
+            (&arm, &all, "small-all"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = sessions();
+            let run = prove(kept, a, f, label)?;
+            say_sessions(label, &before);
+            secs[k].push(run.prep + run.phase_a + run.phase_b);
+            peaks[k] = peaks[k].max(run.peak);
+        }
+    }
+    let mean = secs.map(|v| v.iter().sum::<f64>() / v.len().max(1) as f64);
+    eprintln!(
+        "J1 RESULT SMALL: control {:.3}s | covered {:.3}s ratio {:.3} | small {:.3}s ratio {:.3} | \
+         with the routine tables {:.3}s ratio {:.3} | peaks {:.2} {:.2} {:.2} {:.2} GiB",
+        mean[0],
+        mean[1],
+        mean[1] / mean[0],
+        mean[2],
+        mean[2] / mean[0],
+        mean[3],
+        mean[3] / mean[0],
+        peaks[0],
+        peaks[1],
+        peaks[2],
+        peaks[3]
+    );
     Ok(())
 }
 
@@ -2198,3 +2305,6 @@ pub fn export(dir: &str) -> Result<(), String> {
 
 #[path = "l1_cover_forge.rs"]
 mod forge;
+
+#[path = "l1_cover_small.rs"]
+mod small;
