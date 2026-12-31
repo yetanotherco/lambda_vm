@@ -202,6 +202,12 @@ impl DeviceColumns {
         let stream = be.next_stream();
         // SAFETY: every element is written by the copies below.
         let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, total) }.ok()?;
+        // Declared after `buffer`, so it drops first: a copy already queued has
+        // read its host buffer before an early return lets the caller free it.
+        let mut drain = crate::device::DrainOnErr {
+            stream: &stream,
+            armed: true,
+        };
         let mut spans = Vec::with_capacity(columns.len());
         let mut at = 0usize;
         for column in columns {
@@ -211,6 +217,8 @@ impl DeviceColumns {
             at += column.len();
         }
         stream.synchronize().ok()?;
+        drain.armed = false;
+        drop(drain);
         Some(Self {
             stream,
             buffer: Arc::new(buffer),
@@ -240,6 +248,12 @@ impl DeviceColumns {
         let stream = be.next_stream();
         // SAFETY: every element is written by the copies below.
         let mut buffer = unsafe { alloc_or_trim::<u64>(&stream, total) }.ok()?;
+        // Declared after `buffer`, so it drops first: a copy already queued has
+        // read its host buffer before an early return lets the caller free it.
+        let mut drain = crate::device::DrainOnErr {
+            stream: &stream,
+            armed: true,
+        };
         let mut spans = Vec::with_capacity(columns.len() + extra.len());
         let mut at = 0usize;
         // The source's own uploads ended before it was shared (it is
@@ -257,6 +271,8 @@ impl DeviceColumns {
             at += column.len();
         }
         stream.synchronize().ok()?;
+        drain.armed = false;
+        drop(drain);
         Some(Self {
             stream,
             buffer: Arc::new(buffer),
