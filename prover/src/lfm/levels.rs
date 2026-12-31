@@ -2850,6 +2850,7 @@ fn take_whole_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) -> Lf
         groups: LfmColumnGroups::from_array(shell_groups),
         greedy_lean_tail: p.greedy_lean_tail,
         lean_tail: p.lean_tail,
+        stated_rows: p.stated_rows,
     };
     std::mem::replace(p, shell)
 }
@@ -4511,6 +4512,7 @@ fn pieces_level_shape(
     let rows = super::wlfm::ProgramRows {
         greedy_lean_tail: false,
         lean_tail: level_lean_tail(at.1),
+        stated: None,
         real: pieces.totals,
         width,
     };
@@ -8306,6 +8308,10 @@ pub(super) mod giant_leaf;
 #[path = "giant_leaf_poc.rs"]
 mod giant_leaf_poc;
 
-#[cfg(all(test, feature = "parallel", feature = "route2-160"))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "route2-160")
+))]
 #[path = "shape_free.rs"]
 mod shape_free;

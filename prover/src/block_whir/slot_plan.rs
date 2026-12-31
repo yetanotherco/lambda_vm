@@ -3583,6 +3583,7 @@ mod tests {
                 width,
                 greedy_lean_tail: false,
                 lean_tail: crate::lfm::levels::level_lean_tail(1),
+                stated: None,
             };
             let mut cand = b.totals;
             let mut routed = 0usize;
@@ -3637,12 +3638,14 @@ mod tests {
                 width,
                 greedy_lean_tail: false,
                 lean_tail: crate::lfm::levels::level_lean_tail(1),
+                stated: None,
             };
             let cand = ProgramRows {
                 real: cand,
                 width,
                 greedy_lean_tail: false,
                 lean_tail: crate::lfm::levels::level_lean_tail(1),
+                stated: None,
             };
             let mut keyed = [None; NUM_CHIPS];
             keyed[chip::BALU] = Some(cuts.0);
@@ -5689,12 +5692,14 @@ mod tests {
                     width,
                     greedy_lean_tail: false,
                     lean_tail: crate::lfm::levels::level_lean_tail(1),
+                    stated: None,
                 };
                 let cand_rows = ProgramRows {
                     real: cand,
                     width,
                     greedy_lean_tail: false,
                     lean_tail: crate::lfm::levels::level_lean_tail(1),
+                    stated: None,
                 };
                 let none = [None; NUM_CHIPS];
                 let b1 = l1_build(&b.plan, &base, none);
@@ -5806,6 +5811,7 @@ mod tests {
                         width,
                         greedy_lean_tail: false,
                         lean_tail: Some(ROUTE2_L1_TAIL_LOG),
+                        stated: None,
                     };
                     let (pk, ixr) = (at(b.totals), at(ix));
                     let (lp, li) = (

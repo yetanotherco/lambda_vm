@@ -283,6 +283,9 @@ pub struct LfmProgram {
     /// 2's level 1 ([`super::levels::level_lean_tail`]). The program's maker fixes it, on both
     /// sides; a proof never carries it.
     pub(crate) lean_tail: Option<u32>,
+    /// The rows each chip's tables are cut for, when not the program's own: a common shape every
+    /// member of a family is padded to ([`Self::with_stated_rows`]). `None`: the program's rows.
+    pub(crate) stated_rows: Option<[usize; NUM_CHIPS]>,
 }
 
 impl LfmProgram {
@@ -296,6 +299,22 @@ impl LfmProgram {
     pub(crate) fn with_lean_tail(mut self, tail: Option<u32>) -> Self {
         self.lean_tail = tail;
         self
+    }
+
+    /// The program's tables cut for `rows` instead of its own: padding rows past its last one.
+    /// Refused when a chip has more rows than `rows` holds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_stated_rows(mut self, rows: [usize; NUM_CHIPS]) -> Result<Self, String> {
+        for (chip, (group, &stated)) in self.groups.as_array().iter().zip(&rows).enumerate() {
+            if group.real_rows > stated {
+                return Err(format!(
+                    "chip {chip} has {} rows, the stated shape holds {stated}",
+                    group.real_rows
+                ));
+            }
+        }
+        self.stated_rows = Some(rows);
+        Ok(self)
     }
 
     /// The hash socket this program is derived under: `default`, the hasher
@@ -453,6 +472,7 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
     LfmProgram {
         greedy_lean_tail: false,
         lean_tail: None,
+        stated_rows: None,
         instrs,
         num_addrs,
         arena_schema,
@@ -604,6 +624,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         LfmProgram {
             greedy_lean_tail: false,
             lean_tail: None,
+            stated_rows: None,
             instrs,
             num_addrs,
             arena_schema,

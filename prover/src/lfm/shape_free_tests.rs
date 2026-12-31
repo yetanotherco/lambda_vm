@@ -120,13 +120,14 @@ fn shape_free_refuses_identity_outside_the_root() {
         edsl,
         route2_catalog::{Entry, emit_membership},
     };
+    const WIDTH: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
     let entry = Entry {
-        id: [17; 40],
-        roots: vec![[23; 40]],
+        id: [17; WIDTH],
+        roots: vec![[23; WIDTH]],
     };
     let second = Entry {
-        id: [31; 40],
-        roots: vec![[43; 40]],
+        id: [31; WIDTH],
+        roots: vec![[43; WIDTH]],
     };
     let tree = Catalog::build(&[leaf_of(1, &entry), leaf_of(1, &second)]);
     let mut b = wlfm_leg_builder();
@@ -151,6 +152,6 @@ fn shape_free_refuses_identity_outside_the_root() {
     assert!(run(&program, &[leg_catalog_arena(&entry, 0, &tree.path(0))]).is_ok());
     assert!(run(&program, &[leg_catalog_arena(&second, 1, &tree.path(1))]).is_ok());
     let mut foreign = entry;
-    foreign.id[39] ^= 1;
+    foreign.id[WIDTH - 1] ^= 1;
     assert!(run(&program, &[leg_catalog_arena(&foreign, 0, &tree.path(0))]).is_err());
 }

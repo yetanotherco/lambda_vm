@@ -2934,6 +2934,8 @@ pub(crate) struct ProgramRows {
     pub(crate) greedy_lean_tail: bool,
     /// The program's lean tail log ([`LfmProgram::lean_tail`]).
     pub(crate) lean_tail: Option<u32>,
+    /// The rows its tables are cut for ([`LfmProgram::stated_rows`]).
+    pub(crate) stated: Option<[usize; super::compiler::NUM_CHIPS]>,
 }
 
 impl ProgramRows {
@@ -2945,7 +2947,13 @@ impl ProgramRows {
             width: groups.map(|g| g.width),
             greedy_lean_tail: program.greedy_lean_tail,
             lean_tail: program.lean_tail,
+            stated: program.stated_rows,
         }
+    }
+
+    /// The rows chip `c`'s tables are cut for.
+    fn cut_rows(&self, c: usize) -> usize {
+        self.stated.map_or(self.real[c], |rows| rows[c])
     }
 
     /// The hash socket the program is derived under, as
@@ -3014,7 +3022,7 @@ pub(crate) fn table_rows(
             Some((c, 0)),
             rows.real[c],
             rows.width[c],
-            padded(rows.real[c]),
+            padded(rows.cut_rows(c)),
         ));
     }
     for c in [chip::LANES, chip::HINT, chip::PUBLIC] {
@@ -3022,7 +3030,7 @@ pub(crate) fn table_rows(
             Some((c, 0)),
             rows.real[c],
             rows.width[c],
-            padded(rows.real[c]),
+            padded(rows.cut_rows(c)),
         ));
     }
     let range = super::trace::range_group();
@@ -3032,7 +3040,7 @@ pub(crate) fn table_rows(
     for (source, real, width, padded_rows) in lfm {
         let chip = source.map(|(chip, _)| chip);
         let chunks = chip_chunk_rows_split(
-            real,
+            chip.map_or(real, |c| rows.cut_rows(c)),
             padded_rows,
             chip_cut(chip, cut, cuts),
             chip_split(chip, cuts),
@@ -3060,11 +3068,11 @@ pub(crate) fn table_rows(
         lfm_chunks.push(chunks);
     }
     let b3l = B3lShape::of_rows_with_tail(
-        rows.real[chip::B3L],
-        rows.real[chip::B2L],
-        rows.real[chip::MUX],
-        rows.real[chip::CAP],
-        rows.real[chip::CAP_READ],
+        rows.cut_rows(chip::B3L),
+        rows.cut_rows(chip::B2L),
+        rows.cut_rows(chip::MUX),
+        rows.cut_rows(chip::CAP),
+        rows.cut_rows(chip::CAP_READ),
         rows.greedy_lean_tail,
         rows.lean_tail,
     );
@@ -3358,30 +3366,27 @@ pub(crate) fn prepare_wlfm_built(
     // the group, its real rows.
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
-    for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
-        let chunks = chip_chunk_rows_split(
-            group.real_rows,
-            group.padded_rows,
-            chip_cut(chip, cut, &cuts),
-            chip_split(chip, &cuts),
-        );
-        if chunks.len() == 1 {
+    for ((group, &(chip, first)), chunks) in chip_groups.into_iter().zip(&origins).zip(&lfm_chunks)
+    {
+        if chunks.len() == 1 && chunks[0] == group.padded_rows {
             sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
         } else {
             let group = std::sync::Arc::new(group);
             let mut start = 0usize;
-            for &rows in &chunks {
+            for &rows in chunks {
                 let end = (start + rows).min(group.real_rows.max(start));
                 sliced.push((chip, first, start, end - start));
                 if tiled {
                     groups.push(PrepTable {
                         group: std::sync::Arc::clone(&group),
-                        rows: start..end,
+                        rows: start.min(group.real_rows)..end.min(group.real_rows),
                         padded_rows: rows,
                     });
                 } else {
-                    let mut data = group.data[start * group.width..end * group.width].to_vec();
+                    let from = start.min(group.real_rows);
+                    let to = end.min(group.real_rows).max(from);
+                    let mut data = group.data[from * group.width..to * group.width].to_vec();
                     data.resize(rows * group.width, FieldElement::zero());
                     groups.push(PrepTable::whole(Cow::Owned(ColumnGroup {
                         width: group.width,

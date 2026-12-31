@@ -3240,6 +3240,7 @@ fn pieces_costs(
         let rows = super::wlfm::ProgramRows {
             greedy_lean_tail: false,
             lean_tail: super::levels::level_lean_tail(1),
+            stated: None,
             real: pieces.totals,
             width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()

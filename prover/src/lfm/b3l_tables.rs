@@ -212,13 +212,15 @@ impl B3lShape {
     /// compressions) its selects, cap rows and cap reads, each family cut
     /// by [`Self::cut`].
     pub fn of_program(program: &LfmProgram) -> Self {
-        let g = &program.groups;
+        use super::compiler::chip;
+        let real = program.groups.as_array().map(|g| g.real_rows);
+        let rows = program.stated_rows.unwrap_or(real);
         Self::of_rows_with_tail(
-            g.b3l.real_rows,
-            g.b2l.real_rows,
-            g.mux.real_rows,
-            g.cap.real_rows,
-            g.cap_read.real_rows,
+            rows[chip::B3L],
+            rows[chip::B2L],
+            rows[chip::MUX],
+            rows[chip::CAP],
+            rows[chip::CAP_READ],
             program.greedy_lean_tail,
             program.lean_tail,
         )
@@ -1613,7 +1615,8 @@ pub(crate) fn b2l_spread_table(
 /// first `real` rows are `data`'s, the rest zero.
 fn chunk_of(data: &[FE], width: usize, real: usize, start: usize, rows: usize) -> ColumnGroup {
     let end = (start + rows).min(real.max(start));
-    let mut out = data[start * width..end * width].to_vec();
+    let from = start.min(real);
+    let mut out = data[from * width..end.min(real).max(from) * width].to_vec();
     out.resize(rows * width, FE::zero());
     ColumnGroup {
         width,
@@ -1976,7 +1979,8 @@ pub fn build_b3l_traces_held(
     let mut heads = Vec::with_capacity(shape.heads.len());
     let mut start = 0usize;
     for &size in &shape.heads {
-        let end = (start + size).min(n);
+        // A chunk wholly past the last compression holds padding rows only.
+        let end = (start + size).min(n).max(start);
         let mut data = zeroed_fe_vec(size * head::NUM_COLUMNS);
         let fill = |k: usize, hrow: &mut [FE], hist: &mut TableHist| {
             let (prep, block_len, flags) = consts(k);

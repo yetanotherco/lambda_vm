@@ -498,6 +498,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         let rows = ProgramRows {
             greedy_lean_tail: false,
             lean_tail: super::levels::level_lean_tail(1),
+            stated: None,
             real: pieces.totals,
             width: widths,
         };
@@ -748,6 +749,7 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
     let hand_rows = ProgramRows {
         greedy_lean_tail: false,
         lean_tail: None,
+        stated: None,
         real: rows,
         width: super::compiler::emit_rows(&[], 0, 0)
             .into_array()
@@ -1952,6 +1954,7 @@ impl Hand {
         let rows = ProgramRows {
             greedy_lean_tail: false,
             lean_tail: None,
+            stated: None,
             real: totals,
             width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()
