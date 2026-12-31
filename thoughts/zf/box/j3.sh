@@ -34,6 +34,7 @@ assert s.count(old) == 1, "the lookup moved"
 s = s.replace(old, "        let found = find(programs(), live, k);\n        eprintln!(\"J3 WALK {k:016x} compiled {}\", found.is_some());\n        let index = found?;\n")
 open(p, "w").write(s)
 PY
+trap 'git checkout -q -- "$Z" "$C"; git clean -fdq -- "$Z"' EXIT   # both are restored however this ends
 touch crypto/math-cuda/build.rs
 cargo test --release --locked -p lambda-vm-prover --features cuda --lib --no-run > "$LG/build.log" 2>&1 || { tail -30 "$LG/build.log"; echo "VERDICT: BUILD FAILED"; exit 6; }
 BIN=$(grep -ao "$CARGO_TARGET_DIR/release/deps/lambda_vm_prover-[0-9a-f]*" "$LG/build.log" | tail -1)
@@ -45,6 +46,8 @@ mkdir -p "$W/zc"
 now=$(J3_ZC=$W/zc "$BIN" --exact lfm::jm::tests::export_the_compiled_walk --ignored --nocapture 2>/dev/null | grep -a -o "J3 SELECT [0-9a-f]*" | cut -d' ' -f3)
 [ "$now" = "$key" ] || { echo "VERDICT: THE WALK IS STALE ($now, not $key)"; exit 6; }
 
+free=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+[ "$free" -ge "${NEED_GIB:=24}" ] || { echo "VERDICT: $free GiB OF HOST MEMORY FREE, NOT $NEED_GIB"; exit 9; }
 idle
 "$BIN" lfm::jm:: --nocapture --test-threads=1 > "$LG/small.log" 2>&1 && small=ok || small=FAILED
 "$BIN" --exact lfm::jm::tests::every_wrong_trace_is_refused_on_the_card --ignored --nocapture > "$LG/forge.log" 2>&1 && forge=ok || forge=FAILED
@@ -60,5 +63,4 @@ for job in 1 2; do
   [ "$job" = 1 ] && { grep -a "^J3 ROWS" "$L"; grep -a "^J3 WALK" "$L" | sort | uniq -c; }
   grep -a "^J3 TIME\|^J3 MEDIAN" "$L"
 done
-git checkout -q -- "$Z" "$C"; git clean -fdq -- "$Z"
 echo "VERDICT: DONE · J against plain, total: $(grep -ah '^J3 MEDIAN.*total' "$LG"/time-?.log | grep -o '([0-9.]*x)' | tr '\n' ' ')· pre-registered 1.12 to 1.20, stop over 1.25"

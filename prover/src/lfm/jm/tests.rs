@@ -51,7 +51,6 @@ const XALU_A_PASS: usize = 1 + FILLS as usize + 1 + 31;
 /// The offsets that depend on the cap.
 #[derive(Clone, Copy)]
 struct Places {
-    cap: Off,
     /// `w` sits right after loop 1's hole.
     w: Off,
     /// The bases of the last passes, written by the loops' exits: each above
@@ -68,7 +67,7 @@ fn places(cap: u64) -> Places {
     let w = H1 + cap * S1;
     let h2 = w + 4 + S2;
     let p2 = h2 + cap * S2;
-    Places { cap, w, p1: w + 2, s_fin: w + 3, h2, p2, acc_fin: p2 + 1 }
+    Places { w, p1: w + 2, s_fin: w + 3, h2, p2, acc_fin: p2 + 1 }
 }
 
 fn program(cap: u64) -> Vec<Source> {
@@ -1662,7 +1661,7 @@ fn refuse_all(cap: u64) {
             bad.push(format!("{}: breaks {found:?}, meant {:?}", f.name, f.breaks));
         }
     }
-    eprintln!("J3 FORGERIES at cap {cap}: {} not as meant", bad.len());
+    eprintln!("J3 FORGERIES at cap {cap}: {} not as meant; {}", bad.len(), host_memory());
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
@@ -1724,6 +1723,16 @@ fn cells_nothing_constrains() {
 
 fn env(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+/// This process's host memory, now and at its highest (Linux only).
+fn host_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let gib = |key: &str| {
+        let kib = status.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok());
+        kib.map_or("?".into(), |k: f64| format!("{:.1}", k / (1u64 << 20) as f64))
+    };
+    format!("host memory {} GiB, highest {} GiB", gib("VmRSS:"), gib("VmHWM:"))
 }
 
 #[test]
@@ -1788,6 +1797,7 @@ fn timing_against_plain() {
     );
     eprintln!("J3 ROWS plain shapes {plain_shapes:?}");
     drop(r);
+    eprintln!("J3 TIME before the first proof: {}", host_memory());
 
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let mut times: [Vec<[f64; 3]>; 2] = Default::default();
@@ -1813,8 +1823,9 @@ fn timing_against_plain() {
             });
             eprintln!(
                 "J3 TIME round {round} {name}: commit {commit:.3} prove {prove:.3} total {:.3} · \
-                 card peak {peak:.2} GiB{}",
+                 card peak {peak:.2} GiB · {}{}",
                 commit + prove,
+                host_memory(),
                 checked.as_deref().unwrap_or("")
             );
             assert!(checked.is_none_or(|c| c.contains("Ok(())")), "the warm-up verifies");
