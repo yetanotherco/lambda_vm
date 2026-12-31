@@ -346,6 +346,9 @@ file, over 203 mainnet blocks, the chip nearest its edge had room for 37,000 row
 In the tightest block it was 490 rows more, or 62 fewer. The PUBLIC chip is not counted: it has no room for another
 row in any of these blocks, but no group writes to it, so no misfit can.
 
+**Order of deployment:** update every verifier of a tuned release before the coordinators, since an older verifier
+refuses a file whose misfit a newer one accepts.
+
 `DBV_CROSS=1` derives every group in full beside the ordinary walk and holds both, so it needs much more memory:
 10 GB for the two-card file of an ordinary block, and up to 30 GB for the heaviest of 2,200 blocks (at 6 threads).
 
