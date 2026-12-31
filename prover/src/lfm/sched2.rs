@@ -4063,8 +4063,9 @@ impl std::fmt::Display for Misfit {
 
 /// Where what a first pass took for a group (`taken`, its literal lanes `slots`) is not the group's
 /// emission `own`: the first leaf that differs, if one does, and what differs. Both are read at the same
-/// bases, so equal means the same leaves, addresses, BLAKE3 and BLAKE2b rows and bus outputs: all
-/// that level 1's program takes of a group.
+/// bases. What the release gate compares is compared here ([`stamp::same_record`]): the leaves with their
+/// literal words, the addresses and hash rows, the bus outputs, the selects left unread and the front's
+/// cells read, which decide the front's one-output selects.
 #[cfg(any(test, feature = "parallel"))]
 fn emission_difference(
     taken: &GroupRec,
@@ -4111,7 +4112,10 @@ fn emission_difference(
             format!("addresses and hash rows {a:?}, emitted {b:?}"),
         ));
     }
-    (taken.outputs != own.outputs).then(|| (None, "other bus outputs".into()))
+    if taken.outputs != own.outputs {
+        return Some((None, "other bus outputs".into()));
+    }
+    stamp::other_reads(taken, own).map(|what| (None, format!("other {what}")))
 }
 
 /// [`Misfit`]'s record and text for K / C group `g` of class `class`, emitted as `own`: `None` when the
@@ -6911,7 +6915,7 @@ mod tests {
         (macros_bytes(&recs), named)
     }
 
-    /// What a first pass took for a group is its emission only when every leaf, size and bus output is:
+    /// What a first pass took for a group is its emission only when every leaf, size, bus output and read is:
     /// a second pass names the first leaf that is not, and the word.
     #[test]
     fn a_record_that_is_not_the_emission_is_named() {
@@ -6936,7 +6940,7 @@ mod tests {
             (leaf, what.as_str()),
             (None, "0 literal lanes for 1 literal words")
         );
-        let edits: [(fn(&mut GroupRec), Option<usize>, &str); 7] = [
+        let edits: [(fn(&mut GroupRec), Option<usize>, &str); 9] = [
             (|r| r.runs[0].body = 0xd, Some(0), "template"),
             (
                 |r| r.runs[1].base[1] = Rc::Carried(1),
@@ -6952,6 +6956,8 @@ mod tests {
             (|r| r.addrs += 1, None, "addresses"),
             (|r| r.b3 += 1, None, "hash rows"),
             (|r| r.outputs.push((1, 2)), None, "bus outputs"),
+            (|r| r.unread.push(3), None, "unread selects"),
+            (|r| r.front_reads.push(Rc::Answer(0)), None, "front reads"),
         ];
         for (edit, leaf, what) in edits {
             let mut taken = own.clone();

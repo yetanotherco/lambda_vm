@@ -120,24 +120,31 @@ pub(crate) fn same_record(a: &GroupRec, b: &GroupRec) -> Result<(), String> {
             y.get(k)
         ));
     }
+    for (ok, what) in [
+        (a.slots == b.slots, "literal lanes"),
+        ((a.addrs, a.b3, a.b2) == (b.addrs, b.b3, b.b2), "sizes"),
+        (a.outputs == b.outputs, "outputs"),
+    ] {
+        if !ok {
+            return Err(format!("other {what}"));
+        }
+    }
+    other_reads(a, b).map_or(Ok(()), |what| Err(format!("other {what}")))
+}
+
+/// Which of two records' reads differ, if any: the selects they leave unread, or the front's cells they
+/// read (as a set).
+pub(super) fn other_reads(a: &GroupRec, b: &GroupRec) -> Option<&'static str> {
     let set = |r: &GroupRec| {
         let mut v: Vec<(u8, u64)> = r.front_reads.iter().map(rc_payload).collect();
         v.sort_unstable();
         v.dedup();
         v
     };
-    for (ok, what) in [
-        (a.slots == b.slots, "literal lanes"),
-        ((a.addrs, a.b3, a.b2) == (b.addrs, b.b3, b.b2), "sizes"),
-        (a.outputs == b.outputs, "outputs"),
-        (a.unread == b.unread, "unread selects"),
-        (set(a) == set(b), "front reads"),
-    ] {
-        if !ok {
-            return Err(format!("other {what}"));
-        }
+    if a.unread != b.unread {
+        return Some("unread selects");
     }
-    Ok(())
+    (set(a) != set(b)).then_some("front reads")
 }
 
 impl StampCall {

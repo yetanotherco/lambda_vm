@@ -2175,6 +2175,10 @@ mod tests {
         for (needle, at) in [
             (
                 concat!("Self", "(Pass::Second, "),
+                ("lfm/designb_host/verify.rs", "second_pass_unless"),
+            ),
+            (
+                concat!(".second_pass_unless", "(arm, super::full_check())"),
                 ("lfm/designb_host/verify.rs", "second_pass"),
             ),
             (

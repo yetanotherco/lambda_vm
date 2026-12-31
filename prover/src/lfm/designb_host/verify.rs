@@ -346,28 +346,23 @@ pub(crate) fn check_kc_pin<'a>(
 pub(crate) struct KcPin<'a>(Pass, &'a ByKey);
 
 /// What a verify's walks took by key alone, with nothing of the group's own to hold it to: the K / C groups
-/// replayed from the pinned bundle's records, and the leaves of the stamped pieces. Written as each walk
-/// ends, so that every refusal after it can say so.
+/// replayed from the pinned bundle's records, the piece calls stamped from its templates and the leaves
+/// stamped. Written once a walk has walked its groups, so that every refusal after that can say so.
 #[derive(Debug, Default)]
-pub(crate) struct ByKey {
-    groups: std::sync::atomic::AtomicUsize,
-    leaves: std::sync::atomic::AtomicUsize,
-}
+pub(crate) struct ByKey([std::sync::atomic::AtomicUsize; 3]);
 
 impl ByKey {
     #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
-    pub(crate) fn add(&self, groups: usize, leaves: usize) {
-        self.groups
-            .fetch_add(groups, std::sync::atomic::Ordering::SeqCst);
-        self.leaves
-            .fetch_add(leaves, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn add(&self, taken: [usize; 3]) {
+        for (n, more) in self.0.iter().zip(taken) {
+            n.fetch_add(more, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
-    /// The groups and the leaves; `None`: nothing was taken.
-    pub(crate) fn taken(&self) -> Option<(usize, usize)> {
-        let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
-        let (groups, leaves) = (of(&self.groups), of(&self.leaves));
-        (groups + leaves > 0).then_some((groups, leaves))
+    /// The groups, the piece calls and the leaves; `None`: nothing was taken.
+    pub(crate) fn taken(&self) -> Option<[usize; 3]> {
+        let taken = std::array::from_fn(|i| self.0[i].load(std::sync::atomic::Ordering::SeqCst));
+        (taken != [0; 3]).then_some(taken)
     }
 }
 
@@ -401,8 +396,12 @@ impl<'a> KcPin<'a> {
         let arm = super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
         let arm = false;
-        (self.0 == Pass::First && !arm && !super::full_check())
-            .then_some(Self(Pass::Second, self.1))
+        self.second_pass_unless(arm, super::full_check())
+    }
+
+    /// [`Self::second_pass`], with the release gate's arm (`arm`) and the full check (`full`) as given.
+    pub(crate) fn second_pass_unless(self, arm: bool, full: bool) -> Option<Self> {
+        (self.0 == Pass::First && !arm && !full).then_some(Self(Pass::Second, self.1))
     }
 }
 
@@ -1744,8 +1743,24 @@ fn walk_on(
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
     let with_units = Some((&key.rom, &key.facts, &state.preps));
-    let mut ws =
-        sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units)?;
+    let ws = sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units);
+    // Before a refusal of the walk's own: what it took by key alone (under the full check nothing, each
+    // group is held to its emission), and the groups it found not to fit.
+    if let Some(pin) = pin
+        && !super::full_check()
+    {
+        pin.took()
+            .add([st.kc_replayed, st.stamped, st.stamped_leaves]);
+    }
+    #[cfg(feature = "parallel")]
+    if !st.misfits.is_empty() {
+        crate::REPLAY_MISFITS.fetch_add(st.misfits.len(), std::sync::atomic::Ordering::Relaxed);
+        let statement = &super::super::kc_bundle::hex(plan.id())[..16];
+        for m in &st.misfits {
+            eprintln!("DBV REPLAY MISFIT: statement {statement}: {m}; the group's own run is used");
+        }
+    }
+    let mut ws = ws?;
     // The templates the walk emitted that neither file holds, as it derived them.
     let local = ws.local.take().map(|(rom, facts)| {
         let taken = rom.len() - key.rom.len();
@@ -1857,16 +1872,7 @@ fn walk_on(
             st.kc_shadow_equal,
             st.kc_shadow_uncovered
         ),
-        sched2::KcWalk::Emitted(..) => {
-            crate::REPLAY_MISFITS.fetch_add(st.misfits.len(), std::sync::atomic::Ordering::Relaxed);
-            let statement = &super::super::kc_bundle::hex(plan.id())[..16];
-            for m in &st.misfits {
-                eprintln!(
-                    "DBV REPLAY MISFIT: statement {statement}: {m}; this pass uses the emission"
-                );
-            }
-        }
-        sched2::KcWalk::Off | sched2::KcWalk::Apart => {}
+        sched2::KcWalk::Off | sched2::KcWalk::Apart | sched2::KcWalk::Emitted(..) => {}
     }
     if let Some(h) = ws.missing.iter().find(|h| key.own.contains(h)) {
         return Err(format!(
@@ -1892,12 +1898,6 @@ fn walk_on(
     let shipped = kc.bundle();
     #[cfg(not(feature = "parallel"))]
     let shipped = None;
-    // Under the full check each group was held to its emission: nothing was taken by key alone.
-    if let Some(pin) = pin
-        && !super::full_check()
-    {
-        pin.took().add(st.kc_replayed, st.stamped_leaves);
-    }
     Ok(EntrySchedule {
         entries: ws.entries,
         leaves: ws.leaves,

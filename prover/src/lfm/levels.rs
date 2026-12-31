@@ -4313,13 +4313,14 @@ enum LastProof<'a> {
 /// Where a pass refuses a file, for what follows the refusal ([`with_second_pass`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum At {
-    /// Before the last proof is read: level 1 (its walk, shape, tier, points, items, premises, digest) and
-    /// the levels above it. Also a panic.
+    /// Before the last proof is checked: level 1 (its walk, shape, tier, points, items, premises, digest),
+    /// the levels above it, and the last proof's decoding, whose sizes follow from them. Also a panic.
     Levels,
     /// The last proof's layer relation ([`super::release_files::reads_another_program`]), the first check
     /// that reads level 1's digest.
     Relation,
-    /// Any other check of the last proof, its decoding among them, or its claim of the block.
+    /// Any other check of the last proof, or its claim of the block. A record that does not fit has another
+    /// digest and is refused by the relation before.
     LastProof,
 }
 
@@ -4350,7 +4351,7 @@ impl Refused {
         Self { why: told, at }
     }
 
-    /// The last proof's bytes or claim refused.
+    /// The last proof's claim refused.
     pub(super) fn at_last_proof(why: impl Into<String>) -> Self {
         Self {
             why: why.into(),
@@ -4404,16 +4405,16 @@ pub(super) fn with_second_pass(
         kc.and_then(KcPin::second_pass),
     );
     #[cfg(feature = "blake2b-320")]
-    let (taken, second): (Option<(usize, usize)>, Option<KcPin>) = (None, None);
-    let Some((groups, leaves)) = taken else {
+    let (taken, second): (Option<[usize; 3]>, Option<KcPin>) = (None, None);
+    let Some([groups, pieces, leaves]) = taken else {
         return Err(refused.why);
     };
     let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
     let second = second.filter(|_| refused.at.decided_by_a_second_pass());
     crate::REFUSED_AFTER_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {leaves} leaves of \
-         pieces were taken by key alone: {}",
+        "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {pieces} pieces \
+         ({leaves} leaves) were taken by key alone: {}",
         refused.at,
         match (refused.at, second) {
             (_, Some(_)) => "a second pass decides, with every group emitted",
@@ -4433,15 +4434,20 @@ pub(super) fn with_second_pass(
     let _ = crate::alloc_purge::purge_now();
     let before = crate::replay_misfits();
     let verdict = pass(second).map_err(|r| r.why);
+    let named = crate::replay_misfits() - before;
     eprintln!(
-        "DBV SECOND PASS: statement {name}: {}; {} groups did not fit what was taken for them by key",
+        "DBV SECOND PASS: statement {name}: {}; {named} groups did not fit what was taken for them by key",
         if verdict.is_ok() {
             "ACCEPTED, the first pass had refused a valid proof"
         } else {
             "refused again"
-        },
-        crate::replay_misfits() - before
+        }
     );
+    if verdict.is_ok() && named == 0 {
+        // Something taken by key did not fit, and the comparison did not see it: counted all the same.
+        crate::REPLAY_MISFITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("DBV REPLAY MISFIT: statement {name}: a group that the comparison does not name");
+    }
     verdict
 }
 
@@ -4451,8 +4457,8 @@ mod second_pass_tests {
     use crate::lfm::designb_host::verify::ByKey;
 
     /// The passes made of a file whose first is refused at `at` after a walk that took `taken` (groups,
-    /// leaves) by key alone, and whose second gives `then`; the verdict.
-    fn passes(at: At, taken: (usize, usize), then: Result<(), At>) -> (usize, Result<(), String>) {
+    /// pieces, leaves) by key alone, and whose second gives `then`; the verdict.
+    fn passes(at: At, taken: [usize; 3], then: Result<(), At>) -> (usize, Result<(), String>) {
         let took = ByKey::default();
         let mut made = 0;
         let refused = |at: At, why: &str| Refused {
@@ -4468,7 +4474,7 @@ mod second_pass_tests {
                 "only the first has another"
             );
             if made == 1 {
-                kc.took().add(taken.0, taken.1);
+                kc.took().add(taken);
                 Err(refused(at, "first"))
             } else {
                 then.map_err(|at| refused(at, "second"))
@@ -4489,9 +4495,9 @@ mod second_pass_tests {
         ] {
             let after = |taken| passes(at, taken, Ok(()));
             let want = if decided { (2, Ok(())) } else { (1, first()) };
-            assert_eq!(after((3, 0)), want, "{at:?}, groups");
-            assert_eq!(after((0, 5)), want, "{at:?}, pieces");
-            assert_eq!(after((0, 0)), (1, first()), "{at:?}, nothing by key");
+            assert_eq!(after([3, 0, 0]), want, "{at:?}, groups");
+            assert_eq!(after([0, 2, 5]), want, "{at:?}, pieces");
+            assert_eq!(after([0; 3]), (1, first()), "{at:?}, nothing by key");
         }
     }
 
@@ -4501,7 +4507,7 @@ mod second_pass_tests {
     fn a_second_pass_is_the_last() {
         for at in [At::Levels, At::Relation, At::LastProof] {
             assert_eq!(
-                passes(At::Relation, (3, 5), Err(at)),
+                passes(At::Relation, [3, 2, 5], Err(at)),
                 (2, Err("second".to_string()))
             );
         }
@@ -4510,6 +4516,23 @@ mod second_pass_tests {
             with_second_pass(None, &[7; 32], none),
             Err("it".to_string())
         );
+    }
+
+    /// Neither the full check nor the release gate's arm leaves a second pass: a record that does not fit
+    /// fails both. A second pass has none in any case.
+    #[test]
+    fn the_full_check_and_the_gate_have_no_second_pass() {
+        let took = ByKey::default();
+        let first = KcPin::for_test(&took);
+        for (arm, full) in [(false, false), (true, false), (false, true), (true, true)] {
+            let second = first.second_pass_unless(arm, full);
+            assert_eq!(
+                second.is_some(),
+                !arm && !full,
+                "arm {arm}, full check {full}"
+            );
+            assert!(second.is_none_or(|s| s.second_pass_unless(false, false).is_none()));
+        }
     }
 
     /// Where a refusal is from: only the last proof's layer relation is [`At::Relation`]; words alone are of
@@ -4526,7 +4549,7 @@ mod second_pass_tests {
         let mut made = 0;
         let verdict = with_second_pass(Some(KcPin::for_test(&took)), &[7; 32], |kc| {
             made += 1;
-            kc.expect("a pin").took().add(1, 0);
+            kc.expect("a pin").took().add([1, 0, 0]);
             panic!("a test's panic")
         });
         let why = verdict.expect_err("a panic is a refusal");
@@ -4692,8 +4715,7 @@ fn verify_levels_with_points(
             super::last_level::check_block_form(&final_artifacts)?;
             let shape = super::wire::TightShape::of(&final_artifacts)?;
             let (words, state) = super::whir_block::tight_public_words(plan, &digests);
-            decoded = super::wire::decode_tight(body, &shape, words, state)
-                .map_err(Refused::at_last_proof)?;
+            decoded = super::wire::decode_tight(body, &shape, words, state)?;
             lap.stamp("decode final proof");
             &decoded
         }
