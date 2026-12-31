@@ -131,7 +131,9 @@ fn enroll_leaf_join(elf: &[u8], format: &BlockFormat) -> Result<(FixedChain, Enr
         }
     }
     let catalog = ChildCatalog::tagged(children, tags());
+    let start = Instant::now();
     let program = catalog.join_program(plan.child_layout(), &slots())?;
+    let emitted = start.elapsed().as_secs_f64();
     // The same join from another leaf of each shape: no leaf's own facts enter its program.
     let other = slots_by(|tags, tag| tags.iter().rposition(|&t| t == tag));
     let again = catalog.join_program(plan.child_layout(), &other)?;
@@ -151,7 +153,12 @@ fn enroll_leaf_join(elf: &[u8], format: &BlockFormat) -> Result<(FixedChain, Enr
         IDS.len(),
         shape.tables.iter().map(|t| t.padded).sum::<usize>()
     );
+    let start = Instant::now();
     let mut built = prepare_closing(&plan, &program, 1)?.commit(StackPlace::Host)?;
+    eprintln!(
+        "B2 JOIN ENROLL emit={emitted:.3} commit={:.3}",
+        start.elapsed().as_secs_f64()
+    );
     drop(program);
     let join = ClosingRecord::of(&built.artifacts);
     let mut shared = Vec::new();
@@ -210,8 +217,17 @@ fn family(elf: &[u8], format: &BlockFormat, work: &Path) -> Result<FamilyProver,
         leaves.push(Some((CachedClosing::new(&ceiling, program)?, marks)));
         let _ = crate::alloc_purge::purge_now();
     }
+    let _ = crate::alloc_purge::purge_now();
+    let live = || crate::alloc_purge::stats().map(|stats| stats.allocated);
+    let (before, start) = (live(), Instant::now());
     let program = catalog.join_program(ceiling.child_layout(), &slots())?;
+    let emitted = start.elapsed().as_secs_f64();
     let join = CachedClosing::new(&ceiling, program)?;
+    eprintln!(
+        "B2 JOIN HELD emit={emitted:.3} build={:.3} live_bytes={before:?} to {:?}",
+        start.elapsed().as_secs_f64() - emitted,
+        live()
+    );
     let words = ceiling.top_layout().total();
     let mut upper = Vec::with_capacity(enrollment.shared.len());
     let below = std::iter::once(&enrollment.joins[0]).chain(&enrollment.shared);
