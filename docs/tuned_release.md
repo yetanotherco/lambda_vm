@@ -398,11 +398,14 @@ the second is for.
   Ethereum guest is far below it.
 - One card only in this version. The range tier file and design W's list for two cards: **not run**.
 - The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof. Every opening chain targets 128 bits and has the same size and query counts under every tier entry; what grows with the proof is the number of chains, M. With proven bounds only the sum is about 129.3 - log2 M bits (DKT26 Theorem 4.4), or 122.4 - log2 M under BCHKS25 Theorem 4.6 as printed. The largest of 2,224 mainnet blocks planned under these files has 130 chains: 122.3 bits (115.4). For statements our prover makes, a proof under the largest entry has up to 1,367 chains: 118.9 bits (112.0). The format allows more. No proof has been made above a level 1 of about 306 million rows (about 980 chains: 119.4 bits, 112.5).
-- **Long SHA-256 runs are not provable today.** One of 160 million cycles (inputs of 1,024 bytes) passes the cap of 1,024
-  groups as planned first, and the prove packs it again into 56 or 58 groups, which the tier file covers. But the prover
-  refuses it before it starts: its memory forecast prices each table by its kind, whatever the packing, and comes to 341.6
-  GiB, so no host of less than about 350 GiB takes it. An earlier build without that forecast (`5c105eca7`) took the run and
-  was killed at 58.0 GiB, the memory limit of its host. No such run has been proved and verified end to end.
+- **Today's prover refuses long SHA-256 runs before it proves.** One of 160 million cycles (inputs of 1,024 bytes) passes the
+  cap of 1,024 groups as planned first, and the prove packs it again into 56 or 58 groups, which the tier file covers. But the
+  prover's memory forecast prices each table by its kind, whatever the packing, and comes to 341.6 GiB, so no host of less
+  than about 350 GiB takes it, until the forecast is corrected (#1142). The runs are provable and verifiable under the VM's
+  tier file: an earlier build of the prover, without that forecast (`5c105eca7`), proved two of them on one card in 40.4 and
+  50.6 s, with 65.0 and 77.3 GiB of memory, and a verifier with these files (`de06dffaa`) took both proofs.
+- The memory forecast does not count the rows a block is padded up to its tier entry, so a block padded by many percent can
+  peak above its forecast. The reserve between the target and the host's limit still holds.
 - A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
   with BLAKE3 and the cubic extension, and a build with `security-160`, `blake2b-256` or `ext4` does not take them: it needs
   `--tiers` with entries made in that build.

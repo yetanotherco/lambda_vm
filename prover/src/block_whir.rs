@@ -9806,7 +9806,7 @@ fn prove_streamed_on_host<'a>(
                     if planned_auto && own.windows.is_multiple_of(16) {
                         let rss = crate::alloc_purge::resident_bytes().unwrap_or(0);
                         let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
-                        // The tables are not counted yet: a lower bound.
+                        // The tables are not counted yet: its cycles alone.
                         let work = regen::Workload::cycles(cycles);
                         let memory = regen::MemoryPlan::new(
                             work, mapped_pool, locked_pool, rss, workspace, target,
@@ -10340,7 +10340,7 @@ fn prove_streamed_on_host<'a>(
                 let streams = options.rest_streams() && !deviations.omit_first_keccak_rnd;
                 if !(calibrated && streams) {
                     // Without a streamed finish no header states the tables: the
-                    // plan is then the walk's lower bound, as during the walk.
+                    // plan is then its cycles' forecast, as during the walk.
                     plan_memory(None)?;
                     settle();
                 }
