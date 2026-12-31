@@ -942,6 +942,10 @@ where
 /// prefix indicator at the high variables times `eq(point_i, ·)` at the low
 /// ones — and how many are "high" is the column's own business, which is what
 /// lets heights differ.
+///
+/// The indicators are the nodes of one binary tree over the stack's subcubes
+/// ([`PrefixWalk`]), and columns claimed at one point share its `eq`: about a
+/// product a tree node and one a column.
 fn weight_at<E: IsField>(
     layout: &StackedLayout,
     poly: usize,
@@ -955,23 +959,74 @@ fn weight_at<E: IsField>(
             got: at.len(),
         });
     }
-    let mut total = FieldElement::<E>::zero();
-    for (column, place) in columns_in(layout, poly) {
-        let corner: Vec<FieldElement<E>> = place
-            .prefix_bits()
-            .into_iter()
-            .map(|b| {
-                if b {
-                    FieldElement::<E>::one()
-                } else {
-                    FieldElement::<E>::zero()
-                }
-            })
-            .collect();
-        let (high, low) = at.split_at(corner.len());
-        total += &weights[column] * eq_eval(&corner, high)? * eq_eval(points.point(column)?, low)?;
+    let mut columns: Vec<(usize, &Placement)> = columns_in(layout, poly).collect();
+    columns.sort_unstable_by_key(|(_, place)| place.offset);
+    // Per distinct claim point, the weighted indicators of the columns claimed there. Columns of
+    // one table lie side by side, so the last group is the likely one.
+    let mut groups: Vec<(&[FieldElement<E>], FieldElement<E>)> = Vec::new();
+    let mut walk = PrefixWalk::new(at);
+    for (column, place) in columns {
+        let point = points.point(column)?;
+        if point.len() != place.num_vars {
+            return Err(Error::VariableCountMismatch {
+                expected: place.num_vars,
+                got: point.len(),
+            });
+        }
+        let share = &weights[column] * walk.indicator(place);
+        match groups.iter_mut().rev().find(|(seen, _)| *seen == point) {
+            Some((_, sum)) => *sum += share,
+            None => groups.push((point, share)),
+        }
     }
-    Ok(total)
+    groups
+        .iter()
+        .try_fold(FieldElement::zero(), |total, (point, sum)| {
+            let low = &at[at.len() - point.len()..];
+            Ok(total + sum * eq_eval(point, low)?)
+        })
+}
+
+/// The prefix indicators of a stack's columns at one point, in increasing offset order.
+///
+/// A column's indicator is `Π_k (at_k or 1 − at_k)` over its prefix bits: a node of a binary tree.
+/// The walk holds the path from the root to the last column's node, so the next one forms only the
+/// nodes below their common ancestor, one product each; the first of them is the sibling of the
+/// node it replaces, which is a subtraction.
+struct PrefixWalk<'a, E: IsField> {
+    at: &'a [FieldElement<E>],
+    /// `path[k]`: the depth-`k` node's index (its first `k` bits) and value.
+    path: Vec<(usize, FieldElement<E>)>,
+}
+
+impl<'a, E: IsField> PrefixWalk<'a, E> {
+    fn new(at: &'a [FieldElement<E>]) -> Self {
+        Self {
+            at,
+            path: vec![(0, FieldElement::one())],
+        }
+    }
+
+    fn indicator(&mut self, place: &Placement) -> &FieldElement<E> {
+        let depth = place.n_stack - place.num_vars;
+        let index = place.offset >> place.num_vars;
+        let node_at = |k: usize| index >> (depth - k);
+        let shared = (1..=depth)
+            .take_while(|&k| self.path.get(k).is_some_and(|(i, _)| *i == node_at(k)))
+            .count();
+        let replaced = self.path.get(shared + 1).map(|(_, value)| value.clone());
+        self.path.truncate(shared + 1);
+        for k in shared + 1..=depth {
+            let parent = &self.path[k - 1].1;
+            let value = match &replaced {
+                Some(sibling) if k == shared + 1 => parent - sibling,
+                _ if node_at(k) & 1 == 1 => parent * &self.at[k - 1],
+                _ => parent * (FieldElement::<E>::one() - &self.at[k - 1]),
+            };
+            self.path.push((node_at(k), value));
+        }
+        &self.path[depth].1
+    }
 }
 
 /// A stack's commit-time point over the stack and every polynomial's scale,
