@@ -27,7 +27,7 @@ use stark::multilinear_table::{CommittedTable, TableLayout, TableStatement};
 use stark::proof::options::ProofOptions;
 use stark::traits::AIR;
 
-use super::rom::{BALU, CHIPS, CONST, CTRL, FIELDS, HINT, LOAD, NAMES, PUBLIC, Rom, XALU};
+use super::rom::{BALU, CHIPS, CONST, COPY, CTRL, FIELDS, HINT, NAMES, PTR, PUBLIC, Rom, XALU};
 use crate::lfm::chips::{balu, const_, hint, public, xalu};
 use crate::lfm::wlfm::{WlfmRate, wlfm_config, wlfm_group_polys};
 use crate::multilinear_prove::{layout_of, stacks};
@@ -70,39 +70,58 @@ pub mod c {
     pub const HINT_REAL: usize = hint::cols::NUM_COLUMNS;
     pub const PUBLIC_REAL: usize = public::cols::IS_REAL;
     /// First of the two added columns PC, FP, by chip.
-    pub const PC: [usize; 7] = [
+    pub const PC: [usize; 8] = [
         const_::cols::NUM_COLUMNS,
         balu::cols::NUM_COLUMNS,
         xalu::cols::NUM_COLUMNS,
         hint::cols::NUM_COLUMNS + 1,
-        load::PC,
+        ptr::PC,
+        copy::PC,
         public::cols::NUM_COLUMNS,
         ctrl::PC,
     ];
-    pub const WIDTH: [usize; 7] = [
+    pub const WIDTH: [usize; 8] = [
         const_::cols::NUM_COLUMNS + 2,
         balu::cols::NUM_COLUMNS + 2,
         xalu::cols::NUM_COLUMNS + 2,
         hint::cols::NUM_COLUMNS + 3,
-        load::NUM,
+        ptr::NUM,
+        copy::NUM,
         public::cols::NUM_COLUMNS + 2,
         ctrl::NUM,
     ];
 
-    pub mod load {
+    /// Writes a pointer, X + K, once per pointer checks how far it reaches.
+    pub mod ptr {
         pub const PC: usize = 0;
         pub const FP: usize = 1;
         pub const IS_REAL: usize = 2;
-        /// The base address: a cell's value, or FP.
+        /// A cell's value, or FP.
         pub const X: usize = 3;
+        pub const MULT: usize = 4;
+        pub const D0: usize = 5;
+        pub const OFF_R: usize = 8;
+        pub const OFF_W: usize = 9;
+        pub const K: usize = 10;
+        /// The largest offset a line uses past this pointer.
+        pub const HI: usize = 11;
+        pub const IS_PTR: usize = 12;
+        pub const NUM: usize = 13;
+    }
+
+    /// Copies a cell past a pointer into the frame.
+    pub mod copy {
+        pub const PC: usize = 0;
+        pub const FP: usize = 1;
+        pub const IS_REAL: usize = 2;
+        /// The pointer.
+        pub const Q: usize = 3;
         pub const V0: usize = 4;
         pub const MULT: usize = 8;
-        pub const D0: usize = 9;
-        pub const OFF_P: usize = 12;
-        pub const OFF_R: usize = 13;
-        pub const OFF_W: usize = 14;
-        pub const IS_PTR: usize = 15;
-        pub const NUM: usize = 16;
+        pub const OFF_P: usize = 9;
+        pub const OFF_A: usize = 10;
+        pub const OFF_W: usize = 11;
+        pub const NUM: usize = 12;
     }
 
     pub mod ctrl {
@@ -135,11 +154,11 @@ pub mod c {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Cs {
-    /// Constants and hints: the row's bit and its count.
+    /// Constants, hints and copies: the row's bit and its count.
     Word { real: usize, mult: usize },
     Balu,
     Xalu,
-    Load,
+    Ptr,
     Public,
     Ctrl,
     /// Today's extension ALU, nothing added.
@@ -195,21 +214,22 @@ impl ConstraintSet<F, E> for Cs {
                 let real = sum(b, l::SEL_ADD, l::NUM_SELECTORS);
                 gate(b, 7 * crate::tables::types::EXT_DEGREE, real, &gates);
             }
-            Cs::Load => {
-                use c::load as l;
+            Cs::Ptr => {
+                use c::ptr as l;
                 let real = b.main(0, l::IS_REAL);
                 bit(b, 0, real.clone());
                 gate(b, 1, real.clone(), &[l::IS_PTR, l::MULT]);
-                // 3: the source lies below the destination, by 1 + a 48-bit D.
+                // 3: the furthest cell it reaches, X + K + HI, lies below the
+                // pointer's own cell, by 1 + a 48-bit D.
                 let d = b.main(0, l::D0)
                     + b.const_base(1 << 16) * b.main(0, l::D0 + 1)
                     + b.const_base(1 << 32) * b.main(0, l::D0 + 2);
-                let dest = b.main(0, l::FP) + b.main(0, l::OFF_W);
-                let src = b.main(0, l::X) + b.main(0, l::OFF_R);
-                let e = real.clone() * (dest - b.one() - src - d);
+                let own = b.main(0, l::FP) + b.main(0, l::OFF_W);
+                let far = b.main(0, l::X) + b.main(0, l::K) + b.main(0, l::HI);
+                let e = real * (own - b.one() - far - d);
                 b.emit_base(3, e);
-                // 4: without a pointer the base is the frame's own.
-                let e = (real - b.main(0, l::IS_PTR)) * (b.main(0, l::X) - b.main(0, l::FP));
+                // 4: without a source cell X is the frame's own base.
+                let e = (b.one() - b.main(0, l::IS_PTR)) * (b.main(0, l::X) - b.main(0, l::FP));
                 b.emit_base(4, e);
             }
             Cs::Public => {
@@ -319,7 +339,8 @@ pub fn real_cols(chip: usize) -> Vec<usize> {
         BALU => (0..5).map(|i| balu::cols::SEL_ADD + i).collect(),
         XALU => (0..6).map(|i| xalu::cols::SEL_ADD + i).collect(),
         HINT => vec![c::HINT_REAL],
-        LOAD => vec![c::load::IS_REAL],
+        PTR => vec![c::ptr::IS_REAL],
+        COPY => vec![c::copy::IS_REAL],
         PUBLIC => vec![c::PUBLIC_REAL],
         _ => (0..4).map(|i| c::ctrl::CALL + i).collect(),
     }
@@ -364,26 +385,40 @@ fn chip_interactions(chip: usize) -> Vec<BusInteraction> {
             v.extend(row_terms(chip, &real, vec![col(l::IN_ADDR), col(l::INDEX)]));
             v
         }
-        LOAD => {
-            use c::load as l;
+        PTR => {
+            use c::ptr as l;
+            let base = |a: BusValue, v: BusValue| vec![a, v, zero(), zero(), zero()];
+            let source = base(lin(&[(1, l::FP), (1, l::OFF_R)], 0), col(l::X));
+            let own = base(lin(&[(1, l::FP), (1, l::OFF_W)], 0), lin(&[(1, l::X), (1, l::K)], 0));
+            let mut v = vec![
+                BusInteraction::receiver(MEM, count(&[l::IS_PTR]), source),
+                BusInteraction::sender(MEM, count(&[l::MULT]), own),
+            ];
+            v.extend(row_terms(chip, &real, cols(l::OFF_R..l::NUM)));
+            v.extend(
+                (0..3).map(|k| BusInteraction::sender(RANGE, count(&real), vec![col(l::D0 + k)])),
+            );
+            v
+        }
+        COPY => {
+            use c::copy as l;
             let word = |a: BusValue| {
                 let mut v = vec![a];
                 v.extend(cols(l::V0..l::V0 + 4));
                 v
             };
             let pointer =
-                vec![lin(&[(1, l::FP), (1, l::OFF_P)], 0), col(l::X), zero(), zero(), zero()];
-            let source = lin(&[(1, l::X), (1, l::OFF_R)], 0);
-            let dest = lin(&[(1, l::FP), (1, l::OFF_W)], 0);
+                vec![lin(&[(1, l::FP), (1, l::OFF_P)], 0), col(l::Q), zero(), zero(), zero()];
             let mut v = vec![
-                BusInteraction::receiver(MEM, count(&[l::IS_PTR]), pointer),
-                BusInteraction::receiver(MEM, count(&real), word(source)),
-                BusInteraction::sender(MEM, count(&[l::MULT]), word(dest)),
+                BusInteraction::receiver(MEM, count(&real), pointer),
+                BusInteraction::receiver(MEM, count(&real), word(lin(&[(1, l::Q), (1, l::OFF_A)], 0))),
+                BusInteraction::sender(
+                    MEM,
+                    count(&[l::MULT]),
+                    word(lin(&[(1, l::FP), (1, l::OFF_W)], 0)),
+                ),
             ];
             v.extend(row_terms(chip, &real, cols(l::OFF_P..l::NUM)));
-            v.extend(
-                (0..3).map(|k| BusInteraction::sender(RANGE, count(&real), vec![col(l::D0 + k)])),
-            );
             v
         }
         _ => {
@@ -446,7 +481,8 @@ fn chip_cs(chip: usize) -> Cs {
         BALU => Cs::Balu,
         XALU => Cs::Xalu,
         HINT => Cs::Word { real: c::HINT_REAL, mult: hint::cols::MULT },
-        LOAD => Cs::Load,
+        PTR => Cs::Ptr,
+        COPY => Cs::Word { real: c::copy::IS_REAL, mult: c::copy::MULT },
         PUBLIC => Cs::Public,
         _ => Cs::Ctrl,
     }

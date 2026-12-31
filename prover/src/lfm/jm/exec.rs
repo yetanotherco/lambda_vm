@@ -16,7 +16,7 @@ use super::air::{
     transpose, value,
 };
 use super::rom::{
-    ADD, CHIPS, CONST, CTRL, DIV, FIELDS, HINT, LOAD, MUL, MULADD, MULBASE, Op, PUBLIC, Rom,
+    ADD, CHIPS, CONST, COPY, CTRL, DIV, FIELDS, HINT, MUL, MULADD, MULBASE, Op, PUBLIC, Rom,
     SUB, XALU, field,
 };
 use crate::lfm::chips::{balu, const_, hint, public, xalu};
@@ -92,8 +92,8 @@ pub struct Bend<'a> {
     pub read: Option<&'a ReadBend<'a>>,
     /// `(loop line, N)` -> passes left at each pass that runs, and at the end.
     pub passes: Option<&'a LoopBend<'a>>,
-    /// A load whose source is not below its destination: limbs that satisfy
-    /// the row's equation (and leave 16 bits), or limbs in range that do not.
+    /// A pointer that reaches its own cell or above: limbs that satisfy the
+    /// row's equation (and leave 16 bits), or limbs in range that do not.
     pub limbs_out_of_range: bool,
 }
 
@@ -237,32 +237,40 @@ impl Machine<'_> {
                     ]);
                 }
             }
-            Op::Load { p, r, w } => {
-                use c::load as l;
-                set = f.iter().enumerate().map(|(k, v)| (l::OFF_P + k, *v)).collect();
-                let x = match p {
-                    Some(p) => self.base(line, fp, 0, plus(fp, p))?,
+            Op::Ptr { r, k, hi, w } => {
+                use c::ptr as l;
+                set = f.iter().enumerate().map(|(k, v)| (l::OFF_R + k, *v)).collect();
+                let x = match r {
+                    Some(r) => self.base(line, fp, 0, plus(fp, r))?,
                     None => fp,
                 };
-                let (src, dst) = (plus(x, r), plus(fp, w));
-                let v = self.read(line, fp, 1, src)?;
-                self.write(dst, v)?;
+                let own = plus(fp, w);
+                self.write(own, [plus(x, k), 0, 0, 0])?;
+                let far = plus(plus(x, k), hi);
                 let bent = self.bend.is_some_and(|b| b.limbs_out_of_range);
-                let d = if src < dst {
-                    let d = dst - 1 - src;
-                    [d & 0xFFFF, (d >> 16) & 0xFFFF, d >> 32]
+                let d = FE::from(own) - FE::one() - FE::from(far);
+                let n = canon(&d);
+                let d = if n < 1 << 48 {
+                    [n & 0xFFFF, (n >> 16) & 0xFFFF, n >> 32]
                 } else if self.bend.is_none() {
-                    return Err(format!("line {line} at {fp}: a load from {src} to {dst}"));
+                    return Err(format!("line {line} at {fp}: a pointer at {own} reaches {far}"));
                 } else if bent {
-                    let d = FE::from(dst) - FE::one() - FE::from(src);
                     let high = FE::from(1u64 << 32).inv().expect("not 0");
                     [0, 0, canon(&(d * high))]
                 } else {
                     [0; 3]
                 };
                 set.extend([(l::IS_REAL, 1), (l::X, x)]);
-                set.extend((0..4).map(|k| (l::V0 + k, v[k])));
                 set.extend((0..3).map(|k| (l::D0 + k, d[k])));
+            }
+            Op::Copy { p, a, w } => {
+                use c::copy as l;
+                set = f.iter().enumerate().map(|(k, v)| (l::OFF_P + k, *v)).collect();
+                let q = self.base(line, fp, 0, plus(fp, p))?;
+                let v = self.read(line, fp, 1, plus(q, a))?;
+                self.write(plus(fp, w), v)?;
+                set.extend([(l::IS_REAL, 1), (l::Q, q)]);
+                set.extend((0..4).map(|k| (l::V0 + k, v[k])));
             }
             Op::Public { a, index } => {
                 let v = self.read(line, fp, 0, plus(fp, a))?;
@@ -449,11 +457,11 @@ pub fn settle(key: &Key, trace: &mut Trace) {
 
 /// The same work as today's machine lays it out: `run`'s extension-ALU and
 /// hint rows at absolute addresses, each constant once, no control, no copy
-/// (a read of a loaded cell goes to the cell it was loaded from), no address
+/// (a read of a copied cell goes to the cell it was copied from), no address
 /// arithmetic. The tables of [`air::plain_airs`], with their heights.
 pub fn plain(run: &Run, words: &[Word]) -> (Vec<Vec<Vec<FE>>>, Vec<usize>) {
     let abs = |row: &[FE], chip: usize, k: usize| canon(&(row[k] + row[c::PC[chip] + 1]));
-    // Loaded and constant cells -> where the value lives.
+    // Copied and constant cells -> where the value lives.
     let mut moved: HashMap<u64, u64> = HashMap::new();
     let mut pool: HashMap<[u64; 4], u64> = HashMap::new();
     let mut constants: Vec<FE> = vec![];
@@ -469,12 +477,12 @@ pub fn plain(run: &Run, words: &[Word]) -> (Vec<Vec<Vec<FE>>>, Vec<usize>) {
         });
         moved.insert(a, home);
     }
-    for r in 0..run.rows[LOAD].len() {
-        use c::load as l;
-        let row = run.rows[LOAD].row(r);
-        let src = canon(&(row[l::X] + row[l::OFF_R]));
+    for r in 0..run.rows[COPY].len() {
+        use c::copy as l;
+        let row = run.rows[COPY].row(r);
+        let src = canon(&(row[l::Q] + row[l::OFF_A]));
         let src = *moved.get(&src).unwrap_or(&src);
-        moved.insert(abs(row, LOAD, l::OFF_W), src);
+        moved.insert(abs(row, COPY, l::OFF_W), src);
     }
     let home = |a: u64| FE::from(*moved.get(&a).unwrap_or(&a));
     let part = |chip: usize, width: usize, reads: &[usize], write: Option<usize>| {

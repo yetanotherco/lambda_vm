@@ -15,13 +15,15 @@ pub const CONST: usize = 0;
 pub const BALU: usize = 1;
 pub const XALU: usize = 2;
 pub const HINT: usize = 3;
-pub const LOAD: usize = 4;
-pub const PUBLIC: usize = 5;
-pub const CTRL: usize = 6;
-pub const CHIPS: usize = 7;
-pub const NAMES: [&str; CHIPS] = ["CONST", "BALU", "XALU", "HINT", "LOAD", "PUBLIC", "CTRL"];
+pub const PTR: usize = 4;
+pub const COPY: usize = 5;
+pub const PUBLIC: usize = 6;
+pub const CTRL: usize = 7;
+pub const CHIPS: usize = 8;
+pub const NAMES: [&str; CHIPS] =
+    ["CONST", "BALU", "XALU", "HINT", "PTR", "COPY", "PUBLIC", "CTRL"];
 /// Instruction fields a chip fetches, past the line number.
-pub const FIELDS: [usize; CHIPS] = [5, 9, 10, 1, 4, 2, 9];
+pub const FIELDS: [usize; CHIPS] = [5, 9, 10, 1, 5, 3, 2, 9];
 
 pub const ADD: usize = 0;
 pub const SUB: usize = 1;
@@ -42,8 +44,11 @@ pub enum Op {
     Balu { op: usize, a: Off, b: Off, c: Off, out: Off },
     Xalu { op: usize, a: Off, b: Off, c: Off, out: Off },
     Hint { out: Off },
-    /// `p`: the cell whose value is the base address; `None`: the frame's own.
-    Load { p: Option<Off>, r: Off, w: Off },
+    /// Writes `X + k`, a pointer for reads at offsets `0 ..= hi`. X is the value
+    /// of cell `r`, or the frame's own base when `None`.
+    Ptr { r: Option<Off>, k: Off, hi: Off, w: Off },
+    /// Copies the cell at `a` past the pointer that cell `p` holds.
+    Copy { p: Off, a: Off, w: Off },
     Public { a: Off, index: u64 },
     Call { h: Off, first: u64, past: u64 },
     Loop { h: Off, s: Off, first: u64, past: u64, n: Off, ptr: Off, nmax: u64 },
@@ -124,10 +129,11 @@ impl Op {
                 [a, b, c, out].map(field).into_iter().chain(sel(6, op)).collect(),
             ),
             Op::Hint { out } => (HINT, vec![field(out)]),
-            Op::Load { p, r, w } => (
-                LOAD,
-                vec![field(p.unwrap_or(0)), field(r), field(w), u64::from(p.is_some())],
+            Op::Ptr { r, k, hi, w } => (
+                PTR,
+                vec![field(r.unwrap_or(0)), field(w), field(k), field(hi), u64::from(r.is_some())],
             ),
+            Op::Copy { p, a, w } => (COPY, vec![field(p), field(a), field(w)]),
             Op::Public { a, index } => (PUBLIC, vec![field(a), index]),
             Op::Call { h, first, past } => {
                 (CTRL, vec![1, 0, field(h), 0, first, past, 0, 0, 0])
@@ -153,7 +159,8 @@ impl Op {
             BALU => Op::Balu { op: hot(&f[4..])?, a: o(0), b: o(1), c: o(2), out: o(3) },
             XALU => Op::Xalu { op: hot(&f[4..])?, a: o(0), b: o(1), c: o(2), out: o(3) },
             HINT => Op::Hint { out: o(0) },
-            LOAD => Op::Load { p: (f[3] == 1).then(|| o(0)), r: o(1), w: o(2) },
+            PTR => Op::Ptr { r: (f[4] == 1).then(|| o(0)), k: o(2), hi: o(3), w: o(1) },
+            COPY => Op::Copy { p: o(0), a: o(1), w: o(2) },
             PUBLIC => Op::Public { a: o(0), index: f[1] },
             CTRL if f[0] == 1 => Op::Call { h: o(2), first: f[4], past: f[5] },
             CTRL => Op::Loop {
@@ -179,7 +186,8 @@ impl Op {
             Op::Balu { op, a, b, c, .. } | Op::Xalu { op, a, b, c, .. } => {
                 if op == MULADD { vec![a, b, c] } else { vec![a, b] }
             }
-            Op::Load { p, r, .. } => vec![p.unwrap_or(r)],
+            Op::Ptr { r, .. } => r.into_iter().collect(),
+            Op::Copy { p, .. } => vec![p],
             Op::Public { a, .. } => vec![a],
             Op::Loop { n, .. } => vec![n],
         }
@@ -192,7 +200,7 @@ impl Op {
             | Op::Balu { out, .. }
             | Op::Xalu { out, .. }
             | Op::Hint { out } => vec![out],
-            Op::Load { w, .. } => vec![w],
+            Op::Ptr { w, .. } | Op::Copy { w, .. } => vec![w],
             Op::Public { .. } | Op::Call { .. } => vec![],
             Op::Loop { ptr, .. } => vec![ptr],
         }
@@ -298,8 +306,24 @@ pub enum RomError {
     /// An extension quotient that something reads, or that a read at a
     /// computed address may reach, whose numerator is not a nonzero constant.
     FreeQuotient { line: u64 },
+    /// A copy whose pointer cell is, at some call site, written by a line that
+    /// is neither a pointer line nor a loop.
+    NotAPointer { line: u64 },
+    /// An offset below 0 or past what the pointer was checked for; a pointer
+    /// that can reach its own cell on every run.
+    PointerReach { line: u64 },
     /// A public word outside `main`, or an index published twice.
     BadPublic { line: u64 },
+}
+
+/// A cell as the program knows it, whatever the frame.
+#[derive(Clone, Copy, Debug)]
+enum Cell {
+    /// Offset `.1` of routine `.0`.
+    Of(usize, Off),
+    /// The pointer to its owner that a pass of loop line `.1`, in routine `.0`,
+    /// finds below its frame.
+    Owner(usize, u64),
 }
 
 struct Checked<'a> {
@@ -322,14 +346,13 @@ impl Checked<'_> {
         self.index.get(&op.target()?).copied()
     }
 
-    /// Every (routine, offset) that can be the cell a run of `r` finds at
-    /// `off`; `None` when some run finds no writer there. A pointer cell the
-    /// control chip writes adds nothing to the list. The call graph has no
-    /// cycle and each step goes one level up or down, so this ends.
-    fn resolve(&self, r: usize, off: Off) -> Option<Vec<(usize, Off)>> {
+    /// Every cell a run of `r` can find at `off`; `None` when some run finds no
+    /// writer there. The call graph has no cycle and each step goes one level
+    /// up or down, so this ends.
+    fn resolve(&self, r: usize, off: Off) -> Option<Vec<Cell>> {
         if off >= 0 {
             if self.writes[r].contains_key(&off) {
-                return Some(vec![(r, off)]);
+                return Some(vec![Cell::Of(r, off)]);
             }
             // A result: a cell of a called routine. A loop's passes are not
             // reached by a fixed offset (how many ran is known at run time).
@@ -351,7 +374,7 @@ impl Checked<'_> {
                 Op::Call { h, .. } if off >= -self.rom.routines[r].n_args => {
                     out.extend(self.resolve_own(caller, h + off)?);
                 }
-                Op::Loop { .. } if off == -1 => {}
+                Op::Loop { .. } if off == -1 => out.push(Cell::Owner(caller, line)),
                 // A carried value: the owner's start for the first pass, the
                 // pass before for the others.
                 Op::Loop { h, s, .. } if off + s >= 0 => {
@@ -364,8 +387,50 @@ impl Checked<'_> {
         Some(out)
     }
 
-    fn resolve_own(&self, r: usize, off: Off) -> Option<Vec<(usize, Off)>> {
+    fn resolve_own(&self, r: usize, off: Off) -> Option<Vec<Cell>> {
         (off >= 0).then(|| self.resolve(r, off)).flatten()
+    }
+
+    /// What a copy at offset `a` past the pointer in `cell` can read: `Ok(None)`
+    /// for a pointer line's (any cell below the pointer's own), else the cells.
+    ///
+    /// Everything a pointer reaches lies below the pointer's own cell. A pointer
+    /// line proves it on its row, for the offsets `0 ..= hi`. The two pointers a
+    /// loop writes have no such row, so it is proved here:
+    /// - a pass's pointer to its owner sits in the hole and points at the
+    ///   owner's frame: offsets below the hole's first cell;
+    /// - the exit pointer points at the last pass, inside the hole: it must sit
+    ///   above the highest pass's cell.
+    fn reach(&self, cell: Cell, a: Off, line: u64) -> Result<Option<Vec<Cell>>, RomError> {
+        let far = RomError::PointerReach { line };
+        let unwritten = RomError::NoWriter { line, off: a };
+        if a < 0 {
+            return Err(far);
+        }
+        match cell {
+            Cell::Of(q, off) => match self.ops[&self.writes[q][&off]] {
+                Op::Ptr { hi, .. } => if a <= hi { Ok(None) } else { Err(far) },
+                op @ Op::Loop { h, s, ptr, nmax, .. } => {
+                    let last = i128::from(h) + i128::from(s) * i128::from(nmax - 1);
+                    if last + i128::from(a) >= i128::from(ptr) {
+                        return Err(far);
+                    }
+                    let body = self.callee(&op).ok_or(far)?;
+                    // The last pass's cell, or with no pass the start below it.
+                    let mut cells = self.resolve(body, a).ok_or(unwritten)?;
+                    cells.extend(self.resolve_own(q, h - s + a).ok_or(unwritten)?);
+                    Ok(Some(cells))
+                }
+                _ => Err(RomError::NotAPointer { line }),
+            },
+            Cell::Owner(q, at) => {
+                let Op::Loop { h, .. } = self.ops[&at] else { return Err(far) };
+                if a >= h - 1 {
+                    return Err(far);
+                }
+                self.resolve(q, a).ok_or(unwritten).map(Some)
+            }
+        }
     }
 }
 
@@ -509,6 +574,12 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
 
     // Reads: below the line's writes, and of a cell every run writes.
     let mut read: HashSet<(usize, Off)> = HashSet::new();
+    let mut note = |cells: Vec<Cell>| {
+        read.extend(cells.iter().filter_map(|c| match *c {
+            Cell::Of(q, off) => Some((q, off)),
+            Cell::Owner(..) => None,
+        }));
+    };
     let mut computed = false;
     let mut published = HashSet::new();
     for r in 0..n {
@@ -522,9 +593,22 @@ pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
                     return Err(RomError::ReadNotBelowWrite { line, off });
                 }
                 let cells = c.resolve(r, off).ok_or(RomError::NoWriter { line, off })?;
-                read.extend(cells);
+                if let Op::Copy { a, .. } = op {
+                    for &cell in &cells {
+                        match c.reach(cell, a, line)? {
+                            Some(cells) => note(cells),
+                            None => computed = true,
+                        }
+                    }
+                }
+                note(cells);
             }
-            computed |= matches!(op, Op::Load { p: Some(_), .. });
+            if let Op::Ptr { r: base, k, hi, w } = op {
+                let small = |v: Off| i128::from(v).abs() < ADDR_LIMIT;
+                if hi < 0 || !small(hi) || !small(k) || (base.is_none() && k + hi >= w) {
+                    return Err(RomError::PointerReach { line });
+                }
+            }
             if let Op::Public { index, .. } = op
                 && (r != rom.main || !published.insert(index))
             {

@@ -12,18 +12,16 @@ use crate::lfm::chips::{balu, const_, hint, xalu};
 
 // -------------------------------- the program -------------------------------
 // main (N, M, w): loop 1 runs N times, hints a_i and carries s = s + a_i; loop 2
-// runs M times a body of 64 lines that reads w through its owner's pointer,
-// loads a_(M-1-i) at an address it computes, calls Q (32 lines) and carries
-// acc = acc * w + r. main publishes N, M, s and acc.
+// runs M times a body of 64 lines that copies w through its owner's pointer,
+// makes a pointer to a_(M-1-i) from an address it computes and copies through
+// it, calls Q (32 lines, w passed as a pointer) and carries acc = acc * w + r.
+// main copies both results through the exit pointers and publishes N, M, s, acc.
 
 const FP0: u64 = 1 << 20;
 
 const N: Off = 0;
 const M: Off = 1;
 const ZERO: Off = 2;
-/// The bases of the last passes, written by the loops' exits.
-const P1: Off = 3;
-const P2: Off = 4;
 const H1: Off = 8;
 const S1: Off = 3;
 /// Body 1: the hint, then the sum.
@@ -31,8 +29,12 @@ const SUM: Off = 1;
 
 /// Body 2.
 const K: Off = 2;
-const FILL: Off = 7;
-const FILLS: Off = 54;
+/// The pointer to a_(M-1-i), a_(M-1-i), w.
+const PA: Off = 5;
+const A: Off = 6;
+const W: Off = 7;
+const FILL: Off = 8;
+const FILLS: Off = 53;
 const HC: Off = 62;
 const R: Off = 31;
 const ACC: Off = HC + 32;
@@ -44,7 +46,7 @@ const BODY2: usize = 2;
 const Q: usize = 3;
 
 /// Extension-ALU rows a pass of both loops runs.
-const XALU_A_PASS: usize = 1 + FILLS as usize + 1 + 32;
+const XALU_A_PASS: usize = 1 + FILLS as usize + 1 + 31;
 
 /// The offsets that depend on the cap.
 #[derive(Clone, Copy)]
@@ -52,16 +54,21 @@ struct Places {
     cap: Off,
     /// `w` sits right after loop 1's hole.
     w: Off,
+    /// The bases of the last passes, written by the loops' exits: each above
+    /// the hole it points into.
+    p1: Off,
     s_fin: Off,
     h2: Off,
+    p2: Off,
     acc_fin: Off,
 }
 
 fn places(cap: u64) -> Places {
     let cap = cap as Off;
     let w = H1 + cap * S1;
-    let h2 = w + 3 + S2;
-    Places { cap, w, s_fin: w + 2, h2, acc_fin: h2 + cap * S2 }
+    let h2 = w + 4 + S2;
+    let p2 = h2 + cap * S2;
+    Places { cap, w, p1: w + 2, s_fin: w + 3, h2, p2, acc_fin: p2 + 1 }
 }
 
 fn program(cap: u64) -> Vec<Source> {
@@ -78,10 +85,10 @@ fn program(cap: u64) -> Vec<Source> {
         konst(H1 - S1 + SUM, 0),
         i(Op::Balu { op: ADD, a: M, b: ZERO, c: 0, out: p.h2 - S2 + K }),
         konst(p.h2 - S2 + ACC, 0),
-        Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr: P1, nmax: cap },
-        Src::Loop { h: p.h2, s: S2, callee: BODY2, n: M, ptr: P2, nmax: cap },
-        i(Op::Load { p: Some(P1), r: SUM, w: p.s_fin }),
-        i(Op::Load { p: Some(P2), r: ACC, w: p.acc_fin }),
+        Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr: p.p1, nmax: cap },
+        Src::Loop { h: p.h2, s: S2, callee: BODY2, n: M, ptr: p.p2, nmax: cap },
+        i(Op::Copy { p: p.p1, a: SUM, w: p.s_fin }),
+        i(Op::Copy { p: p.p2, a: ACC, w: p.acc_fin }),
         i(Op::Public { a: N, index: 0 }),
         i(Op::Public { a: M, index: 1 }),
         i(Op::Public { a: p.s_fin, index: 2 }),
@@ -95,10 +102,11 @@ fn program(cap: u64) -> Vec<Source> {
         i(Op::Balu { op: SUB, a: K - S2, b: 1, c: 0, out: K }),
         i(Op::Balu { op: MUL, a: K, b: 0, c: 0, out: 3 }),
         i(Op::Balu { op: ADD, a: -1, b: 3, c: 0, out: 4 }),
-        i(Op::Load { p: Some(4), r: H1, w: 5 }),
-        i(Op::Load { p: Some(-1), r: p.w, w: 6 }),
+        i(Op::Ptr { r: Some(4), k: H1, hi: 0, w: PA }),
+        i(Op::Copy { p: PA, a: 0, w: A }),
+        i(Op::Copy { p: -1, a: p.w, w: W }),
     ];
-    let (a, w) = (5, 6);
+    let (a, w) = (A, W);
     for j in 0..FILLS {
         let y = |k: Off| FILL + j - k;
         let out = if j == FILLS - 1 { HC - 1 } else { FILL + j };
@@ -114,17 +122,18 @@ fn program(cap: u64) -> Vec<Source> {
             _ => x(MULADD, y(1), a, y(2)),
         });
     }
-    body2.push(i(Op::Load { p: None, r: w, w: HC - 2 }));
+    body2.push(i(Op::Ptr { r: None, k: w, hi: 0, w: HC - 2 }));
     body2.push(Src::Call { h: HC, callee: Q });
     body2.push(i(Op::Xalu { op: MULADD, a: ACC - S2, b: w, c: HC + R, out: ACC }));
 
-    let (x, w) = (-1, -2);
+    let (x, w) = (-1, 0);
     let q = (0..32)
         .map(|j| {
             let op = |op, a, b, c| i(Op::Xalu { op, a, b, c, out: j });
             match (j, j % 4) {
-                (0, _) => op(MULADD, x, w, x),
-                (1, _) => op(SUB, 0, w, 0),
+                (0, _) => i(Op::Copy { p: -2, a: 0, w }),
+                (1, _) => op(MULADD, x, w, x),
+                (2, _) => op(SUB, 1, w, 0),
                 (_, 0) => op(ADD, j - 1, j - 2, 0),
                 (_, 1) => op(SUB, j - 1, x, 0),
                 (_, 2) => op(MUL, j - 1, j - 2, 0),
@@ -151,7 +160,16 @@ fn heights(cap: u64) -> [usize; CHIPS] {
     let cap = cap as usize;
     // One pass over the cap fits too, and a second run's public words: a
     // forger's rows are never short of room.
-    let rows = [3 + 2 * cap, 1 + 3 * cap, XALU_A_PASS * cap, 4 + cap, 2 + 3 * cap, 8, 7 + 3 * cap];
+    let rows = [
+        3 + 2 * cap,
+        1 + 3 * cap,
+        XALU_A_PASS * cap,
+        4 + cap,
+        2 + 2 * cap,
+        3 + 3 * cap,
+        8,
+        7 + 3 * cap,
+    ];
     rows.map(|r| r.next_power_of_two().trailing_zeros() as usize)
 }
 
@@ -169,9 +187,9 @@ fn word(e: &X) -> Word {
 }
 
 fn native_q(x: &X, w: &X) -> Vec<X> {
-    let mut q = vec![x * w + x];
-    q.push(&q[0] - w);
-    for j in 2..32 {
+    let mut q = vec![w.clone(), x * w + x];
+    q.push(&q[1] - w);
+    for j in 3..32 {
         let (a, b) = (q[j - 1], q[j - 2]);
         q.push(match j % 4 {
             0 => a + b,
@@ -281,6 +299,11 @@ fn rom_refuses_two_slots_on_one_offset() {
         Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr: ZERO, nmax: CAP },
     );
     assert_eq!(e, Err(RomError::DoubleWrite { routine: MAIN, off: ZERO }));
+    // So are a pointer line's and a copy's.
+    for op in [Op::Ptr { r: None, k: W, hi: 0, w: W }, Op::Copy { p: -1, a: 0, w: W }] {
+        let e = changed(BODY2, 61, Src::I(op));
+        assert_eq!(e, Err(RomError::DoubleWrite { routine: BODY2, off: W }));
+    }
 }
 
 #[test]
@@ -296,12 +319,14 @@ fn rom_refuses_a_read_not_below_its_write() {
     let e = changed(
         MAIN,
         7,
-        Src::Loop { h: H1, s: S1, callee: BODY1, n: p.w, ptr: P1, nmax: CAP },
+        Src::Loop { h: H1, s: S1, callee: BODY1, n: p.w, ptr: p.p1, nmax: CAP },
     );
     assert_eq!(e, Err(RomError::ReadNotBelowWrite { line: at(&rom, MAIN, 7), off: p.w }));
-    // The pointer of a load at a computed address.
-    let e = changed(BODY2, 5, Src::I(Op::Load { p: Some(5), r: H1, w: 5 }));
-    assert_eq!(e, Err(RomError::ReadNotBelowWrite { line: at(&rom, BODY2, 5), off: 5 }));
+    // A pointer line's source, a copy's pointer.
+    let e = changed(BODY2, 5, Src::I(Op::Ptr { r: Some(PA), k: H1, hi: 0, w: PA }));
+    assert_eq!(e, Err(RomError::ReadNotBelowWrite { line: at(&rom, BODY2, 5), off: PA }));
+    let e = changed(BODY2, 6, Src::I(Op::Copy { p: A, a: 0, w: A }));
+    assert_eq!(e, Err(RomError::ReadNotBelowWrite { line: at(&rom, BODY2, 6), off: A }));
 }
 
 #[test]
@@ -317,8 +342,14 @@ fn rom_refuses_a_read_with_no_writer() {
     // Past the arguments a routine declares.
     let e = changed(Q, 5, Src::I(Op::Xalu { op: ADD, a: -3, b: 0, c: 0, out: 5 }));
     assert_eq!(e, Err(RomError::NoWriter { line: at(&rom, Q, 5), off: -3 }));
-    // A carried value with no start: only the first pass misses it.
-    let e = changed(MAIN, 6, Src::I(Op::Const { out: p.h2 - S2 + ACC - 1, v: [0; 4] }));
+    // A carried value with no start. main's copy of the result misses it when no
+    // pass runs; with that copy on another cell, the first pass misses it.
+    let mut q = program(CAP);
+    q[MAIN].lines[6] = Src::I(Op::Const { out: p.h2 - S2 + ACC - 1, v: [0; 4] });
+    let e = validate_rom(&layout(&q, FP0));
+    assert_eq!(e, Err(RomError::NoWriter { line: at(&rom, MAIN, 10), off: ACC }));
+    q[MAIN].lines[10] = Src::I(Op::Copy { p: p.p2, a: K, w: p.acc_fin });
+    let e = validate_rom(&layout(&q, FP0));
     let off = ACC - S2;
     assert_eq!(e, Err(RomError::NoWriter { line: at(&rom, BODY2, 63), off }));
     // Two passes back.
@@ -340,7 +371,7 @@ fn rom_refuses_holes_arguments_and_own_cells_that_meet() {
     // Two holes that share their edge: loop 2 one cell too low.
     let mut q = program(CAP);
     q[MAIN].lines[8] =
-        Src::Loop { h: p.w, s: S2, callee: BODY2, n: M, ptr: P2, nmax: CAP };
+        Src::Loop { h: p.w, s: S2, callee: BODY2, n: M, ptr: p.p2, nmax: CAP };
     let e = validate_rom(&layout(&q, FP0));
     assert_eq!(e, Err(RomError::Overlap { routine: MAIN, off: p.w - 1 }));
 }
@@ -370,7 +401,7 @@ fn rom_refuses_a_stride_below_arguments_and_frame() {
     let e = changed(
         MAIN,
         7,
-        Src::Loop { h: H1, s: S1 - 1, callee: BODY1, n: N, ptr: P1, nmax: CAP },
+        Src::Loop { h: H1, s: S1 - 1, callee: BODY1, n: N, ptr: places(CAP).p1, nmax: CAP },
     );
     // Body 1's carried read is one stride down: a wrong stride may surface
     // there or here, and the frame rule is the one checked first.
@@ -393,7 +424,7 @@ fn rom_refuses_a_cycle_of_calls() {
 fn rom_refuses_a_line_in_two_chips() {
     let good = checked(CAP);
     let line = at(&good, BODY2, 63);
-    let op = Op::Balu { op: MULADD, a: ACC - S2, b: 6, c: HC + R, out: ACC };
+    let op = Op::Balu { op: MULADD, a: ACC - S2, b: W, c: HC + R, out: ACC };
     let mut rom = good.clone();
     rom.chips[BALU].push(RomLine { line, f: op.encode().1 });
     assert_eq!(validate_rom(&rom), Err(RomError::LineTwice { line }));
@@ -424,17 +455,93 @@ fn rom_refuses_a_line_past_a_routines_end() {
 #[test]
 fn rom_refuses_a_free_extension_quotient() {
     let rom = checked(CAP);
-    let line = at(&rom, BODY2, 8);
-    let div = |a| Src::I(Op::Xalu { op: DIV, a, b: 6, c: 0, out: FILL + 1 });
-    // The numerator is a loaded value: 0/0 leaves the quotient free.
-    assert_eq!(changed(BODY2, 8, div(5)), Err(RomError::FreeQuotient { line }));
+    let line = at(&rom, BODY2, 9);
+    let div = |a| Src::I(Op::Xalu { op: DIV, a, b: W, c: 0, out: FILL + 1 });
+    // The numerator is a copied value: 0/0 leaves the quotient free.
+    assert_eq!(changed(BODY2, 9, div(A)), Err(RomError::FreeQuotient { line }));
     // A constant that is 0 is no better.
     let mut p = program(CAP);
     p[BODY2].lines[1] = Src::I(Op::Const { out: 1, v: [0; 4] });
     assert_eq!(validate_rom(&layout(&p, FP0)), Err(RomError::FreeQuotient { line }));
-    // Unread by any line, but a load at a computed address could reach it.
+    // Unread by any line, but a copy at a computed address could reach it.
     let e = changed(Q, 30, Src::I(Op::Xalu { op: DIV, a: 29, b: 28, c: 0, out: 30 }));
     assert_eq!(e, Err(RomError::FreeQuotient { line: at(&rom, Q, 30) }));
+}
+
+#[test]
+fn rom_refuses_a_copy_whose_cell_is_no_pointer() {
+    let rom = checked(CAP);
+    let not = |r, k| Err(RomError::NotAPointer { line: at(&rom, r, k) });
+    // An address the base ALU computed, not yet checked by a pointer line.
+    assert_eq!(changed(BODY2, 6, Src::I(Op::Copy { p: 4, a: 0, w: A })), not(BODY2, 6));
+    // An argument that some caller fills with a constant, or a copied pointer.
+    let konst = Op::Const { out: HC - 2, v: [FP0, 0, 0, 0] };
+    for op in [konst, Op::Copy { p: -1, a: M, w: HC - 2 }] {
+        assert_eq!(changed(BODY2, 61, Src::I(op)), not(Q, 0));
+    }
+    // The pointer of the pass before: the first pass finds main's constant.
+    let mut p = program(CAP);
+    p[BODY2].lines[6] = Src::I(Op::Copy { p: PA - S2, a: 0, w: A });
+    assert_eq!(
+        validate_rom(&layout(&p, FP0)),
+        Err(RomError::NoWriter { line: at(&rom, BODY2, 6), off: PA - S2 })
+    );
+    let start = places(CAP).h2 - S2 + PA;
+    p[MAIN].lines[3] = Src::I(Op::Const { out: start, v: [0; 4] });
+    p[MAIN].lines[5] = Src::I(Op::Balu { op: ADD, a: M, b: N, c: 0, out: start - PA + K });
+    assert_eq!(validate_rom(&layout(&p, FP0)), not(BODY2, 6));
+}
+
+#[test]
+fn rom_refuses_an_offset_past_the_pointers_reach() {
+    let rom = checked(CAP);
+    let p = places(CAP);
+    let far = |r, k| Err(RomError::PointerReach { line: at(&rom, r, k) });
+    let copy = |p, a, w| Src::I(Op::Copy { p, a, w });
+    let ptr = |r, k, hi, w| Src::I(Op::Ptr { r, k, hi, w });
+    // A pointer line's: 0 ..= HI, at every call site.
+    for a in [-1, 1] {
+        assert_eq!(changed(BODY2, 6, copy(PA, a, A)), far(BODY2, 6));
+        assert_eq!(changed(Q, 0, copy(-2, a, 0)), far(Q, 0));
+    }
+    let mut wide = program(CAP);
+    wide[BODY2].lines[5] = ptr(Some(4), H1, 1, PA);
+    wide[BODY2].lines[6] = copy(PA, 1, A);
+    assert_eq!(validate_rom(&layout(&wide, FP0)), Ok(()));
+    // The owner's: below the hole, whose first cell is pass 0's own pointer.
+    for a in [-1, p.h2 - 1, p.h2, p.h2 + S2] {
+        assert_eq!(changed(BODY2, 7, copy(-1, a, W)), far(BODY2, 7));
+    }
+    assert_eq!(changed(BODY2, 7, copy(-1, p.h2 - 2, W)), Ok(()));
+    let off = p.h2 - 3;
+    let e = Err(RomError::NoWriter { line: at(&rom, BODY2, 7), off });
+    assert_eq!(changed(BODY2, 7, copy(-1, off, W)), e, "a cell of main nobody writes");
+    // The exit pointer: its cell above all it reaches.
+    let low = Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr: 3, nmax: CAP };
+    let mut q = program(CAP);
+    q[MAIN].lines[7] = low;
+    q[MAIN].lines[9] = copy(3, SUM, p.s_fin);
+    assert_eq!(validate_rom(&layout(&q, FP0)), far(MAIN, 9));
+    assert_eq!(changed(MAIN, 9, copy(p.p1, -1, p.s_fin)), far(MAIN, 9));
+    // Past the last pass's cells; a cell that no pass writes when N = 0.
+    for off in [S1 - 1, 0] {
+        let e = Err(RomError::NoWriter { line: at(&rom, MAIN, 9), off });
+        assert_eq!(changed(MAIN, 9, copy(p.p1, off, p.s_fin)), e);
+    }
+    // A pointer into the own frame that no run can prove to look down.
+    let own = HC - 2;
+    for (k, hi) in [(own, 0), (W, own - W), (W, -1)] {
+        assert_eq!(changed(BODY2, 61, ptr(None, k, hi, own)), far(BODY2, 61));
+    }
+}
+
+/// The rule by itself: two routines that call each other and write nothing
+/// break no other rule. (A cycle that writes also breaks the holes: each frame
+/// holds its callee's, so round a cycle no cell is left over.)
+#[test]
+fn rom_refuses_a_cycle_of_calls_that_breaks_nothing_else() {
+    let rom = ring(false);
+    assert!(matches!(validate_rom(&rom), Err(RomError::CallCycle { .. })));
 }
 
 #[test]
@@ -451,7 +558,7 @@ fn rom_refuses_an_address_at_2_to_the_48() {
 fn rom_refuses_rows_that_are_no_instruction() {
     let good = checked(CAP);
     // Two selectors, no selector, a flag that is 2, an unused operand set.
-    for (chip, field, v) in [(XALU, 4, 2), (BALU, 5, 1), (LOAD, 3, 2), (CTRL, 0, 1), (XALU, 9, 1)]
+    for (chip, field, v) in [(XALU, 4, 2), (BALU, 5, 1), (PTR, 4, 2), (CTRL, 0, 1), (XALU, 9, 1)]
     {
         let mut rom = good.clone();
         let row = &mut rom.chips[chip][0];
@@ -462,7 +569,7 @@ fn rom_refuses_rows_that_are_no_instruction() {
     // The cap past the range table, a target that is no routine, a public
     // word published twice.
     let p = places(CAP);
-    let bad = Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr: P1, nmax: 0 };
+    let bad = Src::Loop { h: H1, s: S1, callee: BODY1, n: N, ptr: p.p1, nmax: 0 };
     let line = at(&good, MAIN, 7);
     assert_eq!(changed(MAIN, 7, bad), Err(RomError::BadCap { line }));
     let mut rom = good.clone();
@@ -497,7 +604,7 @@ fn honest_runs_are_accepted() {
         eprintln!("J3 HONEST N={n} M={m} -> {verdict:?} ({:.2} s)", start.elapsed().as_secs_f64());
         assert_eq!(verdict, Verdict::Accepted, "N {n} M {m}");
     }
-    // A loop's count over its cap, and a load of a cell no pass wrote, stop
+    // A loop's count over its cap, and a copy of a cell no pass wrote, stop
     // the honest interpreter.
     assert!(run(&rom, &Inputs::new(CAP + 1, 1).hints(), None).is_err());
     assert!(run(&rom, &Inputs::new(3, 4).hints(), None).is_err());
@@ -601,7 +708,7 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
     // the other.
     {
         let (i, other) = (2u64, some(77));
-        let site = x.line(BODY2, 5);
+        let site = x.line(BODY2, 6);
         let cell = x.pass1(i);
         let read = |s: Site, a: u64, _: Option<Word>| {
             (s.line == site && s.slot == 1 && a == cell).then_some(other)
@@ -641,7 +748,7 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
     // pass of loop 2 reads w, the others the hint.
     {
         let over = Inputs::new(cap + 1, 4);
-        let (site, first) = (x.line(BODY2, 6), x.pass2(0));
+        let (site, first) = (x.line(BODY2, 7), x.pass2(0));
         assert_eq!(x.pass1(cap), FP0 + x.p.w as u64, "the frames overlap at w");
         let w = over.w;
         let read =
@@ -671,14 +778,28 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
     let r = x.bent(&more, Bend { passes: Some(&late), ..Bend::default() });
     add("5b a pass at n = 0, then EXIT at -1", x.claim(&r), &["constraint 5 of CTRL"], BATCH);
 
+    // 4 again, N = -1 and no pass: N passes the cap's look-up.
+    {
+        let mut none = Inputs::new(0, 0);
+        none.n = minus_one;
+        let zero = |l: u64, _: u64| (l == loop1).then(|| (vec![], 0));
+        let r = x.bent(&none, Bend { passes: Some(&zero), ..Bend::default() });
+        add("4c N = -1, EXIT at 0", x.claim(&r), &["loop bus"], BUS);
+        let same = |l: u64, _: u64| (l == loop1).then(|| (vec![], minus_one));
+        let r = x.bent(&none, Bend { passes: Some(&same), ..Bend::default() });
+        add("4d N = -1, EXIT at -1", x.claim(&r), &["constraint 5 of CTRL"], BATCH);
+    }
+
     // 6. A call row and its callee's rows, twice.
     {
         let mut r = x.honest(&input);
         let call = r.one(CTRL, x.line(BODY2, 62), x.pass2(1));
         copy(&mut r, CTRL, &[call], |_| {});
-        let body = r.at(XALU, x.line(Q, 0)..x.line(Q, 32), x.q(1));
-        assert_eq!(body.len(), 32);
-        copy(&mut r, XALU, &body, |_| {});
+        for (chip, n) in [(XALU, 31), (COPY, 1)] {
+            let body = r.at(chip, x.line(Q, 0)..x.line(Q, 32), x.q(1));
+            assert_eq!(body.len(), n);
+            copy(&mut r, chip, &body, |_| {});
+        }
         add("6 a call row doubled", x.claim(&r), &["step bus"], BUS);
     }
 
@@ -689,8 +810,10 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
             (s.line == acc && s.fp == fp && s.slot == 2).then_some(forged)
         };
         let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
-        let body = r.at(XALU, x.line(Q, 0)..x.line(Q, 32), x.q(1));
-        drop_rows(&mut r, XALU, body);
+        for chip in [XALU, COPY] {
+            let body = r.at(chip, x.line(Q, 0)..x.line(Q, 32), x.q(1));
+            drop_rows(&mut r, chip, body);
+        }
         let any = r.one(HINT, x.line(BODY1, 0), x.pass1(0));
         let result = x.q(1) + R as u64;
         copy(&mut r, HINT, &[any], |row| {
@@ -731,7 +854,7 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
 
     // 10. A pointer read as another value: the owner's, then the exit's.
     {
-        let (site, fp) = (x.line(BODY2, 6), x.pass2(1));
+        let (site, fp) = (x.line(BODY2, 7), x.pass2(1));
         // Such that pointer + W is a_0's cell: w is read as a_0.
         let to = x.pass1(0) - x.p.w as u64;
         let read = |s: Site, _: u64, _: Option<Word>| {
@@ -747,47 +870,233 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
         add("10b the exit pointer read as an earlier pass", x.claim(&r), &["memory bus"], BUS);
     }
 
-    // 11 and 13, on a second program whose pointers are hints, so that nothing
-    // but the load's own order rule stands in the way.
+    // 11, 13 and 23, on a second program whose pointers come from hints, so that
+    // nothing but the pointer line's own check stands in the way.
     {
-        let toy = toy();
-        validate_rom(&toy).expect("the checker takes a hinted pointer");
         let v_free = some(55);
-        let (l, d) = (at(&toy, 0, 2), at(&toy, 0, 3));
-        let mut case = |name: &str, p: Off, q: Off, bent: bool| {
-            let read = |s: Site, _: u64, _: Option<Word>| {
-                let forged = s.slot == 1 && (s.line == l || (s.line == d && q == 2));
-                forged.then_some(v_free)
-            };
+        let mut case = |name: &str, reach: Off, p: Off, q: Off, free: bool, bent: bool| {
+            let toy = toy(reach);
+            validate_rom(&toy).expect("the checker takes a hinted base");
+            let c = at(&toy, 0, 4);
+            let read =
+                |s: Site, _: u64, _: Option<Word>| (free && s.slot == 1 && s.line == c).then_some(v_free);
             let hints = [p, q].map(|o| [FP0 + o as u64, 0, 0, 0]);
             let bend = Bend { read: Some(&read), limbs_out_of_range: bent, ..Bend::default() };
             let r = run(&toy, &hints, Some(bend)).expect("a forged run");
             let v = key(&toy, &r.words, heights(cap));
             let t = trace(&v, &r);
-            let (breaks, error): (&[&'static str], _) = if bent {
-                (&["range bus"], BUS)
-            } else {
-                (&["constraint 3 of LOAD"], BATCH)
-            };
-            add(name, (v, t), breaks, error);
+            let (breaks, error): (&[&'static str], _) =
+                if bent { (&["range bus"], BUS) } else { (&["constraint 3 of PTR"], BATCH) };
+            let limbs = if bent { "limbs past 16 bits" } else { "limbs in range" };
+            add(&format!("{name}, {limbs}"), (v, t), breaks, error);
         };
-        // c = [p] and d = [q]: p at d, q at c, any value.
-        case("11a two loads that feed each other, limbs past 16 bits", 3, 2, true);
-        case("11b two loads that feed each other, limbs in range", 3, 2, false);
-        // e = c + 0 and c = [e].
-        case("13a a load above its destination, limbs past 16 bits", 5, 0, true);
-        case("13b a load above its destination, limbs in range", 5, 0, false);
+        for bent in [true, false] {
+            // p at d, q at c, any value.
+            case("11 two copies that feed each other", 0, TOY_D, TOY_C, true, bent);
+            // e = c + 0 and c = [e].
+            case("13 a pointer above the copy's destination", 0, TOY_E, 0, true, bent);
+            // The pointer's own cell; the same with HI = 2, where the copy's own
+            // cell is 2 further: any value; the copy's own cell itself.
+            case("23a a pointer at its own cell", 0, TOY_P, 0, false, bent);
+            case("23b own cell, read 2 further: a copy of itself", 2, TOY_P, 0, true, bent);
+            case("23c a copy of itself", 0, TOY_C, 0, true, bent);
+            // Only HI is past the own cell; the value it points at is not.
+            case("23d the last offset at the own cell", 1, TOY_P - 1, 0, false, bent);
+        }
     }
 
-    // 12. M = N + 1: the first pass loads a_N, which nobody wrote.
+    // 23, on honest rows of that program, changed.
+    {
+        use c::{copy as cp, ptr as pt};
+        let mut case = |name: &str, reach: Off, p: Off, edit: &dyn Fn(&Rom, &mut Run), breaks: &[&'static str], error| {
+            let toy = toy(reach);
+            let hints = [[FP0 + p as u64, 0, 0, 0], [FP0, 0, 0, 0]];
+            let free = |s: Site, a: u64, v: Option<Word>| {
+                (v.is_none() && s.slot == 1 && a == FP0 + TOY_C as u64).then_some(some(55))
+            };
+            let bend = Bend { read: Some(&free), ..Bend::default() };
+            let mut r = run(&toy, &hints, Some(bend)).expect("a run");
+            edit(&toy, &mut r);
+            let v = key(&toy, &r.words, heights(cap));
+            let t = trace(&v, &r);
+            add(name, (v, t), breaks, error);
+        };
+        // D is right, its limbs are not 16 bits each.
+        case(
+            "23e an honest pointer, limbs that add up outside 16 bits",
+            0,
+            1,
+            &|toy, r| {
+                let k = r.one(PTR, at(toy, 0, 2), FP0);
+                let row = r.rows[PTR].row_mut(k);
+                row[pt::D0] = row[pt::D0] + FE::from(1u64 << 16);
+                row[pt::D0 + 1] = row[pt::D0 + 1] - FE::one();
+            },
+            &["range bus"],
+            BUS,
+        );
+        // The own-frame pointer takes c's address for its frame.
+        case(
+            "23f a pointer into the own frame with X not FP",
+            0,
+            1,
+            &|toy, r| {
+                let to = FP0 + TOY_C as u64;
+                let k = r.one(PTR, at(toy, 0, 8), FP0);
+                set(r.rows[PTR].row_mut(k), pt::X, &[to]);
+                set(r.rows[PTR].row_mut(k), pt::D0, &[(TOY_O - 1 - TOY_C) as u64]);
+                let from = r.rows[COPY].row(r.one(COPY, at(toy, 0, 4), FP0)).to_vec();
+                let k = r.one(COPY, at(toy, 0, 9), FP0);
+                let row = r.rows[COPY].row_mut(k);
+                set(row, cp::Q, &[to]);
+                row[cp::V0..cp::V0 + 4].copy_from_slice(&from[cp::V0..cp::V0 + 4]);
+            },
+            &["constraint 4 of PTR"],
+            BATCH,
+        );
+        // Base 1, reach 3: the copy reads its own cell; the row says HI = 0.
+        case(
+            "23g HI not the program's: a copy of itself",
+            3,
+            1,
+            &|toy, r| {
+                let k = r.one(PTR, at(toy, 0, 2), FP0);
+                set(r.rows[PTR].row_mut(k), pt::HI, &[0]);
+                set(r.rows[PTR].row_mut(k), pt::D0, &[0, 0, 0]);
+            },
+            &["fetch PTR bus"],
+            BUS,
+        );
+        // The base is not read: p = FP.
+        case(
+            "23h IS_PTR = 0 on a line that reads its base",
+            0,
+            1,
+            &|toy, r| {
+                let from = r.rows[HINT].row(r.one(HINT, at(toy, 0, 0), FP0)).to_vec();
+                let k = r.one(PTR, at(toy, 0, 2), FP0);
+                let row = r.rows[PTR].row_mut(k);
+                set(row, pt::X, &[FP0]);
+                set(row, pt::D0, &[(TOY_P - 1) as u64]);
+                set(row, pt::IS_PTR, &[0]);
+                let v: [FE; 4] = std::array::from_fn(|j| from[hint::cols::V0 + j]);
+                let k = r.one(COPY, at(toy, 0, 4), FP0);
+                set(r.rows[COPY].row_mut(k), cp::Q, &[FP0]);
+                r.rows[COPY].row_mut(k)[cp::V0..cp::V0 + 4].copy_from_slice(&v);
+                let k = r.one(XALU, at(toy, 0, 7), FP0);
+                let row = r.rows[XALU].row_mut(k);
+                for j in 0..3 {
+                    row[xalu::cols::A0 + j] = v[j];
+                    row[xalu::cols::OUT0 + j] = v[j];
+                }
+                for k in 0..2 {
+                    set(r.rows[PUBLIC].row_mut(k), crate::lfm::chips::public::cols::V0, &v.map(|v| canon(&v)));
+                    r.words[k] = v.map(|v| canon(&v));
+                }
+            },
+            &["fetch PTR bus"],
+            BUS,
+        );
+        // A real row that sends (FP + OFF_R, FP): the base ALU takes it for the
+        // first hint.
+        case(
+            "23i IS_PTR = -1 on a real line",
+            0,
+            1,
+            &|toy, r| {
+                let k = r.one(PTR, at(toy, 0, 8), FP0);
+                r.rows[PTR].row_mut(k)[pt::IS_PTR] = FE::zero() - FE::one();
+                let k = r.one(BALU, at(toy, 0, 10), FP0);
+                set(r.rows[BALU].row_mut(k), balu::cols::A, &[FP0]);
+                set(r.rows[BALU].row_mut(k), balu::cols::OUT, &[FP0]);
+            },
+            &["fetch PTR bus"],
+            BUS,
+        );
+    }
+
+    // 12. M = N + 1: the first pass copies a_N, which nobody wrote.
     {
         let short = Inputs::new(5, 6);
-        let (site, cell) = (x.line(BODY2, 5), x.pass1(5));
+        let (site, cell) = (x.line(BODY2, 6), x.pass1(5));
         let read = |s: Site, a: u64, v: Option<Word>| {
             (s.line == site && s.slot == 1 && a == cell && v.is_none()).then_some(some(66))
         };
         let r = x.bent(&short, Bend { read: Some(&read), ..Bend::default() });
-        add("12 a load of a cell nobody writes", x.claim(&r), &["memory bus"], BUS);
+        add("12 a copy of a cell nobody writes", x.claim(&r), &["memory bus"], BUS);
+    }
+
+    // 24. A copy, or a pointer line, fed another valid pointer.
+    {
+        let one = |v: u64| [v, 0, 0, 0];
+        let fp = x.pass2(1);
+        let mut fed = |name: &str, line: u64, fp: u64, to: u64| {
+            let read = |s: Site, _: u64, _: Option<Word>| {
+                (s.line == line && s.fp == fp && s.slot == 0).then_some(one(to))
+            };
+            let r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+            add(name, x.claim(&r), &["memory bus"], BUS);
+            r
+        };
+        // Pass i of loop 2 points at a_(M-1-i).
+        let first = x.pass1(input.m - 1);
+        let mut r = fed("24a a copy fed the pointer of the pass before", x.line(BODY2, 6), fp, first);
+        fed(
+            "24b a pointer line fed the address of the pass before",
+            x.line(BODY2, 5),
+            fp,
+            first - H1 as u64,
+        );
+        fed("24c Q's copy fed its caller's other pointer", x.line(Q, 0), x.q(1), x.pass1(2));
+        fed("24d loop 1's result through loop 2's exit pointer", x.line(MAIN, 9), FP0, x.pass2(3));
+        // The first again, from the cell of the pass before.
+        let k = r.one(COPY, x.line(BODY2, 6), fp);
+        set(r.rows[COPY].row_mut(k), c::copy::OFF_P, &[field(PA - S2)]);
+        add("24e the pointer of the pass before, at its address", x.claim(&r), &["fetch COPY bus"], BUS);
+        // The right pointer, one cell further than it was checked for: the sum
+        // in place of the hint. Then a pointer line that adds one more.
+        let site = x.line(BODY2, 6);
+        let sum = x.pass1(2) + SUM as u64;
+        let h = x.honest(&input);
+        let v = h.rows[XALU].row(h.one(XALU, x.line(BODY1, 1), x.pass1(2)));
+        let v: Word =
+            std::array::from_fn(|j| if j < 3 { canon(&v[xalu::cols::OUT0 + j]) } else { 0 });
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == site && s.fp == fp && s.slot == 1).then_some(v)
+        };
+        let far = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let mut r = far.clone();
+        let k = r.one(COPY, site, fp);
+        set(r.rows[COPY].row_mut(k), c::copy::OFF_A, &[1]);
+        add("24f the right pointer, an offset past its reach", x.claim(&r), &["fetch COPY bus"], BUS);
+        let mut r = far;
+        let k = r.one(COPY, site, fp);
+        set(r.rows[COPY].row_mut(k), c::copy::Q, &[sum]);
+        let k = r.one(PTR, x.line(BODY2, 5), fp);
+        let row = r.rows[PTR].row_mut(k);
+        row[c::ptr::K] = row[c::ptr::K] + FE::one();
+        row[c::ptr::D0] = row[c::ptr::D0] - FE::one();
+        add("24g a pointer line that adds another constant", x.claim(&r), &["fetch PTR bus"], BUS);
+    }
+
+    // 25. A second copy of w, wrong, whose fetch and step a row that counts -1
+    // takes back. The last line of the body reads it.
+    {
+        let (acc, fp) = (x.acc(), x.pass2(1));
+        let wrong = plus_one(input.w);
+        let read = |s: Site, _: u64, _: Option<Word>| {
+            (s.line == acc && s.fp == fp && s.slot == 1).then_some(wrong)
+        };
+        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
+        let k = r.one(COPY, x.line(BODY2, 7), fp);
+        for real in [1, minus_one] {
+            copy(&mut r, COPY, &[k], |row| {
+                set(row, c::copy::V0, &wrong);
+                set(row, c::copy::IS_REAL, &[real]);
+            });
+        }
+        // Counts go to the first row that offers a token: the one that counts 1.
+        add("25c a wrong copy, taken back by a row that counts -1", x.claim(&r), &["constraint 0 of COPY"], BATCH);
     }
 
     // 14 and 15. Rows that are not real: M is published as M + 1, and the
@@ -810,7 +1119,7 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
             }
             add(name, (k, t), breaks, error);
         };
-        use c::load;
+        use c::{copy as cp, ptr as pt};
         pad(
             "14a padding CONST row with MULT = 1",
             CONST,
@@ -874,17 +1183,33 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
             BATCH,
         );
         pad(
-            "14e padding LOAD row with MULT = 1",
-            LOAD,
-            &[(load::OFF_W, m), (load::V0, v), (load::MULT, 1)],
-            &["constraint 2 of LOAD"],
+            "14e padding PTR row with MULT = 1",
+            PTR,
+            &[(pt::OFF_W, m), (pt::K, v), (pt::MULT, 1)],
+            &["constraint 2 of PTR"],
             BATCH,
         );
         pad(
-            "15c padding LOAD row, IS_PTR = -1",
-            LOAD,
-            &[(load::IS_PTR, neg), (load::X, v), (load::FP, v), (load::OFF_P, m - v)],
-            &["constraint 1 of LOAD"],
+            "14h padding COPY row with MULT = 1",
+            COPY,
+            &[(cp::OFF_W, m), (cp::V0, v), (cp::MULT, 1)],
+            &["constraint 1 of COPY"],
+            BATCH,
+        );
+        // Sends (FP + OFF_R, X); with IS_PTR = -1 the row must have X = FP.
+        pad(
+            "25a padding PTR row, IS_PTR = -1",
+            PTR,
+            &[(pt::IS_PTR, neg), (pt::X, v), (pt::FP, v), (pt::OFF_R, m - v)],
+            &["constraint 1 of PTR"],
+            BATCH,
+        );
+        // The same without that: the row breaks the base rule too.
+        pad(
+            "25b padding PTR row, IS_PTR = -1, X not FP",
+            PTR,
+            &[(pt::IS_PTR, neg), (pt::X, v), (pt::OFF_R, m)],
+            &["constraint 1 of PTR", "constraint 4 of PTR"],
             BATCH,
         );
         pad(
@@ -1009,8 +1334,9 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
         };
         cell("19a CONST: acc starts at 7", CONST, x.line(MAIN, 6), 1, 7, &input);
         cell("19b BALU: loop 2 counts down from N", BALU, x.line(MAIN, 5), 0, N as u64, &input);
-        cell("19c XALU: y_5 subtracts a, not w", XALU, x.line(BODY2, 12), 1, 5, &input);
-        cell("19d LOAD: s is the last hint", LOAD, x.line(MAIN, 9), 1, 0, &input);
+        cell("19c XALU: y_5 subtracts a, not w", XALU, x.line(BODY2, 13), 1, A as u64, &input);
+        cell("19d PTR: the sum of a pass, not its hint", PTR, x.line(BODY2, 5), 2, H1 as u64 + 1, &input);
+        cell("19h COPY: s is the last hint", COPY, x.line(MAIN, 9), 1, 0, &input);
         cell("19e PUBLIC: s published for acc", PUBLIC, x.line(MAIN, 14), 0, x.p.s_fin as u64, &input);
         cell("19f CTRL: loop 1's cap one higher", CTRL, loop1, 8, cap + 1, &Inputs::new(cap + 1, 4));
         // Forgery 3 with a range table that holds -1.
@@ -1038,97 +1364,263 @@ fn forgeries(cap: u64) -> Vec<Forgery> {
         add("20b a word changed on both sides", (v, t), &["public bus"], BUS);
     }
 
-    // 21. Q's rows at a frame nobody entered: its arguments are Q's own first
-    // cells, one of its cells sits on Q's result.
+    // 21 and 22. Rows no control row entered. Body 1 (a hint, then a sum) at a
+    // frame whose first cell is Q's result in pass 1 of loop 2.
     {
         let (acc, fp) = (x.acc(), x.pass2(1));
-        let h = x.honest(&input);
-        let body = h.at(XALU, x.line(Q, 0)..x.line(Q, 32), x.q(1));
-        let out_of = |k: usize| -> Word {
-            let row = h.rows[XALU].row(body[k]);
-            std::array::from_fn(|j| if j < 3 { canon(&row[xalu::cols::OUT0 + j]) } else { 0 })
+        let target = x.q(1) + R as u64;
+        let read_as = |v: Word| {
+            let read = |s: Site, _: u64, _: Option<Word>| {
+                (s.line == acc && s.fp == fp && s.slot == 2).then_some(v)
+            };
+            x.bent(&input, Bend { read: Some(&read), ..Bend::default() })
         };
-        let (a, w) = (ext(&out_of(1)), ext(&out_of(0)));
-        let chain = native_q(&a, &w);
-        let forged = word(&chain[R as usize - 2]);
-        let read = |s: Site, _: u64, _: Option<Word>| {
-            (s.line == acc && s.fp == fp && s.slot == 2).then_some(forged)
+        // Appends `n` passes of body 1 from frame `target`, on the sum below it.
+        let body = |r: &mut Run, n: u64| {
+            let h = r.one(HINT, x.line(BODY1, 0), x.pass1(0));
+            let e = r.one(XALU, x.line(BODY1, 1), x.pass1(0));
+            let below = r.one(XALU, x.line(Q, R as u64 - 2), x.q(1));
+            use xalu::cols as l;
+            let below = r.rows[XALU].row(below);
+            let mut s: [FE; 3] = std::array::from_fn(|j| below[l::OUT0 + j]);
+            for i in 0..n {
+                let (at, v) = (target + i * S1 as u64, some(99 + i));
+                copy(r, HINT, &[h], |row| {
+                    set(row, hint::cols::V0, &v);
+                    set(row, c::PC[HINT] + 1, &[at]);
+                });
+                let a = s;
+                s = std::array::from_fn(|j| a[j] + FE::from(v[j]));
+                copy(r, XALU, &[e], |row| {
+                    row[l::A0..l::A0 + 3].copy_from_slice(&a);
+                    set(row, l::B0, &v[..3]);
+                    row[l::OUT0..l::OUT0 + 3].copy_from_slice(&s);
+                    set(row, c::PC[XALU] + 1, &[at]);
+                });
+            }
         };
-        let mut r = x.bent(&input, Bend { read: Some(&read), ..Bend::default() });
-        for (j, &k) in body.iter().enumerate() {
-            copy(&mut r, XALU, &[k], |row| {
-                use xalu::cols as l;
-                let mut operand = |addr: usize, lanes: usize| {
-                    let v = match canon(&row[addr]) {
-                        o if o == field(-1) => a,
-                        o if o == field(-2) => w,
-                        o => chain[o as usize],
-                    };
-                    set(row, lanes, &word(&v)[..3]);
-                };
-                operand(l::A_ADDR, l::A0);
-                operand(l::B_ADDR, l::B0);
-                if row[l::SEL_MULADD] == FE::one() {
-                    let mut operand = |addr: usize, lanes: usize| {
-                        let v = match canon(&row[addr]) {
-                            o if o == field(-1) => a,
-                            o => chain[o as usize],
-                        };
-                        set(row, lanes, &word(&v)[..3]);
-                    };
-                    operand(l::C_ADDR, l::C0);
-                }
-                set(row, l::OUT0, &word(&chain[j])[..3]);
-                set(row, c::PC[XALU] + 1, &[x.q(1) + 2]);
-            });
+        let mut r = read_as(some(99));
+        body(&mut r, 1);
+        add("21a a body with a hint at a frame nobody entered", x.claim(&r), &["step bus"], BUS);
+        // The body's own-frame pointer line, alone.
+        let at = target - (HC as u64 - 2);
+        let mut r = read_as([at + W as u64, 0, 0, 0]);
+        let k = r.one(PTR, x.line(BODY2, 61), fp);
+        copy(&mut r, PTR, &[k], |row| {
+            set(row, c::ptr::FP, &[at]);
+            set(row, c::ptr::X, &[at]);
+        });
+        add("21b a pointer line at a frame nobody entered", x.claim(&r), &["step bus"], BUS);
+        // Passes of loop 1 that no ENTER started.
+        for n in [1, 2] {
+            let mut r = read_as(some(99));
+            body(&mut r, n);
+            let any = r
+                .at(CTRL, loop1..loop1 + 1, FP0)
+                .into_iter()
+                .find(|&k| r.rows[CTRL].row(k)[ctrl::ITER] == FE::one())
+                .expect("a pass");
+            for i in 0..n {
+                copy(&mut r, CTRL, &[any], |row| {
+                    set(row, ctrl::N, &[n - i, target + i * S1 as u64 - S1 as u64]);
+                });
+            }
+            add(&format!("22 a run of {n} passes with no ENTER"), x.claim(&r), &["loop bus"], BUS);
         }
-        add("21 a routine at a frame nobody entered", x.claim(&r), &["step bus"], BUS);
-    }
-
-    // 22. N = -1, no pass: N passes the cap's look-up.
-    {
-        let mut none = Inputs::new(0, 0);
-        none.n = minus_one;
-        let zero = |l: u64, _: u64| (l == loop1).then(|| (vec![], 0));
-        let r = x.bent(&none, Bend { passes: Some(&zero), ..Bend::default() });
-        add("22a N = -1, EXIT at 0", x.claim(&r), &["loop bus"], BUS);
-        let same = |l: u64, _: u64| (l == loop1).then(|| (vec![], minus_one));
-        let r = x.bent(&none, Bend { passes: Some(&same), ..Bend::default() });
-        add("22b N = -1, EXIT at -1", x.claim(&r), &["constraint 5 of CTRL"], BATCH);
     }
     out
 }
 
-/// c = [p], d = [q], e = c + 0; p and q are hints; every chip has a line.
-fn toy() -> Rom {
+/// The second program's cells: p, q, c = [p + reach], d = [q], e = c + 0, and
+/// o, a pointer into the own frame.
+const TOY_P: Off = 2;
+const TOY_C: Off = 4;
+const TOY_D: Off = 5;
+const TOY_E: Off = 7;
+const TOY_O: Off = 8;
+
+/// The bases of p and q are hints; every chip has a line.
+fn toy_source(reach: Off) -> Vec<Source> {
     let i = Src::I;
     let lines = vec![
         i(Op::Hint { out: 0 }),
         i(Op::Hint { out: 1 }),
-        i(Op::Load { p: Some(0), r: 0, w: 2 }),
-        i(Op::Load { p: Some(1), r: 0, w: 3 }),
-        i(Op::Const { out: 4, v: [0; 4] }),
-        i(Op::Xalu { op: ADD, a: 2, b: 4, c: 0, out: 5 }),
-        i(Op::Balu { op: ADD, a: 0, b: 4, c: 0, out: 6 }),
-        Src::Call { h: 7, callee: 1 },
-        i(Op::Public { a: 2, index: 0 }),
-        i(Op::Public { a: 5, index: 1 }),
+        i(Op::Ptr { r: Some(0), k: 0, hi: reach, w: TOY_P }),
+        i(Op::Ptr { r: Some(1), k: 0, hi: 0, w: 3 }),
+        i(Op::Copy { p: TOY_P, a: reach, w: TOY_C }),
+        i(Op::Copy { p: 3, a: 0, w: TOY_D }),
+        i(Op::Const { out: 6, v: [0; 4] }),
+        i(Op::Xalu { op: ADD, a: TOY_C, b: 6, c: 0, out: TOY_E }),
+        i(Op::Ptr { r: None, k: 0, hi: 0, w: TOY_O }),
+        i(Op::Copy { p: TOY_O, a: 0, w: 9 }),
+        i(Op::Balu { op: ADD, a: 0, b: 6, c: 0, out: 10 }),
+        Src::Call { h: 11, callee: 1 },
+        i(Op::Public { a: TOY_C, index: 0 }),
+        i(Op::Public { a: TOY_E, index: 1 }),
     ];
     let one = vec![i(Op::Const { out: 0, v: [1, 0, 0, 0] })];
-    layout(&[Source { n_args: 0, lines }, Source { n_args: 0, lines: one }], FP0)
+    vec![Source { n_args: 0, lines }, Source { n_args: 0, lines: one }]
+}
+
+fn toy(reach: Off) -> Rom {
+    layout(&toy_source(reach), FP0)
+}
+
+/// The second program with a loop of one line: its body copies the owner's
+/// cell `a`, main copies the last pass's cell through the exit pointer at `ptr`
+/// into `w` and publishes it.
+fn looped(a: Off, ptr: Off, w: Off) -> Rom {
+    let mut p = toy_source(0);
+    let i = Src::I;
+    let end = p[0].lines.len() - 2;
+    let konst = |out, v| i(Op::Const { out, v: [v, 0, 0, 0] });
+    p[0].lines.splice(
+        end..end,
+        [
+            konst(16, 1),
+            konst(20, 9),
+            konst(LOOPED_H - 3, 0),
+            Src::Loop { h: LOOPED_H, s: 3, callee: 2, n: 16, ptr, nmax: 4 },
+            i(Op::Copy { p: ptr, a: 0, w }),
+            i(Op::Public { a: w, index: 2 }),
+        ],
+    );
+    p.push(Source { n_args: 1, lines: vec![i(Op::Copy { p: -1, a, w: 0 })] });
+    layout(&p, FP0)
+}
+const LOOPED_H: Off = 24;
+
+/// The second program and two routines nobody calls, A and B, that call each
+/// other at offset 0. With `hint`, A's first line writes its cell 0.
+fn ring(hint: bool) -> Rom {
+    let mut p = toy_source(0);
+    let line = |out| Src::I(Op::Const { out, v: [0; 4] });
+    p.push(Source { n_args: 0, lines: vec![line(0), line(1)] });
+    p.push(Source { n_args: 0, lines: vec![line(0)] });
+    let mut rom = layout(&p, FP0);
+    let [a, b] = [2, 3].map(|r: usize| rom.routines[r].first);
+    rom.chips[CONST].retain(|l| l.line < a);
+    // Without the hint, A is its call line alone.
+    let call_b = if hint { a + 1 } else { a };
+    if !hint {
+        rom.routines[2].len = 1;
+    }
+    let mut put = |line: u64, op: Op| {
+        let (chip, f) = op.encode();
+        rom.chips[chip].push(RomLine { line, f });
+    };
+    if hint {
+        put(a, Op::Hint { out: 0 });
+    }
+    put(call_b, Op::Call { h: 0, first: b, past: b + 1 });
+    put(b, Op::Call { h: 0, first: a, past: call_b + 1 });
+    for (r, line) in [(2, call_b), (3, b)] {
+        let q = &mut rom.routines[r];
+        q.frame = Off::from(hint);
+        q.holes = vec![Hole { line, at: 0, size: q.frame }];
+    }
+    rom
 }
 
 #[test]
-fn the_pointer_program_is_accepted_when_its_pointers_look_down() {
-    let toy = toy();
-    // c = [1] and d = [2]: each source below its destination.
-    let hints = [[FP0 + 1, 0, 0, 0], [FP0 + 2, 0, 0, 0]];
-    let r = run(&toy, &hints, None).expect("an honest run");
-    assert_eq!(r.words, [[FP0 + 2, 0, 0, 0]; 2]);
-    let v = key(&toy, &r.words, heights(CAP));
-    let t = trace(&v, &r);
-    assert_eq!(diagnose(&v, &t), Vec::<String>::new());
-    assert_eq!(judge(&v, &t), Verdict::Accepted);
+fn the_second_program_is_accepted_when_its_pointers_look_down() {
+    let accept = |rom: &Rom, hints: &[Word], words: &[Word]| {
+        validate_rom(rom).expect("the checker takes it");
+        let r = run(rom, hints, None).expect("an honest run");
+        assert_eq!(r.words, words);
+        let v = key(rom, &r.words, heights(CAP));
+        let t = trace(&v, &r);
+        assert_eq!(diagnose(&v, &t), Vec::<String>::new());
+        assert_eq!(judge(&v, &t), Verdict::Accepted);
+    };
+    let one = |v: u64| [v, 0, 0, 0];
+    // p at the first hint, just below its own cell with and without a reach.
+    accept(&toy(0), &[one(FP0 + 1), one(FP0 + 2)], &[one(FP0 + 2); 2]);
+    accept(&toy(1), &[one(FP0), one(FP0 + 2)], &[one(FP0 + 2); 2]);
+    // A base below address 0 whose last offset is still above it.
+    let below = canon(&(FE::zero() - FE::from(5u64)));
+    let mut far = toy_source(0);
+    far[0].lines[2] = Src::I(Op::Ptr { r: Some(0), k: FP0 as Off + 6, hi: 0, w: TOY_P });
+    accept(&layout(&far, FP0), &[one(below), one(FP0 + 2)], &[one(FP0 + 2); 2]);
+    let hints = [one(FP0 + 1), one(FP0 + 2)];
+    accept(&looped(20, 40, 41), &hints, &[one(FP0 + 2), one(FP0 + 2), one(9)]);
+}
+
+/// Programs the checker refuses, each with a FALSE result the verifier accepts
+/// if such a program is given to it all the same: no rule on the trace covers
+/// what these rules on the program do.
+#[test]
+fn the_checkers_pointer_rules_are_needed() {
+    let forged = some(55);
+    let one = |v: u64| [v, 0, 0, 0];
+    let line = |rom: &Rom, k| at(rom, 0, k);
+    let takes = |what: &str, rom: &Rom, e: RomError, r: &Run, index: usize| {
+        assert_eq!(validate_rom(rom), Err(e), "{what}");
+        assert_eq!(r.words[index], forged, "{what}: any value");
+        let v = key(rom, &r.words, heights(CAP));
+        let t = trace(&v, r);
+        assert_eq!(diagnose(&v, &t), Vec::<String>::new(), "{what}");
+        let verdict = judge(&v, &t);
+        eprintln!("J3 CHECKER {what}: refused with {e:?}; without that rule {verdict:?}");
+        assert_eq!(verdict, Verdict::Accepted, "{what}");
+    };
+    // The first read of a cell nobody wrote yet is any value.
+    let free = |_: Site, _: u64, v: Option<Word>| v.is_none().then_some(forged);
+    let bend = || Some(Bend { read: Some(&free), ..Bend::default() });
+
+    // A copy whose pointer is a hint: c = [c]. (The pointer line on that hint
+    // would refuse it, so it takes the other one.)
+    let mut p = toy_source(0);
+    p[0].lines[2] = Src::I(Op::Ptr { r: Some(1), k: 0, hi: 0, w: TOY_P });
+    p[0].lines[4] = Src::I(Op::Copy { p: 0, a: 0, w: TOY_C });
+    let rom = layout(&p, FP0);
+    let hints = [one(FP0 + TOY_C as u64), one(FP0)];
+    let r = run(&rom, &hints, bend()).expect("a run");
+    takes("a copy through a hint", &rom, RomError::NotAPointer { line: line(&rom, 4) }, &r, 0);
+
+    // An offset past HI: base 1, read 3 further.
+    let mut p = toy_source(0);
+    p[0].lines[4] = Src::I(Op::Copy { p: TOY_P, a: 3, w: TOY_C });
+    let rom = layout(&p, FP0);
+    let r = run(&rom, &[one(FP0 + 1), one(FP0)], bend()).expect("a run");
+    takes("an offset past HI", &rom, RomError::PointerReach { line: line(&rom, 4) }, &r, 0);
+
+    // A pass that reads its own cell through its owner's pointer.
+    let hints = [one(FP0 + 1), one(FP0 + 2)];
+    let rom = looped(LOOPED_H, 40, 41);
+    let r = run(&rom, &hints, bend()).expect("a run");
+    let e = RomError::PointerReach { line: at(&rom, 2, 0) };
+    takes("an owner's pointer into the hole", &rom, e, &r, 2);
+
+    // An exit pointer below its hole: main's cell 18 is the last pass's cell,
+    // which is main's cell 18.
+    let rom = looped(18, 17, 18);
+    let r = run(&rom, &hints, bend()).expect("a run");
+    let e = RomError::PointerReach { line: line(&rom, 16) };
+    takes("an exit pointer below the hole", &rom, e, &r, 2);
+
+    // A ring of calls nobody entered, with a hint: A at the frame whose cell 0
+    // is main's cell 6, the 0 that e = c + 0 adds.
+    let rom = ring(true);
+    let e_line = line(&rom, 7);
+    let c = one(FP0 + 2);
+    let gap: Word = std::array::from_fn(|k| canon(&(FE::from(forged[k]) - FE::from(c[k]))));
+    let read = |s: Site, _: u64, _: Option<Word>| (s.line == e_line && s.slot == 1).then_some(gap);
+    let mut r = run(&rom, &hints, Some(Bend { read: Some(&read), ..Bend::default() })).expect("a run");
+    let fp = FP0 + 6;
+    let (a, b) = (rom.routines[2].first, rom.routines[3].first);
+    copy(&mut r, HINT, &[0], |row| {
+        set(row, hint::cols::OUT_ADDR, &[0]);
+        set(row, hint::cols::V0, &gap);
+        set(row, c::PC[HINT], &[a, fp]);
+    });
+    for (at, first, past) in [(a + 1, b, b + 1), (b, a, a + 2)] {
+        copy(&mut r, CTRL, &[0], |row| {
+            set(row, c::ctrl::PC, &[at, fp]);
+            set(row, c::ctrl::H, &[0, 0, first, past]);
+        });
+    }
+    takes("a ring of calls", &rom, RomError::CallCycle { routine: 2 }, &r, 1);
 }
 
 /// Every wrong trace breaks exactly the rules it is meant to break, and the
@@ -1287,10 +1779,10 @@ fn timing_against_plain() {
         }
     }
     let plain_cells: usize = plain_shapes.iter().map(|&(w, l)| w << l).sum();
-    let extra = r.rows[CTRL].len() + r.rows[LOAD].len();
+    let extra = r.rows[CTRL].len() + r.rows[PTR].len() + r.rows[COPY].len();
     eprintln!(
-        "J3 ROWS total {rows} real, {cells} cells; plain {plain_cells} cells ({:.3}x); control and \
-         load rows {extra} = {:.2} %",
+        "J3 ROWS total {rows} real, {cells} cells; plain {plain_cells} cells ({:.3}x); control, \
+         pointer and copy rows {extra} = {:.2} %",
         cells as f64 / plain_cells as f64,
         100.0 * extra as f64 / rows as f64
     );
