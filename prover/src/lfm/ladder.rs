@@ -218,7 +218,7 @@ pub(crate) fn sizes() -> Vec<Rows> {
 
 /// The [`block_sizes`], by place, that the two-card list leaves out: those whose wrap's shape at most two
 /// sizes of the list have. Each of the 14 shapes would add about 100 pairs to the pair file to spare a few
-/// halves some padding. `two_card_rare_sizes` prints them again.
+/// halves some padding. `two_card_rare_sizes` checks them.
 const TWO_CARD_RARE: [usize; 20] = [
     69, 75, 248, 249, 483, 643, 644, 657, 658, 661, 662, 722, 731, 737, 738, 747, 748, 752, 753,
     754,
@@ -235,17 +235,12 @@ const TWO_CARD_RARE: [usize; 20] = [
 #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
 pub(crate) fn two_card_sizes() -> Vec<Rows> {
     let kept = |(i, rows)| (!TWO_CARD_RARE.contains(&i)).then_some(rows);
-    let mut out = two_card_sizes_with(kept);
-    for rows in &mut out {
-        rows[PUBLIC] = LEAF_PUBLIC;
-    }
-    out
-}
-
-fn two_card_sizes_with(kept: impl Fn((usize, Rows)) -> Option<Rows>) -> Vec<Rows> {
     let mut out = sizes_by_groups(|s| s % 8 == 0, &[(4, 5)]);
     out.extend(block_sizes().into_iter().enumerate().filter_map(kept));
     out.push(MOST_ROWS);
+    for rows in &mut out {
+        rows[PUBLIC] = LEAF_PUBLIC;
+    }
     out
 }
 
@@ -613,48 +608,38 @@ fn a_large_programs_run_is_under_the_bound_and_has_an_entry() {
     assert!(excess(&rows, without).is_some(), "{without:?}: {rows:?}");
 }
 
-/// ★ The sizes left out of the two-card list are the ones its rule names: with every size in, at most two
-/// have their wrap's shape. Each wrap's program is made and its tables laid out, nothing committed.
+/// ★ The sizes left out of the two-card list are the ones its rule names: counted with them, at most two
+/// sizes have their wrap's shape. That at least three have each other block size's is
+/// [`the_two_card_files_are_this_sources`]'s. The wraps left out are laid out, nothing committed; the
+/// shapes of the others are the list's.
 #[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
 #[test]
-#[ignore = "lays out 767 wraps: about 10 GB, minutes on a many-core machine"]
+#[ignore = "lays out 20 wraps, one after the other: about 10 GB"]
 fn two_card_rare_sizes() {
     use super::cluster_levels::{W_WRAP_PROFILE, WPlanBits, leaf_of_rows, w_wrap_prebuild};
     use super::designb_tier::{level1_tier, tier_bytes};
     use super::l1_key::LastShape;
-    let sizes = two_card_sizes_with(|(_, rows)| Some(rows));
-    let (dense, bits) = (block_sizes().len(), WPlanBits::of_format());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let made = std::sync::Mutex::new(vec![(Vec::new(), Vec::new()); sizes.len()]);
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(rows) = sizes.get(i) else { break };
-                    let mut rows = *rows;
-                    rows[PUBLIC] = LEAF_PUBLIC;
-                    let leaf = leaf_of_rows(&bits, rows, crate::b2h::from32([0; 32])).unwrap();
-                    let (_, pre) = w_wrap_prebuild(&leaf, &bits, W_WRAP_PROFILE).unwrap();
-                    let keys = (
-                        tier_bytes(&level1_tier(&leaf.artifacts)),
-                        tier_bytes(&LastShape::of(pre.artifacts())),
-                    );
-                    made.lock().unwrap()[i] = keys;
-                }
-            });
-        }
-    });
-    let made = made.into_inner().unwrap();
-    let mut by_shape = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
-    for (leaf, shape) in &made {
-        by_shape.entry(shape).or_default().insert(leaf);
-    }
-    let first = sizes.len() - 1 - dense;
-    let rare: Vec<usize> = (0..dense)
-        .filter(|i| by_shape[&made[first + i].1].len() <= 2)
+    let (blocks, bits) = (block_sizes(), WPlanBits::of_format());
+    // Each distinct leaf and its wrap's shape.
+    let list = TierFile::from_bytes(TWO_CARDS.list.0).expect("a list");
+    let entries = list.entries.iter();
+    let mut shape_of: std::collections::BTreeMap<_, _> = entries
+        .map(|e| (tier_bytes(&e.l1), tier_bytes(&e.last)))
         .collect();
-    assert_eq!(rare, TWO_CARD_RARE);
+    let mut rare = Vec::new();
+    for i in TWO_CARD_RARE {
+        let mut rows = blocks[i];
+        rows[PUBLIC] = LEAF_PUBLIC;
+        let leaf = leaf_of_rows(&bits, rows, crate::b2h::from32([0; 32])).unwrap();
+        let (_, pre) = w_wrap_prebuild(&leaf, &bits, W_WRAP_PROFILE).unwrap();
+        let shape = tier_bytes(&LastShape::of(pre.artifacts()));
+        shape_of.insert(tier_bytes(&level1_tier(&leaf.artifacts)), shape.clone());
+        rare.push((i, shape));
+    }
+    for (i, shape) in rare {
+        let sharing = shape_of.values().filter(|s| **s == shape).count();
+        assert!(sharing <= 2, "size {i}: {sharing}");
+    }
 }
 
 /// ★ A wrap's entry is a function of its leaf's tables alone: the same for two statements the leaf could
