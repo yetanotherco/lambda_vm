@@ -1082,16 +1082,29 @@ where
 {
     statements
         .iter()
-        .map(|statement| {
-            multilinear_logup::interactions(
+        .enumerate()
+        .map(|(t, statement)| {
+            let before = math::opcount::products();
+            let lowered = multilinear_logup::interactions(
                 statement.interactions,
                 statement.slot_of.len(),
                 z,
                 alpha,
                 |col| slot(statement.slot_of, col),
-            )
+            );
+            op_part("lower", t, before);
+            lowered
         })
         .collect()
+}
+
+/// One table's part of the constraint phase, printed under `op-count`.
+fn op_part(part: &str, table: usize, before: [u64; 3]) {
+    let after = math::opcount::products();
+    if after != [0; 3] {
+        let [e, m, b] = [0, 1, 2].map(|i| after[i] - before[i]);
+        eprintln!("OPTABLE {table} {part} ext={e} mix={m} base={b}");
+    }
 }
 
 /// The fault `balance_with` over one class: plan entry `target`'s first tree
@@ -3290,20 +3303,37 @@ where
     for (t, statement) in statements.iter().enumerate() {
         let num_vars = statement.num_vars;
         let at = &point[..num_vars];
+        let mark = math::opcount::products();
         let (rules, powers, eq_points) = table_rules(statement, &pairs[t], &beta)?;
+        op_part("compile", t, mark);
+        let mark = math::opcount::products();
         let mut public = statement.shape.public_values(at)?;
+        op_part("selectors", t, mark);
+        let mark = math::opcount::products();
         public.push(eq_eval(&xi[..num_vars], at)?);
         for eq_point in &eq_points {
             public.push(eq_eval(eq_point, at)?);
         }
+        op_part("eq", t, mark);
         let values = constraint_argument::weave(statement.kinds, &argue.factor_values[t], &public)?;
-        let value = rules
-            .iter()
-            .zip(&powers)
-            .fold(FieldElement::<E>::zero(), |acc, (rule, &j)| {
-                acc + &lambda_powers[j] * rule.apply(&values)
-            });
+        let mut value = FieldElement::<E>::zero();
+        for (k, (rule, &j)) in rules.iter().zip(&powers).enumerate() {
+            let mark = math::opcount::products();
+            value += &lambda_powers[j] * rule.apply(&values);
+            op_part(["zerocheck", "numerator", "denominator"][k.min(2)], t, mark);
+        }
+        let mark = math::opcount::products();
         rebuilt += &weights[t] * value * front_loaded::padding_product(point, num_vars);
+        op_part("join", t, mark);
+        if math::opcount::products() != [0; 3] {
+            eprintln!(
+                "OPTABLE {t} shape vars={num_vars} columns={} interactions={} elements={} roots={}",
+                statement.num_committed_columns(),
+                statement.interactions.len(),
+                statement.interactions.iter().map(BusInteraction::num_bus_elements).sum::<usize>(),
+                statement.shape.num_roots(),
+            );
+        }
     }
     if checks.constraint && rebuilt != sumcheck.expected_evaluation {
         return Err(MlError::BatchMismatch);

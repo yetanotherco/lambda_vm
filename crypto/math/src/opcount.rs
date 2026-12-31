@@ -128,6 +128,11 @@ mod on {
         }
     }
 
+    /// The count of `kind` since the last lap, over every phase.
+    pub fn now(kind: usize) -> u64 {
+        COUNTS.iter().map(|row| row[kind].load(Relaxed)).sum()
+    }
+
     /// Prints the counts since the last lap as `step`'s, a line a phase, and sets them back.
     #[cfg(feature = "std")]
     pub fn lap(step: &str) {
@@ -166,6 +171,10 @@ mod on {
     }
     #[inline(always)]
     pub fn lap(_: &str) {}
+    #[inline(always)]
+    pub fn now(_: usize) -> u64 {
+        0
+    }
 }
 
 pub use on::*;
@@ -173,4 +182,10 @@ pub use on::*;
 #[inline(always)]
 pub fn hit(kind: usize) {
     add(kind, 1);
+}
+
+/// Extension products, products by a base value and base products now ([`now`]): three marks'
+/// differences split one phase by table.
+pub fn products() -> [u64; 3] {
+    [now(k::EXT_MUL) + now(k::EXT_SQUARE), now(k::MIX_MUL), now(k::BASE_MUL)]
 }
