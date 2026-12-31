@@ -241,6 +241,7 @@ fn j2_bulk() {
             sc.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
+                    let mut again = None;
                     let (tag, st) = {
                         let j = jobs.lock().unwrap();
                         let Some(job) = j.get(i) else { break };
@@ -249,9 +250,8 @@ fn j2_bulk() {
                                 let s = s.clone();
                                 drop(j);
                                 let made = dbh::spec_statement(&elf, &s);
-                                if made.is_err() && let dbh::Spec::All { h, alone } = s {
-                                    let more = dbh::mix_kinds().into_iter().map(|kind| Job::Spec(dbh::Spec::Kind { kind, h, alone }));
-                                    jobs.lock().unwrap().extend(more);
+                                if let dbh::Spec::All { h, alone } = s {
+                                    again = Some((h, alone));
                                 }
                                 (format!("{s:?}").replace(' ', ""), made)
                             }
@@ -270,6 +270,11 @@ fn j2_bulk() {
                         Err(e) => {
                             let e: String = e.lines().next().unwrap_or("").chars().take(200).collect();
                             writeln!(out.lock().unwrap(), "R {tag} {e}").unwrap();
+                            // Every kind at once is refused (by its statement or by the emitter): each kind by itself.
+                            if let Some((h, alone)) = again {
+                                let more = dbh::mix_kinds().into_iter().map(|kind| Job::Spec(dbh::Spec::Kind { kind, h, alone }));
+                                jobs.lock().unwrap().extend(more);
+                            }
                             continue;
                         }
                     };
