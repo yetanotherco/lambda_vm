@@ -86,11 +86,17 @@ fn check(kind: &str, air: DynLfmAir<'_>, num_vars: usize) {
 #[test]
 fn a_levels_tables_evaluate_as_their_programs() {
     let options = super::wlfm::air_options();
-    let lfm = super::wlfm::whir_lfm_airs(&options);
+    // With and without the witness-multiplicity gates: the default block's levels have them.
+    let [plain, gated] = [false, true].map(super::wlfm::level_lfm_airs);
     let b3l =
         super::b3l_tables::B3lAirs::new(&super::b3l_tables::B3lShape::one_of_each(), &options);
-    let airs: Vec<DynLfmAir<'_>> = lfm.air_refs().into_iter().chain(b3l.refs()).collect();
-    assert!(airs.len() >= 15, "{} table kinds", airs.len());
+    let airs: Vec<DynLfmAir<'_>> = [plain.air_refs(), gated.air_refs(), b3l.refs()].concat();
+    let roots = |lfm: &super::airs::LfmAirs| -> Vec<usize> {
+        let count = |air: &DynLfmAir<'_>| air.constraint_program().roots.len();
+        lfm.air_refs().iter().map(count).collect()
+    };
+    assert_ne!(roots(&plain), roots(&gated), "the gates are constraints");
+    assert!(airs.len() >= 24, "{} table kinds", airs.len());
     for air in airs {
         check(air.name(), air, 9);
     }
