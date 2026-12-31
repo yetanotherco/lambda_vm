@@ -37,7 +37,7 @@ use super::ladder;
 use super::last_level::ProofCompression;
 use super::levels_file::BlockLevelsFile;
 use super::output_slot::{self, OutputDigest, SLOT_BYTES};
-use super::verifier_key::VerifierKey;
+use super::verifier_key::{VerifierKey, VerifyMemory};
 use super::whir_block::lean_plan::{TierBuilder, release_table};
 use super::wire::Reader;
 use crate::block_whir::{OwnedBlockStatement, packed_statement};
@@ -1331,6 +1331,12 @@ impl Verifier {
     pub fn bind(package: &Path) -> Result<Self, String> {
         let Bound { program, key, elf } = open(package, false)?;
         Ok(Self { program, key, elf })
+    }
+
+    /// This verifier, taking memory for a heavy statement as `memory` says; no verdict depends on it.
+    pub fn with_memory(mut self, memory: VerifyMemory) -> Self {
+        self.key = self.key.with_memory(memory);
+        self
     }
 
     /// The bound program's identity ([`ProgramKey::program`]).

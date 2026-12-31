@@ -13,8 +13,8 @@ use prover::lfm::program_key::{self, App, NewProgram, Prover, SharedFiles, Verif
 use prover::lfm::verify_stamps;
 
 use super::{
-    ProofOutput, compression_parser, hex, print_verify_steps, prove_block_to, read_block_proof,
-    read_private_input, read_verifier_key,
+    Memory, ProofOutput, compression_parser, hex, print_verify_steps, prove_block_to,
+    read_block_proof, read_private_input, read_verifier_key,
 };
 
 #[derive(Subcommand)]
@@ -213,6 +213,9 @@ pub enum ProgramCommand {
         /// Trusted chain configuration hash of an ethrex guest's chain outside the public table
         #[arg(long, value_name = "HEX")]
         chain_config_hash: Option<ChainConfigHash>,
+        /// How much memory to take for a heavy statement, against time; the verdict is the same
+        #[arg(long = "memory-mode", value_enum, default_value_t)]
+        memory: Memory,
         /// Print the verifier's steps
         #[arg(long)]
         time: bool,
@@ -457,12 +460,14 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             output_file,
             digest_only,
             chain_config_hash,
+            memory,
             time,
         } => verify(
             &package,
             &proofs,
             (&output_file, digest_only),
             chain_config_hash,
+            memory,
             time,
         ),
     }
@@ -558,10 +563,11 @@ fn verify(
     proofs: &[PathBuf],
     (outputs, digest_only): (&[PathBuf], bool),
     chain: Option<ChainConfigHash>,
+    memory: Memory,
     time: bool,
 ) -> Result<(), String> {
     let t = Instant::now();
-    let verifier = Verifier::bind(package)?;
+    let verifier = Verifier::bind(package)?.with_memory(memory.into());
     println!(
         "Bound to program key {} (ELF {}) in {:.4}s",
         hex(&verifier.key()),

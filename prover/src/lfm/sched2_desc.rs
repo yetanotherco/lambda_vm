@@ -721,7 +721,8 @@ fn desc1t() {
         let classes = plan.leaf_classes_for_test();
         let (parts, flats, gkeys) = pool.install(|| {
             let mut st = Stats::default();
-            let parts = walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st).expect("walk");
+            let parts = walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st, Span::ALL)
+                .expect("walk");
             let mut st2 = Stats::default();
             let flats = expand_parts(&parts, workers, &mut st2);
             (parts, flats, st.keys)

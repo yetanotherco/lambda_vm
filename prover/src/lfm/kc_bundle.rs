@@ -2118,6 +2118,11 @@ mod tests {
                     "lfm/cluster_levels.rs".into(),
                     "check_range_compression".into()
                 ),
+                // A test's, of the walk in batches under a bundle.
+                (
+                    "lfm/designb_host/verify.rs".into(),
+                    "batches_give_the_whole_walks_level_1".into()
+                ),
                 (
                     "lfm/levels.rs".into(),
                     "verify_blake3_block_compression_using".into()
@@ -2202,7 +2207,13 @@ mod tests {
             concat!("with_second_pass", "(kc"),
             concat!("fn ", "with_second_pass"),
         );
-        assert_eq!(passes, pin);
+        // (The one test that makes a pin, by its name, makes no pass.)
+        let test = (
+            "lfm/designb_host/verify.rs".to_string(),
+            "batches_give_the_whole_walks_level_1".to_string(),
+        );
+        let entries = pin.into_iter().filter(|at| *at != test);
+        assert_eq!(passes, entries.collect::<Vec<_>>());
         let callers = |f: &str| sites(&format!("{f}("), &format!("fn {f}"));
         let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
             v.iter()
@@ -2221,6 +2232,12 @@ mod tests {
                     "lfm/designb_host/verify.rs",
                     "a_macro_record_takes_no_body_of_the_programs_own"
                 ),
+                // Others, of the walk in batches: with a pin where it has a bundle.
+                ("lfm/designb_host/verify.rs", "batches_are_the_whole"),
+                (
+                    "lfm/designb_host/verify.rs",
+                    "batches_give_the_whole_walks_level_1"
+                ),
                 ("lfm/lean_plan.rs", "compare_key_rows"),
                 ("lfm/levels.rs", "keyed_shape"),
                 // A test-only harness, held to no pin below.
@@ -2234,21 +2251,34 @@ mod tests {
                 ("lfm/levels.rs", "level1_shape"),
             ])
         );
-        // The two diagnostics' walks pass no pin, at every call.
-        for f in ["lfm/lean_plan.rs", "lfm/sched2_fpwexp.rs"] {
+        // The two diagnostics' walks and the tests' pass no pin, at every call but one: the test of the
+        // walk in batches under a bundle, whose pin `check_kc_pin` made (above).
+        for f in [
+            "lfm/lean_plan.rs",
+            "lfm/sched2_fpwexp.rs",
+            "lfm/designb_host/verify.rs",
+        ] {
             let text = std::fs::read_to_string(root.join(f)).unwrap();
+            // The verifier's own file: its tests alone call the entry.
+            let text = &text[text.find("pub(crate) mod tests {").unwrap_or(0)..];
             let calls: Vec<usize> = text
                 .match_indices(concat!("level1_schedule", "("))
                 .map(|(at, _)| at)
                 .collect();
             assert!(!calls.is_empty(), "{f}");
-            for at in calls {
-                assert_eq!(
-                    last_argument(&text[at..]),
-                    Some("None"),
-                    "the walk of {f} must pass no K / C pin"
-                );
-            }
+            let pinned = calls
+                .iter()
+                .map(|&at| last_argument(&text[at..]))
+                .filter(|&pin| pin != Some("None"));
+            let allowed: &[Option<&str>] = match f {
+                "lfm/designb_host/verify.rs" => &[Some("pin")],
+                _ => &[],
+            };
+            assert_eq!(
+                pinned.collect::<Vec<_>>(),
+                allowed,
+                "the walks of {f} must pass no K / C pin"
+            );
         }
         for (v, by) in [
             (
@@ -2285,7 +2315,7 @@ mod tests {
                 concat!("KcWalk", "::Emitted("),
                 &[
                     ("lfm/sched2.rs", "record_group"),
-                    ("lfm/sched2.rs", "schedule_entries"),
+                    ("lfm/sched2.rs", "walk_of_pass"),
                     ("lfm/sched2.rs", "walk_parts"),
                     ("lfm/designb_host/verify.rs", "walk_on"),
                 ][..],
@@ -2346,8 +2376,8 @@ mod tests {
         assert_eq!(
             walkers.into_iter().collect::<Vec<_>>(),
             vec![
-                ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
                 ("lfm/sched2.rs".to_string(), "walk_emitting_all".to_string()),
+                ("lfm/sched2.rs".to_string(), "walk_of_pass".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
                 (
                     "lfm/sched2_testkit.rs".to_string(),
@@ -2358,6 +2388,43 @@ mod tests {
                     "schedule_plan".to_string(),
                 ),
             ]
+        );
+        // The walk in batches is the verifier's: its walker is made by `walk_on` for the first sweep
+        // and by `Batches::again` for the second, each on a context of the walk state, and nowhere
+        // else. The second's mode is the one `walk_on` made: `Batches` is made there alone, and `again`
+        // passes on the mode it holds. The batches name no mode and make no context themselves.
+        for needle in [
+            concat!("batches::", "Walker::new("),
+            concat!("state", ".ctx("),
+        ] {
+            assert_eq!(
+                sites(needle, concat!("fn ", "x")),
+                pairs(&[
+                    ("lfm/designb_host/verify.rs", "again"),
+                    ("lfm/designb_host/verify.rs", "walk_on"),
+                ]),
+                "{needle}"
+            );
+        }
+        assert_eq!(
+            sites(concat!("|swept| ", "Batches {"), concat!("fn ", "x")),
+            pairs(&[("lfm/designb_host/verify.rs", "walk_on")])
+        );
+        let text = std::fs::read_to_string(root.join("lfm/designb_host/verify.rs")).unwrap();
+        // Its definition, its `impl` and the one made.
+        assert_eq!(text.matches(concat!(" Batches", " {")).count(), 3);
+        let at = text.find(concat!("impl ", "Batches {")).unwrap();
+        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
+        assert!(body.contains("table, self.kc);") && !body.contains("KcWalk"));
+        let text = std::fs::read_to_string(root.join("lfm/sched2_batches.rs")).unwrap();
+        assert!(!text.contains("KcWalk") && !text.contains("Ctx {"));
+        // They walk in one place, on the context their walker was made with, and `walk_on` alone begins a
+        // first sweep.
+        assert_eq!(text.matches(concat!("walk_of_pass", "(")).count(), 1);
+        assert!(text.contains(concat!("walk_of_pass", "(self.ctx, ")));
+        assert_eq!(
+            sites(concat!("first_sweep", "("), concat!("fn ", "first_sweep")),
+            pairs(&[("lfm/designb_host/verify.rs", "walk_on")])
         );
         // The walk with every group emitted, of the full check and of a second pass, takes no record,
         // replay or stamp, and is refused if it did.
@@ -2380,9 +2447,32 @@ mod tests {
             )
             .into_iter()
             .collect::<Vec<_>>(),
-            ["full_emission", "schedule_entries"]
-                .map(|f| ("lfm/sched2.rs".to_string(), f.to_string()))
+            ["full_emission", "walk_of_pass"].map(|f| ("lfm/sched2.rs".to_string(), f.to_string()))
         );
+        // The verifier's walk is of a pass, whole or in batches.
+        assert_eq!(
+            non_test(concat!("walk_of_pass", "("), concat!("fn ", "walk_of_pass"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [
+                ("lfm/sched2.rs", "schedule_entries"),
+                ("lfm/sched2_batches.rs", "span")
+            ]
+            .map(|(f, g)| (f.to_string(), g.to_string()))
+        );
+        // Its two arms: a second pass's walk emits every group, any other is the first pass's.
+        let arms = body("walk_of_pass");
+        assert_eq!(arms.matches(" => ").count(), 2);
+        for arm in [
+            concat!(
+                "KcWalk",
+                "::Emitted(..) => walk_emitting_all",
+                "(ctx, ctx.kc, plan, of, workers, st, span),"
+            ),
+            concat!("_ => walk_parts", "(ctx, plan, of, workers, st, span),"),
+        ] {
+            assert_eq!(arms.matches(arm).count(), 1, "{arm}");
+        }
         assert!(
             body("full_emission").contains(concat!("walk_emitting_all", "(ctx, KcWalk::Off, "))
         );

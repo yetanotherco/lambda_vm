@@ -1742,10 +1742,11 @@ fn items_by_part(
 /// leaves exactly (refused otherwise), a group's leaves at a time ([`items_by_part`]), and their
 /// reductions. Diagnostic `DBV_CROSS=1`: the
 /// prover's cuts ([`super::pcut::closed_cuts_v3`]) recomputed and required equal, call for call.
+/// `range`: which of the program's groups the walk holds.
 /// Returns the items and a line of stage timings.
 pub(crate) fn verifier_v3(
     plan: &WhirBlockPlan,
-    of: PartsOf,
+    (of, range): (PartsOf, std::ops::Range<usize>),
     table: &'static ShapeTable,
     v2: &units::V2,
     rom: &RomMap,
@@ -1761,13 +1762,16 @@ pub(crate) fn verifier_v3(
     // directly from it, no leaf expanded ([`super::kcclose::direct_fit`]).
     let t = Instant::now();
     let kc = super::kcclose::kc_groups(plan, of)?;
+    let kc = kc
+        .get(range.clone())
+        .ok_or("layout v3: groups past the program's")?;
     if kc.len() != parts.keys.len() || kc.len() != parts.groups.len() {
         return Err("layout v3: the walk's keys are not its groups'".into());
     }
     let keys: Vec<Option<&String>> = parts
         .keys
         .iter()
-        .zip(&kc)
+        .zip(kc)
         .map(|(k, &is)| is.then_some(k))
         .collect();
     let lib = super::kcclose::closed_lib()?.ok_or(
@@ -1825,6 +1829,7 @@ pub(crate) fn verifier_v3(
     let full_check = full_check();
     let cross = if full_check && let Some(rel) = super::super::super::kc_bundle::release_pieces()? {
         let (prover, ms) = super::pcut::closed_cuts_v3(plan, of, table, rel, workers)?;
+        let prover = prover.get(range).unwrap_or_default();
         if prover.len() != raw.len() {
             return Err(format!(
                 "layout v3: the prover's cuts cover {} groups, the walk's {}: refused",

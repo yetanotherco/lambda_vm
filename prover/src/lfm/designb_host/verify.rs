@@ -1019,6 +1019,11 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<
     if let Some(v) = &sched.v2 {
         return super::sched2::units::check_premises_v2(key, v);
     }
+    // Checked by the second sweep, each stretch before it is evaluated ([`level1_values`]).
+    #[cfg(feature = "canon-tiers")]
+    if sched.batches.is_some() {
+        return Ok(0);
+    }
     premises_entries(key, sched.entries()?, &mut Vec::new(), &mut 0)
 }
 
@@ -1227,6 +1232,10 @@ pub(crate) struct EntrySchedule {
     /// without them ([`level1_values`]).
     #[cfg(feature = "canon-tiers")]
     pub(crate) v3: Option<super::sched2::items::V3>,
+    /// A program with more leaves than a walk holds: `v2` and `v3` are none and level 1 is derived
+    /// again, a batch of groups at a time, as it is evaluated ([`super::sched2::batches`]).
+    #[cfg(feature = "canon-tiers")]
+    batches: Option<Batches>,
     /// The K / C bundle this schedule's walk was pinned to, whose closed items [`Self::page_items`]
     /// may take.
     #[cfg(feature = "canon-tiers")]
@@ -1236,6 +1245,17 @@ pub(crate) struct EntrySchedule {
     /// The release key with the templates neither file holds that this schedule's walk derived itself
     /// ([`super::sched2::EntryWalk::local`]); `None` when none was needed.
     pub(crate) local: Option<Box<ReleaseKey>>,
+}
+
+/// The first sweep of a program walked in batches, and what the second takes ([`level1_values`]).
+#[cfg(feature = "canon-tiers")]
+struct Batches {
+    swept: super::sched2::batches::Swept,
+    state: &'static WalkState,
+    kc: super::sched2::KcWalk,
+    of: super::super::whir_block::PartsOf,
+    /// The identity of the plan the first sweep walked.
+    plan: multilinear::whir_commit::Commitment,
 }
 
 impl EntrySchedule {
@@ -1257,15 +1277,26 @@ impl EntrySchedule {
     ) -> Result<(), String> {
         #[cfg(feature = "canon-tiers")]
         {
+            // Made and checked a batch at a time by both sweeps.
+            if self.batches.is_some() {
+                return Ok(());
+            }
             let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
             let v2 = self
                 .v2
                 .as_ref()
                 .ok_or("design B verify: layout v3 needs the walk's units")?;
             let (rom, workers) = (&self.bodies(key).rom, rayon::current_num_threads());
-            let (v3, line) =
-                super::sched2::items::verifier_v3(plan, of, table, v2, rom, workers, self.shipped)
-                    .map_err(|e| format!("design B verify: {e}"))?;
+            let (v3, line) = super::sched2::items::verifier_v3(
+                plan,
+                (of, 0..plan.s2_groups_of(of)?.len()),
+                table,
+                v2,
+                rom,
+                workers,
+                self.shipped,
+            )
+            .map_err(|e| format!("design B verify: {e}"))?;
             eprintln!("DBV L1 V3: {line}");
             self.v3 = Some(v3);
             Ok(())
@@ -1289,6 +1320,10 @@ impl EntrySchedule {
                 .as_deref()
                 .map_err(Clone::clone);
         }
+        #[cfg(feature = "canon-tiers")]
+        if self.batches.is_some() {
+            return Err("design B verify: a schedule in batches holds no entries".into());
+        }
         Ok(&self.entries)
     }
 
@@ -1300,6 +1335,10 @@ impl EntrySchedule {
         #[cfg(feature = "canon-tiers")]
         if let Some(v) = &self.v2 {
             return v.totals();
+        }
+        #[cfg(feature = "canon-tiers")]
+        if let Some(b) = &self.batches {
+            return Ok(b.swept.totals);
         }
         let overflow = || "design B verify: level 1's rows overflow".to_string();
         let mut totals = [0usize; NUM_CHIPS];
@@ -1369,6 +1408,36 @@ struct WalkState {
     macros: Option<&'static LoadedMacros>,
     /// Each release macro's structure (page order version 2's inner layout), made once.
     preps: super::sched2::units::PrepCache,
+}
+
+#[cfg(feature = "canon-tiers")]
+impl WalkState {
+    /// The context of a walk with the caches `rom` and `dmap`.
+    fn ctx<'a>(
+        &'a self,
+        (rom, dmap): (&'a super::Rom, &'a super::sched2::DMap),
+        table: &'static super::super::whir_block::lean_plan::ShapeTable,
+        kc: super::sched2::KcWalk,
+    ) -> super::sched2::Ctx<'a> {
+        super::sched2::Ctx {
+            rom,
+            dmap,
+            memo: &self.memo,
+            mask: &self.mask,
+            table,
+            scratch: &self.scratch,
+            learn: false,
+            lean: false,
+            // A K, C or E group's macro: structure only (the walk takes the group's literal lanes from
+            // its own stripped emission).
+            disk: match self.macros {
+                Some((_, file)) => super::sched2::Disk::Macros(file),
+                None => super::sched2::Disk::None,
+            },
+            capture: self.macros.is_some(),
+            kc,
+        }
+    }
 }
 
 /// The walk's units of a schedule (page order v2 from the records), when it has them.
@@ -1455,13 +1524,23 @@ fn v3_of(_: &EntrySchedule) -> Option<&V3> {
     None
 }
 
-/// The items' rows by chip, and the layout's items.
+/// The items' rows by chip.
 #[cfg(feature = "canon-tiers")]
-fn v3_layout(v: &V3) -> Result<([u64; NUM_CHIPS], Vec<super::Item>), String> {
-    Ok((v.totals()?, v.layout()))
+fn v3_totals(v: &V3) -> Result<[u64; NUM_CHIPS], String> {
+    v.totals()
 }
 #[cfg(not(feature = "canon-tiers"))]
-fn v3_layout(v: &V3) -> Result<([u64; NUM_CHIPS], Vec<super::Item>), String> {
+fn v3_totals(v: &V3) -> Result<[u64; NUM_CHIPS], String> {
+    match *v {}
+}
+
+/// The layout's items.
+#[cfg(feature = "canon-tiers")]
+fn v3_items(v: &V3) -> Vec<super::Item> {
+    v.layout()
+}
+#[cfg(not(feature = "canon-tiers"))]
+fn v3_items(v: &V3) -> Vec<super::Item> {
     match *v {}
 }
 
@@ -1534,8 +1613,9 @@ fn walk_schedule(
         .map_err(Clone::clone)?;
     // The walk works on its own copy of what earlier walks kept, and only one that returns gives its
     // additions back: a walk that is refused or unwinds leaves nothing and takes nothing from a walk
-    // beside it. A proof refused after its walk returned does leave them: each was derived and
-    // checked here, and is a function of its leaf's structure alone.
+    // beside it. A whole walk given up at the limit is no refusal: the batches go on with its copy, and
+    // what it derived is kept with theirs once they return. A proof refused after its walk returned
+    // leaves them too. Each was derived and checked here, and is a function of its leaf's structure alone.
     let mine = lock_kept(&state.kept).caches();
     let walked = walk_on(state, (&mine.rom, &mine.dmap), t_state, plan, of, key, pin)?;
     lock_kept(&state.kept).merge(&key.rom, mine);
@@ -1574,6 +1654,7 @@ pub(crate) fn derived_bodies(
         rayon::current_num_threads(),
         &mut sched2::Stats::default(),
         Some((&none, &facts, &preps)),
+        usize::MAX,
     )?;
     match (walked.missing.first(), walked.local) {
         (None, Some((rom, _))) => Ok(rom),
@@ -1679,10 +1760,19 @@ impl Kept {
     }
 }
 
+/// Tests: each walk of the process: its batches (0: one pass), its groups captured by the macros, those of
+/// them replayed from the bundle, its stamped calls.
+#[cfg(all(test, feature = "canon-tiers"))]
+pub(crate) static WALKS: std::sync::Mutex<Vec<[usize; 4]>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests: the misfits the process's walks named, as printed.
+#[cfg(all(test, feature = "canon-tiers"))]
+pub(crate) static NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
 #[cfg(feature = "canon-tiers")]
 fn walk_on(
-    state: &WalkState,
+    state: &'static WalkState,
     (rom, dmap): (&super::Rom, &super::sched2::DMap),
     t_state: std::time::Instant,
     plan: &super::super::whir_block::WhirBlockPlan,
@@ -1695,7 +1785,8 @@ fn walk_on(
     let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     // ★ The K / C replay (review R-KCREPLAY-RO C2): the walk's context carries the bundle the
     // verifier key pinned ([`super::super::kc_bundle::pinned_bundle`]) only when the verify entry
-    // passed its [`KcPin`] down; this is the one place a walk gets one. Replay is the default;
+    // passed its [`KcPin`] down; this is the one place a mode with one is made (a program walked in
+    // batches takes this same mode for its second sweep, [`Batches::again`]). Replay is the default;
     // the release gate's shadow arm, set in code ([`super::super::kc_release::kc_release_gate`]),
     // compares it with capture instead. No pin (a diagnostic walk): no bundle.
     #[cfg(feature = "parallel")]
@@ -1729,24 +1820,7 @@ fn walk_on(
             super::super::kc_bundle::hex(&table.digest())
         ));
     }
-    let ctx = sched2::Ctx {
-        rom,
-        dmap,
-        memo: &state.memo,
-        mask: &state.mask,
-        table,
-        scratch: &state.scratch,
-        learn: false,
-        lean: false,
-        // A K, C or E group's macro: structure only (the walk takes the group's literal lanes from
-        // its own stripped emission).
-        disk: match state.macros {
-            Some((_, file)) => sched2::Disk::Macros(file),
-            None => sched2::Disk::None,
-        },
-        capture: state.macros.is_some(),
-        kc,
-    };
+    let ctx = state.ctx((rom, dmap), table, kc);
     if state.macros.is_some() && !MACROS_PINNED.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(
             "design B verify: the release macros are read but no verifier key pinned them: \
@@ -1760,7 +1834,9 @@ fn walk_on(
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
     let with_units = Some((&key.rom, &key.facts, &state.preps));
-    // Under the full check nothing is taken by key alone: each group is held to its emission.
+    let limits = sched2::batches::limits(plan, of, workers)?;
+    // Under the full check nothing is taken unseen: one pass holds each group to its emission, and level 1's
+    // columns are held to the whole program's in either way of walking.
     #[cfg(feature = "parallel")]
     let took = pin
         .filter(|_| matches!(kc, sched2::KcWalk::Replay(_)) && !super::full_check())
@@ -1770,7 +1846,54 @@ fn walk_on(
     if let Some(took) = took {
         took.walk_begins();
     }
-    let ws = sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st, with_units);
+    let walked = if limits.begin_whole {
+        sched2::schedule_entries(
+            &ctx,
+            plan,
+            of,
+            &state.release,
+            workers,
+            &mut st,
+            with_units,
+            limits.most,
+        )
+    } else {
+        Err(sched2::PAST_MOST.into())
+    };
+    let mut swept = None;
+    let ws = match walked {
+        Err(e) if e == sched2::PAST_MOST => {
+            st = sched2::Stats::default();
+            let walker = sched2::batches::Walker::new(&ctx, plan, of, &state.preps);
+            let first = sched2::batches::first_sweep(
+                &walker,
+                &state.release,
+                (&key.rom, &key.facts),
+                limits.batch,
+                &mut st,
+            );
+            first.map(|first| {
+                swept = first.swept;
+                if let Some(s) = &swept {
+                    eprintln!(
+                        "DBV WALK: over {} leaves: {} leaves derived in {} batches, twice",
+                        limits.most,
+                        s.leaves,
+                        s.batches()
+                    );
+                }
+                sched2::EntryWalk {
+                    entries: Vec::new(),
+                    leaves: swept.as_ref().map_or(0, |s| s.leaves),
+                    missing: first.missing,
+                    local: first.local,
+                    units: Vec::new(),
+                    v2: None,
+                }
+            })
+        }
+        walked => walked,
+    };
     // Before a refusal of the walk's own: what it took by key alone, and the groups it found not to fit.
     if let Some(took) = took {
         took.walk_ends([st.kc_replayed, st.stamped, st.stamped_leaves]);
@@ -1781,6 +1904,8 @@ fn walk_on(
         let statement = &super::super::kc_bundle::hex(plan.id())[..16];
         for m in &st.misfits {
             eprintln!("DBV REPLAY MISFIT: statement {statement}: {m}; the group's own run is used");
+            #[cfg(test)]
+            NAMED.lock().unwrap().push(m.to_string());
         }
     }
     let mut ws = ws?;
@@ -1897,6 +2022,13 @@ fn walk_on(
         ),
         sched2::KcWalk::Off | sched2::KcWalk::Apart | sched2::KcWalk::Emitted(..) => {}
     }
+    #[cfg(test)]
+    WALKS.lock().unwrap().push([
+        swept.as_ref().map_or(0, |s| s.batches()),
+        st.captured,
+        st.kc_replayed,
+        st.stamped,
+    ]);
     if let Some(h) = ws.missing.iter().find(|h| key.own.contains(h)) {
         return Err(format!(
             "design B verify: a macro or bundle record names the template {h:032x}, which only the \
@@ -1927,6 +2059,13 @@ fn walk_on(
         units: ws.units,
         v2: ws.v2,
         v3: None,
+        batches: swept.map(|swept| Batches {
+            swept,
+            state,
+            kc,
+            of,
+            plan: *plan.id(),
+        }),
         shipped,
         lazy: OnceLock::new(),
         local,
@@ -1989,6 +2128,8 @@ pub(crate) struct Stamps {
     pub(crate) paged: f64,
     pub(crate) b3l: f64,
     pub(crate) fixed: f64,
+    /// The memory premises' reads checked one by one here: a schedule's in batches ([`check_premises`]).
+    pub(crate) one_by_one: usize,
 }
 
 /// What [`check_entries`] gives a chunk: its entries' bodies, its rows per chip, its leaves.
@@ -2037,16 +2178,18 @@ fn check_entries<'k>(key: &'k ReleaseKey, es: &[Entry]) -> Result<EntryChecks<'k
 /// The B3L chip's rows by leaf, in program order: each leaf's B3L rows at its B3L base word (the
 /// rows of the leaves before it), an entry's first repeat at the rows before it, its stride the
 /// rows of one repeat; refused otherwise. Returns the work in chunks of at most 1,024 repeats
-/// (entry, first repeat, end repeat, the chunk's first row) and the rows in all.
+/// (entry, first repeat, end repeat, the chunk's first row) and the rows in all, `from` those of the
+/// leaves before `entries`.
 type B3lChunk = (usize, u64, u64, usize);
 fn b3l_chunks(
     entries: &[Entry],
     bodies: &[&Body],
     w: usize,
+    from: usize,
 ) -> Result<(Vec<B3lChunk>, usize), String> {
     let c = compiler::chip::B3L;
     let mut chunks = Vec::new();
-    let mut at = 0u64;
+    let mut at = from as u64;
     for (ei, (e, body)) in entries.iter().zip(bodies).enumerate() {
         let r = body.rows[c] as usize;
         if r == 0 {
@@ -2087,6 +2230,17 @@ fn b3l_chunks(
     Ok((chunks, at as usize))
 }
 
+/// Refuses leaves whose B3L rows are not the chip's, more or fewer: a missing leaf's rows would count as
+/// zero.
+fn b3l_rows_fit(total: usize, real: usize) -> Result<(), String> {
+    if total != real {
+        return Err(format!(
+            "design B verify: the leaves hold {total} B3L rows, the chip {real}"
+        ));
+    }
+    Ok(())
+}
+
 /// ★ The B3L chip's tables (`tables`: (table, first row, real rows), each with weights in
 /// `frame`) at their points, from the leaves' bodies with no row matrix. A B3L cell is its
 /// body's constant, or the constant plus one of the leaf's words; by linearity each table's
@@ -2096,23 +2250,18 @@ fn b3l_chunks(
 /// distributed to their columns once per table at the end. The same sums as the matrix fold
 /// ([`b3l_values_by_rows`], the reference the tests hold it to): the field is exact, the terms
 /// only regrouped. Rows past every table are not counted (as the fold, which reads only the
-/// tables' rows); leaves whose rows are not the chip's `real` rows, more or fewer (a missing
-/// leaf's rows would count as zero), and a table past them are refused.
-fn b3l_values(
-    entries: &[Entry],
-    bodies: &[&Body],
+/// tables' rows); a table past the chip's `real` rows is refused. The leaves may be a stretch of the
+/// program's, their rows `chunks` ([`b3l_chunks`]): the caller holds the rows of all of them to `real`
+/// ([`b3l_rows_fit`]).
+#[allow(clippy::type_complexity)]
+fn b3l_sums(
+    (entries, bodies, chunks): (&[Entry], &[&Body], &[B3lChunk]),
     w: usize,
     real: usize,
     tables: &[(usize, usize, usize)],
     frame: &LevelFrame,
 ) -> Result<Vec<(usize, Vec<FEE>)>, String> {
     let c = compiler::chip::B3L;
-    let (chunks, total) = b3l_chunks(entries, bodies, w)?;
-    if total != real {
-        return Err(format!(
-            "design B verify: the leaves hold {total} B3L rows, the chip {real}"
-        ));
-    }
     for &(t, from, n) in tables {
         if n == 0 {
             continue;
@@ -2327,8 +2476,13 @@ fn b3l_values(
 /// columns at its point (`points`, in the same order). `a` and `rows` are the level's shape
 /// (the count pass's); `b3_lean` the builder's lean select pass. Multiplicity columns are zero
 /// (the bodies leave them out; the digest drops them under witness multiplicities).
+///
+/// A schedule walked in batches ([`super::sched2::batches`]) is derived again here, each stretch of the
+/// program evaluated and dropped before the next, its memory premises checked first: a column at a
+/// point is a sum over the rows, so it is the sum of the stretches' ([`Level1Sums`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn level1_values(
+    plan: &super::super::whir_block::WhirBlockPlan,
     key: &ReleaseKey,
     sched: &EntrySchedule,
     a: &WlfmArtifacts,
@@ -2337,159 +2491,298 @@ pub(crate) fn level1_values(
     tables: &[(usize, u8, usize)],
     points: &[Vec<FEE>],
 ) -> Result<(Vec<Vec<FEE>>, Stamps), String> {
-    use compiler::chip;
     let key = sched.bodies(key);
-    let mut stamps = Stamps::default();
-    let t = std::time::Instant::now();
+    let mut sums = Level1Sums::new(key, a, rows, b3_lean, tables, points)?;
+    #[cfg(feature = "canon-tiers")]
+    if let Some(b) = &sched.batches {
+        sums.page_from(&b.swept.pages)?;
+        let one_by_one = b.again(plan, key, |v2, v3| {
+            let stretch = Leaves::Units(v2);
+            sums.count(&stretch, Some(v3))?;
+            sums.add(&stretch, Some(v3))
+        })?;
+        sums.stamps.one_by_one = one_by_one;
+        sums.check_counts(sched.leaves)?;
+        return sums.finish();
+    }
+    #[cfg(not(feature = "canon-tiers"))]
+    let _ = plan;
     // Under the walk's units (page order v2 evaluated from the records) no leaf of a unit is an
     // entry: the front's and the tail's entries are checked as entries, each unit by its record
     // (`Prep`: every template held, its word count the run's) and its interface (`Iface`: every
     // word it resolves in [0, 2^64), every argument and literal lane it reads held). Else every
     // leaf's entries.
-    let units = units_of(sched);
+    let leaves = match units_of(sched) {
+        Some(v) => Leaves::Units(v),
+        None => Leaves::Entries(sched.entries()?, &sched.units),
+    };
     // Layout v3: the paged chips from the items (the units' checks and B3L as under v2).
     let v3 = v3_of(sched);
-    let entries: Option<&[Entry]> = if units.is_none() {
-        Some(sched.entries()?)
-    } else {
-        None
-    };
-    // Every entry's body, its words against its template, the chips' totals against the shape,
-    // the entries one after the other over their leaves: in parallel chunks; a change of
-    // template is one map lookup.
-    let checked: &[Entry] = match (entries, units) {
-        (Some(e), _) => e,
-        (None, Some(v)) => units_flat(v),
-        (None, None) => unreachable!("entries or units"),
-    };
-    const CHUNK: usize = 1 << 12;
-    let parts: Vec<(Vec<&Body>, [usize; NUM_CHIPS], usize)> = checked
-        .par_chunks(CHUNK)
-        .map(|es| check_entries(key, es))
-        .collect::<Result<_, String>>()?;
-    let mut bodies: Vec<&Body> = Vec::with_capacity(checked.len());
-    let mut totals = [0usize; NUM_CHIPS];
-    let mut leaves = 0usize;
-    for (b, t, n) in parts {
-        bodies.extend(b);
-        for c in 0..NUM_CHIPS {
-            totals[c] += t[c];
+    sums.count(&leaves, v3)?;
+    sums.check_counts(sched.leaves)?;
+    sums.add(&leaves, v3)?;
+    sums.finish()
+}
+
+/// The leaves of a schedule, or of a stretch of one.
+enum Leaves<'s> {
+    /// The walk's units, with the front's and the tail's entries.
+    Units(&'s Units),
+    /// Every leaf's entries, and the units' leaves.
+    Entries(&'s [Entry], &'s [(usize, usize)]),
+}
+
+#[cfg(feature = "canon-tiers")]
+impl Batches {
+    /// The second sweep ([`super::sched2::batches::Swept::again`]) of the plan the first walked: each
+    /// stretch to `each`. Its walks compare every leaf they derive with the bodies of `key`, the ones the
+    /// stretch is evaluated with, whatever the process kept meanwhile. Returns the reads checked one by
+    /// one.
+    fn again(
+        &self,
+        plan: &super::super::whir_block::WhirBlockPlan,
+        key: &ReleaseKey,
+        mut each: impl FnMut(&Units, &V3) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        if *plan.id() != self.plan {
+            return Err(
+                "design B verify: a schedule in batches of another statement: refused".into(),
+            );
         }
-        leaves += n;
+        let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
+        let mut mine = lock_kept(&self.state.kept).caches();
+        let held = key.rom.iter().map(|(h, b)| (*h, Some(Arc::clone(b))));
+        mine.rom
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(held);
+        let ctx = self.state.ctx((&mine.rom, &mine.dmap), table, self.kc);
+        let walker = super::sched2::batches::Walker::new(&ctx, plan, self.of, &self.state.preps);
+        self.swept
+            .again(&walker, key, |s| each(&s.v2, &s.v3))
+            .map_err(|e| format!("design B verify: {e}"))
     }
-    let follow = |es: &[Entry], from: usize| {
-        es.iter()
-            .scan(from, |at, e| {
-                let ok = e.first_seg == *at;
-                *at += e.count as usize;
-                Some(ok)
-            })
-            .all(|ok| ok)
-    };
-    let in_order = match (entries, units) {
-        (Some(e), _) => follow(e, 0),
-        (None, Some(v)) => {
-            let (ut, ul, ub) = units_totals(key, v)?;
-            for c in 0..NUM_CHIPS {
-                totals[c] += ut[c];
+}
+
+/// [`level1_values`]' sums, over the stretches of the program added so far, in program order.
+struct Level1Sums<'a> {
+    key: &'a ReleaseKey,
+    rows: &'a ProgramRows,
+    tables: &'a [(usize, u8, usize)],
+    points: &'a [Vec<FEE>],
+    trows: Vec<TableRows>,
+    /// Each table's place in `tables`.
+    point_of: Vec<Option<usize>>,
+    /// The frame's weights: the B3L chip's tables (emission order) and the fixed tables.
+    frame: LevelFrame,
+    values: Vec<Option<Vec<FEE>>>,
+    /// The rows by chip of the bodies counted, of the items counted (with items), and the leaves.
+    totals: [usize; NUM_CHIPS],
+    item_totals: Option<[u64; NUM_CHIPS]>,
+    leaves: usize,
+    /// Program in stretches: where each chip's next page of each size goes, and where the last one ends.
+    next: Option<Box<[[super::PageCounts; NUM_CHIPS]; 2]>>,
+    /// The B3L rows added.
+    b3l: usize,
+    stamps: Stamps,
+}
+
+/// Adds a table's columns over more rows to those so far, as many.
+fn add_columns(held: &mut Option<Vec<FEE>>, more: Vec<FEE>) -> Result<(), String> {
+    match held {
+        Some(held) if held.len() != more.len() => {
+            return Err(format!(
+                "design B verify: a table of {} columns has {} in another stretch",
+                held.len(),
+                more.len()
+            ));
+        }
+        Some(held) => {
+            for (h, m) in held.iter_mut().zip(more) {
+                *h += m;
             }
-            leaves += ul;
-            bodies.extend(ub);
-            let (front, tail, tail_from) = units_front_tail(v);
-            follow(front, 0) && follow(tail, tail_from)
         }
-        (None, None) => unreachable!("entries or units"),
-    };
-    if leaves != sched.leaves || !in_order {
-        return Err("design B verify: the schedule's entries do not follow its leaves".into());
+        None => *held = Some(more),
     }
-    for c in 0..NUM_CHIPS {
-        if totals[c] != rows.real[c] {
+    Ok(())
+}
+
+impl<'a> Level1Sums<'a> {
+    fn new(
+        key: &'a ReleaseKey,
+        a: &'a WlfmArtifacts,
+        rows: &'a ProgramRows,
+        b3_lean: bool,
+        tables: &'a [(usize, u8, usize)],
+        points: &'a [Vec<FEE>],
+    ) -> Result<Self, String> {
+        // The level's tables, and a point for each one with instruction columns.
+        let (trows, _, _) =
+            super::super::wlfm::table_rows(rows, super::super::wlfm::wlfm_chunk_log(), &a.cuts)?;
+        if trows.len() != a.counts.len() {
             return Err(format!(
-                "design B verify: the schedule's bodies hold {} rows of chip {c}; level 1's shape \
-                 {}",
-                totals[c], rows.real[c]
+                "design B verify: {} tables for {} column counts",
+                trows.len(),
+                a.counts.len()
             ));
         }
-        if let Some(b) = bodies.iter().find(|b| b.width[c] != rows.width[c]) {
-            return Err(format!(
-                "design B verify: a body of chip {c} is {} wide; level 1's chip {}",
-                b.width[c], rows.width[c]
-            ));
+        #[cfg(test)]
+        {
+            *L1_SEEN.lock().expect("the capture") =
+                Some((trows.clone(), tables.to_vec(), points.to_vec()));
         }
+        let mut point_of: Vec<Option<usize>> = vec![None; trows.len()];
+        for (k, &(t, nv, count)) in tables.iter().enumerate() {
+            if t >= trows.len() || count != a.counts[t] || points[k].len() != nv as usize {
+                return Err(format!(
+                    "design B verify: digested table {t} does not fit the shape"
+                ));
+            }
+            point_of[t] = Some(k);
+        }
+        let frame = LevelFrame::new(trows.clone(), &a.counts, points, rows.real, b3_lean)
+            .map_err(|r| r.text())?;
+        Ok(Self {
+            key,
+            rows,
+            tables,
+            points,
+            trows,
+            point_of,
+            frame,
+            values: vec![None; tables.len()],
+            totals: [0; NUM_CHIPS],
+            item_totals: None,
+            leaves: 0,
+            next: None,
+            b3l: 0,
+            stamps: Stamps::default(),
+        })
     }
-    let v3_items: Option<Vec<super::Item>> = match v3 {
-        Some(v) => {
-            let (vt, items) = v3_layout(v)?;
+
+    /// The program comes in stretches, with `pages` pages in all.
+    #[cfg(feature = "canon-tiers")]
+    fn page_from(&mut self, pages: &[super::PageCounts; NUM_CHIPS]) -> Result<(), String> {
+        let mut next = Box::new([[[0; 64]; NUM_CHIPS]; 2]);
+        for (c, counts) in pages.iter().enumerate() {
+            next[0][c] = super::page_starts(counts)?;
+            for (b, &n) in counts.iter().enumerate() {
+                // The product and the sum are in range: `page_starts` made them.
+                next[1][c][b] = next[0][c][b] + (n << (63 - b));
+            }
+        }
+        self.next = Some(next);
+        Ok(())
+    }
+
+    /// Checks the leaves of a stretch and counts them: every entry's body, its words against its
+    /// template, the entries one after the other over their leaves, each body's widths, in parallel
+    /// chunks; a change of template is one map lookup.
+    fn count(&mut self, stretch: &Leaves<'_>, v3: Option<&V3>) -> Result<(), String> {
+        let t = std::time::Instant::now();
+        let (key, rows) = (self.key, self.rows);
+        let checked: &[Entry] = match stretch {
+            Leaves::Entries(e, _) => e,
+            Leaves::Units(v) => units_flat(v),
+        };
+        const CHUNK: usize = 1 << 12;
+        let parts: Vec<(Vec<&Body>, [usize; NUM_CHIPS], usize)> = checked
+            .par_chunks(CHUNK)
+            .map(|es| check_entries(key, es))
+            .collect::<Result<_, String>>()?;
+        let mut bodies: Vec<&Body> = Vec::with_capacity(checked.len());
+        let mut totals = [0usize; NUM_CHIPS];
+        let mut leaves = 0usize;
+        for (b, t, n) in parts {
+            bodies.extend(b);
             for c in 0..NUM_CHIPS {
-                if vt[c] != rows.real[c] as u64 {
-                    return Err(format!(
-                        "design B verify: layout v3's items hold {} rows of chip {c}; level 1's \
-                         shape {}",
-                        vt[c], rows.real[c]
-                    ));
+                totals[c] += t[c];
+            }
+            leaves += n;
+        }
+        let follow = |es: &[Entry], from: usize| {
+            es.iter()
+                .scan(from, |at, e| {
+                    let ok = e.first_seg == *at;
+                    *at += e.count as usize;
+                    Some(ok)
+                })
+                .all(|ok| ok)
+        };
+        let in_order = match stretch {
+            Leaves::Entries(e, _) => follow(e, 0),
+            Leaves::Units(v) => {
+                let (ut, ul, ub) = units_totals(key, v)?;
+                for c in 0..NUM_CHIPS {
+                    totals[c] += ut[c];
                 }
+                leaves += ul;
+                bodies.extend(ub);
+                let (front, tail, tail_from) = units_front_tail(v);
+                follow(front, 0) && follow(tail, tail_from)
             }
-            Some(items)
+        };
+        if !in_order {
+            return Err("design B verify: the schedule's entries do not follow its leaves".into());
         }
-        None => None,
-    };
-    stamps.checks = t.elapsed().as_secs_f64();
-    stamps.runs = stamps.checks;
-    // Under the walk, layout v3's items' pages; else (a schedule with no items, the tests') the
-    // entries' pages in page order version 2 through each unit's inner layout
-    // ([`super::layout_v2_entries`]).
-    let t = std::time::Instant::now();
-    let unit_pages: Option<Vec<Vec<Page>>> = v3_items.as_ref().map(|items| {
-        (0..NUM_CHIPS)
-            .into_par_iter()
-            .map(|c| super::layout_items_chip(items, c))
-            .collect()
-    });
-    let flat_pages: Option<Vec<Vec<Page>>> = match entries {
-        Some(e) => Some(
-            super::layout_v2_entries(e, &sched.units, &key.rom)
-                .map_err(|e| format!("design B verify: level 1's page order v2: {e}"))?,
-        ),
-        None => None,
-    };
-    stamps.layout = t.elapsed().as_secs_f64();
-
-    // The level's tables, and a point for each one with instruction columns.
-    let (trows, _, _) =
-        super::super::wlfm::table_rows(rows, super::super::wlfm::wlfm_chunk_log(), &a.cuts)?;
-    if trows.len() != a.counts.len() {
-        return Err(format!(
-            "design B verify: {} tables for {} column counts",
-            trows.len(),
-            a.counts.len()
-        ));
-    }
-    #[cfg(test)]
-    {
-        *L1_SEEN.lock().expect("the capture") =
-            Some((trows.clone(), tables.to_vec(), points.to_vec()));
-    }
-    let mut point_of: Vec<Option<usize>> = vec![None; trows.len()];
-    for (k, &(t, nv, count)) in tables.iter().enumerate() {
-        if t >= trows.len() || count != a.counts[t] || points[k].len() != nv as usize {
-            return Err(format!(
-                "design B verify: digested table {t} does not fit the shape"
-            ));
+        for c in 0..NUM_CHIPS {
+            self.totals[c] += totals[c];
+            if let Some(b) = bodies.iter().find(|b| b.width[c] != rows.width[c]) {
+                return Err(format!(
+                    "design B verify: a body of chip {c} is {} wide; level 1's chip {}",
+                    b.width[c], rows.width[c]
+                ));
+            }
         }
-        point_of[t] = Some(k);
+        self.leaves += leaves;
+        if let Some(v) = v3 {
+            let held = self.item_totals.get_or_insert([0; NUM_CHIPS]);
+            for (h, n) in held.iter_mut().zip(v3_totals(v)?) {
+                *h = h
+                    .checked_add(n)
+                    .ok_or("design B verify: level 1's rows overflow")?;
+            }
+        }
+        let t = t.elapsed().as_secs_f64();
+        self.stamps.checks += t;
+        self.stamps.runs += t;
+        Ok(())
     }
-    let mut values: Vec<Option<Vec<FEE>>> = vec![None; tables.len()];
 
-    // Paged chips: the pages placed in their tables, each table summed at its point.
-    let t = std::time::Instant::now();
-    let chips: Vec<usize> = (0..NUM_CHIPS)
-        .filter(|&c| c != chip::B3L || super::B3L_PAGED)
-        .collect();
-    let jobs_of = |pages: &[Vec<Page>]| -> Result<Vec<(usize, usize, Vec<Page>)>, String> {
+    /// The leaves counted are the schedule's, and their rows by chip the shape's: the bodies' and the
+    /// items'.
+    fn check_counts(&self, leaves: usize) -> Result<(), String> {
+        if self.leaves != leaves {
+            return Err("design B verify: the schedule's entries do not follow its leaves".into());
+        }
+        for c in 0..NUM_CHIPS {
+            let real = self.rows.real[c];
+            if self.totals[c] != real {
+                return Err(format!(
+                    "design B verify: the schedule's bodies hold {} rows of chip {c}; level 1's shape \
+                     {real}",
+                    self.totals[c]
+                ));
+            }
+            if let Some(t) = self.item_totals
+                && t[c] != real as u64
+            {
+                return Err(format!(
+                    "design B verify: layout v3's items hold {} rows of chip {c}; level 1's \
+                     shape {real}",
+                    t[c]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `pages` (by chip) placed in the chips' tables: per digested table its chip and its pages.
+    fn jobs(&self, pages: &[Vec<Page>]) -> Result<Vec<(usize, usize, Vec<Page>)>, String> {
         let mut jobs: Vec<(usize, usize, Vec<Page>)> = Vec::new();
-        for &c in &chips {
-            let mine: Vec<(usize, &TableRows)> = trows
+        for c in (0..NUM_CHIPS).filter(|&c| c != compiler::chip::B3L || super::B3L_PAGED) {
+            let mine: Vec<(usize, &TableRows)> = self
+                .trows
                 .iter()
                 .enumerate()
                 .filter(|(_, tr)| matches!(tr.source, TableSource::Chip { chip, .. } if chip == c))
@@ -2512,117 +2805,152 @@ pub(crate) fn level1_values(
                 place(*p, &tabs, &mut out)?;
             }
             for ((t, _), ps) in mine.iter().zip(out) {
-                if point_of[*t].is_some() {
+                // A stretch with no page in a table adds nothing to it.
+                if self.point_of[*t].is_some_and(|k| self.values[k].is_none() || !ps.is_empty()) {
                     jobs.push((c, *t, ps));
                 }
             }
         }
         Ok(jobs)
-    };
-    let flat_values: Option<Vec<(usize, Vec<FEE>)>> = match (&flat_pages, entries) {
-        (Some(pages), Some(entries)) => Some(
-            jobs_of(pages)?
-                .par_iter()
-                .map(|(c, t, ps)| {
-                    let k = point_of[*t].expect("a digested table");
-                    let width = rows.width[*c];
-                    (
-                        *t,
-                        super::eval_chip(*c, entries, ps, &key.rom, &points[k], width),
-                    )
-                })
-                .collect(),
-        ),
-        _ => None,
-    };
-    let unit_values: Option<Vec<(usize, Vec<FEE>)>> = match (&unit_pages, v3) {
-        (Some(pages), Some(v)) => Some(
-            jobs_of(pages)?
-                .par_iter()
-                .map(|(c, t, ps)| {
-                    let k = point_of[*t].expect("a digested table");
-                    (*t, v3_eval(v, &key.rom, *c, ps, &points[k], rows.width[*c]))
-                })
-                .collect(),
-        ),
-        _ => None,
-    };
-    let paged = unit_values
-        .or(flat_values)
-        .ok_or("design B verify: level 1's paged chips have no evaluation")?;
-    for (t, v) in paged {
-        values[point_of[t].expect("a digested table")] = Some(v);
     }
-    stamps.paged = t.elapsed().as_secs_f64();
 
-    // The frame's weights: the B3L chip's tables (emission order) and the fixed tables.
-    let frame = LevelFrame::new(trows.clone(), &a.counts, points, rows.real, b3_lean)
-        .map_err(|r| r.text())?;
-    let t = std::time::Instant::now();
-    if !super::B3L_PAGED && rows.real[chip::B3L] > 0 {
-        let c = chip::B3L;
-        // The leaves holding B3L rows, in program order: under the units each unit's runs at its
-        // interface ([`units_b3l`]), else the entries.
-        let b3_owned: Vec<Entry>;
-        let b3_entries: &[Entry] = match entries {
-            Some(e) => e,
-            None => {
-                b3_owned = units_b3l(units.expect("entries or units"), &key.rom)?;
-                &b3_owned
+    /// Adds a stretch's rows to the tables of the paged chips and of B3L.
+    fn add(&mut self, stretch: &Leaves<'_>, v3: Option<&V3>) -> Result<(), String> {
+        use compiler::chip;
+        let (key, rows, points) = (self.key, self.rows, self.points);
+        // Under the walk, layout v3's items' pages; else (a schedule with no items, the tests') the
+        // entries' pages in page order version 2 through each unit's inner layout
+        // ([`super::layout_v2_entries`]).
+        let t = std::time::Instant::now();
+        let pages: Vec<Vec<Page>> = match (v3, stretch, &mut self.next) {
+            (Some(v), _, None) => {
+                let items = v3_items(v);
+                (0..NUM_CHIPS)
+                    .into_par_iter()
+                    .map(|c| super::layout_items_chip(&items, c))
+                    .collect()
             }
+            #[cfg(feature = "canon-tiers")]
+            (Some(v), _, Some(next)) => {
+                let items = v3_items(v);
+                next[0]
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(|(c, next)| super::layout_stretch_chip(&items, c, next))
+                    .collect()
+            }
+            (None, Leaves::Entries(e, units), None) => super::layout_v2_entries(e, units, &key.rom)
+                .map_err(|e| format!("design B verify: level 1's page order v2: {e}"))?,
+            _ => return Err("design B verify: level 1's paged chips have no evaluation".into()),
         };
-        let bodies: Vec<&Body> = b3_entries
-            .iter()
-            .map(|e| {
-                key.rom
-                    .get(&e.body)
-                    .map(|b| &**b)
-                    .ok_or_else(|| format!("design B verify: template {:032x} not held", e.body))
-            })
-            .collect::<Result<_, String>>()?;
-        let b3_tables: Vec<(usize, usize, usize)> = trows
-            .iter()
-            .enumerate()
-            .filter_map(|(t, tr)| match tr.source {
-                TableSource::Chip { chip, from, real } if chip == c => {
-                    point_of[t].map(|_| (t, from, real))
-                }
-                _ => None,
+        self.stamps.layout += t.elapsed().as_secs_f64();
+
+        // Paged chips: the pages placed in their tables, each table summed at its point.
+        let t = std::time::Instant::now();
+        let point_of = &self.point_of;
+        let paged: Vec<(usize, Vec<FEE>)> = self
+            .jobs(&pages)?
+            .par_iter()
+            .map(|(c, t, ps)| {
+                let k = point_of[*t].expect("a digested table");
+                let (r, width) = (&points[k], rows.width[*c]);
+                let sums = match (v3, stretch) {
+                    (Some(v), _) => v3_eval(v, &key.rom, *c, ps, r, width),
+                    (None, Leaves::Entries(e, _)) => {
+                        super::eval_chip(*c, e, ps, &key.rom, r, width)
+                    }
+                    (None, Leaves::Units(_)) => unreachable!("no pages without items"),
+                };
+                (k, sums)
             })
             .collect();
-        let b3l = b3l_values(
-            b3_entries,
-            &bodies,
-            rows.width[c],
-            rows.real[c],
-            &b3_tables,
-            &frame,
-        )?;
-        for (t, v) in b3l {
-            values[point_of[t].expect("a digested table")] = Some(v);
+        for (k, v) in paged {
+            add_columns(&mut self.values[k], v)?;
         }
-    }
-    stamps.b3l = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
-    for (t, v) in fixed_sums(&frame).map_err(|r| r.text())? {
-        if let Some(k) = point_of[t] {
-            values[k] = Some(v);
+        self.stamps.paged += t.elapsed().as_secs_f64();
+
+        let t = std::time::Instant::now();
+        if !super::B3L_PAGED && rows.real[chip::B3L] > 0 {
+            let c = chip::B3L;
+            // The leaves holding B3L rows, in program order: under the units each unit's runs at its
+            // interface ([`units_b3l`]), else the entries.
+            let b3_owned: Vec<Entry>;
+            let b3_entries: &[Entry] = match stretch {
+                Leaves::Entries(e, _) => e,
+                Leaves::Units(v) => {
+                    b3_owned = units_b3l(v, &key.rom)?;
+                    &b3_owned
+                }
+            };
+            let bodies: Vec<&Body> = b3_entries
+                .iter()
+                .map(|e| {
+                    key.rom.get(&e.body).map(|b| &**b).ok_or_else(|| {
+                        format!("design B verify: template {:032x} not held", e.body)
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+            let b3_tables: Vec<(usize, usize, usize)> = self
+                .trows
+                .iter()
+                .enumerate()
+                .filter_map(|(t, tr)| match tr.source {
+                    TableSource::Chip { chip, from, real } if chip == c => {
+                        self.point_of[t].map(|_| (t, from, real))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let (w, real) = (rows.width[c], rows.real[c]);
+            let (chunks, total) = b3l_chunks(b3_entries, &bodies, w, self.b3l)?;
+            self.b3l = total;
+            if self.next.is_none() {
+                b3l_rows_fit(total, real)?;
+            }
+            let leaves = (b3_entries, &bodies[..], &chunks[..]);
+            for (t, v) in b3l_sums(leaves, w, real, &b3_tables, &self.frame)? {
+                let k = self.point_of[t].expect("a digested table");
+                add_columns(&mut self.values[k], v)?;
+            }
         }
+        self.stamps.b3l += t.elapsed().as_secs_f64();
+        Ok(())
     }
-    stamps.fixed = t.elapsed().as_secs_f64();
-    let values = values
-        .into_iter()
-        .zip(tables)
-        .map(|(v, &(t, _, count))| match v {
-            Some(v) if v.len() == count => Ok(v),
-            Some(v) => Err(format!(
-                "design B verify: table {t} evaluated {} columns of {count}",
-                v.len()
-            )),
-            None => Err(format!("design B verify: table {t} has no evaluation")),
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((values, stamps))
+
+    /// The values, every stretch added.
+    fn finish(mut self) -> Result<(Vec<Vec<FEE>>, Stamps), String> {
+        // In stretches: every page the starts were made for was placed, and every B3L row counted.
+        if let Some(next) = &self.next {
+            if next[0] != next[1] {
+                return Err(
+                    "design B verify: level 1's pages are not those its layout was made for: refused"
+                        .into(),
+                );
+            }
+            b3l_rows_fit(self.b3l, self.rows.real[compiler::chip::B3L])?;
+        }
+        let t = std::time::Instant::now();
+        for (t, v) in fixed_sums(&self.frame).map_err(|r| r.text())? {
+            if let Some(k) = self.point_of[t] {
+                self.values[k] = Some(v);
+            }
+        }
+        self.stamps.fixed = t.elapsed().as_secs_f64();
+        let values = self
+            .values
+            .into_iter()
+            .zip(self.tables)
+            .map(|(v, &(t, _, count))| match v {
+                Some(v) if v.len() == count => Ok(v),
+                Some(v) => Err(format!(
+                    "design B verify: table {t} evaluated {} columns of {count}",
+                    v.len()
+                )),
+                None => Err(format!("design B verify: table {t} has no evaluation")),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((values, self.stamps))
+    }
 }
 
 #[cfg(test)]
@@ -2703,9 +3031,17 @@ pub(crate) mod tests {
         spec: &crate::lfm::designb_host::tests::Spec,
     ) -> crate::lfm::whir_block::WhirBlockPlan {
         use crate::lfm::designb_host::tests::spec_statement;
+        plan_of_statement(elf, &spec_statement(elf, spec).expect("a statement"))
+    }
+
+    /// The plan of `statement` of `elf`, its prepared stacks committed here.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn plan_of_statement(
+        elf: &[u8],
+        statement: &crate::block_whir::OwnedBlockStatement,
+    ) -> crate::lfm::whir_block::WhirBlockPlan {
         use crate::lfm::verifier_key::{KeyMode, VerifierKey};
         use crate::lfm::whir_block::PreparedRootsFrom;
-        let statement = spec_statement(elf, spec).expect("a statement");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let key = std::sync::Mutex::new(VerifierKey::from_elf(elf).expect("the key"));
@@ -2787,6 +3123,226 @@ pub(crate) mod tests {
         walked.unwrap_or_else(|e| panic!("{role}: {e}"));
         let derived = if absent { apart.len() } else { 0 };
         assert_eq!(crate::bodies_derived(), derived, "{role}");
+    }
+
+    /// ★ Level 1 derived in batches of groups is level 1 walked whole: the rows by chip, the leaves and
+    /// every digested column at random points, for a group a batch, a few and all in one, of captured
+    /// groups and emitted ones whose templates the walk derives itself; for a closed block and for each
+    /// leaf of a range file. Then again under a pinned bundle made from this plan's own walk, with
+    /// groups replayed from it and calls stamped. One leaf decides which way a program goes. What the first sweep tells the
+    /// second is held to it: each change of it is refused.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn batches_give_the_whole_walks_level_1() {
+        use crate::lfm::designb_host::sched2::{MacroFile, batches, macros_of};
+        use crate::lfm::whir_block::PartsOf;
+        const TEST: &str = "lfm::designb_host::verify::tests::batches_give_the_whole_walks_level_1";
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        // Its CPU, KECCAK_RND and ECDAS tables fill slots: C groups, and one K group (`macros_of` records
+        // no more of a key).
+        let spec = crate::lfm::designb_host::tests::Spec::Slot {
+            cpu: 13,
+            krnd: 5,
+            ecdas: 0,
+            h: 0,
+            runtime: &[],
+            private: 0,
+        };
+        let mut plan = plan_of_spec(&elf, &spec);
+        const STEP: &str = "BATCHES_STEP";
+        const OUT: &str = "BATCHES_BUNDLE_OUT";
+        use crate::lfm::kc_bundle::{KC_BUNDLE_ENV, release_bundle};
+        let Ok(step) = std::env::var(STEP) else {
+            let dir = std::env::temp_dir().join(format!("batches-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let [macros, rom, bundle] = ["macros", "rom", "bundle"].map(|f| dir.join(f));
+            std::fs::write(&macros, macros_of(&plan).0).unwrap();
+            let bodies = derived_bodies(&plan).expect("the bodies");
+            let bodies = bodies
+                .iter()
+                .map(|(h, b)| (*h, named_body_bytes(b, ("", 0))));
+            std::fs::write(&rom, rom_file_of_bodies(bodies.collect())).unwrap();
+            for (step, named) in [("derive", OUT), ("collect", OUT), ("replay", KC_BUNDLE_ENV)] {
+                let vars = [
+                    (STEP, step.as_ref()),
+                    (MACROS_ENV, macros.as_os_str()),
+                    (KEY_ENV, rom.as_os_str()),
+                    (named, bundle.as_os_str()),
+                ];
+                assert!(!crate::lfm::bound_files::alone(TEST, &vars), "the parent");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        };
+        let file = MacroFile::open_path(&std::env::var(MACROS_ENV).unwrap()).expect("the macros");
+        let named = file.named_templates().expect("the records");
+        let mut rom = derived_bodies(&plan).expect("the bodies");
+        if step == "derive" {
+            rom.retain(|h, _| named.contains(h));
+        }
+        let rom_pin = index_pin(&std::fs::read(std::env::var(KEY_ENV).unwrap()).unwrap()).unwrap();
+        let mut pins =
+            crate::lfm::verifier_key::VerifierKey::new(&elf).with_designb_macros(file.digest);
+        check_macros_pin(Some(&pins)).expect("the pinned macros");
+        // The pin a verify entry would hand down.
+        let (took, mut pin) = (ByKey::default(), None);
+        if let Some((_, b)) = release_bundle().expect("the bundle, if any") {
+            pins = pins
+                .with_designb_rom(rom_pin)
+                .with_designb_kc_bundle(b.file_digest);
+            pin = Some(check_kc_pin(Some(&pins), &took).expect("the pinned bundle"));
+        }
+        assert_eq!(pin.is_some(), step == "replay");
+        let key = ReleaseKey {
+            facts: rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
+            rom,
+            own: Default::default(),
+            file_digest: [0; 32],
+            path: "test".into(),
+        };
+        let of = PartsOf::Closed;
+        if step == "collect" {
+            let walk = || level1_schedule(&plan, of, &key, None).map(drop);
+            let (bundle, line) =
+                crate::lfm::kc_release::bundle_of(&elf, || Ok(rom_pin), 1, walk).expect("a bundle");
+            println!("{line}");
+            std::fs::write(std::env::var(OUT).unwrap(), bundle).unwrap();
+            return;
+        }
+        // Who runs the verifier decides which way, and nothing else does.
+        use crate::lfm::verifier_key::VerifyMemory;
+        for (memory, most, batch) in [
+            (VerifyMemory::Low, 1 << 20, 1 << 20),
+            (VerifyMemory::OnePass, usize::MAX, 0),
+            (VerifyMemory::Auto, batches::MOST_LEAVES, 64 << 16),
+        ] {
+            plan.memory = memory;
+            let limits = batches::limits(&plan, of, 64).unwrap();
+            assert_eq!((limits.most, limits.batch), (most, batch), "{memory:?}");
+            // Under the small limit the number of groups may tell already.
+            let whole = limits.begin_whole || memory == VerifyMemory::Low;
+            assert!(whole, "{memory:?}: a small program");
+        }
+        batches_are_the_whole(&plan, of, &key, pin);
+        // Two cards: the first groups one's, the others the other's.
+        let n = plan.num_groups();
+        let map: Vec<u8> = (0..n).map(|g| u8::from(g >= n / 2)).collect();
+        let map = crate::lfm::cluster_levels::LeafMap::decode(&map, n).expect("a leaf map");
+        let plan = plan.with_cluster_leaf_map(&map).expect("a range plan");
+        for leaf in 0..2 {
+            batches_are_the_whole(&plan, PartsOf::Leaf(leaf), &key, pin);
+        }
+    }
+
+    /// [`batches_give_the_whole_walks_level_1`] for the program `of` of `plan`.
+    #[cfg(feature = "designb-v3")]
+    fn batches_are_the_whole(
+        plan: &crate::lfm::whir_block::WhirBlockPlan,
+        of: crate::lfm::whir_block::PartsOf,
+        key: &ReleaseKey,
+        pin: Option<KcPin>,
+    ) {
+        use crate::lfm::designb_host::sched2::batches;
+        use crate::lfm::levels::level1_shape_for_tiers;
+        let closed = matches!(of, crate::lfm::whir_block::PartsOf::Closed);
+        // The schedule of a walk that holds at most `most` leaves, else batches of about `batch`.
+        let walk = |most: usize, batch: usize| {
+            *batches::FOR_TEST.lock().unwrap() = Some(batches::Limits {
+                most,
+                begin_whole: true,
+                batch,
+            });
+            let mut s = level1_schedule(plan, of, key, pin).expect("a schedule");
+            s.page_items(plan, of, key).expect("the items");
+            s
+        };
+        // What the last walk took from the release: its captured groups, those replayed, its stamped calls.
+        let taken = || {
+            let [_, taken @ ..] = *WALKS.lock().unwrap().last().unwrap();
+            taken
+        };
+        let whole = walk(usize::MAX, 0);
+        let want_taken = taken();
+        let [captured, replayed, stamped] = want_taken;
+        assert!(captured > 0 || !closed, "K and C groups");
+        match pin {
+            None => assert_eq!([replayed, stamped], [0; 2]),
+            // One card's groups may all be of one sort.
+            Some(_) if !closed => assert!(replayed + stamped > 0, "{want_taken:?}"),
+            Some(_) => assert!(replayed > 0 && stamped > 0, "{want_taken:?}"),
+        }
+        let totals = whole.totals(key).unwrap();
+        let level = crate::lfm::last_level::ProofCompression::Four;
+        let (rows, build) = level1_shape_for_tiers(plan, totals, level).expect("a shape");
+        let a = &build.artifacts;
+        let tables = a.digested_tables();
+        let mut seed = 7u64;
+        let mut draw = || {
+            seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            FE::from(seed >> 1)
+        };
+        let points: Vec<Vec<FEE>> = (tables.iter())
+            .map(|t| {
+                (0..t.1)
+                    .map(|_| FEE::from_raw([draw(), draw(), draw()]))
+                    .collect()
+            })
+            .collect();
+        let lean = plan.closed_block_builder().b3_lean();
+        let values = |s: &EntrySchedule| {
+            check_premises(key, s)?;
+            level1_values(plan, key, s, a, &rows, lean, &tables, &points).map(|v| v.0)
+        };
+        let want = values(&whole).expect("the whole walk's values");
+        let digest = |v: &[Vec<FEE>]| {
+            crate::lfm::wlfm::digest_of_values(a, &tables, &points, v).expect("a digest")
+        };
+        let want_digest = digest(&want);
+        assert!(whole.batches.is_none() && want.iter().flatten().any(|x| *x != FEE::zero()));
+
+        let units = whole.v2.as_ref().unwrap();
+        let in_groups: usize = units.preps.iter().map(|p| p.leaves).sum();
+        assert!(
+            walk(in_groups, 1).batches.is_none(),
+            "as many as it may hold"
+        );
+        let groups = units.preps.len();
+        for (most, leaves) in [
+            (in_groups - 1, 1),
+            (1, 1),
+            (1, in_groups / 3),
+            (1, usize::MAX),
+        ] {
+            let s = walk(most, leaves);
+            assert_eq!(taken(), want_taken, "{most} {leaves}");
+            let n = s.batches.as_ref().expect("batches").swept.batches();
+            match leaves {
+                1 => assert!(n > 1 && n <= groups, "{n} batches of {groups} groups"),
+                usize::MAX => assert_eq!(n, 1),
+                // As many as the threads begin at once may be all.
+                _ => assert!(n < groups, "{n} batches of {groups} groups"),
+            }
+            assert!(s.entries().is_err_and(|e| e.contains("holds no entries")));
+            assert_eq!((s.totals(key).unwrap(), s.leaves), (totals, whole.leaves));
+            let got = values(&s).expect("the batches' values");
+            assert!(
+                got == want && digest(&got) == want_digest,
+                "{most} {leaves}"
+            );
+        }
+        if !closed {
+            return;
+        }
+        let mut s = walk(1, 1);
+        s.batches.as_mut().unwrap().plan[0] ^= 1;
+        let e = values(&s).expect_err("another plan");
+        assert!(e.contains("of another statement"), "{e}");
+        for (what, change, why) in batches::CHANGES {
+            let mut s = walk(1, 1);
+            change(&mut s.batches.as_mut().unwrap().swept);
+            let e = values(&s).expect_err(what);
+            assert!(e.contains(why), "{what}: {e}");
+        }
     }
 
     /// A one-chip body (chip CONST) of one row: `cells` as (constant, word), `n_words` words.
@@ -2979,6 +3535,8 @@ pub(crate) mod tests {
             v2: None,
             #[cfg(feature = "canon-tiers")]
             v3: None,
+            #[cfg(feature = "canon-tiers")]
+            batches: None,
             #[cfg(feature = "canon-tiers")]
             shipped: None,
             #[cfg(feature = "canon-tiers")]

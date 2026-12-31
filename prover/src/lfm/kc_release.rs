@@ -21,63 +21,26 @@ pub fn kc_bundle_of_proofs(
         not(feature = "blake2b-320")
     ))]
     {
-        use super::designb_host::verify::{check_every_release_macro, release_key, release_macros};
-        use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
         use super::levels_file::BlockLevelsFile;
-        let macros = check_every_release_macro().map_err(|e| format!("kcbundle: {e}"))?;
-        collect_begin();
-        // Section (d): the piece library, recorded on each census proof's walk.
-        super::designb_host::sched2::prec::begin_record(super::designb_host::L1_ORDER_VERSION);
-        for (i, bytes) in proofs.iter().enumerate() {
-            let range = BlockLevelsFile::is_range_published(bytes);
-            let (level, file) = if range {
-                BlockLevelsFile::from_range_published(bytes, None)?
-            } else {
-                BlockLevelsFile::from_published(bytes, None)?
-            };
-            key.verify_ethrex(elf, &file, level, range, None)
-                .map_err(|e| format!("census proof {i}: {e}"))?;
-        }
-        let ids = ReleaseIds {
-            elf: *blake3::hash(elf).as_bytes(),
-            shape_table: super::whir_block::lean_plan::release_table(elf)?.digest(),
-            rom: release_key()?
+        let rom = || {
+            let key = super::designb_host::verify::release_key()?;
+            Ok(key
                 .ok_or("kcbundle: no ROM (LAMBDA_DESIGNB_KEY)")?
-                .file_digest,
-            macros: release_macros()?
-                .ok_or("kcbundle: no release macros (LAMBDA_DESIGNB_MACROS)")?
-                .1
-                .digest,
+                .file_digest)
         };
-        let (pieces, pieces_line) = super::designb_host::sched2::prec::finish_record()?;
-        super::kc_bundle::set_collected_pieces(pieces)?;
-        // Section (e): every release macro's closed items, each searched and checked above
-        // (`check_every_release_macro`), in their shipped form.
-        let (_, file) = release_macros()?.ok_or("kcbundle: no release macros")?;
-        let lib = super::designb_host::sched2::kcclose::closed_lib()?
-            .ok_or("kcbundle: no release macros")?;
-        super::kc_bundle::set_collected_closed(lib.shipped_section(file.keys())?)?;
-        let out = collect_finish(&ids)?;
-        let t = std::time::Instant::now();
-        let b = super::kc_bundle::KcBundle::parse(&out)?;
-        let parse_ms = t.elapsed().as_secs_f64() * 1e3;
-        let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
-        let line = format!(
-            "KCBUNDLE proofs {} release macros checked {macros} bus decisions {} fixed-row lists {} \
-             closed items of {} macros ({} bytes) bytes {} blake3 {} source {}\n\
-             {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
-             keys; the bundle parsed in {parse_ms:.1} ms",
-            proofs.len(),
-            b.buses.len(),
-            b.rows.len(),
-            b.closed.len(),
-            b.closed.values().map(Vec::len).sum::<usize>(),
-            out.len(),
-            super::kc_bundle::hex(&b.file_digest),
-            super::kc_bundle::hex(&b.source),
-            b.pieces_len
-        );
-        Ok((out, line))
+        bundle_of(elf, rom, proofs.len(), || {
+            for (i, bytes) in proofs.iter().enumerate() {
+                let range = BlockLevelsFile::is_range_published(bytes);
+                let (level, file) = if range {
+                    BlockLevelsFile::from_range_published(bytes, None)?
+                } else {
+                    BlockLevelsFile::from_published(bytes, None)?
+                };
+                key.verify_ethrex(elf, &file, level, range, None)
+                    .map_err(|e| format!("census proof {i}: {e}"))?;
+            }
+            Ok(())
+        })
     }
     #[cfg(not(all(
         feature = "parallel",
@@ -89,6 +52,66 @@ pub fn kc_bundle_of_proofs(
         key.check_build()?;
         Err("kcbundle needs the design B walk (build with --features designb-v3)".into())
     }
+}
+
+/// The K / C bundle of what `verify` walks (`count` proofs) under the ROM of digest `rom`, with the
+/// collector on ([`kc_bundle_of_proofs`]).
+#[cfg(all(
+    feature = "parallel",
+    feature = "canon-tiers",
+    not(feature = "blake2b-320")
+))]
+pub(crate) fn bundle_of(
+    elf: &[u8],
+    rom: impl FnOnce() -> Result<[u8; 32], String>,
+    count: usize,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<(Vec<u8>, String), String> {
+    use super::designb_host::verify::{check_every_release_macro, release_macros};
+    use super::kc_bundle::{ReleaseIds, collect_begin, collect_finish};
+    let macros = check_every_release_macro().map_err(|e| format!("kcbundle: {e}"))?;
+    collect_begin();
+    // Section (d): the piece library, recorded on each census proof's walk.
+    super::designb_host::sched2::prec::begin_record(super::designb_host::L1_ORDER_VERSION);
+    verify()?;
+    let ids = ReleaseIds {
+        elf: *blake3::hash(elf).as_bytes(),
+        shape_table: super::whir_block::lean_plan::release_table(elf)?.digest(),
+        rom: rom()?,
+        macros: release_macros()?
+            .ok_or("kcbundle: no release macros (LAMBDA_DESIGNB_MACROS)")?
+            .1
+            .digest,
+    };
+    let (pieces, pieces_line) = super::designb_host::sched2::prec::finish_record()?;
+    super::kc_bundle::set_collected_pieces(pieces)?;
+    // Section (e): every release macro's closed items, each searched and checked above
+    // (`check_every_release_macro`), in their shipped form.
+    let (_, file) = release_macros()?.ok_or("kcbundle: no release macros")?;
+    let lib =
+        super::designb_host::sched2::kcclose::closed_lib()?.ok_or("kcbundle: no release macros")?;
+    super::kc_bundle::set_collected_closed(lib.shipped_section(file.keys())?)?;
+    let out = collect_finish(&ids)?;
+    let t = std::time::Instant::now();
+    let b = super::kc_bundle::KcBundle::parse(&out)?;
+    let parse_ms = t.elapsed().as_secs_f64() * 1e3;
+    let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
+    let line = format!(
+        "KCBUNDLE proofs {} release macros checked {macros} bus decisions {} fixed-row lists {} \
+             closed items of {} macros ({} bytes) bytes {} blake3 {} source {}\n\
+             {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
+             keys; the bundle parsed in {parse_ms:.1} ms",
+        count,
+        b.buses.len(),
+        b.rows.len(),
+        b.closed.len(),
+        b.closed.values().map(Vec::len).sum::<usize>(),
+        out.len(),
+        super::kc_bundle::hex(&b.file_digest),
+        super::kc_bundle::hex(&b.source),
+        b.pieces_len
+    );
+    Ok((out, line))
 }
 
 /// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM005`): its index
@@ -143,6 +166,14 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
         .map_err(|e| format!("KC RELEASE GATE: refused: {e}"))?;
     if key.designb_kc_bundle().is_none() {
         return Err("KC RELEASE GATE: refused: the verifier key pins no K / C bundle".into());
+    }
+    // The gate counts what one whole walk takes from the release. A walk in batches counts nothing there,
+    // which would pass for nothing wrong.
+    if key.memory() != super::verifier_key::VerifyMemory::Auto {
+        return Err(format!(
+            "KC RELEASE GATE: refused: a key for verifies with memory {:?}; the gate walks whole",
+            key.memory()
+        ));
     }
     Ok(())
 }
@@ -342,15 +373,21 @@ mod tests {
     }
 
     /// The release gate refuses, before it reads a file or a proof: no proof at all, a key of
-    /// another ELF, and a key that pins no K / C bundle. With one proof, the ELF's key and a
+    /// another ELF, a key that pins no K / C bundle, and a key for a memory mode. With one proof, the ELF's key and a
     /// pinned bundle it goes on.
     #[test]
     fn the_gate_refuses_no_proof_another_elf_and_a_key_without_a_bundle() {
+        use crate::lfm::verifier_key::VerifyMemory;
         let elf = b"the guest";
         let key = VerifierKey::new(elf).with_designb_kc_bundle([7; 32]);
         assert_eq!(refused_up_front(elf, &key, 1), Ok(()));
         let why = refused_up_front(elf, &key, 0).unwrap_err();
         assert!(why.contains("refused: no proof given"), "{why}");
+        for memory in [VerifyMemory::Low, VerifyMemory::OnePass] {
+            let key = VerifierKey::new(elf).with_designb_kc_bundle([7; 32]);
+            let why = refused_up_front(elf, &key.with_memory(memory), 1).unwrap_err();
+            assert!(why.contains("the gate walks whole"), "{why}");
+        }
         let why = refused_up_front(b"another guest", &key, 1).unwrap_err();
         assert!(
             why.contains("refused: verifier key ELF digest differs"),

@@ -142,7 +142,7 @@ pub(crate) fn schedule_of_v2_of(
     st: &mut Stats,
 ) -> Result<Vec<Flat>, String> {
     let t_all = Instant::now();
-    let parts = walk_parts(ctx, plan, of, workers, st)?;
+    let parts = walk_parts(ctx, plan, of, workers, st, Span::ALL)?;
     let flats = expand_parts(&parts, workers, st);
     st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     Ok(flats)
@@ -742,7 +742,7 @@ pub(crate) fn schedule_plan(
     st: &mut Stats,
 ) -> Result<WalkSchedule, String> {
     let t_all = Instant::now();
-    let parts = walk_parts(ctx, plan, of, workers, st)?;
+    let parts = walk_parts(ctx, plan, of, workers, st, Span::ALL)?;
     let flats = expand_parts(&parts, workers, st);
     st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     // `S2_ENTRIES=1`: the verifier's direct entries ([`entries_of_parts`]) against the affine runs

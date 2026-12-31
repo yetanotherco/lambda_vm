@@ -737,7 +737,8 @@ fn kcreplay() {
                 let groups = plan.s2_groups_of(of).expect("groups");
                 let (parts, flats, keys) = pool.install(|| {
                     let mut st = Stats::default();
-                    let parts = walk_parts(&ctx, &plan, of, workers, &mut st).expect("walk");
+                    let parts =
+                        walk_parts(&ctx, &plan, of, workers, &mut st, Span::ALL).expect("walk");
                     let mut st2 = Stats::default();
                     let flats = expand_parts(&parts, workers, &mut st2);
                     (parts, flats, st.keys)
@@ -758,8 +759,8 @@ fn kcreplay() {
                 let (cap_parts, cap_flats, cap_st, kc_walk) = pool.install(|| {
                     SHAPES.with(|s| s.set(Some(table)));
                     let mut st = Stats::default();
-                    let parts =
-                        walk_parts(&ctx_cap, &plan, of, workers, &mut st).expect("capture walk");
+                    let parts = walk_parts(&ctx_cap, &plan, of, workers, &mut st, Span::ALL)
+                        .expect("capture walk");
                     let mut st2 = Stats::default();
                     let flats = expand_parts(&parts, workers, &mut st2);
                     (

@@ -13,7 +13,7 @@ use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use prover::cluster_runner;
 use prover::lfm::last_level::{ProofCompression, compression_setting};
 use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
-use prover::lfm::verifier_key::VerifierKey;
+use prover::lfm::verifier_key::{VerifierKey, VerifyMemory};
 
 use clap::{Parser, Subcommand, ValueHint};
 use executor::ethrex_output::ChainConfigHash;
@@ -388,6 +388,16 @@ enum Commands {
         #[arg(long, value_hint = ValueHint::FilePath)]
         verifier_key: Option<PathBuf>,
 
+        /// How much memory to take for a heavy statement, against time; the verdict is the same.
+        /// It applies to a verify with a key
+        #[arg(
+            long = "memory-mode",
+            value_enum,
+            default_value_t,
+            requires = "verifier_key"
+        )]
+        memory: Memory,
+
         /// Print the verifier's time: the verification alone, after the
         /// proof, ELF and optional key are read. It also prints one
         /// `VERIFY STEP:` line a step of the verifier's derivation, with its
@@ -760,8 +770,11 @@ fn main() -> ExitCode {
             elf,
             statement: Some(statement),
             verifier_key,
+            memory,
             ..
-        } => match read_verifier_key(verifier_key.as_deref()) {
+        } => match read_verifier_key(verifier_key.as_deref())
+            .map(|key| key.map(|key| key.with_memory(memory.into())))
+        {
             Ok(key) => report_runner(
                 cluster_runner::verify_with_key(&elf, statement.as_os_str(), &proof, key.as_ref())
                     .map(|line| println!("{line}")),
@@ -775,6 +788,7 @@ fn main() -> ExitCode {
             time,
             compression,
             verifier_key,
+            memory,
             more_proofs,
             statement: None,
             ..
@@ -785,7 +799,7 @@ fn main() -> ExitCode {
             time,
             chain_config_hash,
             compression,
-            verifier_key.as_deref(),
+            (verifier_key.as_deref(), memory),
         )),
         Commands::VerifierKey { elf, proof, output } => {
             report_block_levels(cmd_verifier_key(&elf, &proof, &output))
@@ -1548,6 +1562,29 @@ fn cmd_verifier_key(elf: &Path, proofs: &[PathBuf], output: &Path) -> Result<(),
     Ok(())
 }
 
+/// How much memory a verify takes for a heavy statement. No verdict depends on it.
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+pub(crate) enum Memory {
+    /// Only a statement larger than any block met is derived in batches
+    #[default]
+    Auto,
+    /// The least memory on a few threads: in batches from about a million leaves on, in about twice
+    /// the time or more. With many threads their own buffers count for more
+    Low,
+    /// The least time: one pass whatever the size, with memory that grows with the statement
+    OnePass,
+}
+
+impl From<Memory> for VerifyMemory {
+    fn from(memory: Memory) -> Self {
+        match memory {
+            Memory::Auto => Self::Auto,
+            Memory::Low => Self::Low,
+            Memory::OnePass => Self::OnePass,
+        }
+    }
+}
+
 fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String> {
     path.map(|path| {
         let bytes = std::fs::read(path)
@@ -1569,13 +1606,13 @@ fn cmd_verify_block_levels(
     time: bool,
     chain_config_hash: Option<ChainConfigHash>,
     expected: Option<ProofCompression>,
-    verifier_key: Option<&Path>,
+    (verifier_key, memory): (Option<&Path>, Memory),
 ) -> Result<(), String> {
     use prover::lfm::verify_stamps;
 
     let read = Instant::now();
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let key = read_verifier_key(verifier_key)?;
+    let key = read_verifier_key(verifier_key)?.map(|key| key.with_memory(memory.into()));
     let mut read = Some(read);
     for (i, proof) in std::iter::once(proof)
         .chain(more.iter().map(PathBuf::as_path))
@@ -2485,6 +2522,15 @@ mod tests {
             !ok(&["cli", "verify", "block.proof"]),
             "the ELF is required"
         );
+        // How much memory a verify takes: one of three, for a verify with a key.
+        let verify = ["cli", "verify", "block.proof", "guest.elf"];
+        for mode in ["auto", "low", "one-pass"] {
+            let mode = ["--memory-mode", mode];
+            assert!(ok(&[&verify[..], &["--verifier-key", "k"], &mode].concat()));
+            assert!(!ok(&[&verify[..], &mode].concat()), "a key is required");
+        }
+        let other = ["--verifier-key", "k", "--memory-mode", "less"];
+        assert!(!ok(&[&verify[..], &other].concat()));
         for args in [
             &["cli", "prove", "guest.elf", "-o", "block.proof"][..],
             &["cli", "verify", "block.proof", "guest.elf"][..],

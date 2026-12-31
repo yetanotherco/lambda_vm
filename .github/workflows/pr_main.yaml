@@ -456,7 +456,7 @@ jobs:
                 | test(a_w_list_refuses_one_wrap_identity_with_two_wraps) | test(a_range_files_public_words_follow_from_its_leaves)
                 | test(release_constants_are_checked_by_word) | test(rom_reader_refuses_malformed_keys)
                 | test(kc_replay_is_verifier_only) | test(equal_groups_hold_one_record)
-                | test(a_groups_own_lanes_reach_its_calls_templates)
+                | test(a_groups_own_lanes_reach_its_calls_templates) | test(batches_give_the_whole_walks_level_1)
                 | test(a_level_whose_fixed_columns_spill_does_not_end_a_chain)'
 
   # The VM's own tier files at the production posture, the only one whose builds take them: the smallest entry of each

@@ -573,11 +573,19 @@ pub(crate) fn check_premises_v2(
     key: &super::super::verify::ReleaseKey,
     v: &V2,
 ) -> Result<usize, String> {
+    check_premises_after(key, v, &mut Vec::new(), &mut 0)
+}
+
+/// [`check_premises_v2`] of a stretch of the program after the writes `progs` (their frontier `end`),
+/// which it extends with the stretch's.
+pub(crate) fn check_premises_after(
+    key: &super::super::verify::ReleaseKey,
+    v: &V2,
+    progs: &mut Vec<Prog>,
+    end: &mut u64,
+) -> Result<usize, String> {
     let parts = v.parts.as_ref().ok_or("the units hold no walk")?;
-    let mut progs: Vec<Prog> = Vec::new();
-    let mut end = 0u64;
-    let mut one =
-        super::super::verify::premises_entries(key, &v.entries[..v.n_front], &mut progs, &mut end)?;
+    let mut one = super::super::verify::premises_entries(key, &v.entries[..v.n_front], progs, end)?;
     // The units' writes, in program order (each its record's, moved by its first address).
     let mut before: Vec<usize> = Vec::with_capacity(v.preps.len());
     let mut first_leaf: Vec<usize> = Vec::with_capacity(v.preps.len());
@@ -598,22 +606,22 @@ pub(crate) fn check_premises_v2(
                 "design B verify: unit at leaf {i} writes the sink (address 0): refused"
             ));
         }
-        if base < end {
+        if base < *end {
             return Err(format!(
                 "design B verify: unit at leaf {i} writes from {base}, inside the {end} addresses \
                  the leaves before it wrote (refused: one writer an address)"
             ));
         }
-        end =
+        *end =
             g.f.checked_add(rel_end)
                 .ok_or("design B verify: a unit's writes overflow")?;
         for &(a, st, sp, c) in &p.prem.progs {
-            push_prog(&mut progs, (a + g.f, st, sp, c));
+            push_prog(progs, (a + g.f, st, sp, c));
         }
     }
     // The units' outside reads, at their interfaces, every unit in parallel.
     let front_end = parts.front_end;
-    let progs_ref: &[Prog] = &progs;
+    let progs_ref: &[Prog] = progs;
     let reads: usize = parts
         .groups
         .par_iter()
@@ -646,8 +654,7 @@ pub(crate) fn check_premises_v2(
         .try_reduce(|| 0, |a, b| Ok(a + b))?;
     let _ = reads;
     one += v.preps.iter().map(|p| p.prem.one_by_one).sum::<usize>();
-    one +=
-        super::super::verify::premises_entries(key, &v.entries[v.n_front..], &mut progs, &mut end)?;
+    one += super::super::verify::premises_entries(key, &v.entries[v.n_front..], progs, end)?;
     Ok(one)
 }
 
@@ -1356,7 +1363,8 @@ pub(crate) mod tests {
                 for pass in 0..2 {
                     let t = Instant::now();
                     let parts =
-                        walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st).expect("walk");
+                        walk_parts(&ctx, &plan, PartsOf::Closed, workers, &mut st, Span::ALL)
+                            .expect("walk");
                     let walk_ms = t.elapsed().as_secs_f64() * 1e3;
                     // Version 1: the merge, the layout, the flat evaluation.
                     let t = Instant::now();
@@ -1656,6 +1664,8 @@ pub(crate) mod tests {
             front_end: 3,
             absolute: vec![false; 4].into(),
             keys: vec![String::new()],
+            end: (0, 0, 0),
+            tail_reads: Vec::new(),
         }
     }
 
@@ -2216,6 +2226,8 @@ pub(crate) mod tests {
             front_end,
             absolute: vec![false; 4].into(),
             keys: vec![String::new(); n],
+            end: (0, 0, 0),
+            tail_reads: Vec::new(),
         };
         // Each record's structure by `Prep::shape`, its premises aside (reviewed apart).
         let facts = FactsMap::default();
