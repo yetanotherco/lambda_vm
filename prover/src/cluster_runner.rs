@@ -706,12 +706,14 @@ fn prove_runs(
         }
         clock.mark("file-check-start");
         let check_start = Instant::now();
+        let misfits = crate::replay_misfits();
         let checked = check_published(number, output, shipment, key);
+        let misfits = crate::replay_misfits() - misfits;
         let check_wall = check_start.elapsed().as_secs_f64();
         clock.mark("file-check-end");
         match checked {
             Ok(_) => {
-                eprintln!("CLUSTER FILE CHECK {number} ACCEPTED {check_wall:.6}");
+                eprintln!("{}", file_accepted_line(number, check_wall, misfits));
                 update_refused_marker(&marker, number, None)?;
             }
             Err(reason) => {
@@ -751,6 +753,19 @@ fn published_line(number: usize, fell_back: bool, wall: f64) -> String {
     } else {
         format!("CLUSTER PROVE RUN {number} PUBLISHED WALL {wall:.6}")
     }
+}
+
+/// The line of a run whose published file passed this process's check, with `misfits` recorded groups that
+/// did not fit ([`crate::replay_misfits`]): a verifier from before the second pass refuses such a file.
+fn file_accepted_line(number: usize, wall: f64, misfits: usize) -> String {
+    let line = format!("CLUSTER FILE CHECK {number} ACCEPTED {wall:.6}");
+    if misfits == 0 {
+        return line;
+    }
+    format!(
+        "{line} MISFIT: {misfits} recorded groups did not fit, their own runs used (see DBV REPLAY \
+         MISFIT above); a verifier without the second pass refuses this file"
+    )
 }
 
 /// The line of a run whose published file this process cannot check.
@@ -1104,6 +1119,15 @@ mod tests {
         assert!(e.starts_with(want), "{e}");
         assert!(!output.exists(), "nothing is published");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The coordinator's line for an accepted file is as it was when every recorded group fitted, and says so
+    /// when one did not.
+    #[test]
+    fn a_misfit_is_on_the_file_checks_line() {
+        let line = |misfits| file_accepted_line(3, 0.5, misfits);
+        assert_eq!(line(0), "CLUSTER FILE CHECK 3 ACCEPTED 0.500000");
+        assert!(line(2).starts_with(&format!("{} MISFIT: 2 recorded", line(0))));
     }
 
     #[test]

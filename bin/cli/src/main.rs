@@ -1699,8 +1699,8 @@ impl SecondPass {
             );
         } else if refused > 0 {
             eprintln!(
-                "REFUSED AFTER RECORDS on {file}: a wrong file, or a recorded group that does not fit \
-                 (see DBV BY KEY above)"
+                "REFUSED AFTER RECORDS on {file}: DBV BY KEY above says whether a recorded group that \
+                 does not fit could be the cause"
             );
         }
         format!("Recorded groups that did not fit, their own runs used here: {misfits}")
