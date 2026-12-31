@@ -44,6 +44,8 @@ package)
 run)
   mode=$2; b=$3; tag=$mode-$b-$(date -u +%H%M%S)
   idle
+  echo "BEFORE $(date -u +%T) load $(cut -d' ' -f1-3 /proc/loadavg) free $(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo) GB · others over 2 % of a core:"
+  top -b -n 2 -d 1 -w 200 | awk '/^top/{n++} n==2 && $1 ~ /^[0-9]+$/ && $9 > 2 {print "  " $1, $9 "%", $12, $13}' | grep -v ' top$' | head -12 || true
   rm -f "$W/out/$b.proof"
   LAMBDA_VM_J1=$mode LAMBDA_VM_J1_CUT=$W/cut/cut_$b.bin LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove-program "$W/pkg/c4.pkg" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --time > "$LG/$tag.log" 2>&1 &
   # Its host memory, twice a second; over the limit this run (and nothing else) stops.
