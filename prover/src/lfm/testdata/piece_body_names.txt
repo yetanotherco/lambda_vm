@@ -1,0 +1,22 @@
+argue.rs emit_table_term_at_with: b combined ctx den extras first k ld ln num num_roots padding pair present row_vars table value values weight_r weight_z zerocheck
+argue.rs emit_xi_rounds: a b constraint degree drawn e entry evaluations round t xi_round
+chain.rs emit_mle_eval: b current gap half j p point values
+chain.rs emit_shift_weight: a acc alpha alphas b bound claim eq factor first has i low one point prepared scale shift slope v variable weight y
+chain.rs emit_power_coefficients: b bit by_power c coefficient e i n values
+chain.rs open_and_fold: b bits block blocks consts current current_trees eqs joint leaf p plan prepared probe q query r round tree walk
+chain.rs emit_shift_claims: b bits claim claims consts folds gamma i j n_next plan point power probe squared state t value y
+chain.rs emit_final_head: alphas b bits coefficients depth emit_final_poly_phase final_poly grind half half_alphas nonce queries rem state t value
+chain.rs emit_final_poly_phase: b bits block coefficients consts current current_trees encoding folded plan prepared probe q query r round tree y
+chain.rs round_sumcheck_piece: b claim grind point probe state sumcheck t
+chain.rs emit_successor: b claim depth gamma grind lanes nonce one point probe root state t vars w x y0 z0
+ladder.rs step_rounds: b degree drawn mu state sumcheck t
+ladder.rs step_head: a b c c1 c2 draws halves head state t that
+ladder.rs emit_counted_steps: b counted_round degree drawn e evaluations mu s state step sumcheck t the
+ladder.rs emit_counted_steps: b c1 c2 counted_half exit h halves t v
+ladder.rs emit_counted_steps: at_slot b claimed counted_claim local mu olds pq weights
+ladder.rs emit_counted_steps: a_k at_slot b diff eq_at expected gate gated halves relation residual weights zero
+ladder.rs emit_counted_steps: a_k b c1 c2 counted_rel mine old_p old_q out p p0 p0_hi p0_lo p1 p1_hi p1_lo q q0 q0_hi q0_lo q1 q1_hi q1_lo relation
+ladder.rs emit_counted_steps: a_k b counted_pad_sel f fc fresh fresh_point i next padded s sel state x xc
+poly.rs emit_eq_eval: acc b i not_r not_x one r ri rx term x xi
+poly.rs emit_sumcheck_round: acc b challenge claim d deltas evaluations k level next pair u
+whir_batch.rs emit_table_term_at_with: alpha_powers b betas bus claim_point combined extras first k ld ln num_roots num_row_vars padding pair present row_vars shape value values weight weight_r weight_z z zerocheck

@@ -457,13 +457,8 @@ pub fn chip_chunk_rows_split(
     out
 }
 
-/// Whether chip `chip`'s remainder splits under `cuts` (never the fixed range group), or a
-/// test's override.
+/// Whether chip `chip`'s remainder splits under `cuts` (never the fixed range group).
 fn chip_split(chip: Option<usize>, cuts: &ChipCuts) -> bool {
-    #[cfg(test)]
-    if let Some(split) = test_format::split_remainders() {
-        return chip.is_some() && split;
-    }
     chip.is_some() && cuts.1
 }
 
@@ -2501,6 +2496,20 @@ pub struct WlfmPrebuild {
 }
 
 impl WlfmPrebuild {
+    /// A prebuild that is `artifacts` alone, for a test of what a chain decides from a level's shape.
+    #[cfg(test)]
+    pub(crate) fn of_shape(artifacts: WlfmArtifacts) -> Self {
+        Self {
+            artifacts,
+            prove_layouts: None,
+            stacks: None,
+            secs: 0.0,
+            split: [0.0; 3],
+            chip_prefixes: Vec::new(),
+            chip_prefix_secs: 0.0,
+        }
+    }
+
     /// This prebuild under [`WlfmArtifacts::with_frontier`].
     pub(crate) fn with_frontier(mut self) -> Result<Self, String> {
         self.artifacts = self.artifacts.with_frontier()?;
@@ -4015,7 +4024,7 @@ pub(crate) fn derive_digest_words(
 
 /// Heights of the digested tables in each group. A shifted factor would
 /// require its own reduced point and cannot use the group-point encoding.
-fn group_point_shape(a: &WlfmArtifacts) -> Result<Vec<Vec<usize>>, String> {
+pub(crate) fn group_point_shape(a: &WlfmArtifacts) -> Result<Vec<Vec<usize>>, String> {
     check_digested_binding(a)?;
     let airs = a.airs();
     let shapes = a.shapes(&airs);

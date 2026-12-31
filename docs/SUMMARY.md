@@ -21,6 +21,7 @@
 ## Getting started
 
 - [Getting started](getting_started.md)
+- [Making a tuned release](tuned_release.md)
 
 ## Roadmap
 

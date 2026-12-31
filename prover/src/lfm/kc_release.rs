@@ -60,7 +60,7 @@ pub fn kc_bundle_of_proofs(
         let (templates, hints) = b.pieces.as_ref().map_or((0, 0), |p| p.sizes());
         let line = format!(
             "KCBUNDLE proofs {} release macros checked {macros} bus decisions {} fixed-row lists {} \
-             closed items of {} macros ({} bytes) bytes {} digest {} source {}\n\
+             closed items of {} macros ({} bytes) bytes {} {} {} source {}\n\
              {pieces_line}\nKCBUNDLE section (d): {} bytes, {templates} templates, {hints} hint \
              keys; the bundle parsed in {parse_ms:.1} ms",
             proofs.len(),
@@ -69,6 +69,7 @@ pub fn kc_bundle_of_proofs(
             b.closed.len(),
             b.closed.values().map(Vec::len).sum::<usize>(),
             out.len(),
+            super::verifier_key::KEY_HASH,
             super::kc_bundle::hex(&b.file_digest),
             super::kc_bundle::hex(&b.source),
             b.pieces_len
@@ -77,12 +78,13 @@ pub fn kc_bundle_of_proofs(
     }
     #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     {
-        let _ = (elf, key, proofs);
+        let _ = (elf, proofs);
+        key.check_build()?;
         Err("kcbundle needs the design B walk (build with --features designb-v3)".into())
     }
 }
 
-/// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM003`): its index
+/// The ROM pin a verifier key holds for the design B level-1 ROM file `rom` (`DBROM005`): its index
 /// digest in the key suite, which covers every body through the body's own digest in the index (`lean_plan
 /// rompin`). Given only for a file the verifier's reader takes whole: the index (ids strictly
 /// increasing, bodies tiling the file), every body held to its index digest, and every body's rules
@@ -138,16 +140,15 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
     Ok(())
 }
 
-/// Review R-KCREPLAY-RO C1, the release gate, run by the shipped verifier binary (`cli
-/// kc-release-gate`): each of `proofs` (name, published bytes) verified under `key` (a version-7
+/// Review R-KCREPLAY-RO C1, the release gate, run by the cli built with its `release-tools` feature
+/// (`cli kc-release-gate`), which links the very prover library the shipped cli links: each of `proofs` (name, published bytes) verified under `key` (a version-7
 /// key pinning the bundle `LAMBDA_DESIGNB_KC_BUNDLE` names) with the K / C walk in its shadow arm
 /// (capture, and the bundle's replay must equal it, else the proof is refused). Passes when every
-/// proof verifies (0 differences), no group that has a release macro misses it
-/// ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's, every piece
+/// proof verifies (0 differences), the ROM holds every template a walk needed and no group that has
+/// a release macro misses it ([`super::kc_bundle::GateWalks`]), every walk's leaves are its full emission's, every piece
 /// template that holds leaves stamped a call of some such walk (a template without leaves is
 /// never stamped, its calls run the body: named, and it fails nothing), every record of the
-/// bundle is visited by some proof, every record of the release macros file (K, C and E) is taken
-/// by a group of some such walk ([`super::kc_bundle::GateWalks::macros_checked`]), every release macro passes the checks a verify runs on the
+/// bundle is visited by some proof, every release macro passes the checks a verify runs on the
 /// ones it uses, some verify closed a record from the bundle's shipped items, and the environment
 /// holds only [`KC_GATE_ENV`]. `Ok`: the macros checked, per
 /// record its groups and the proofs that cover it, then the summary line. Needs the walk
@@ -155,8 +156,9 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
 /// verifier's and `elf`'s and pins the ROM, the release macros and the bundle this process
 /// loaded, the bundle was made for the key's release, and `prover_bundle`, the bundle the
 /// prover's build reads, equals this build's in every byte but the stamp
-/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds every
-/// record closed already, counts none as closed from the bundle and fails.
+/// ([`super::kc_bundle::same_after_the_stamp`]). One gate a process: a second one finds closed
+/// already the records the first one's proofs used, and fails if its own proofs use no other (none
+/// is then counted as closed from the bundle).
 pub fn kc_release_gate(
     elf: &[u8],
     key: &VerifierKey,
@@ -242,7 +244,10 @@ pub fn kc_release_gate(
                 .map_err(|e| format!("KC RELEASE GATE: FAIL: {name}: {e}"))?;
             let fits = std::cell::RefCell::new(Ok(()));
             walks(&|w| {
-                *fits.borrow_mut() = w.as_ref().map_or(Ok(()), |w| w.every_macro_fits(name))
+                *fits.borrow_mut() = w.as_ref().map_or(Ok(()), |w| {
+                    w.every_template_held(name)?;
+                    w.every_macro_fits(name)
+                })
             });
             fits.into_inner()?;
             let (m, u) = take().unwrap_or_default();
@@ -266,11 +271,7 @@ pub fn kc_release_gate(
         let checked = std::cell::RefCell::new(Ok(Vec::new()));
         walks(&|w| {
             *checked.borrow_mut() = match w.as_ref() {
-                Some(w) => w.templates_checked(&templates).and_then(|mut lines| {
-                    let macros = w.macros_checked(file.keys());
-                    lines.push(macros.map_err(|e| format!("{}\n{e}", lines.join("\n")))?);
-                    Ok(lines)
-                }),
+                Some(w) => w.templates_checked(&templates),
                 None => Err("KC RELEASE GATE: FAIL: the walks' tally is gone".into()),
             };
         });
@@ -299,6 +300,7 @@ pub fn kc_release_gate(
     #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     {
         let _ = (elf, prover_bundle, proofs);
+        key.check_build()?;
         Err(
             "the K / C release gate needs the design B walk (build with --features designb-v3)"
                 .into(),
@@ -310,46 +312,18 @@ pub fn kc_release_gate(
 mod tests {
     use super::*;
 
-    /// Test release files only (`--ignored`; never a release): a format-3 K / C bundle
-    /// (`KCROM_BUNDLE_IN`) made format 4 by appending section (e), every release macro's closed
-    /// items searched and checked here (`check_every_release_macro`, under LAMBDA_DESIGNB_KEY and
-    /// LAMBDA_DESIGNB_MACROS), written to `KCROM_BUNDLE_OUT`. The stamp is the caller's to set;
-    /// the release gate then checks section (e) against its own search.
-    #[cfg(all(
-        feature = "parallel",
-        feature = "canon-tiers",
-        not(feature = "blake2b-320")
-    ))]
+    /// A build without design B makes no K / C bundle: a key that pins design B release files is
+    /// refused by name, one that pins none for the walk the build lacks.
+    #[cfg(not(feature = "canon-tiers"))]
     #[test]
-    #[ignore = "makes a test bundle from the release files the environment names"]
-    fn kcrom_test_bundle_with_closed_items() {
-        let get = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
-        let mut b = std::fs::read(get("KCROM_BUNDLE_IN")).expect("the bundle reads");
-        assert_eq!(&b[..8], super::super::kc_bundle::KC_BUNDLE_MAGIC);
-        assert_eq!(b[8..12], 3u32.to_le_bytes(), "a format-3 bundle");
-        b[8..12].copy_from_slice(&4u32.to_le_bytes());
-        let n = super::super::designb_host::verify::check_every_release_macro().expect("checked");
-        let (_, file) = super::super::designb_host::verify::release_macros()
-            .expect("read")
-            .expect("given");
-        let sec = super::super::designb_host::sched2::kcclose::closed_lib()
-            .expect("a library")
-            .expect("given")
-            .shipped_section(file.keys())
-            .expect("closed");
-        b.extend_from_slice(&(sec.len() as u32).to_le_bytes());
-        for (d, v) in &sec {
-            b.extend_from_slice(d);
-            b.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            b.extend_from_slice(v);
-        }
-        std::fs::write(get("KCROM_BUNDLE_OUT"), &b).expect("the bundle writes");
-        println!(
-            "KCROM BUNDLE: {n} macros checked, section (e) {} entries {} bytes, bundle {} bytes",
-            sec.len(),
-            sec.values().map(Vec::len).sum::<usize>(),
-            b.len()
-        );
+    fn a_build_without_design_b_names_the_key_it_makes_no_bundle_under() {
+        let elf = b"the guest";
+        let key = VerifierKey::new(elf);
+        let why = kc_bundle_of_proofs(elf, &key, &[]).unwrap_err();
+        assert!(why.contains("needs the design B walk"), "{why}");
+        let key = key.with_designb_macros([1; 32]);
+        let why = kc_bundle_of_proofs(elf, &key, &[]).unwrap_err();
+        assert_eq!(Err(why), key.check_build());
     }
 
     /// The release gate refuses, before it reads a file or a proof: no proof at all, a key of

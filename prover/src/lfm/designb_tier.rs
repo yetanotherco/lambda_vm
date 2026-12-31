@@ -260,11 +260,14 @@ fn recut_from(
     (recut_polys <= polys).then_some(recut)
 }
 
-/// The tier file's magic and version.
-const MAGIC: &[u8; 8] = b"DBTIER01";
+/// The tier file's magic and version (2: the public words hold the block's id and not its output, so
+/// an entry serves every output).
+const MAGIC: &[u8; 8] = b"DBTIER02";
 /// ★ Design B change U on two cards: the RANGE tier file's magic. Its entries are keyed by the
 /// range join's tier (level 2, [`TierFile::first`] = 2) and state the chain above the join.
-const MAGIC_RANGE: &[u8; 8] = b"DBTIERR1";
+const MAGIC_RANGE: &[u8; 8] = b"DBTIERR2";
+/// The files of version 1, whose entries were made for one length of public output.
+const MAGICS_OF_ONE_OUTPUT: [&[u8; 8]; 2] = [b"DBTIER01", b"DBTIERR1"];
 /// The most entries a tier file holds.
 const MAX_ENTRIES: usize = 1 << 20;
 /// The most roots or identities a list holds.
@@ -324,7 +327,7 @@ impl TierFile {
     ) -> Vec<u8> {
         let tiers = super::wlfm::canon_tiers::rule_digest();
         format!(
-            "design B tier chain v1 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
+            "design B tier chain v2 | stop {stop:?} | last {last:?} | levers {:?} | canon {} | \
              lean tail {:?} / {:?}",
             last.levers(),
             tiers.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -410,6 +413,13 @@ impl TierFile {
         let first = match &bytes[..MAGIC.len()] {
             m if m == MAGIC => 1,
             m if m == MAGIC_RANGE => 2,
+            m if MAGICS_OF_ONE_OUTPUT.iter().any(|old| m == *old) => {
+                return Err(
+                    "a tier file of version 1, whose entries are for one length of public output: \
+                     make it again: refused"
+                        .into(),
+                );
+            }
             _ => return Err("not a design B tier file (magic)".into()),
         };
         let (body, trailer) = bytes.split_at(bytes.len() - 32);
@@ -472,6 +482,37 @@ impl TierFile {
             rule,
             entries: out,
         })
+    }
+
+    /// Refuses a one-card file with an entry whose last level publishes other words than a block's
+    /// (its id and state, level 1's columns digest and identity), one row of its PUBLIC table each:
+    /// an entry states that table's size, the power of two that holds them. The words are the same
+    /// for every program and every public output.
+    pub(crate) fn holds_public_words(&self) -> Result<(), String> {
+        let words = super::block_node::BlockLayout::top(super::whir_block::STATE_WORDS).total()
+            + super::wlfm_leg::DIGEST_PUBLIC_WORDS
+            + ID_WORDS;
+        self.holds_words(words)
+    }
+
+    /// Refuses a file with an entry whose last stated level has another PUBLIC table than one of `words`
+    /// public words, a row each, padded to a power of two. The count is the file's kind's: a block's on
+    /// one card, a wrap's in design W's list, a join's of so many leaves in a range file.
+    pub(crate) fn holds_words(&self, words: usize) -> Result<(), String> {
+        /// The PUBLIC table's place among an LFM level's groups.
+        const PUBLIC: usize = 7;
+        let want = words.next_power_of_two() as u64;
+        for (i, e) in self.entries.iter().enumerate() {
+            let rows = e.last.lfm_chunks.get(PUBLIC).into_iter().flatten();
+            let rows: u64 = rows.map(|&n| u64::from(n)).sum();
+            if rows != want {
+                return Err(format!(
+                    "tier entry {i} has {rows} rows for the public words, its {words} words take \
+                     {want}: refused"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The entry of tier `t`, or a refusal by name.
@@ -561,15 +602,16 @@ pub(crate) struct LoadedTiers {
 
 /// The tier file at `path` (from `env`), keyed by level `first`; `None` when unset.
 fn load_tiers(
-    path: Option<std::ffi::OsString>,
+    path: Option<std::path::PathBuf>,
     env: &str,
     first: u8,
 ) -> Result<Option<LoadedTiers>, String> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let path = path.to_string_lossy().into_owned();
-    let bytes = std::fs::read(&path).map_err(|e| format!("the tier file {path}: {e}"))?;
+    let read = std::fs::read(&path);
+    let path = path.display().to_string();
+    let bytes = read.map_err(|e| format!("the tier file {path}: {e}"))?;
     let file = TierFile::from_bytes(&bytes)?;
     if file.first != first {
         return Err(format!(
@@ -590,13 +632,27 @@ fn load_tiers(
     Ok(Some(LoadedTiers { file, digest, path }))
 }
 
-/// The tier file at `env`, keyed by level `first`, read once a process; `None` when unset.
+/// The one-card tier file at `path`: [`load_tiers`]'s, with a block's public words in every entry
+/// ([`TierFile::holds_public_words`]), which a prover and a verifier are held to alike. Design W's list
+/// is held to a wrap's words where it is read ([`super::cluster_levels::WList::from_bytes`]); a range
+/// file's words follow from its leaf count, so it is held to them where that count is known
+/// ([`super::cluster_levels::range_file_words`]).
+fn load_one_card_tiers(path: Option<std::path::PathBuf>) -> Result<Option<LoadedTiers>, String> {
+    let loaded = load_tiers(path, TIERS_ENV, 1)?;
+    if let Some(l) = &loaded {
+        let named = |e| format!("the tier file {} ({TIERS_ENV}): {e}", l.path);
+        l.file.holds_public_words().map_err(named)?;
+    }
+    Ok(loaded)
+}
+
+/// The tier file `load` reads at `env`, once a process; `None` when unset.
 fn tiers_at(
     cell: &'static std::sync::OnceLock<Result<Option<LoadedTiers>, String>>,
     env: &str,
-    first: u8,
+    load: impl Fn(Option<std::path::PathBuf>) -> Result<Option<LoadedTiers>, String>,
 ) -> Result<Option<&'static LoadedTiers>, String> {
-    cell.get_or_init(|| load_tiers(std::env::var_os(env), env, first))
+    cell.get_or_init(|| load(super::bound_files::named(env)))
         .as_ref()
         .map(Option::as_ref)
         .map_err(Clone::clone)
@@ -606,14 +662,16 @@ fn tiers_at(
 fn loaded_tiers() -> Result<Option<&'static LoadedTiers>, String> {
     static FILE: std::sync::OnceLock<Result<Option<LoadedTiers>, String>> =
         std::sync::OnceLock::new();
-    tiers_at(&FILE, TIERS_ENV, 1)
+    tiers_at(&FILE, TIERS_ENV, load_one_card_tiers)
 }
 
 /// The range tier file as parsed (`LAMBDA_DESIGNB_RANGE_TIERS`), read once a process.
 fn loaded_range_tiers() -> Result<Option<&'static LoadedTiers>, String> {
     static FILE: std::sync::OnceLock<Result<Option<LoadedTiers>, String>> =
         std::sync::OnceLock::new();
-    tiers_at(&FILE, RANGE_TIERS_ENV, 2)
+    tiers_at(&FILE, RANGE_TIERS_ENV, |path| {
+        load_tiers(path, RANGE_TIERS_ENV, 2)
+    })
 }
 
 /// The one-card tier file's digest (of the bytes parsed) in a build that reads it under U.
@@ -740,6 +798,11 @@ mod tests {
         }
     }
 
+    /// The rows of a block's public words, and another count: a block has 8 words, and 12 where a
+    /// digest takes three words in place of two (40 bytes).
+    const OWN_ROWS: u32 = if cfg!(feature = "blake2b-320") { 16 } else { 8 };
+    const OTHER_ROWS: u32 = 24 - OWN_ROWS;
+
     /// A node of the build's width, every byte `x`.
     fn node(x: u8) -> Commitment {
         [x; std::mem::size_of::<Commitment>()]
@@ -753,6 +816,119 @@ mod tests {
             last: shape(x / 2),
             last_roots: vec![node(7)],
         }
+    }
+
+    /// A file is a package's only if ONE entry holds the most rows of every chip: not an entry a row short
+    /// in one of them, nor two entries that hold them between them.
+    #[cfg(all(
+        feature = "designb-v3",
+        not(any(feature = "test-security", feature = "blake2b-320"))
+    ))]
+    #[test]
+    fn one_entry_holds_the_most_rows_of_every_chip() {
+        use super::super::{ladder::MOST_ROWS as MOST, levels::holds_most_rows};
+        use crate::lfm::last_level::ProofCompression;
+        let level = ProofCompression::Four;
+        let with = |change: &dyn Fn(&mut LastShape)| {
+            let (chip, lean) = (|c: usize| vec![MOST[c] as u32], 1u32 << 28);
+            let mut l1 = LastShape {
+                lfm_chunks: (0..8).map(chip).chain([vec![1 << 16]]).collect(),
+                b3l: std::array::from_fn(|_| vec![lean]),
+                rounds: Some(3),
+            };
+            change(&mut l1);
+            TierEntry { l1, ..entry(8) }
+        };
+        let asked = |entries: Vec<TierEntry>| {
+            let file = TierFile::new(Vec::new(), entries).unwrap();
+            holds_most_rows(&file, level.last(), level.stop())
+        };
+        asked(vec![with(&|_| ())]).expect("the most rows, whole");
+        let short = |c: usize| with(&move |l1| l1.lfm_chunks[c][0] -= 1);
+        let heads = with(&|l1| l1.b3l[1][0] = 1);
+        for file in [
+            vec![short(1)],
+            vec![heads],
+            vec![short(1), short(3)],
+            Vec::new(),
+        ] {
+            let empty = file.is_empty();
+            let e = asked(file);
+            assert_eq!(e.is_err(), !empty, "an empty file is another rule's: {e:?}");
+        }
+    }
+
+    /// A file of version 1 is refused by name, and an entry whose last level publishes another
+    /// count of words than a block's is refused.
+    #[test]
+    fn a_tier_file_for_one_output_length_is_refused() {
+        for (new, old) in [(MAGIC, b"DBTIER01"), (MAGIC_RANGE, b"DBTIERR1")] {
+            let first = if new == MAGIC { 1 } else { 2 };
+            let mut e = entry(64);
+            e.levels = first + 2;
+            let mut bytes = TierFile::new_at(first, b"rule".to_vec(), vec![e])
+                .unwrap()
+                .to_bytes();
+            TierFile::from_bytes(&bytes).expect("this version");
+            bytes[..8].copy_from_slice(old);
+            let end = bytes.len() - 32;
+            let digest = *blake3::hash(&bytes[..end]).as_bytes();
+            bytes[end..].copy_from_slice(&digest);
+            let e = TierFile::from_bytes(&bytes).unwrap_err();
+            assert!(e.contains("a tier file of version 1"), "{e}");
+        }
+        for (rows, takes) in [(OWN_ROWS, true), (64, false), (OTHER_ROWS, false)] {
+            let mut e = entry(64);
+            e.last.lfm_chunks = vec![vec![rows]; 8];
+            let file = TierFile::new(b"rule".to_vec(), vec![e]).unwrap();
+            assert_eq!(file.holds_public_words().is_ok(), takes, "{rows}");
+        }
+    }
+
+    /// ★ The one loader of the one-card tier file, which the prover's lookups and the verifier's pin
+    /// check both ask, refuses an entry with another count of public words, also one no proof uses. A
+    /// range file has a loader of its own, which does not ask.
+    #[test]
+    fn a_loaded_one_card_tier_file_has_a_blocks_public_words() {
+        let path = |first: u8| {
+            let name = format!("tiers-public-{}-{first}", std::process::id());
+            std::env::temp_dir().join(name)
+        };
+        let written = |first: u8, last_rows: u32| {
+            let entries = [(16, OWN_ROWS), (64, last_rows)].map(|(l1, rows)| {
+                let mut e = entry(l1);
+                e.levels = first + 2;
+                e.last.lfm_chunks = vec![vec![rows]; 8];
+                e
+            });
+            let file = TierFile::new_at(first, b"rule".to_vec(), entries.to_vec()).unwrap();
+            std::fs::write(path(first), file.to_bytes()).unwrap();
+            Some(path(first))
+        };
+        let good = load_one_card_tiers(written(1, OWN_ROWS)).expect("a block's words");
+        assert_eq!(good.expect("a file").file.entries.len(), 2);
+        let e = load_one_card_tiers(written(1, OTHER_ROWS)).err().expect("refused");
+        assert!(e.contains(&format!("{OTHER_ROWS} rows for the public words")), "{e}");
+        let range = load_tiers(written(2, OTHER_ROWS), RANGE_TIERS_ENV, 2).expect("a range file");
+        assert!(range.is_some());
+        std::fs::remove_file(path(2)).unwrap();
+
+        // The process's own reader, in a process where the environment names the file.
+        let name =
+            "lfm::designb_tier::tests::a_loaded_one_card_tier_file_has_a_blocks_public_words";
+        let env = "TIERS_PUBLIC_CHILD";
+        if std::env::var_os(env).is_none() {
+            let file = written(1, OTHER_ROWS).unwrap();
+            let vars = [(env, "1".as_ref()), (TIERS_ENV, file.as_os_str())];
+            assert!(!crate::lfm::bound_files::alone(name, &vars), "the parent");
+            std::fs::remove_file(path(1)).unwrap();
+            return;
+        }
+        for e in [release_tiers().err(), required_tiers().err()] {
+            let e = e.expect("refused");
+            assert!(e.contains(&format!("{OTHER_ROWS} rows for the public words")), "{e}");
+        }
+        std::fs::remove_file(path(1)).unwrap();
     }
 
     /// The file reads back what it wrote, and refuses a flipped byte, a wrong order and a
@@ -833,7 +1009,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("u.tiers");
         std::fs::write(&path, &a).unwrap();
-        let loaded = load_tiers(Some(path.clone().into()), "T", 1)
+        let loaded = load_tiers(Some(path.clone()), "T", 1)
             .unwrap()
             .expect("the file");
         std::fs::write(&path, &b).unwrap();
@@ -1101,6 +1277,65 @@ mod tests {
         assert!(last_price(&w_join, wide.clone(), three, 3, Some(3)).is_ok());
         assert!(last_price(&w_join, recut_lean(&wide), three, 3, Some(3)).is_err());
         assert_eq!(recut_from(0, &w_join, &wide, three, 3, Some(3)), None);
+    }
+
+    /// ★ A level that fits the wrap but whose instruction columns nearly fill a power of two and spill
+    /// into a second polynomial (33,265,760 cells of 2^25, in the table order) is not a chain's last:
+    /// the last level opens them as one, so a prover fails on it after its tier entry was made. The
+    /// same level with half as many select rows, which fit, is the last.
+    #[test]
+    fn a_level_whose_fixed_columns_spill_does_not_end_a_chain() {
+        use crate::lfm::levels::{self, ChainKind, LevelStop};
+        use crate::lfm::wlfm::{
+            WlfmPrebuild, WlfmPrep, closing_artifacts_from_shape, closing_stack_layout,
+        };
+        let last = crate::lfm::last_level::ProofCompression::Four.last();
+        let k = 1024usize;
+        // The level's build under any levers, from its shape: as many roots as its stack has trees.
+        let level = |muxes: usize| {
+            let rows = [1, 512, 512, 64, 128, 128, 64, 0, 256];
+            let lfm: Vec<Vec<usize>> = rows.map(|n| vec![(n * k).max(32)]).to_vec();
+            let b3l = lean(&[64 * k, 64 * k], &[32 * k], &[muxes]);
+            move |rate, levers| {
+                (1..4)
+                    .find_map(|roots| {
+                        let roots = vec![node(0); roots];
+                        closing_artifacts_from_shape(
+                            lfm.clone(),
+                            b3l.clone(),
+                            rate,
+                            levers,
+                            Some(2),
+                            roots,
+                        )
+                        .ok()
+                    })
+                    .map(WlfmPrebuild::of_shape)
+                    .ok_or_else(|| "a level's shape".to_string())
+            }
+        };
+        let decided = |muxes: usize| {
+            let levers = levels::levers_bound(last, ChainKind::TierClosing, 2, true);
+            let build = level(muxes)(last.rate, levers).expect("its shape");
+            let a = build.artifacts();
+            assert!(
+                levels::fits_wrap(a, last.rate, 2).expect("a size"),
+                "it fits"
+            );
+            let (_, fixed) =
+                closing_stack_layout(&a.counts, &a.table_num_vars, &a.config).expect("a layout");
+            let stop = LevelStop::Wrap { polys: 2 };
+            let kind = ChainKind::TierClosing;
+            let built = levels::prepare_as_level_bound(stop, 2, last, kind, level(muxes));
+            let prep = built.expect("a level").artifacts().prep;
+            (fixed.num_polys(), prep)
+        };
+        assert_eq!(
+            decided(128 * k),
+            (2, WlfmPrep::Closing),
+            "closed by another"
+        );
+        assert_eq!(decided(64 * k), (1, WlfmPrep::ClosingHost), "the last");
     }
 
     /// Why a rebuild holds an entry past the wrap's stop

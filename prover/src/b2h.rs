@@ -54,17 +54,15 @@ pub(crate) fn from32(x: impl AsRef<[u8]>) -> Commitment {
 mod tests {
     use super::*;
     use crate::lfm::block_node::{BlockLayout, ID_WORDS};
-    use crate::lfm::whir_block::{claims_block, id_words, out_halves};
+    use crate::lfm::whir_block::{claims_block, id_words};
     use crate::lfm::word::{LfmWord, base_word};
     use crate::tables::types::FE;
     use multilinear::whir_hash::WHIR_DIGEST_BYTES;
 
-    /// A top's published words for the block `id` and `output` in `layout`
-    /// (the state zero).
-    fn top_words(layout: &BlockLayout, id: &Commitment, output: &[u8]) -> Vec<(u32, LfmWord)> {
+    /// A top's published words for the block `id` in `layout` (the state zero).
+    fn top_words(layout: &BlockLayout, id: &Commitment) -> Vec<(u32, LfmWord)> {
         let mut words = id_words(id).to_vec();
         words.resize(layout.state(layout.state_words), base_word(FE::zero()));
-        words.extend(out_halves(output).into_iter().map(base_word));
         words
             .into_iter()
             .enumerate()
@@ -104,10 +102,9 @@ mod tests {
     #[test]
     fn a_block_id_binds_its_every_byte_where_the_top_is_claimed() {
         let id = bind_digest(b"statement");
-        let output = b"block output".to_vec();
-        let layout = BlockLayout::top(2, out_halves(&output).len());
-        let words_of = |id: &Commitment| top_words(&layout, id, &output);
-        assert!(claims_block(&layout, &id, &output, &words_of(&id)));
+        let layout = BlockLayout::top(2);
+        let words_of = |id: &Commitment| top_words(&layout, id);
+        assert!(claims_block(&layout, &id, &words_of(&id)));
         #[cfg(feature = "blake2b-320")]
         assert_ne!(id_words(&id)[2], [FE::zero(); 4], "the third id word");
         for k in 0..WHIR_DIGEST_BYTES {
@@ -115,7 +112,7 @@ mod tests {
             other[k] ^= 1;
             assert_ne!(id_words(&other), id_words(&id), "id byte {k} is published");
             assert!(
-                !claims_block(&layout, &id, &output, &words_of(&other)),
+                !claims_block(&layout, &id, &words_of(&other)),
                 "a top publishing id byte {k} changed is refused"
             );
         }
@@ -187,11 +184,11 @@ mod tests {
             ecrec: 0,
         };
         let output = b"block output".to_vec();
-        let statement = crate::block_whir::BlockStatement {
+        let of = |output| crate::block_whir::BlockStatement {
             table_num_vars: &[4],
             runtime_page_ranges: &[],
             table_counts: &counts,
-            public_output: &output,
+            public_output: output,
             num_private_input_pages: 0,
             groups: &[],
             fused_memory: [0; 2],
@@ -202,32 +199,30 @@ mod tests {
         let config = crate::lfm::wlfm::wlfm_config(crate::lfm::wlfm::WlfmRate::Two, &[(4, 1)]);
         let tag = b"tag";
         let bytes =
-            |d: &Commitment| crate::block_whir::block_statement_bytes(statement, tag, d, &config);
+            |d: &Commitment| crate::block_whir::block_statement_bytes(of(&output), tag, d, &config);
         let honest = bytes(&digest);
         assert_eq!(
             &honest[tag.len()..tag.len() + WHIR_DIGEST_BYTES],
             &digest[..]
         );
         let id = bind_digest(&honest);
-        let layout = BlockLayout::top(2, out_halves(&output).len());
-        assert!(claims_block(
-            &layout,
-            &id,
-            &output,
-            &top_words(&layout, &id, &output)
-        ));
+        let layout = BlockLayout::top(2);
+        assert!(claims_block(&layout, &id, &top_words(&layout, &id)));
+        // The output is in the public words through the id alone: its bytes and its length move it, a
+        // trailing zero byte too.
+        for changed in [&b"block outpuu"[..], b"block outpu", b"block output\0", b""] {
+            let other =
+                crate::block_whir::block_statement_bytes(of(changed), tag, &digest, &config);
+            let words = top_words(&layout, &bind_digest(&other));
+            assert!(!claims_block(&layout, &id, &words), "{changed:?}");
+        }
         for k in 0..WHIR_DIGEST_BYTES {
             let mut other = digest;
             other[k] ^= 1;
             let other_id = bind_digest(&bytes(&other));
             assert_ne!(other_id, id, "ELF digest byte {k} moves the id");
             assert!(
-                !claims_block(
-                    &layout,
-                    &id,
-                    &output,
-                    &top_words(&layout, &other_id, &output)
-                ),
+                !claims_block(&layout, &id, &top_words(&layout, &other_id)),
                 "a top for ELF digest byte {k} changed is refused"
             );
         }

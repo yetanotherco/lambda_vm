@@ -87,8 +87,9 @@ pub(crate) struct Template {
     /// The body's fresh literal rows (a closed pool's constants it lacks), in emission order: each
     /// its offset from the first address and its word's canonical lanes. The key holds every
     /// literal by value, so a key's fresh rows are its own; a replay notes them as the body would
-    /// (the builder's fresh rows, the value capture).
-    fresh: Vec<(u64, [u64; 4])>,
+    /// (the builder's fresh rows, the value capture). `true`: the row answers a pooled request, so
+    /// the template stands only where the pool lacks the word ([`LfmBuilder::template_holds`]).
+    fresh: Vec<(u64, [u64; 4], bool)>,
     /// [`body_digest`] of the body's instructions (a checked record only; zero otherwise).
     body: [u8; 32],
     /// Why the template may not be replayed (`None`: it may, once checked).
@@ -1003,6 +1004,17 @@ impl LfmBuilder {
             })
     }
 
+    /// Whether the body of `t`'s key would read and make the constants the template does here: each
+    /// release constant it names holds its recorded word, and the closed pool lacks the word of each
+    /// fresh row that answers a pooled request (a program's prepared root may be such a word, and the
+    /// body would read the root's row).
+    fn template_holds(&self, t: &Template) -> bool {
+        self.release_words_hold(&t.abs_reads)
+            && t.fresh
+                .iter()
+                .all(|(_, w, pooled)| !pooled || !self.const_pool.contains_key(w))
+    }
+
     /// Whether `a` is the zero cell or a release constant: what a leaf's body holds by address. Read
     /// from the pool when the closed pool has no index.
     pub(crate) fn is_release(&self, a: u64) -> bool {
@@ -1029,8 +1041,7 @@ impl LfmBuilder {
         if lib.tid[ix] == 0 {
             let e = &rel.entries[ix];
             lib.tid[ix] = lib.ids.len() as u32 + 1;
-            lib.ids
-                .push((e.digest, self.release_words_hold(&e.t.abs_reads)));
+            lib.ids.push((e.digest, self.template_holds(&e.t)));
         }
         lib.tid[ix] - 1
     }
@@ -1074,7 +1085,7 @@ impl LfmBuilder {
         self.next_addr += t.n_addrs;
         let n = self.read_counts.len() + t.n_addrs as usize;
         self.read_counts.resize(n, 0);
-        for &(off, _) in &t.fresh {
+        for &(off, ..) in &t.fresh {
             self.fresh.push(anchor + off);
             if !self.uniform {
                 self.const_addrs.insert(anchor + off);
@@ -1208,7 +1219,7 @@ impl LfmBuilder {
         // Every constant the template names must hold its recorded word here (F2): one pool
         // lookup a constant; else the call is a miss (its body runs).
         if let Some(ix) = hit
-            && !self.release_words_hold(&lib.map[&h][ix].1.abs_reads)
+            && !self.template_holds(&lib.map[&h][ix].1)
         {
             lib.stats.stale += 1;
             hit = None;
@@ -1234,7 +1245,7 @@ impl LfmBuilder {
             }
             let n = t.n_instrs as usize;
             census_hook::STRIPPED.with(|c| c.set(c.get() + n));
-            for &(off, w) in &t.fresh {
+            for &(off, w, _) in &t.fresh {
                 let a = anchor + off;
                 self.fresh.push(a);
                 if !self.uniform {
@@ -1474,7 +1485,8 @@ impl LfmBuilder {
                             let w = core::array::from_fn(|i| {
                                 GoldilocksField::canonical(value[i].value())
                             });
-                            fresh.push((out.0 - anchor, w));
+                            let pooled = self.pool_fresh.binary_search(&out.0).is_ok();
+                            fresh.push((out.0 - anchor, w, pooled));
                         } else {
                             refuse = Some("a literal row that is not the body's fresh row");
                         }
@@ -1538,7 +1550,7 @@ impl LfmBuilder {
 // ---- the release library: section (d) of the K / C bundle ([`super::super::kc_bundle`]) ----
 
 /// The release form's version byte.
-const PIECE_RELEASE_VERSION: u8 = 5;
+const PIECE_RELEASE_VERSION: u8 = 6;
 
 /// Whether the piece release is recorded and read with the boundary marks, a field of its own
 /// (release form 4), not a function of level 1's page order: OFF, today's leaf cut under page
@@ -1724,9 +1736,10 @@ impl Template {
             out.extend_from_slice(&x.to_le_bytes());
         }
         put_u32(out, self.fresh.len());
-        for (o, w) in &self.fresh {
+        for (o, w, pooled) in &self.fresh {
             out.extend_from_slice(&o.to_le_bytes());
             put_word(out, w);
+            out.push(u8::from(*pooled));
         }
         out.extend_from_slice(&self.body);
     }
@@ -1810,17 +1823,22 @@ impl Template {
         }
         let n = r.count(8)?;
         let port_reads = (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
-        let n = r.count(40)?;
-        let mut fresh: Vec<(u64, [u64; 4])> = Vec::with_capacity(n);
+        let n = r.count(41)?;
+        let mut fresh: Vec<(u64, [u64; 4], bool)> = Vec::with_capacity(n);
         for _ in 0..n {
             let (o, w) = (r.u64()?, r.word()?);
-            if fresh.last().is_some_and(|&(b, _)| b >= o)
+            let pooled = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            if fresh.last().is_some_and(|&(b, ..)| b >= o)
                 || o >= n_addrs
                 || !w.iter().all(|&x| x < P)
             {
                 return None;
             }
-            fresh.push((o, w));
+            fresh.push((o, w, pooled));
         }
         let body = r.d32()?;
         let n = r.count(1)?;
@@ -2464,13 +2482,20 @@ mod tests {
             let mut w = OutCounts { wires, shape };
             (t.fits)(&mut w).is_some() && w.wires == [0; 4] && w.shape.is_empty()
         };
-        // The state's halves, buffer, cursor and lanes; one squeeze: 8 halves, a 2-word digest.
+        // The state's halves, buffer, cursor and lanes; one squeeze: 8 halves (10 with the 8 bytes a
+        // 40-byte digest carries), a 2-word digest.
+        let h = if cfg!(feature = "blake2b-320") {
+            10
+        } else {
+            8
+        };
+        let hs = h as u64;
         for (shape, felts, cells) in [
-            (&[8, 1, 2, 24, 4][..], 12, 2),
-            (&[8, 1, 2, 8, 4], 12, 2),
-            (&[8, 1, 2, 16, 0], 8, 2),
-            (&[8, 1, 2, 32, 0], 8, 2),
-            (&[8, 0, 32, 0], 8, 0),
+            (&[hs, 1, 2, 24, 4][..], h + 4, 2),
+            (&[hs, 1, 2, 8, 4], h + 4, 2),
+            (&[hs, 1, 2, 16, 0], h, 2),
+            (&[hs, 1, 2, 32, 0], h, 2),
+            (&[hs, 0, 32, 0], h, 0),
         ] {
             let t = OutType::of::<DrawnState>();
             let wires = [felts, 0, 0, cells];
@@ -2487,12 +2512,12 @@ mod tests {
             assert!(!fits(&t, [felts - 1, 0, 0, cells], shape));
         }
         for no in [
-            &[8u64, 0, 24, 0][..],
-            &[8, 0, 8, 4],
-            &[8, 1, 2, 24, 0],
-            &[8, 1, 2, 16, 4],
+            &[hs, 0, 24, 0][..],
+            &[hs, 0, 8, 4],
+            &[hs, 1, 2, 24, 0],
+            &[hs, 1, 2, 16, 4],
         ] {
-            let felts = 8 + *no.last().unwrap() as usize;
+            let felts = h + *no.last().unwrap() as usize;
             let cells = if no[1] == 1 { 2 } else { 0 };
             assert!(!fits(
                 &OutType::of::<DrawnState>(),
@@ -2662,6 +2687,27 @@ mod tests {
             (lib.stats.replayed, lib.stats.stale, lib.stats.misses),
             (0, 1, 1)
         );
+        // The other direction: recorded where the pool lacks the word (a fresh row), a call where the
+        // pool holds it (a prepared root of another program would) runs its body, which reads the
+        // constant and makes no row.
+        let (mut b, x) = rel(8);
+        b.set_pieces(Some(Box::new(PieceLib::new(PieceMode::Full))));
+        body(&mut b, x);
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!(lib.sizes(), (1, 1), "{:?}", lib.refusals);
+        lib.mode = PieceMode::Replay;
+        b.set_pieces(Some(lib));
+        stripped(|| body(&mut b, x));
+        let mut lib = b.take_pieces().unwrap();
+        assert_eq!((lib.stats.replayed, lib.stats.stale), (1, 0));
+        let (mut b2, x2) = rel(7);
+        lib.stats = Default::default();
+        b2.set_pieces(Some(lib));
+        let n = b2.next_addr();
+        stripped(|| body(&mut b2, x2));
+        assert_eq!(b2.next_addr() - n, 1, "the product's row alone");
+        let lib = b2.take_pieces().unwrap();
+        assert_eq!((lib.stats.replayed, lib.stats.stale), (0, 1));
     }
 
     /// Piece review F3: a library is taken only under the modes it was recorded under (another

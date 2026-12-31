@@ -237,18 +237,16 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(LAST_FILE_HEADER, 7);
     // The published file: `LVBLOCK3`, its version, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
-    // Version 14 since level 1's page order version 2; 15 under the canonical
-    // tiers and 44 under design B (a format each, refused by the other builds
+    // Version 58 since no level publishes the block's output; 59 under the canonical
+    // tiers and 56 under design B (a format each, refused by the other builds
     // by name).
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    let version = if cfg!(all(feature = "blake2b-320", feature = "canon-tiers")) {
-        if cfg!(feature = "designb-v3") { 50 } else { 48 }
-    } else if cfg!(feature = "designb-v3") {
-        44
+    let version = if cfg!(feature = "designb-v3") {
+        56
     } else if cfg!(feature = "canon-tiers") {
-        15
+        59
     } else {
-        14
+        58
     };
     assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, version);
     // A tier chain's file closes with its Merkle frontiers; every other file carries paths.
@@ -727,6 +725,58 @@ fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
     assert!(ok, "the default block's child:\n{stdout}\n{stderr}");
 }
 
+/// ★ A full check that failed with a prove given up does not refuse the next prove of the process
+/// ([`super::designb_host::forget_v3_checks`]): a prove whose level 1 is refused after its program
+/// was made, its check failing too, then an honest one; then one whose early program is not used
+/// and whose check fails. Both honest files are, byte for byte, the one proved first. Run it alone,
+/// with `DEFAULT_BLOCK_CHILD=1`, `LAMBDA_VM_DETERMINISTIC_GRIND=1`, `LAMBDA_VM_FIXED_TRACE_HASH=1`,
+/// the release macros in `LAMBDA_DESIGNB_MACROS` and the tier file of compression 4 in
+/// `LAMBDA_DESIGNB_TIERS`. Not at the test posture, whose chain has no tier file.
+#[cfg(all(
+    feature = "designb-v3",
+    not(any(feature = "test-security", feature = "blake2b-320"))
+))]
+#[test]
+#[ignore = "proves a small block five times in a process of its own; needs release files"]
+fn a_failed_check_left_by_a_prove_given_up_does_not_refuse_the_next() {
+    use super::designb_host::sched2::items::FAIL_NEXT_CHECK;
+    use super::levels::{ALWAYS_EARLY_PROGRAM_FOR_TEST, set_level1_program_fault_for_test};
+    use crate::block_whir::{EarlyFault, set_early_fault_for_test};
+    use std::sync::atomic::Ordering::SeqCst;
+    let level = ProofCompression::Four;
+    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    let prove = || {
+        super::levels::prove_blake3_block_compression(&elf, &[], level, true)
+            .and_then(|run| BlockLevelsFile::of_compression(&run, level))
+            .and_then(|file| file.to_published_bytes(level))
+    };
+    let honest = prove().expect("an honest prove");
+
+    set_level1_program_fault_for_test(true);
+    FAIL_NEXT_CHECK.store(true, SeqCst);
+    let refused = prove().expect_err("an inadmissible level 1 is refused");
+    set_level1_program_fault_for_test(false);
+    assert!(refused.contains("not admissible"), "{refused}");
+    assert!(!FAIL_NEXT_CHECK.load(SeqCst), "its check had begun");
+    let next = prove().expect("the next prove joins its own check alone");
+    assert!(next == honest, "the next prove's file");
+
+    let unused = super::levels::early_mismatches();
+    ALWAYS_EARLY_PROGRAM_FOR_TEST.store(true, SeqCst);
+    set_early_fault_for_test(EarlyFault::PublicOutput);
+    FAIL_NEXT_CHECK.store(true, SeqCst);
+    let next = prove().expect("the final program's check alone is joined");
+    set_early_fault_for_test(EarlyFault::None);
+    ALWAYS_EARLY_PROGRAM_FOR_TEST.store(false, SeqCst);
+    assert_eq!(super::levels::early_mismatches(), unused + 1);
+    assert!(next == honest, "the file made from the final statement");
+
+    // A prove's own failed check still refuses it.
+    FAIL_NEXT_CHECK.store(true, SeqCst);
+    let refused = prove().expect_err("its own check failed");
+    assert!(refused.contains("failed by a test"), "{refused}");
+}
+
 /// Run by [`the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper`].
 #[cfg(feature = "test-security")]
 #[test]
@@ -904,11 +954,7 @@ fn the_default_block_entry_in_its_own_process() {
             let (frame, _) =
                 crate::block_whir::admit_block_statement(m.view(), &elf, &opts, &format)
                     .unwrap_or_else(|e| panic!("{name}: admitted: {e:?}"));
-            // The small guest's output is not the entry's 192 bytes (rule 2): the pin off on
-            // this thread so governance reaches the statement rules.
-            super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
-            let g = super::whir_block::r2_governs_in(&frame, &m.view(), &format).err();
-            super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            let g = super::whir_block::r2_governs_in(&frame, &format).err();
             let g = g.unwrap_or_else(|| panic!("{name}: not governed"));
             assert!(
                 g.starts_with(super::whir_block::R2_GOV_RULES[3]) && g.contains(want),
@@ -1606,13 +1652,12 @@ fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'stat
 
 /// What this build's reader says of a file under version 2.
 const OLD_VERSION_2: &str = match super::last_level::LAST_FILE_VERSION_COMPRESSION {
-    14 => "LVLF version 2, expected version 14",
-    15 => "LVLF version 2, expected version 15",
+    58 => "LVLF version 2, expected version 58",
+    59 => "LVLF version 2, expected version 59",
     32 => "LVLF version 2, expected version 32",
-    44 => "LVLF version 2, expected version 44",
+    56 => "LVLF version 2, expected version 56",
     36 => "LVLF version 2, expected version 36",
     46 => "LVLF version 2, expected version 46",
-    48 => "LVLF version 2, expected version 48",
     _ => panic!("a new file version: say here what its reader answers"),
 };
 
@@ -3597,11 +3642,9 @@ fn the_word_chips_in_their_own_process() {
 /// ★ D14 condition (c) (box CPU): a statement route-2 governance does not govern proves and
 /// verifies end to end on the default path with STRAIGHT ladders (main's), and the former refusal
 /// (`l1_counts::ladder_caps`, the default verifier's on this branch before D14) refuses it. The
-/// F class capacity is lowered to 0 and the output pin is off on this thread (every F bin is over
-/// the capacity), so governance's reason on this thread is the ladder steps (or the statement
-/// rules, printed); a derivation on another thread sees the real pin and does not govern this
-/// small block either (its output is not 192 bytes), so prover and verifier take the same
-/// straight form.
+/// F class capacity is lowered to 0 on this thread (every F bin is over the capacity), where the
+/// prover's and the verifier's plans are derived, so governance's reason is the ladder steps (or the
+/// statement rules, printed).
 #[test]
 #[ignore = "proves a small block under the default format; box CPU"]
 fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
@@ -3611,9 +3654,6 @@ fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
     let format = BlockFormat::DEFAULT;
     let opts = super::proof::block_base_options_under(&format.zf);
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
-    // The output pin off on this thread too (the small guest's output is not the entry's 192
-    // bytes), so this thread's governance reaches the ladder steps.
-    super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
     CAP_OVERRIDE.with(|c| c.set(Some(('F', 0))));
     let run = super::levels::prove_blake3_block_compression(&elf, &[], level, true)
         .unwrap_or_else(|e| panic!("the default prover proves {ACCEPT_GUEST}: {e}"));
@@ -3626,12 +3666,9 @@ fn an_over_cap_statement_proves_and_verifies_with_straight_ladders() {
     let (frame, _) =
         crate::block_whir::admit_block_statement(file.statement.view(), &elf, &opts, &format)
             .expect("admitted");
-    let reason = r2_governs_in(&frame, &file.statement.view(), &format)
-        .err()
-        .expect("not governed");
+    let reason = r2_governs_in(&frame, &format).err().expect("not governed");
     let old = ladder_caps(&frame, &format).err();
     CAP_OVERRIDE.with(|c| c.set(None));
-    super::whir_block::R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
     println!("R2GOV over-cap statement: {reason}; the former refusal: {old:?}");
     assert!(
         reason.starts_with(R2_GOV_RULES[3]) || reason.starts_with(R2_GOV_RULES[4]),

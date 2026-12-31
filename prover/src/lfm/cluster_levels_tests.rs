@@ -131,8 +131,10 @@ fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
         .map(|(i, word)| Ok((i, vec![word])));
     let pieces = LeafInput::Pieces(pieces);
     let fallback = fill_range_leaf(&level.program, &marks, Clock::reference(), pieces).unwrap();
-    assert!(matches!(fallback, LeafArena::Whole(_)));
-    let proof = fallback.prove(&level, Clock::default()).unwrap();
+    let LeafArena::Whole(arena) = fallback else {
+        panic!("the whole arena");
+    };
+    let proof = prove_level(&level, &arena).unwrap();
     assert_eq!(
         super::super::wire::encode(&control),
         super::super::wire::encode(&proof)
@@ -239,7 +241,7 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
     }
 }
 
-/// ★ The shipped 0x88 range fixture (two leaves at test security, its join
+/// ★ The shipped 0xba range fixture (two leaves at test security, its join
 /// the final proof; [`generate_range_test_fixture`]) verifies, and one
 /// coordinate changed in either leaf's point set is refused by the final
 /// proof: each leaf's digest is derived on the host at the file's points
@@ -251,11 +253,11 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
 #[test]
 #[cfg_attr(
     feature = "canon-tiers",
-    ignore = "the fixture is a version 0x88 file, the build without features'"
+    ignore = "the fixture is a version 0xba file, the build without features'"
 )]
 fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
-    let elf = include_bytes!("testdata/range-levels-v88.elf");
-    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
+    let elf = include_bytes!("testdata/range-levels-vba.elf");
+    let bytes = include_bytes!("testdata/range-levels-vba.wproof");
     let (leaves, sets, refusals) =
         range_file_with_a_changed_point(elf, bytes, RANGE_FIXTURE_PROFILE, &[0, 1]);
     assert_eq!(
@@ -274,17 +276,17 @@ fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
 /// ★ Each range leaf the verifier derives in pieces
 /// (`levels::level_in_pieces`, as `check_range_compression` does) is its
 /// whole build (`build_leaf`): the same shape field by field, the same
-/// identity, and at the shipped 0x88 fixture's points the same columns
+/// identity, and at the shipped 0xba fixture's points the same columns
 /// digest; and a leaf's point set given to the other leaf is refused or
 /// digests differently.
 #[test]
 #[cfg_attr(
     feature = "canon-tiers",
-    ignore = "the fixture is a version 0x88 file, the build without features'"
+    ignore = "the fixture is a version 0xba file, the build without features'"
 )]
 fn the_range_leaves_in_pieces_are_their_whole_builds() {
-    let elf = include_bytes!("testdata/range-levels-v88.elf");
-    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
+    let elf = include_bytes!("testdata/range-levels-vba.elf");
+    let bytes = include_bytes!("testdata/range-levels-vba.wproof");
     let (plan, bounds, points) = super::range_file_leaves(elf, bytes, RANGE_FIXTURE_PROFILE);
     assert_eq!(points.len(), 2, "two leaves");
     let in_pieces = |leaf: usize, at: &[Vec<crate::tables::types::FEE>]| {
@@ -332,7 +334,7 @@ fn the_range_leaves_in_pieces_are_their_whole_builds() {
     }
 }
 
-/// ★ The shipped 0x88 range fixture's point sets are read as their leaves'
+/// ★ The shipped 0xba range fixture's point sets are read as their leaves'
 /// own, in order: each leaf's digest is derived at its own set. The fixture
 /// states one group point a leaf (16 and 17 coordinates), so: the two sets
 /// swapped is refused by leaf 0's point shape, and the two points' common
@@ -345,11 +347,11 @@ fn the_range_leaves_in_pieces_are_their_whole_builds() {
 #[test]
 #[cfg_attr(
     feature = "canon-tiers",
-    ignore = "the fixture is a version 0x88 file, the build without features'"
+    ignore = "the fixture is a version 0xba file, the build without features'"
 )]
 fn the_range_fixture_refuses_its_leaves_points_exchanged() {
-    let elf = include_bytes!("testdata/range-levels-v88.elf");
-    let bytes = include_bytes!("testdata/range-levels-v88.wproof");
+    let elf = include_bytes!("testdata/range-levels-vba.elf");
+    let bytes = include_bytes!("testdata/range-levels-vba.wproof");
     let edits: Vec<PointsEdit> = vec![
         Box::new(|points: &mut LeafPoints| points.swap(0, 1)),
         Box::new(|points: &mut LeafPoints| {
@@ -391,7 +393,7 @@ fn the_range_fixture_refuses_its_leaves_points_exchanged() {
     }
 }
 
-/// Generates the shipped range fixture (`testdata/range-levels-v88.wproof`
+/// Generates the shipped range fixture (`testdata/range-levels-vba.wproof`
 /// and its ELF, into `LAMBDA_VM_TEST_RANGE_FIXTURE_DIR`) at test security.
 /// With `LAMBDA_VM_TEST_RANGE_ELF`, `LAMBDA_VM_TEST_RANGE_INPUT` and
 /// `LAMBDA_VM_TEST_RANGE_CUTS` set it proves that block's range file instead
@@ -451,8 +453,8 @@ fn generate_range_test_fixture() {
         RANGE_FIXTURE_PROFILE,
         &options(),
     );
-    std::fs::write(dir.join("range-levels-v88.elf"), elf).unwrap();
-    std::fs::write(dir.join("range-levels-v88.wproof"), bytes).unwrap();
+    std::fs::write(dir.join("range-levels-vba.elf"), elf).unwrap();
+    std::fs::write(dir.join("range-levels-vba.wproof"), bytes).unwrap();
 }
 
 /// The shipped range fixture's program, cuts and profile.
@@ -612,6 +614,48 @@ fn refused_binding(layout: &BlockLayout, words: &[Vec<LfmWord>], check: &str) {
         bindings(layout, words, BlockBindings::without(check)).is_ok(),
         "without {check}"
     );
+}
+
+/// ★ Two children of statements that differ in the public output alone are refused by the join's id
+/// check, and by no other: the output is in no word of a child, only in the statement its id is the
+/// digest of, with its length (a zero byte added is another output).
+#[test]
+fn the_join_refuses_two_outputs_through_their_ids() {
+    let (elf, honest) = crate::lfm::whir_block::words_tests::route2_small_statement(1, false);
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    // A child's words as its leaf publishes them: its plan's id, one state, its share of a closed bus.
+    let words = |output: &[u8], share: i64| {
+        let mut statement = honest.clone();
+        statement.public_output = output.to_vec();
+        let plan = WhirBlockPlan::derive(elf, &opts, &format, statement.view(), None).unwrap();
+        let layout = plan.child_layout();
+        let mut words = crate::lfm::whir_block::id_words(plan.id()).to_vec();
+        words.extend(
+            (0..layout.state_words).map(|w| super::super::word::base_word(FE::from(w as u64))),
+        );
+        let share = if share < 0 {
+            -FE::from(5u64)
+        } else {
+            FE::from(5u64)
+        };
+        words.push(super::super::word::base_word(share));
+        assert_eq!(words.len(), layout.total());
+        (layout, words)
+    };
+    let output = &honest.public_output[..];
+    let (layout, first) = words(output, 1);
+    let second = words(output, -1).1;
+    bindings(&layout, &[first.clone(), second], BlockBindings::ALL).expect("one statement");
+    let mut byte = output.to_vec();
+    match byte.last_mut() {
+        Some(b) => *b ^= 1,
+        None => byte.push(1),
+    }
+    for other in [byte, [output, &[0]].concat(), [output, b"more"].concat()] {
+        let children = [first.clone(), words(&other, -1).1];
+        refused_binding(&layout, &children, "id");
+    }
 }
 
 /// A range file's header at [`PROFILE`] and `map`'s bytes as given (no
@@ -781,7 +825,7 @@ fn two_leaf_fixture_checks_bindings_and_files() {
     the_join_refuses_a_leaf_of_another_proof_of_the_same_block();
     the_join_refuses_a_leaf_of_another_block();
     the_join_refuses_a_root_changed_in_another_leafs_group();
-    the_join_refuses_an_altered_share_and_an_altered_output();
+    the_join_refuses_an_altered_share();
     the_join_refuses_no_carrier_and_two_carriers();
     the_join_refuses_leaf_proofs_in_another_order();
     the_join_refuses_todays_closed_level_1_as_a_leaf();
@@ -984,14 +1028,12 @@ fn the_join_refuses_a_root_changed_in_another_leafs_group() {
     refused_binding(&f.plan.child_layout(), &mixed, "state");
 }
 
-fn the_join_refuses_an_altered_share_and_an_altered_output() {
+fn the_join_refuses_an_altered_share() {
     let f = fixture();
     let layout = f.plan.child_layout();
-    for (index, check) in [(layout.sum(), "bus"), (layout.out_half(0), "out")] {
-        let mut changed = f.words.clone();
-        changed[1][index][0] += FE::from(1u64);
-        refused_binding(&layout, &changed, check);
-    }
+    let mut changed = f.words.clone();
+    changed[1][layout.sum()][0] += FE::from(1u64);
+    refused_binding(&layout, &changed, "bus");
 }
 
 fn the_join_refuses_no_carrier_and_two_carriers() {
@@ -1478,13 +1520,21 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     let leaves = "for d in derived { let (words, child) = d?; digests.extend(words); \
                   children.push(child); }";
     let to_w = "if w_on() { return check_w_range( &mut plan, &children, digests, &points, wire, \
-                compression, tier_build, &mut lap, ); }";
+                compression, tier_build.as_mut().map(|(out, chain)| (&mut **out, *chain)), &mut lap, ); }";
+    // A second pass takes nothing of the first: each starts with no digest and no child.
+    // (The call's name apart from its parenthesis: `kc_replay_is_verifier_only` counts those.)
+    let pass = concat!(
+        "levels::with_second_pass",
+        "(kc, &statement, |kc| { let mut digests = Vec::new(); \
+         let mut children = Vec::with_capacity(map.num_leaves());"
+    );
     for anchor in [
         "words.extend( range_leaf_from_keyed(&plan, key, leaf, &keyed) .map_err(|error| \
          format!(\"range leaf {leaf}: {error}\"))?, );",
         "words.extend(paged_leaf_digest( &plan, leaf, bounds.leaves[leaf], &expanded, )?);",
         leaves,
         to_w,
+        pass,
     ] {
         assert_eq!(
             flat.matches(anchor).count(),
@@ -1540,9 +1590,11 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
                 from < call && text[from..call].ends_with(&words),
                 "{function}: `verify_wlfm({artifacts}, ..)` reads no words of the derived digests"
             );
+            // The shorter of the calls is on one line.
+            let line = if function == "check_w_range" { "" } else { " " };
             let verdict = format!(
-                "verify_wlfm({artifacts}, &proof, &proof.public_words) .map_err(|error| \
-                 format!(\"the range wrap does not verify: {{error}}\"))?; \
+                "verify_wlfm({artifacts}, &proof, &proof.public_words){line}\
+                 .map_err(range_wrap_refused)?; \
                  lap.stamp(\"range check final proof\"); if !top_claims({plan}, \
                  &proof.public_words[..plan.top_layout().total()]) {{ return Err("
             );
@@ -2734,8 +2786,8 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         columns,
         [
-            "f02fbffbf8a77a516e77a2d4fcfad696fccf248fcb858bc9d61757cc2ad88c92",
-            "6c8a0bf0c9e63d6af574823a7fcdbe796ddaf7b7a3588ad763a7bb1f66ad8f39",
+            "ef5d84f62b03efe8f34f3d29f5b695eaff2587e358a00aa413dd0d179a6aca69",
+            "cf4c8248916d191446ac3c5551d0e10993d9a9f6b7c3bfa1e585cc8a4ad95001",
         ]
     );
     // The shipped join: the default profile's stop and last level, as the
@@ -2763,9 +2815,9 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         ids,
         [
-            "f06046c2884cb9508d8cee9cbb5c689898294dad8e6b92841efa8517f8e52c57",
-            "75b531110c350d871e6a8e7ffe0f5c5206a8e3a4a12707064b0bd4c4f34cf5c1",
-            "8d6465c3b728b6927c5c8d6101ae1c2470a05d0936713cc40b976fa87adaa56e",
+            "59bf9b9ec639ed29e738906b3594397a33f66defe415caa8820cd9b42ecb7c1a",
+            "3879389052951b4c8a029553e2f93678e84a4329ceb2276757c16922d5222833",
+            "8cd105a18c6aef0242316191382ccd3b1f776c73ff72b00af2d623cc20e81497",
         ]
     );
     // No leaf and no join carries `LFM_HASH`: no W-LFM program has a hash row.
@@ -2846,17 +2898,17 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
         observed,
         [
             // cut 9: the archived statement
-            "611489d3255ae529b1ccfe8307ce46dacc9c07b70d861918361201166c85f434",
+            "d8421a4742f0372365d0c82c3ccd5779226ad5e7888798cdb4807450ff2b9405",
             // cut 9: leaf 0, leaf 1, the join
-            "46f151cb2ee4a04cd28959c269ac006a23725766781ffbf01f61954e2518e817",
-            "df7ae67186ed6eb79f424d5e1d91fdf1f933ca70d57696c224a0dc17a45293fb",
-            "e0b1d6ce35799b5d1ac820d8199c5a36d7bebd1f26ed518e78eda5375bf2bf4c",
+            "d8386dc9b703ad6b1bb5eb264582f6d801db3116b99def561ba2d63aa4a3a516",
+            "642df25d1da88044a0c767eb0461e47c133271e0a170053bbc19ca6381b6c765",
+            "31c9e377591dee0dda9b51dd98c355ad50de9cf0d9decb16c8d721cbf95823d6",
             // cut 18: the archived statement
-            "8b2c12213670c31cb6191cb051eabf658d1408caed469c1cde900a85033f91dd",
+            "106984457e613cdfd8bec3f7f76066315bfe542af67566ee748f9ffb765dd4ee",
             // cut 18: leaf 0, leaf 1, the join
-            "fdba54c333188560fe186f042e2825b39849a69a1886f309439ec1505ef719fc",
-            "91d6f21e07906d30e75f33c7fe5a2a7b7f4018b7898836381d305461fb2e2069",
-            "2e37cba8ba14921100fd504fe42208bd9dc7e571533426ce166c670b687d6f68",
+            "2dd613d7eaac66dc66b353ed64718b33358209024a64d518713f69fc67251a51",
+            "ca4012e8d24b5d31e39bf62a2d52d782bcf24a98bc4568b74ffa891157e8a065",
+            "9e788de518a40124e52ae2af8330f6d23b51728730dff25e38c9f2c42da29aaf",
         ]
     );
 }
@@ -2943,11 +2995,11 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
     let range_version = if cfg!(feature = "designb-v3") {
-        0xac
+        0xb8
     } else if cfg!(feature = "canon-tiers") {
-        0x89
+        0xbb
     } else {
-        0x88
+        0xba
     };
     assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_version);
     assert_eq!(CLUSTER_LAST_FILE_VERSION, 0x81);
@@ -3113,7 +3165,6 @@ fn three_leaves_refuse_a_tamper_in_the_last() {
         tampers.push((layout.id(half), 0, "id"));
     }
     tampers.push((layout.sum(), 0, "bus"));
-    tampers.push((layout.out_half(0), 0, "out"));
     for (index, lane, check) in tampers {
         let mut tampered = words.clone();
         tampered[2][index][lane] += FE::from(1u64);
@@ -3638,10 +3689,9 @@ mod tcp {
         let every = |word: usize| cuts.iter().all(|&cut| cut == word);
         let windows = if every(AUTO[0]) {
             "auto".to_string()
-        } else if every(STAGED[0]) {
-            let weights = STAGED_WEIGHTS
-                .with(|w| w.borrow().clone())
-                .expect("staged weights set");
+        } else if every(STAGED[0])
+            && let Some(weights) = STAGED_WEIGHTS.with(|w| w.borrow().clone())
+        {
             let file = std::env::temp_dir().join(format!(
                 "lv-cut-weights-{}-{}",
                 std::process::id(),
@@ -3652,6 +3702,8 @@ mod tcp {
             ));
             fs::write(&file, weights.to_text()).unwrap();
             format!("staged\ncut-weights {}", file.display())
+        } else if every(STAGED[0]) {
+            "staged".to_string()
         } else {
             cuts.iter()
                 .map(usize::to_string)
@@ -4081,8 +4133,8 @@ mod tcp {
 
     /// One worker under `windows auto` ([`proof_of`]).
     const AUTO: &[usize] = &[usize::MAX];
-    /// `windows staged`, its weights [`STAGED_WEIGHTS`] in a file both
-    /// processes' topologies name.
+    /// `windows staged`: the built-in weights, or [`STAGED_WEIGHTS`] when set,
+    /// in a file both processes' topologies name.
     const STAGED: &[usize] = &[usize::MAX - 1];
 
     thread_local! {
@@ -4183,8 +4235,9 @@ mod tcp {
     /// below n = 1 takes a window); every worker's range stops at the halt and
     /// owns nothing, the coordinator's starts at the halting window before
     /// its own cut and labels its groups as leaf 0 from the placed cuts. The
-    /// attempt itself proves the block (no fallback in the topology): one
-    /// leaf, the one-process reference's file at those cuts, byte for byte,
+    /// attempt ends without an error (no fallback in the topology) and the
+    /// block is proved as one range: the file of the one-process reference at
+    /// those cuts and of the driver the one-card command calls, byte for byte,
     /// and the public verifier accepts it.
     #[test]
     #[ignore = "three prover processes and the serial range reference"]
@@ -4201,6 +4254,24 @@ mod tcp {
         wide.max_rows.cpu = 512;
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = executor::elf::Elf::load(&elf).unwrap();
+        // As `prove_blake3_block_compression`, under this test's windows.
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let one_card = levels::prove_block_levels_routed(
+            elf.as_slice().into(),
+            &[],
+            &crate::lfm::proof::block_base_options_under(&format.zf),
+            &format,
+            &wide,
+            PROFILE.stop(),
+            true,
+            true,
+            false,
+            PROFILE.last(),
+            true,
+        )
+        .unwrap();
+        crate::lfm::designb_host::join_v3_checks().unwrap();
+        let one_card = compression_file(&one_card, PROFILE).unwrap();
         for workers in [1, 2] {
             for staged in [false, true] {
                 let case = format!("{workers} workers, staged {staged}");
@@ -4215,17 +4286,12 @@ mod tcp {
                     rule_cuts(&program, &[], 1 << 8, workers, &rule, &Stop::UNBOUNDED).unwrap();
                 assert_eq!(cuts, (1..=workers).collect::<Vec<_>>(), "{case}");
                 let words = vec![if staged { STAGED[0] } else { AUTO[0] }; workers];
-                if staged {
-                    STAGED_WEIGHTS.with(|w| {
-                        *w.borrow_mut() = Some(crate::block_whir::cluster::cut::Staged::fitted())
-                    });
-                }
-                let actual = proof_of("test_commit_split", &wide, &words, None, false);
-                STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
-                let actual = actual.unwrap_or_else(|error| panic!("{case}: {error}"));
+                let actual = proof_of("test_commit_split", &wide, &words, None, false)
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
                 let groups = actual.statement.groups.len();
                 let map = shipped_map(&actual.file, groups);
                 assert!(map.is_none(), "{case}: one leaf, no map");
+                assert_eq!(actual.file, one_card, "{case}: the one-card file");
                 let expected =
                     prove_range_compression_reference(&elf, &[], &wide, &cuts, PROFILE).unwrap();
                 assert_eq!(actual.file, expected.file, "{case}");

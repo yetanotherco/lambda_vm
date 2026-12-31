@@ -63,6 +63,48 @@ pub mod lfm;
 pub fn chains_verified() -> usize {
     multilinear::whir_chain::CHAINS_VERIFIED.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// The level-1 bodies that verifies of this process derived themselves because no release file holds
+/// them: a count over all verifies since the process began, so one verify's is the difference across it,
+/// with no other verify running. A body that an earlier verify derived and the process kept is counted
+/// again by each proof that needs it. A refused proof counts too if level 1 was derived; the `cli` prints
+/// the count of a proof that verifies, and for a refused one only the log line `DBV LOCAL BODIES` tells.
+///
+/// Under a ROM that holds any body it is 0 for a block of the forms the ROM was made for. One above 0 on
+/// every block means that this build derives other bodies than the release's, or that the ROM is not
+/// this program's.
+pub fn bodies_derived() -> usize {
+    BODIES_DERIVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// See [`bodies_derived`].
+pub(crate) static BODIES_DERIVED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// The K / C groups and piece-holding groups of level 1 that this process's verifies found not to fit what
+/// the pinned bundle holds for them, over all verifies since the process began. Each was found by the walk
+/// itself, or by a second pass ([`second_passes`]), and the group's own run was used in its place; the log
+/// line `DBV REPLAY MISFIT` names the group, both keys and what differed. One above 0 means
+/// that the release holds a record that does not stand for what its key says: report it. One verify's is
+/// the difference across it, with no other verify running.
+pub fn replay_misfits() -> usize {
+    REPLAY_MISFITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) static REPLAY_MISFITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// The second passes this process's verifies made: files whose last proof was refused after a first pass
+/// that took recorded groups by key alone. A wrong proof has one too, and is refused by it again.
+pub fn second_passes() -> usize {
+    SECOND_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// The files this process's verifies refused in a first pass that had taken recorded groups by key alone,
+/// wherever the refusal came from. Most are wrong files. A recorded group that does not fit its record gives
+/// such a refusal too, and only the last proof's has a second pass that tells the two apart; for the others
+/// the log line `DBV BY KEY` says how to.
+pub fn refused_after_records() -> usize {
+    REFUSED_AFTER_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) static REFUSED_AFTER_RECORDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static SECOND_PASSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 pub mod multilinear_prove;
 mod paged_mem;
 pub use stark::profile_markers;
@@ -627,7 +669,7 @@ thread_local! {
 thread_local! {
     /// Test only: on this thread, every HALT AIR the frame builds is the shifted variant
     /// ([`crate::table_airs::create_shifted_halt_air`]): a concrete shifted AIR for the route-2
-    /// admission tests (`l1_phase_c::check_no_shift`).
+    /// admission tests (`l1_kind_rules::check_no_shift`).
     pub(crate) static SHIFTED_HALT_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }

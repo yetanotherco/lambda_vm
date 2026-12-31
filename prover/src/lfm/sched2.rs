@@ -20,7 +20,9 @@
 //! * Check: the expanded per-leaf list equals v1's leaf for leaf; the columns evaluated from it
 //!   equal the real program's at a random point; five faults refused.
 
-#![allow(dead_code, clippy::type_complexity, clippy::too_many_arguments)]
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+// Without `canon-tiers` only the tests compile this module, and not the release verifier's path.
+#![cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,7 +64,7 @@ pub(crate) mod prec;
 #[path = "sched2_stamp.rs"]
 pub(crate) mod stamp;
 
-/// Layout v3 ([`super::last_level::LAST_FILE_VERSION_DESIGNB_V3`]; 45 for design W): a K / C group's
+/// Layout v3 ([`super::last_level::LAST_FILE_VERSION_DESIGNB_V3`]; 57 for design W): a K / C group's
 /// closed items, from its release macro record.
 #[path = "sched2_kcclose.rs"]
 pub(crate) mod kcclose;
@@ -101,8 +103,10 @@ enum Rc {
 pub(crate) struct GroupRec {
     /// The leaves as affine runs ([`Run`]), in order.
     runs: Vec<Run>,
-    /// The literal lanes (the `Rc::Slot` words), in expansion order; empty when they come from
-    /// the instance's own run (a value capture).
+    /// The literal lanes (the `Rc::Slot` words), in expansion order; empty when the group holds them:
+    /// from the instance's own run (a value capture, [`GroupPart::cap`]), or taken out of a walk's
+    /// emitted record so that equal groups share it ([`GroupPart::lanes`]). A walked group's lanes are
+    /// read through [`GroupPart::slots`].
     slots: Vec<u64>,
     addrs: u64,
     b3: u64,
@@ -113,40 +117,22 @@ pub(crate) struct GroupRec {
     unread: Vec<u64>,
     /// Every front cell the group reads (recipes), for the front's one-output selects.
     front_reads: Vec<Rc>,
-    /// The group's commit label at recording.
+    /// The group's commit label at recording, in a learning walk; 0 in a record that a walk's equal
+    /// groups may share, whose label is each group's own ([`Args::label`]).
     label: u64,
     /// No second recording with another label: a hit needs this label.
     label_fixed: bool,
     /// Change L: the recording's structural stream digest ([`hook::StreamDigest`]; zeros: none,
     /// never captured). A stripped run takes the record only when its own stream has this digest.
     stream: KeyDigest,
-    /// [`GroupRec::slot_words`], counted at its first use: a record's runs never change once it
-    /// is made (they are set once, before any use, in [`record_group`]).
-    slot_words: SlotWords,
 }
 
 /// The stream digest of a record that has none.
 const NO_STREAM: KeyDigest = [0; MACRO_DIGEST];
 
-/// A count made at its first use, kept beside the record. Records compare (and print) without it.
-#[derive(Clone, Default)]
-pub(crate) struct SlotWords(std::sync::OnceLock<usize>);
-
-impl PartialEq for SlotWords {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl std::fmt::Debug for SlotWords {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("..")
-    }
-}
-
 /// A run of leaves of one body whose words are affine in the repeat: leaf `q`'s word `w` is
 /// `base[w]` with its offset or value moved by `q·stride[w]` (an `Rc::Slot` word takes the
-/// record's next literal lane instead).
+/// group's next literal lane instead).
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub(crate) struct Run {
     body: u128,
@@ -186,16 +172,7 @@ fn rc_moved(r: &Rc, d: i64) -> Rc {
     }
 }
 
-/// The leaves (body, recipes) as runs, and the literal lanes in order.
-fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
-    let mut rb = RunsBuilder::default();
-    for (body, w) in leaves {
-        rb.push(*body, w);
-    }
-    (rb.runs, rb.slots)
-}
-
-/// [`runs_of`] one leaf at a time, a leaf's recipes borrowed: a vector is made only for a run
+/// The leaves (body, recipes) as runs, and the literal lanes in order, one leaf at a time, a leaf's recipes borrowed: a vector is made only for a run
 /// that starts (its recipes with each slot's placeholder, its strides).
 #[derive(Default)]
 struct RunsBuilder {
@@ -294,14 +271,10 @@ impl GroupRec {
 
     /// The literal lanes a replay takes (`Rc::Slot` words), whether stored or captured.
     fn slot_words(&self) -> usize {
-        *self.slot_words.0.get_or_init(|| {
-            self.runs
-                .iter()
-                .map(|r| {
-                    r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count()
-                })
-                .sum()
-        })
+        self.runs
+            .iter()
+            .map(|r| r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count())
+            .sum()
     }
 
     /// The record's digest, its label aside (the lean memo's first recording).
@@ -358,31 +331,85 @@ impl GroupRec {
         }
         h.fin()
     }
-
-    /// The record's heap bytes (its vectors' lengths).
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.runs
-            .iter()
-            .map(|r| 24 + r.base.len() * (std::mem::size_of::<Rc>() + 8))
-            .sum::<usize>()
-            + self.slots.len() * 8
-            + self.front_reads.len() * std::mem::size_of::<Rc>()
-            + (self.outputs.len() * 2 + self.unread.len()) * 8
-    }
 }
 
-/// The memo's heap bytes: (records, their bytes); a record held in two states counts once each.
-pub(crate) fn memo_bytes(memo: &HashMap<String, MemoState>) -> (usize, usize) {
-    let mut n = 0usize;
-    let mut b = 0usize;
-    for (k, v) in memo {
-        b += k.len();
-        if let MemoState::One(r) | MemoState::Confirmed(r) = v {
-            n += 1;
-            b += r.heap_bytes();
+/// One recording `norm` of `key`, made under the commit label `label`, in a lean memo: its digest alone at
+/// first, the record when a second one agrees, nothing once one differs. A release memo's record
+/// ([`Disk::Write`]) is also undone by a later one that differs: a key is written when all its recordings
+/// agree, so the order they come in decides nothing.
+fn recorded(
+    memo: &Memo,
+    disk: Disk<'_>,
+    key: &str,
+    mut norm: GroupRec,
+    label: u64,
+    instance: bool,
+    gst: &mut Stats,
+) -> Result<(), String> {
+    let d = norm.digest_wo_label();
+    let mut m = memo.lock().unwrap();
+    match m.remove(key) {
+        None => {
+            m.insert(key.to_string(), MemoState::Seen(d, label));
+            gst.recorded += 1;
+        }
+        Some(MemoState::Seen(d0, l0)) if d0 == d => {
+            norm.label_fixed = !instance && l0 == label;
+            match disk {
+                #[cfg(test)]
+                Disk::Write(store) => {
+                    store.append(key, &norm).map_err(|e| e.to_string())?;
+                    m.insert(key.to_string(), MemoState::Stored(d));
+                }
+                _ => {
+                    m.insert(key.to_string(), MemoState::Confirmed(Arc::new(norm)));
+                }
+            }
+            gst.confirmed_now += 1;
+        }
+        #[cfg(test)]
+        Some(MemoState::Stored(d0)) => {
+            let state = if d0 == d {
+                MemoState::Stored(d0)
+            } else {
+                if let Disk::Write(store) = disk {
+                    store.forget(key);
+                }
+                gst.inconsistent += 1;
+                MemoState::Inconsistent
+            };
+            m.insert(key.to_string(), state);
+        }
+        Some(MemoState::Confirmed(c)) => {
+            let c = if c.label_fixed && c.label != label && c.digest_wo_label() == d {
+                let mut n = (*c).clone();
+                n.label_fixed = false;
+                Arc::new(n)
+            } else {
+                c
+            };
+            m.insert(key.to_string(), MemoState::Confirmed(c));
+        }
+        Some(prev) => {
+            #[cfg(test)]
+            if let MemoState::Seen(_, l0) = &prev
+                && std::env::var("S2_SPLITS").is_ok_and(|v| v == "1")
+            {
+                println!(
+                    "S2M SPLIT {} labels {l0:x} {:x} runs {} addrs {} | {}",
+                    macro_key_class(key).unwrap_or('?'),
+                    label,
+                    norm.runs.len(),
+                    norm.addrs,
+                    key.split('|').next().unwrap_or("")
+                );
+            }
+            let _ = prev;
+            m.insert(key.to_string(), MemoState::Inconsistent);
+            gst.inconsistent += 1;
         }
     }
-    (n, b)
+    Ok(())
 }
 
 /// The confirmed record of `a` and `b` (one key, two recordings): equal structure and words;
@@ -417,82 +444,21 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
 pub(crate) enum MemoState {
     /// A lean memo's first recording: its digest (label aside) and label, nothing held.
     Seen(u128, u64),
-    /// A confirmed record written to the release memo file ([`Disk::Write`]): its digest (label
-    /// aside), nothing held. A later recording that differs takes it out again
-    /// ([`MemoStore::forget`]), so what a sweep keeps does not follow the order it ran in.
+    /// A confirmed record written to the release memo file ([`Disk::Write`]): its digest alone.
+    #[cfg(test)]
     Stored(u128),
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
     Inconsistent,
 }
 
-/// What one more recording of a key did to a lean memo ([`lean_record`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lean {
-    /// The key's first recording: nothing is kept but its digest.
-    First,
-    /// It agrees with the first: the record is confirmed (and written, under [`Disk::Write`]).
-    Confirmed,
-    /// The key was confirmed already, or had disagreed already.
-    Same,
-    /// It differs from the ones before: the key has no record, whatever comes later.
-    Differs,
-}
-
-/// ★ One recording `rec` of the key `key` in a lean memo (the release sweep's): a key's record is
-/// kept only if all of its recordings agree (their digests, the label aside) and there are two or
-/// more. A key whose recordings disagree is dropped: its record, if written, leaves the index, and
-/// no later recording brings it back. It is no error: a block's group of that key is emitted in
-/// full. So what a sweep keeps does not depend on the order its statements ran in.
-fn lean_record(
-    m: &mut HashMap<String, MemoState>,
-    disk: Disk<'_>,
-    key: &str,
-    mut rec: GroupRec,
-    instance: bool,
-) -> Result<Lean, String> {
-    let (d, label) = (rec.digest_wo_label(), rec.label);
-    let (state, did) = match m.remove(key) {
-        None => (MemoState::Seen(d, label), Lean::First),
-        Some(MemoState::Seen(d0, l0)) if d0 == d => {
-            rec.label_fixed = !instance && l0 == label;
-            let state = match disk {
-                Disk::Write(store) => {
-                    store.append(key, &rec).map_err(|e| e.to_string())?;
-                    MemoState::Stored(d)
-                }
-                _ => MemoState::Confirmed(Arc::new(rec)),
-            };
-            (state, Lean::Confirmed)
-        }
-        Some(MemoState::Stored(d0)) if d0 == d => (MemoState::Stored(d), Lean::Same),
-        Some(MemoState::Confirmed(c)) if c.digest_wo_label() == d => {
-            let c = if c.label_fixed && c.label != label {
-                let mut n = (*c).clone();
-                n.label_fixed = false;
-                Arc::new(n)
-            } else {
-                c
-            };
-            (MemoState::Confirmed(c), Lean::Same)
-        }
-        Some(MemoState::Inconsistent) => (MemoState::Inconsistent, Lean::Same),
-        Some(prev) => {
-            if let (MemoState::Stored(_), Disk::Write(store)) = (&prev, disk) {
-                store.forget(key);
-            }
-            (MemoState::Inconsistent, Lean::Differs)
-        }
-    };
-    m.insert(key.to_string(), state);
-    Ok(did)
-}
-
 /// The macro memo: shape projection -> state. Persists across blocks (the release ROM's stand-in).
 pub(crate) type Memo = Mutex<HashMap<String, MemoState>>;
 /// Structural leaf digest -> the leaves met under it: each one's whole structural stream and its
 /// v1 body (id, first value word). A hit needs the stream equal: the digest only finds the bucket.
-pub(crate) type DMap = Mutex<IdMap<u128, Vec<ShapeEntry>>>;
+pub(crate) type DMap = Mutex<Shapes>;
+/// A [`DMap`]'s buckets.
+pub(crate) type Shapes = IdMap<u128, Vec<ShapeEntry>>;
 /// One leaf structure of a [`DMap`] bucket: its stream ([`Sh`]) and its body (id, first value word).
 pub(crate) type ShapeEntry = (Arc<[u64]>, (u128, u32));
 
@@ -505,14 +471,6 @@ pub(crate) struct Flat {
 }
 
 impl Flat {
-    fn push(&mut self, body: u128, words: &[u64]) {
-        if self.off.is_empty() {
-            self.off.push(0);
-        }
-        self.bodies.push(body);
-        self.words.extend_from_slice(words);
-        self.off.push(self.words.len() as u32);
-    }
     fn len(&self) -> usize {
         self.bodies.len()
     }
@@ -980,12 +938,6 @@ fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<
     rel.h.digest()
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tests: every leaf's structural digest forced to this value (a forced collision).
-    static FORCE_DIGEST: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
-}
-
 /// The body of a leaf whose structural digest is `dg` and whose stream is `stream`: from this
 /// part's cache, else the process's, else `make` (derive), cached in both. A cached leaf is
 /// taken only if its whole stream equals `stream`.
@@ -1198,88 +1150,6 @@ fn cut_raw(
     Ok(out)
 }
 
-/// [`cut_raw`] as a tree of the scopes (the form it had; tests compare the two).
-#[cfg(test)]
-fn cut_raw_tree(
-    n_instrs: usize,
-    marks: &[(usize, &'static str, bool)],
-) -> Result<Vec<(usize, usize, &'static str, bool)>, String> {
-    struct Node {
-        lo: usize,
-        hi: usize,
-        label: &'static str,
-        kids: Vec<usize>,
-    }
-    let mut nodes = vec![Node {
-        lo: 0,
-        hi: n_instrs,
-        label: "root",
-        kids: Vec::new(),
-    }];
-    let mut stack = vec![0usize];
-    for &(pos, label, enter) in marks {
-        if enter {
-            let id = nodes.len();
-            nodes.push(Node {
-                lo: pos,
-                hi: pos,
-                label,
-                kids: Vec::new(),
-            });
-            let parent = *stack.last().unwrap();
-            nodes[parent].kids.push(id);
-            stack.push(id);
-        } else {
-            let id = stack.pop().ok_or("unbalanced scopes")?;
-            nodes[id].hi = pos;
-        }
-    }
-    if stack.len() != 1 {
-        return Err("unclosed scopes".into());
-    }
-    let mut out = Vec::new();
-    let gap = |lo: usize,
-               hi: usize,
-               label: &'static str,
-               out: &mut Vec<(usize, usize, &'static str, bool)>| {
-        out.push((lo, hi, label, true));
-    };
-    // (node, next kid, where its own instructions resume)
-    let mut st: Vec<(usize, usize, usize)> = vec![(0, 0, 0)];
-    while let Some(top) = st.len().checked_sub(1) {
-        let (id, i, at) = st[top];
-        let n = &nodes[id];
-        if n.hi == n.lo {
-            st.pop();
-            continue;
-        }
-        if n.kids.is_empty() {
-            out.push((n.lo, n.hi, n.label, false));
-            st.pop();
-            continue;
-        }
-        if i < n.kids.len() {
-            let k = n.kids[i];
-            st[top].1 += 1;
-            let kn = &nodes[k];
-            if kn.hi == kn.lo {
-                continue;
-            }
-            if kn.lo > at {
-                gap(at, kn.lo, n.label, &mut out);
-            }
-            st[top].2 = kn.hi;
-            st.push((k, 0, kn.lo));
-        } else {
-            if n.hi > at {
-                gap(at, n.hi, n.label, &mut out);
-            }
-            st.pop();
-        }
-    }
-    Ok(out)
-}
-
 /// Shared state across blocks.
 pub(crate) struct Ctx<'a> {
     pub(crate) rom: &'a Rom,
@@ -1317,6 +1187,10 @@ pub(crate) enum KcWalk {
     /// collects, its shadow pass on the process maps.
     #[default]
     Off,
+    /// As [`Self::Off`], and the walk looks up no release file at all, not even whether one is named:
+    /// it leaves the process free to be bound to a package later ([`super::super::bound_files`]).
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    Apart,
     /// The default under a version-7 key: the record's structure and its recipes' lanes over the
     /// classifier's plan values, nothing emitted; a group without a record takes capture.
     #[cfg(feature = "parallel")]
@@ -1325,9 +1199,28 @@ pub(crate) enum KcWalk {
     /// and the replay must equal it, else the proof is refused.
     #[cfg(feature = "parallel")]
     Shadow(&'static super::super::kc_bundle::KcBundle),
+    /// A verify's second pass ([`walk_emitting_all`]): every group emitted, as under [`Self::Off`]. The bundle
+    /// gives the pieces' cuts, and with the release macros it says what the first pass took by key
+    /// alone, which each group's own emission is compared with ([`Misfit`]). Nothing here is used from
+    /// them in place of an emission.
+    #[cfg(feature = "parallel")]
+    Emitted(
+        &'static super::super::kc_bundle::KcBundle,
+        &'static MacroFile,
+    ),
 }
 
 impl KcWalk {
+    /// [`Self::Replay`]'s second pass under the release macros `file`; no other mode has one: what a
+    /// walk without a replayed record takes by key alone, no key pins.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn emitting_all(self, file: Option<&'static MacroFile>) -> Result<Self, String> {
+        match (self, file) {
+            (Self::Replay(b), Some(file)) => Ok(Self::Emitted(b, file)),
+            _ => Err("design B verify: a second pass of a walk that replays nothing".into()),
+        }
+    }
+
     /// The verifier walk's mode: a pinned bundle replays, or shadows under the gate's arm.
     #[cfg(feature = "parallel")]
     pub(crate) fn of(
@@ -1345,8 +1238,8 @@ impl KcWalk {
     #[cfg(feature = "parallel")]
     pub(crate) fn bundle(self) -> Option<&'static super::super::kc_bundle::KcBundle> {
         match self {
-            Self::Off => None,
-            Self::Replay(b) | Self::Shadow(b) => Some(b),
+            Self::Off | Self::Apart => None,
+            Self::Replay(b) | Self::Shadow(b) | Self::Emitted(b, _) => Some(b),
         }
     }
 }
@@ -1384,6 +1277,12 @@ pub(crate) struct Stats {
     calls: Vec<stamp::CallPart>,
     ports: Vec<u64>,
     whole: Option<GroupRec>,
+    /// An emitted group's own literal lanes ([`GroupPart::lanes`]).
+    lanes: Option<Vec<u64>>,
+    /// The groups that what the bundle holds for them does not fit, as far as this walk could tell.
+    pub(crate) misfits: Vec<Misfit>,
+    /// Emitted groups whose record is an earlier group's of their key ([`one_record`]).
+    pub(crate) shared: usize,
     pub(crate) stamped_leaves: usize,
     pub(crate) stamp_fallback: usize,
     /// Piece calls that ran their body (calls, instructions): of a key the release does not hold (or
@@ -1413,10 +1312,6 @@ pub(crate) struct Stats {
     pub(crate) kc_replayed: usize,
     /// The bundle record (by key digest) each replayed, or (shadow) equal, K / C group used.
     pub(crate) kc_hits: Vec<KeyDigest>,
-    /// Under the full check: the key of the release macro each group took (by capture or by the
-    /// K / C replay), for the release gate's tally
-    /// ([`super::super::kc_bundle::GateWalks::macros`]).
-    pub(crate) macro_hits: Vec<String>,
     /// Test census (`S2_STRIP_ALL=1`): this group's stripped run, ms, without its stream digest
     /// (the second, warm run), with it, with its encoding but no hash, with no instruction
     /// encoded; then the encoding's bytes, the instructions and the scope marks; per group in
@@ -1431,9 +1326,11 @@ pub(crate) struct Stats {
     /// did not fit (emitted).
     pub(crate) group_how: Vec<u8>,
     /// [`schedule`]'s plan derivation, ms.
+    #[cfg(test)]
     pub(crate) plan_ms: f64,
     /// [`schedule_plan`] after the walk: the flat schedule (entries, words) and the page layout, ms.
     pub(crate) flat_ms: f64,
+    #[cfg(test)]
     pub(crate) layout_ms: f64,
     /// The memo keys of the groups walked (in order, every program).
     pub(crate) keys: Vec<String>,
@@ -1450,6 +1347,7 @@ pub(crate) struct Stats {
     pub(crate) class_lines: Vec<String>,
     /// `S2_ENTRIES=1` in [`schedule_plan`]: the direct entries against the expanded leaves' runs
     /// (`None`: not compared; `Some(Err)`: the first difference).
+    #[cfg(test)]
     pub(crate) entries_cmp: Option<Result<(), String>>,
 }
 
@@ -1474,9 +1372,8 @@ fn derive_leaf(
     }
     let val0 = body.val0;
     // A body already held under `h` (the release ROM's on the verifier) is what every later step
-    // reads by `h`, and `h` is 128 bits: the held body must be the template derived here, in full
-    // (its rows and cells, which `h` hashes, and its widths, first value word and word count,
-    // which it does not), or a body that only shares the id would stand in for the leaf's.
+    // reads by `h`, and `h` is 128 bits: the held body must be the template derived here, in full,
+    // or a body that only shares the id would stand in for the leaf's.
     match rom.lock().unwrap().entry(h) {
         std::collections::hash_map::Entry::Occupied(held) => {
             if let Some(held) = held.get()
@@ -1670,9 +1567,7 @@ fn bodies_fused(
     if si != stamps.len() {
         return Err("a stamped call without its row".into());
     }
-    // Collected in instruction order, so mostly in runs that ascend: the stable sort merges runs
-    // (a number sorts the same either way).
-    unread.sort();
+    unread.sort_unstable();
     Ok((out, val0s, unread, n3, n2, splices))
 }
 
@@ -1732,11 +1627,14 @@ struct Args {
     hinted_end: u64,
 }
 
+/// Tests only: every run of a group with its pieces stamped fails after its emission.
 #[cfg(test)]
-thread_local! {
-    /// Segment census: the class of the group `record_group` records next.
-    static SEG_CLASS: std::cell::Cell<char> = const { std::cell::Cell::new('?') };
-}
+pub(crate) static FAIL_STAMPED_RUNS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Tests only: the next group that names a misfit fails after its own run.
+#[cfg(test)]
+pub(crate) static FAIL_A_NAMED_GROUP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// A missed group, emitted on `b` (just sealed) and recorded.
 fn record_group(
@@ -1782,9 +1680,15 @@ fn record_group(
     } else {
         None
     };
-    let outputs = r?;
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    // Sealed before an error leaves: a builder resumes only after a seal, and a stamped run that fails is
+    // followed by the group's full one.
     let piece = b.seal();
+    let outputs = r?;
+    #[cfg(test)]
+    if stamping && FAIL_STAMPED_RUNS.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("failed by a test".into());
+    }
     st.emit_ms += t_emit.elapsed().as_secs_f64() * 1e3;
     let t_post = Instant::now();
     let mut instrs = piece.instrs;
@@ -1933,9 +1837,7 @@ fn record_group(
     for c in stamps {
         c.unread_into(first, &mut unread);
     }
-    // The leaves' list (sorted) and each call's (sorted, at its anchor): the stable sort merges
-    // these runs where an unstable one sorts afresh (a number sorts the same either way).
-    unread.sort();
+    unread.sort_unstable();
     st.stamped += stamps.len() - hinted;
     st.stamped_leaves += stamped;
     st.v3_cut = v3_cut;
@@ -1955,7 +1857,6 @@ fn record_group(
         label: args.label,
         label_fixed: true,
         stream,
-        slot_words: SlotWords::default(),
     };
     let mut rb = RunsBuilder::default();
     let mut recipes: Vec<Rc> = Vec::new();
@@ -1970,9 +1871,14 @@ fn record_group(
     let port_addrs: &[u64] = v3_lib.as_ref().map_or(&[], |l| &l.stamp_ports);
     let mut next = splices.iter().peekable();
     // The stamped calls stay calls ([`stamp::CallPart`]), the record the leaves between them; the
-    // full check also makes the whole record, to compare with the full emission's.
+    // full check and a second pass also make the whole record, to compare with the full emission's.
     let infos = stamp::infos().unwrap_or(&[]);
-    let mut whole = (!stamps.is_empty() && items::full_check()).then(RunsBuilder::default);
+    #[cfg(feature = "parallel")]
+    let compared = matches!(ctx.kc, KcWalk::Emitted(..));
+    #[cfg(not(feature = "parallel"))]
+    let compared = false;
+    let mut whole =
+        (!stamps.is_empty() && (compared || items::full_check())).then(RunsBuilder::default);
     let mut calls: Vec<stamp::CallPart> = Vec::with_capacity(stamps.len() - hinted);
     let mut leaf = 0usize;
     for k in 0..=per.len() {
@@ -2055,11 +1961,9 @@ fn record_group(
         ));
     }
     (rec.runs, rec.slots) = (rb.runs, rb.slots);
-    rec.slot_words = SlotWords::default();
     st.whole = whole.map(|w| GroupRec {
         runs: w.runs,
         slots: w.slots,
-        slot_words: SlotWords::default(),
         ..rec.clone()
     });
     st.calls = calls;
@@ -2078,16 +1982,7 @@ fn record_group(
 /// out.
 fn expand_group(g: &GroupPart, front_end: u64, calls: bool, out: &mut Flat) {
     if g.calls.is_empty() || !calls {
-        expand(
-            &g.rec,
-            g.f,
-            g.b3,
-            g.b2,
-            &g.args,
-            front_end,
-            g.cap.as_deref(),
-            out,
-        );
+        expand(&g.rec, g.f, g.b3, g.b2, &g.args, front_end, g.slots(), out);
         return;
     }
     out.off.push(0);
@@ -2132,14 +2027,13 @@ fn expand(
     b2: u64,
     args: &Args,
     front_end: u64,
-    captured: Option<&[u64]>,
+    slots: &[u64],
     out: &mut Flat,
 ) {
     out.bodies.reserve(rec.leaves());
     if out.off.is_empty() {
         out.off.push(0);
     }
-    let slots = captured.unwrap_or(&rec.slots);
     let args = (&args.carried[..], &args.answers[..], args.label);
     expand_runs(&rec.runs, slots, &mut 0, (f, b3, b2), args, front_end, out);
 }
@@ -2182,32 +2076,23 @@ fn expand_runs(
     }
 }
 
-/// The release prologue's digest: the key suite's over a domain tag, the constant count, then each
-/// release constant's address and canonical lanes, in program order (the K / C key's pin of the
-/// prologue every pooled request resolves against).
-#[cfg(test)]
-pub(crate) fn prologue_digest(instrs: &[Instr]) -> KeyDigest {
-    let consts: Vec<(u64, [u64; 4])> = instrs
-        .iter()
-        .filter_map(|ins| match ins {
-            Instr::Const { out, value, .. } => {
-                Some((out.0, core::array::from_fn(|i| canon(&value[i]))))
-            }
-            _ => None,
-        })
-        .collect();
-    prologue_digest_of(&consts)
-}
-
 /// [`prologue_digest`] over the release constants as `(address, canonical lanes)`, in program
-/// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]).
+/// order (a closed pool by address: [`super::super::builder::LfmBuilder::closed_prologue`]): the
+/// LAYOUT of the prologue. Every constant's address, and the value of each word of the VM's list
+/// ([`super::super::l1_release::is_release_word`]); a program's prepared root is stated as a root at
+/// its address, without its value. No admitted body reads a root (`kc_shape::kc_admit`), so programs
+/// whose prologues are laid out alike share a key.
 #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) fn prologue_digest_of(consts: &[(u64, [u64; 4])]) -> KeyDigest {
     let mut h = crate::lfm::verifier_key::KeyHasher::new();
-    h.update(b"KCPROLOG");
+    h.update(b"KCPROLO2");
     h.update(&(consts.len() as u64).to_le_bytes());
     for (addr, value) in consts {
         h.update(&addr.to_le_bytes());
+        if !super::super::l1_release::is_release_word(value) {
+            h.update(&0u64.to_le_bytes());
+            continue;
+        }
         h.update(&(value.len() as u64).to_le_bytes());
         for v in value {
             h.update(&v.to_le_bytes());
@@ -2341,6 +2226,7 @@ fn kc_decoded_run(
 /// prologue's digest), and its literal lanes from the record's recipes over the classifier's plan
 /// values (the commit label, the fork index, the affine lanes). Nothing is emitted. `None`: not
 /// replayable (the classifier does not admit the group, or the bundle has no record for its key).
+/// Lanes that the record's recipes cannot give are an error of the record's own, apart from the replay's.
 #[cfg(feature = "parallel")]
 pub(crate) fn kc_replay(
     kc: KcWalk,
@@ -2371,17 +2257,48 @@ pub(crate) fn kc_replay(
     let Some(rec) = bundle.records.get(&d) else {
         return Ok(None);
     };
-    let lanes = rec.lanes_of(call.label, call.fork, &call.lanes)?;
+    let lanes = rec.lanes_of(call.label, call.fork, &call.lanes);
     Ok(Some((d, rec, lanes)))
 }
 
-/// A replayed K / C group: its key's digest, its record, its literal lanes.
+/// A replayed K / C group: its key's digest, its record, its literal lanes (or why the record's recipes
+/// do not give them).
 #[cfg(feature = "parallel")]
 pub(crate) type KcReplayed = (
     KeyDigest,
     &'static super::super::kc_bundle::KcRecord,
-    Vec<u64>,
+    Result<Vec<u64>, String>,
 );
+
+/// What the verifier's walk takes for a K / C group that has a release macro.
+#[cfg(feature = "parallel")]
+enum KcTaken {
+    /// The bundle record (its key's digest) with these literal lanes, nothing emitted.
+    Record(KeyDigest, Vec<u64>),
+    /// The group's own capture. With the record's key digest and what is wrong, when the bundle holds
+    /// a record that does not fit.
+    Capture(Option<(KeyDigest, String)>),
+    /// The capture, which this replay must equal, else the file is refused.
+    Held(KcReplayed),
+}
+
+/// ★ [`KcTaken`] of a replay `r` over the release macro `rec`. The record is taken when it gives its
+/// lanes and states the macro's structure. If not, the group's own capture is taken, the way of a group
+/// without a record, and the record is named; under the full check (`full`) it is held to the capture
+/// instead, which refuses it.
+#[cfg(feature = "parallel")]
+fn kc_taken(r: Option<KcReplayed>, rec: &GroupRec, full: bool) -> KcTaken {
+    let Some((d, kr, lanes)) = r else {
+        return KcTaken::Capture(None);
+    };
+    let what = match lanes {
+        Ok(lanes) if replays(kr, &lanes, rec) => return KcTaken::Record(d, lanes),
+        lanes if full => return KcTaken::Held((d, kr, lanes)),
+        Ok(_) => "its record states another structure than its release macro".to_string(),
+        Err(e) => e,
+    };
+    KcTaken::Capture(Some((d, what)))
+}
 
 /// The capture path's K / C shadow source: the walk's pinned bundle (the replay, which must
 /// equal capture), else the process maps while the release generation collects, else none.
@@ -2623,48 +2540,48 @@ fn capture_fits(
     Ok(())
 }
 
+/// `rec`, or the first record this walk made for `key` when the two are equal in every field: equal
+/// groups hold one record. An emitted group's literal lanes and its label are taken out first; both
+/// stay the group's. A key's later groups are compared with its first alone, so a statement costs one
+/// comparison a group whatever it holds; a record that differs stays the group's own. Whether it is an
+/// earlier group's.
+fn one_record<'k>(
+    firsts: &Mutex<HashMap<&'k str, Arc<GroupRec>>>,
+    key: &'k str,
+    rec: GroupRec,
+) -> (Arc<GroupRec>, bool) {
+    let rec = Arc::new(rec);
+    let first = {
+        let mut held = firsts.lock().unwrap();
+        Arc::clone(held.entry(key).or_insert_with(|| Arc::clone(&rec)))
+    };
+    if Arc::ptr_eq(&first, &rec) || *first != *rec {
+        return (rec, false);
+    }
+    (first, true)
+}
+
 enum GroupOut {
     /// The record, its arguments, whether it was a hit, the captured literal lanes.
     Rec(Arc<GroupRec>, Args, bool, Option<Vec<u64>>),
 }
 
-/// `schedule_of_v2`: the per-leaf schedule of `plan`'s closed block, front, groups, tail.
-pub(crate) fn schedule_of_v2(
-    ctx: &Ctx<'_>,
-    plan: &WhirBlockPlan,
-    workers: usize,
-    st: &mut Stats,
-) -> Result<Vec<Flat>, String> {
-    schedule_of_v2_of(ctx, plan, PartsOf::Closed, workers, st)
-}
-
-/// [`schedule_of_v2`] for the program `of` names: the closed block, or a two-card range leaf
-/// (its front, its groups, its tail: [`super::super::whir_block`]'s `emit_leaf_over`).
-pub(crate) fn schedule_of_v2_of(
-    ctx: &Ctx<'_>,
-    plan: &WhirBlockPlan,
-    of: PartsOf,
-    workers: usize,
-    st: &mut Stats,
-) -> Result<Vec<Flat>, String> {
-    let t_all = Instant::now();
-    let parts = walk_parts(ctx, plan, of, workers, st)?;
-    let flats = expand_parts(&parts, workers, st);
-    st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-    Ok(flats)
-}
-
 /// The release prologue's digest (its constants in address order, the instructions before the
 /// `release_end` mark at `release_pos`), the `|rel..` suffix of every group key: a record's reads of
-/// release constants are fixed addresses, valid only under the same prologue. Shared by the walk
-/// and the prover's layout v3 (which finds a K / C group's release macro by the same key).
+/// release constants are fixed addresses, valid only under the same layout of the prologue. As
+/// [`prologue_digest_of`], it holds every constant's address and the VM's words' values, and a
+/// program's root by its address alone: a record names a root by address, never by value, and every
+/// use of a record is held to the group's own structural stream. Shared by the walk and the prover's layout v3 (which finds a K / C group's release macro by the same key).
 pub(crate) fn release_rel(instrs: &[Instr], release_pos: usize) -> u128 {
     let mut h = Fh(0x7e1, release_pos as u64);
     for ins in &instrs[..release_pos] {
         if let Instr::Const { out, value, .. } = ins {
             h.u(out.0);
-            for v in value {
-                h.u(canon(v));
+            let word: [u64; 4] = core::array::from_fn(|i| canon(&value[i]));
+            let vm = super::super::l1_release::is_release_word(&word);
+            h.u(u64::from(vm));
+            if vm {
+                word.iter().for_each(|&x| h.u(x));
             }
         }
     }
@@ -2677,6 +2594,10 @@ pub(crate) struct GroupPart {
     rec: Arc<GroupRec>,
     args: Args,
     cap: Option<Vec<u64>>,
+    /// The literal lanes of a group this walk emitted, whose record is without them, so that equal
+    /// groups hold one ([`one_record`]). Apart from `cap`, which says that the record came from a
+    /// file: such a record's templates are never taken from the walk ([`local_bodies`]).
+    lanes: Option<Vec<u64>>,
     f: u64,
     b3: u64,
     b2: u64,
@@ -2707,7 +2628,8 @@ impl GroupPart {
 
     /// The literal lanes its `Slot` words take, in expansion order.
     fn slots(&self) -> &[u64] {
-        self.cap.as_deref().unwrap_or(&self.rec.slots)
+        let own = self.cap.as_deref().or(self.lanes.as_deref());
+        own.unwrap_or(&self.rec.slots)
     }
 }
 
@@ -2844,15 +2766,17 @@ fn walk_parts(
     // Layout v3: each F / W / P group's cut is collected from its own full
     // emission under the pinned release's cut library ([`pcut::live_cut`]); such a group always
     // takes the full emission below. None: no release pinned, or order 2.
-    let v3_lib = if super::L1_ORDER_VERSION == 3 {
+    let v3_lib = if super::L1_ORDER_VERSION == 3 && !matches!(ctx.kc, KcWalk::Apart) {
         super::super::kc_bundle::release_pieces()?
     } else {
         None
     };
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Result<(GroupOut, Stats, f64), String>>>> =
+    let results: Mutex<Vec<Option<Walked<GroupOut>>>> =
         Mutex::new((0..groups.len()).map(|_| None).collect());
     let absolute_ref = &absolute;
+    // Each key's first emitted record ([`one_record`]).
+    let firsts: Mutex<HashMap<&str, Arc<GroupRec>>> = Default::default();
     std::thread::scope(|sc| {
         for _ in 0..workers.min(groups.len()).max(1) {
             sc.spawn(|| {
@@ -2862,7 +2786,7 @@ fn walk_parts(
                 let front = match plan.s2_emit_front_of(of, &mut b, &mut at) {
                     Ok(f) => f,
                     Err(e) => {
-                        results.lock().unwrap()[0] = Some(Err(e));
+                        results.lock().unwrap()[0] = Some((Err(e), Stats::default(), 0.0));
                         return;
                     }
                 };
@@ -2992,6 +2916,7 @@ fn walk_parts(
                             Some(MemoState::Confirmed(rec)) => Some(rec.clone()),
                             _ => None,
                         };
+                        #[cfg(test)]
                         if confirmed.is_none()
                             && let Disk::Read(ix) = ctx.disk
                             && let Some(r) = ix.read(key)
@@ -3013,8 +2938,8 @@ fn walk_parts(
                         // ★ The K / C replay (the default under a pinned bundle, review
                         // R-KCREPLAY-RO): an admitted K / C group whose key has a record takes
                         // the record's lanes over its own plan values, nothing emitted, when the
-                        // record's structure is the release macro's; else it takes capture below
-                        // (and, holding a record, the replay must equal capture there).
+                        // record's structure is the release macro's; else it takes capture below,
+                        // its record named ([`kc_taken`]).
                         #[cfg(feature = "parallel")]
                         let mut replayed = None;
                         #[cfg(feature = "parallel")]
@@ -3034,23 +2959,34 @@ fn walk_parts(
                                     p
                                 }
                             };
-                            let r = kc_replay(ctx.kc, plan, &front, g, &b, &prologue)?;
-                            if let Some((d, kr, lanes)) = &r
-                                && kr.stream == rec.stream
-                                && kr.addrs == rec.addrs
-                                && kr.outputs == rec.outputs
-                                && lanes.len() == rec.slot_words()
-                            {
-                                gst.captured += 1;
-                                gst.kc_replayed += 1;
-                                gst.kc_hits.push(*d);
-                                if items::full_check() {
-                                    gst.macro_hits.push(key.clone());
+                            let r = kc_replay(ctx.kc, plan, &front, g, &b, &prologue)
+                                .map_err(|e| {
+                                    format!(
+                                        "design B verify: K / C replay: group {g} (class {}, key \
+                                         {}): {e}: refused",
+                                        classes_of[i],
+                                        &blake3::hash(key.as_bytes()).to_hex()[..16]
+                                    )
+                                })?;
+                            replayed = Some(match kc_taken(r, &rec, items::full_check()) {
+                                KcTaken::Record(d, lanes) => {
+                                    gst.captured += 1;
+                                    gst.kc_replayed += 1;
+                                    gst.kc_hits.push(d);
+                                    return Ok(GroupOut::Rec(rec, args, true, Some(lanes)));
                                 }
-                                let lanes = lanes.clone();
-                                return Ok(GroupOut::Rec(rec, args, true, Some(lanes)));
-                            }
-                            replayed = Some(r);
+                                KcTaken::Held(r) => Some(r),
+                                KcTaken::Capture(wrong) => {
+                                    gst.misfits.extend(wrong.map(|(d, what)| Misfit {
+                                        group: g,
+                                        class: classes_of[i],
+                                        key: *blake3::hash(key.as_bytes()).as_bytes(),
+                                        record: Some(short_name(&d)),
+                                        what,
+                                    }));
+                                    None
+                                }
+                            });
                         }
                         if instance
                             && kc_admitted
@@ -3093,14 +3029,12 @@ fn walk_parts(
                             match capture_fits(&rec, addrs, &outs, cap.len(), stream.as_ref()) {
                                 Ok(()) => {
                                     gst.captured += 1;
-                                    if items::full_check() {
-                                        gst.macro_hits.push(key.clone());
-                                    }
-                                    // kcsound stage 3: under a pinned bundle (the shadow arm, or
-                                    // a replay that fell back here) the bundle's replay must
-                                    // reproduce capture when the key has a record, else the
-                                    // proof is refused; while the release generation collects,
-                                    // the decoded arm, then the record.
+                                    // kcsound stage 3: under the shadow arm or the full check the
+                                    // pinned bundle's replay must reproduce capture when the key
+                                    // has a record, else the proof is refused (a verify's own walk
+                                    // named such a record above and has none here); while the
+                                    // release generation collects, the decoded arm, then the
+                                    // record.
                                     #[cfg(feature = "parallel")]
                                     if let Some(src) = walk_kc_source(ctx.kc)
                                         && matches!(classes_of.get(i).copied(), Some('K' | 'C'))
@@ -3138,6 +3072,7 @@ fn walk_parts(
                                                 };
                                                 match r {
                                                     Some((d, r, lanes)) => {
+                                                        let lanes = lanes.map_err(refuse)?;
                                                         kc_replay_fits(r, &lanes, captured)
                                                             .map_err(refuse)?;
                                                         gst.kc_hits.push(d);
@@ -3231,16 +3166,52 @@ fn walk_parts(
                             )
                         };
                         // A group whose reads of a stamped call's selects are not the recorded
-                        // ones is emitted in full.
+                        // ones is emitted in full. So is one whose stamped run fails in another
+                        // way: a fault that is the group's own fails its emission too. Such a group
+                        // is named; under the full check it is refused.
                         let stamping =
                             v3_collect.is_some() && !ctx.learn && ctx.capture && stamp::infos().is_some();
-                        let rec = match run(stamping, &mut gst) {
+                        let mut rec = match run(stamping, &mut gst) {
                             Err(e) if e == stamp::SELECTS => {
                                 gst.stamp_fallback += 1;
                                 run(false, &mut gst)?
                             }
+                            Err(e) if stamping && !items::full_check() => {
+                                // Nothing the failed run counted is this group's.
+                                gst = Stats {
+                                    stamp_fallback: 1,
+                                    ..Stats::default()
+                                };
+                                let rec = run(false, &mut gst)?;
+                                gst.misfits.push(Misfit {
+                                    group: g,
+                                    class: classes_of.get(i).copied().unwrap_or('?'),
+                                    key: *blake3::hash(key.as_bytes()).as_bytes(),
+                                    record: None,
+                                    what: format!("its run with the pieces stamped fails: {e}"),
+                                });
+                                rec
+                            }
                             r => r?,
                         };
+                        // A second pass: the group is its emission above; what the first pass took
+                        // for it by key alone is made again and compared, never used.
+                        #[cfg(feature = "parallel")]
+                        let mut misfit = None;
+                        #[cfg(feature = "parallel")]
+                        if matches!(ctx.kc, KcWalk::Emitted(..))
+                            && v3_collect.is_some()
+                            && stamp::infos().is_some()
+                        {
+                            let mut other = Stats::default();
+                            misfit = match run(true, &mut other) {
+                                Ok(_) => {
+                                    stamped_misfit(&other, &gst.v3_cut, &rec, &args, front_end)
+                                }
+                                // The first pass emitted this group in full too, and named it.
+                                Err(_) => None,
+                            };
+                        }
                         // The full check (tests, gates, `DBV_CROSS=1`): the group emitted in full
                         // gives the stamped record and cut.
                         if let Some(whole) = gst.whole.take() {
@@ -3260,10 +3231,38 @@ fn walk_parts(
                             gst.v3_cut = cut;
                             gst.stamp_checked += 1;
                         }
-                        let rec = Arc::new(rec);
+                        #[cfg(feature = "parallel")]
+                        if let KcWalk::Emitted(_, file) = ctx.kc {
+                            let class = classes_of.get(i).copied().unwrap_or('?');
+                            if matches!(class, 'K' | 'C') {
+                                misfit = replay_misfit(
+                                    (ctx.kc, file, key.as_str()),
+                                    plan,
+                                    &front,
+                                    (g, class),
+                                    &b,
+                                    &mut kc_prologue,
+                                    &rec,
+                                    &args,
+                                    front_end,
+                                );
+                            }
+                            gst.misfits.extend(misfit.map(|(record, what)| Misfit {
+                                group: g,
+                                class,
+                                key: *blake3::hash(key.as_bytes()).as_bytes(),
+                                record,
+                                what,
+                            }));
+                        }
                         if !ctx.learn {
+                            gst.lanes = Some(std::mem::take(&mut rec.slots));
+                            rec.label = 0;
+                            let (rec, again) = one_record(&firsts, key, rec);
+                            gst.shared = usize::from(again);
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
+                        let rec = Arc::new(rec);
                         if ctx.lean {
                             let mut norm = (*rec).clone();
                             // A K, C or E group's stored macro is its structure only (its literal
@@ -3274,13 +3273,8 @@ fn walk_parts(
                             {
                                 norm.slots.clear();
                             }
-                            let mut m = ctx.memo.lock().unwrap();
-                            match lean_record(&mut m, ctx.disk, key, norm, instance)? {
-                                Lean::First => gst.recorded += 1,
-                                Lean::Confirmed => gst.confirmed_now += 1,
-                                Lean::Same => {}
-                                Lean::Differs => gst.inconsistent += 1,
-                            }
+                            let label = rec.label;
+                            recorded(ctx.memo, ctx.disk, key, norm, label, instance, &mut gst)?;
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
                         let mut m = ctx.memo.lock().unwrap();
@@ -3315,6 +3309,7 @@ fn walk_parts(
                                 m.insert(key.clone(), MemoState::Inconsistent);
                                 gst.inconsistent += 1;
                             }
+                            #[cfg(test)]
                             Some(MemoState::Stored(d)) => {
                                 m.insert(key.clone(), MemoState::Stored(d));
                             }
@@ -3332,18 +3327,19 @@ fn walk_parts(
                         }
                         Ok(GroupOut::Rec(rec, args, false, None))
                     })();
+                    #[cfg(test)]
+                    let r = r.and_then(|o| {
+                        let fails = !gst.misfits.is_empty()
+                            && FAIL_A_NAMED_GROUP.swap(false, Ordering::SeqCst);
+                        (!fails).then_some(o).ok_or("failed by a test".into())
+                    });
                     let ms = tg.elapsed().as_secs_f64() * 1e3 - gst.strip_total;
-                    results.lock().unwrap()[i] = Some(r.map(|o| (o, gst, ms)));
+                    results.lock().unwrap()[i] = Some((r, gst, ms));
                 }
             });
         }
     });
-    let results: Vec<(GroupOut, Stats, f64)> = results
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|r| r.unwrap_or_else(|| Err("a group without a result".into())))
-        .collect::<Result<_, _>>()?;
+    let results = groups_walked(results.into_inner().unwrap(), st)?;
     st.groups_ms = t.elapsed().as_secs_f64() * 1e3;
     let classes = classes_of;
     // True bases.
@@ -3379,12 +3375,9 @@ fn walk_parts(
         st.kc_ineligible += gst.kc_ineligible;
         st.kc_shadow_equal += gst.kc_shadow_equal;
         st.kc_shadow_uncovered += gst.kc_shadow_uncovered;
-        st.kc_replayed += gst.kc_replayed;
         st.kc_hits.extend(gst.kc_hits.iter().copied());
-        st.macro_hits.extend(gst.macro_hits.iter().cloned());
+        st.shared += gst.shared;
         st.v3_calls += gst.v3_calls;
-        st.stamped += gst.stamped;
-        st.stamped_leaves += gst.stamped_leaves;
         st.stamp_fallback += gst.stamp_fallback;
         for (a, b) in [
             (&mut st.ran_missed, gst.ran_missed),
@@ -3510,6 +3503,7 @@ fn walk_parts(
                 rec,
                 args,
                 cap,
+                lanes: gst.lanes,
                 f,
                 b3,
                 b2,
@@ -3589,10 +3583,9 @@ impl Pieces {
 
 /// Run `run`'s words resolved at the group's true bases as one affine piece (`base`, `stride`),
 /// when every recipe resolves affinely and exactly: `Own` / `B3` / `B2` / `Val` / `FrontEnd`
-/// with their strides, `Carried` / `Answer` / `Aff` with stride 0. `false` otherwise: a literal
-/// lane, a strided argument cell, or a word outside `[0, 2^64)`; part of the lists may then have
-/// been pushed, which the caller ignores (the next call clears them), and the run's leaves are
-/// taken one by one ([`leaf_words`]).
+/// with their strides, `Carried` / `Answer` / `Aff` with stride 0. `false` (nothing pushed)
+/// otherwise: a literal lane, a strided argument cell, or a word outside `[0, 2^64)`; the run's
+/// leaves are then taken one by one ([`leaf_words`]).
 fn resolve_run(
     run: &Run,
     g: &GroupPart,
@@ -3992,64 +3985,69 @@ fn class_line(parts: &WalkParts, entries: &[Entry], st: &Stats) -> String {
         .join(" | ")
 }
 
-/// What the verifier cut before: every leaf expanded, then [`super::affine_runs`] of each part
-/// (the front, each group, the tail: version 2's unit edges). Returns the entries and the leaves.
-fn leaf_runs(flats: &[Flat]) -> (Vec<Entry>, usize) {
-    let mut out = Vec::new();
-    let mut leaves = 0usize;
-    for f in flats {
-        let per: Vec<(u128, &[u64])> = (0..f.len()).map(|k| (f.bodies[k], f.words_of(k))).collect();
-        let mut es = super::affine_runs(&per, |p| p.0, |p| p.1);
-        for e in &mut es {
-            e.first_seg += leaves;
-        }
-        out.extend(es);
-        leaves += per.len();
-    }
-    (out, leaves)
-}
-
-/// `a` and `b` entry for entry, or the first difference.
-fn entries_equal(a: &[Entry], b: &[Entry]) -> Result<(), String> {
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        if (x.body, x.first_seg, x.count, x.seg_stride)
-            != (y.body, y.first_seg, y.count, y.seg_stride)
-            || x.base != y.base
-            || x.stride != y.stride
-        {
-            return Err(format!(
-                "entry {i}: {:x} leaf {} x{} base {:?} stride {:?} | {:x} leaf {} x{} base {:?} \
-                 stride {:?}",
-                x.body,
-                x.first_seg,
-                x.count,
-                &x.base[..x.base.len().min(6)],
-                &x.stride[..x.stride.len().min(6)],
-                y.body,
-                y.first_seg,
-                y.count,
-                &y.base[..y.base.len().min(6)],
-                &y.stride[..y.stride.len().min(6)]
-            ));
-        }
-    }
-    if a.len() != b.len() {
-        return Err(format!("{} entries against {}", a.len(), b.len()));
-    }
-    Ok(())
-}
-
 /// The walk's level-1 schedule of one program as entries ([`entries_of_parts`]).
 pub(crate) struct EntryWalk {
     pub(crate) entries: Vec<Entry>,
     pub(crate) leaves: usize,
-    /// Template ids the release ROM lacks (closure misses), distinct, in id order.
+    /// Template ids neither the release ROM holds nor this walk may take from its own derivation
+    /// ([`local_bodies`]), distinct, in id order.
     pub(crate) missing: Vec<u128>,
+    /// The files' bodies with the ones this walk emitted that neither holds ([`local_bodies`]); `None`
+    /// when they hold every one.
+    pub(crate) local: Option<(RomMap, FactsMap)>,
     /// The units of page order version 2: each group's leaves (the non-empty ones).
     pub(crate) units: Vec<(usize, usize)>,
     /// The units as records at their interfaces ([`units::v2_of`]), when asked and no template
     /// is missing.
     pub(crate) v2: Option<units::V2>,
+}
+
+/// ★ The templates `lacking` in the shared ROM that this walk emitted: what neither file holds is taken
+/// from the walk. `rom` and `facts` are the shared ROM's bodies with those of the program's own file.
+///
+/// The walk derived a body for each template it emitted ([`derive_leaf`]): one that a file holds was
+/// compared with it in full, and one that no file holds is that derived body itself, which is what a
+/// file's copy stands for. So a block whose leaves have a form no file met is verified like any other.
+/// An id that a macro record or a piece template NAMES was not emitted there: it is never taken from the
+/// walk nor from the program's own file, whatever else derived it. It stays missing, and refused.
+///
+/// The ROM and the facts with the bodies taken (`None`: none was needed), and the ids still missing.
+/// The release gate counts the bodies taken and fails on one: a release's ROM is to hold them all.
+fn local_bodies(
+    held: &Rom,
+    parts: &WalkParts,
+    lacking: Vec<u128>,
+    (rom, facts): (&RomMap, &FactsMap),
+) -> (Option<(RomMap, FactsMap)>, Vec<u128>) {
+    if lacking.is_empty() {
+        return (None, lacking);
+    }
+    let mut named: IdMap<u128, ()> = IdMap::default();
+    for g in &parts.groups {
+        if g.cap.is_some() {
+            named.extend(g.rec.runs.iter().map(|r| (r.body, ())));
+        }
+        for c in &g.calls {
+            named.extend(c.info.rec.runs.iter().map(|r| (r.body, ())));
+        }
+    }
+    let held = held.lock().unwrap();
+    let mut with: Option<(RomMap, FactsMap)> = None;
+    let mut missing = Vec::new();
+    for h in lacking {
+        if named.contains_key(&h) {
+            missing.push(h);
+        } else if !rom.contains_key(&h) {
+            let Some(Some(body)) = held.get(&h) else {
+                missing.push(h);
+                continue;
+            };
+            let (rom, facts) = with.get_or_insert_with(|| (rom.clone(), facts.clone()));
+            facts.insert(h, super::verify::Facts::of(body));
+            rom.insert(h, Arc::clone(body));
+        }
+    }
+    (with, missing)
 }
 
 /// The units of page order version 2 of a walk: each group's leaves, the non-empty ones.
@@ -4078,21 +4076,235 @@ fn full_emission(
     workers: usize,
 ) -> Result<(WalkParts, String), String> {
     let closed = || kcclose::closed_lib().map(|l| l.map_or(0, |l| l.made().records));
+    let _alone = kcclose::full_walk_alone();
+    let before = closed()?;
+    let mut st = Stats::default();
+    let parts = walk_emitting_all(ctx, KcWalk::Off, plan, of, workers, &mut st)?;
+    let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
+    let taken = nothing_taken(&st, calls, closed()? - before)?;
+    Ok((parts, taken))
+}
+
+/// ★ The walk with every group's body run: of [`full_emission`] (`kc` off), and of a verify's second
+/// pass ([`KcWalk::Emitted`], which adds a comparison that only reports). It is refused if it took a
+/// macro record, a replay or a stamped piece call. The release gives it its ROM, which every emitted
+/// leaf's own derivation is compared with, its shape table and its pieces' cuts.
+fn walk_emitting_all(
+    ctx: &Ctx<'_>,
+    kc: KcWalk,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<WalkParts, String> {
     let memo: Memo = Mutex::new(HashMap::new());
     let full = Ctx {
         memo: &memo,
         disk: Disk::None,
         capture: false,
-        kc: KcWalk::Off,
+        kc,
         ..*ctx
     };
-    let _alone = kcclose::full_walk_alone();
-    let before = closed()?;
-    let mut st = Stats::default();
-    let parts = walk_parts(&full, plan, of, workers, &mut st)?;
+    let parts = walk_parts(&full, plan, of, workers, st)?;
     let calls = parts.groups.iter().map(|g| g.calls.len()).sum();
-    let taken = nothing_taken(&st, calls, closed()? - before)?;
-    Ok((parts, taken))
+    nothing_taken(st, calls, 0)?;
+    Ok(parts)
+}
+
+/// A group for which the pinned bundle's K / C record or its stamped piece templates are not what the group
+/// emits. Found by a second pass, which uses the emission, or by the first pass itself where it can tell
+/// ([`kc_taken`], a stamped run that fails); the group's own run is used then too.
+#[derive(Clone, Debug)]
+pub(crate) struct Misfit {
+    group: usize,
+    class: char,
+    /// The digest of the group's macro key.
+    key: [u8; 32],
+    /// The key digest ([`short_name`]) of the K / C record, or of the piece template that differs, when
+    /// one is named.
+    record: Option<String>,
+    what: String,
+}
+
+/// A digest's first eight bytes, as a log names it.
+fn short_name(digest: &[u8]) -> String {
+    super::super::kc_bundle::hex(&digest[..8])
+}
+
+impl std::fmt::Display for Misfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "group {} (class {}, macro key {}, {} key {}): {}",
+            self.group,
+            self.class,
+            short_name(&self.key),
+            if matches!(self.class, 'K' | 'C') {
+                "record"
+            } else {
+                "piece template"
+            },
+            self.record.as_deref().unwrap_or("not named"),
+            self.what
+        )
+    }
+}
+
+/// Where what a first pass took for a group (`taken`, its literal lanes `slots`) is not the group's
+/// emission `own`: the first leaf that differs, if one does, and what differs. Both are read at the same
+/// bases. What the release gate compares is compared here ([`stamp::same_record`]): the leaves with their
+/// literal words, the addresses and hash rows, the bus outputs, the selects left unread and the front's
+/// cells read, which decide the front's one-output selects.
+#[cfg(any(test, feature = "parallel"))]
+fn emission_difference(
+    taken: &GroupRec,
+    slots: &[u64],
+    own: &GroupRec,
+    args: &Args,
+    front_end: u64,
+) -> Option<(Option<usize>, String)> {
+    // Lanes short of the record's literal words cannot be expanded.
+    if slots.len() != taken.slot_words() {
+        let (n, m) = (slots.len(), taken.slot_words());
+        return Some((None, format!("{n} literal lanes for {m} literal words")));
+    }
+    let (mut x, mut y) = (Flat::default(), Flat::default());
+    // The same runs over the same lanes are the same leaves; other runs can be too.
+    if taken.runs != own.runs || slots != own.slots {
+        expand(taken, front_end, 0, 0, args, front_end, slots, &mut x);
+        expand(own, front_end, 0, 0, args, front_end, &own.slots, &mut y);
+    }
+    let n = x.len().min(y.len());
+    if let Some(k) = (0..n).find(|&k| x.bodies[k] != y.bodies[k] || x.words_of(k) != y.words_of(k))
+    {
+        let (a, b) = (x.words_of(k), y.words_of(k));
+        let what = match a.iter().zip(b).position(|(a, b)| a != b) {
+            _ if x.bodies[k] != y.bodies[k] => {
+                format!(
+                    "template {:032x}, emitted {:032x}",
+                    x.bodies[k], y.bodies[k]
+                )
+            }
+            Some(w) => format!("word {w} is {}, emitted {}", a[w], b[w]),
+            None => format!("{} words, emitted {}", a.len(), b.len()),
+        };
+        return Some((Some(k), format!("leaf {k} of {}: {what}", y.len())));
+    }
+    if x.len() != y.len() {
+        return Some((None, format!("{} leaves, emitted {}", x.len(), y.len())));
+    }
+    let sizes = |r: &GroupRec| (r.addrs, r.b3, r.b2);
+    if sizes(taken) != sizes(own) {
+        let (a, b) = (sizes(taken), sizes(own));
+        return Some((
+            None,
+            format!("addresses and hash rows {a:?}, emitted {b:?}"),
+        ));
+    }
+    if taken.outputs != own.outputs {
+        return Some((None, "other bus outputs".into()));
+    }
+    stamp::other_reads(taken, own).map(|what| (None, format!("other {what}")))
+}
+
+/// [`Misfit`]'s record and text for K / C group `g` of class `class`, emitted as `own`: `None` when the
+/// first pass did not take its record (it named one that does not fit its macro itself), or the replay is
+/// the emission. An error of the replay is reported as a difference, never as a refusal. `prologue`: the
+/// builder's, once made.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn replay_misfit(
+    (kc, file, key): (KcWalk, &MacroFile, &str),
+    plan: &WhirBlockPlan,
+    front: &super::super::whir_block::LeafFront,
+    (g, class): (usize, char),
+    b: &LfmBuilder,
+    prologue: &mut Option<KeyDigest>,
+    own: &GroupRec,
+    args: &Args,
+    front_end: u64,
+) -> Option<(Option<String>, String)> {
+    let mut replayed = || -> Result<Option<_>, String> {
+        let facts = plan.kc_facts(front, g, b, Some(class))?;
+        if super::super::kc_shape::kc_admit(&facts).is_err() {
+            return Ok(None);
+        }
+        let Some(rec) = file.get(key).transpose()? else {
+            return Ok(None);
+        };
+        let made = match *prologue {
+            Some(p) => p,
+            None => prologue_digest_of(&b.closed_prologue().ok_or("an open pool")?),
+        };
+        *prologue = Some(made);
+        let r = kc_replay(kc, plan, front, g, b, &made)?;
+        Ok(match kc_taken(r, &rec, false) {
+            KcTaken::Record(d, lanes) => Some((d, rec, lanes)),
+            KcTaken::Capture(_) | KcTaken::Held(_) => None,
+        })
+    };
+    match replayed() {
+        Err(e) => Some((None, e)),
+        Ok(None) => None,
+        Ok(Some((d, rec, lanes))) => {
+            emission_difference(&rec, &lanes, own, args, front_end)
+                .map(|(_, what)| (Some(short_name(&d)), what))
+        }
+    }
+}
+
+/// Whether a K / C group whose bundle record is `kr` and whose lanes from it are `lanes` takes them over
+/// its release macro `rec`: the two records state one structure.
+#[cfg(feature = "parallel")]
+fn replays(kr: &super::super::kc_bundle::KcRecord, lanes: &[u64], rec: &GroupRec) -> bool {
+    kr.stream == rec.stream
+        && kr.addrs == rec.addrs
+        && kr.outputs == rec.outputs
+        && lanes.len() == rec.slot_words()
+}
+
+/// [`Misfit`]'s record and text for an F / W / P group emitted as `own` with cut `cut`: `stamped` is its
+/// run with every held piece stamped. The template named is the call's that holds the first leaf that
+/// differs, or the last one before it.
+#[cfg(feature = "parallel")]
+fn stamped_misfit(
+    stamped: &Stats,
+    cut: &Option<(usize, Vec<items::V3Call>)>,
+    own: &GroupRec,
+    args: &Args,
+    front_end: u64,
+) -> Option<(Option<String>, String)> {
+    // No stamped call: nothing by key alone.
+    let whole = stamped.whole.as_ref()?;
+    let (leaf, what) = emission_difference(whole, &whole.slots, own, args, front_end)
+        .or_else(|| (stamped.v3_cut != *cut).then(|| (None, "another cut".into())))?;
+    let of = leaf.and_then(|k| stamped.calls.iter().rev().find(|c| c.starts_by(k)));
+    Some((of.map(|c| short_name(&c.template())), what))
+}
+
+/// One group's walk: its result, its counts and its ms.
+type Walked<T> = (Result<T, String>, Stats, f64);
+
+/// The walked groups in their order, or the first one's error. What each took by key alone and the misfits
+/// it named are added to `st` in either case, a failed group's own too: the refusal is announced with them
+/// ([`super::verify`]'s `ByKey`).
+fn groups_walked<T>(
+    results: Vec<Option<Walked<T>>>,
+    st: &mut Stats,
+) -> Result<Vec<(T, Stats, f64)>, String> {
+    for (_, gst, _) in results.iter().flatten() {
+        st.kc_replayed += gst.kc_replayed;
+        st.stamped += gst.stamped;
+        st.stamped_leaves += gst.stamped_leaves;
+        st.misfits.extend(gst.misfits.iter().cloned());
+    }
+    results
+        .into_iter()
+        .map(|r| {
+            let (out, gst, ms) = r.ok_or("a group without a result")?;
+            Ok((out?, gst, ms))
+        })
+        .collect()
 }
 
 /// Refuses a walk that took anything from the release: `calls` stamped calls in its groups, `closed`
@@ -4149,7 +4361,11 @@ pub(crate) fn schedule_entries(
     units_with: Option<(&RomMap, &FactsMap, &units::PrepCache)>,
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
-    let parts = walk_parts(ctx, plan, of, workers, st)?;
+    let parts = match ctx.kc {
+        #[cfg(feature = "parallel")]
+        KcWalk::Emitted(..) => walk_emitting_all(ctx, ctx.kc, plan, of, workers, st)?,
+        _ => walk_parts(ctx, plan, of, workers, st)?,
+    };
     // Under the units (page order v2 evaluated from the records) the entries are not on the
     // schedule's path: the shape takes its rows from the units, the premises make the entries
     // beside the upper levels ([`units::V2::walk_entries`]).
@@ -4209,15 +4425,23 @@ pub(crate) fn schedule_entries(
             for c in parts.groups.iter().flat_map(|g| &g.calls) {
                 *w.stamped.entry(c.info.digest).or_default() += 1;
             }
-            for key in &st.macro_hits {
-                *w.macros.entry(key.clone()).or_default() += 1;
-            }
         });
     }
     let units = units_of_parts(&parts);
     let t = Instant::now();
+    let (local, missing) = match units_with {
+        Some((rom, facts, _)) => local_bodies(ctx.rom, &parts, missing, (rom, facts)),
+        None => (None, missing),
+    };
+    if let (Some((with, _)), Some((held, ..))) = (&local, units_with) {
+        super::super::kc_bundle::gate_walk(|w| {
+            w.local
+                .extend(with.keys().filter(|h| !held.contains_key(h)).copied());
+        });
+    }
     let v2 = match units_with {
         Some((rom, facts, cache)) if missing.is_empty() => {
+            let (rom, facts) = local.as_ref().map_or((rom, facts), |(r, f)| (r, f));
             let paged = super::L1_ORDER_VERSION != 3;
             let mut v = units::v2_of(&parts, rom, facts, cache, paged)?;
             v.parts = Some(parts);
@@ -4234,361 +4458,16 @@ pub(crate) fn schedule_entries(
         entries,
         leaves,
         missing,
+        local,
         units,
         v2,
     })
 }
 
-/// Flat entries (affine runs of one body) from v2's leaves, as v1's flat schedule builds them.
-pub(crate) fn entries_of(v2: &[Flat]) -> (Vec<Entry>, Vec<u128>, u64) {
-    let per: Vec<(u128, &[u64])> = v2
-        .iter()
-        .flat_map(|f| (0..f.len()).map(move |k| (f.bodies[k], f.words_of(k))))
-        .collect();
-    let mut out = Vec::new();
-    let mut wt = 0u64;
-    let mut i = 0usize;
-    while i < per.len() {
-        let (h, w0) = per[i];
-        let mut count = 1usize;
-        let mut stride: Vec<i64> = vec![0; w0.len()];
-        if i + 1 < per.len() && per[i + 1].0 == h {
-            let d: Vec<i64> = per[i + 1]
-                .1
-                .iter()
-                .zip(w0)
-                .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
-                .collect();
-            let fits = |q: usize, ws: &[u64]| {
-                ws.iter()
-                    .zip(w0)
-                    .zip(&d)
-                    .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
-            };
-            if fits(1, per[i + 1].1) {
-                stride = d.clone();
-                count = 2;
-                while i + count < per.len()
-                    && per[i + count].0 == h
-                    && fits(count, per[i + count].1)
-                {
-                    count += 1;
-                }
-            }
-        }
-        wt += w0.len() as u64;
-        out.push(Entry {
-            body: h,
-            first_seg: i,
-            count: count as u32,
-            seg_stride: 1,
-            base: w0.to_vec(),
-            stride,
-        });
-        i += count;
-    }
-    (out, per.iter().map(|p| p.0).collect(), wt)
-}
-
-fn rc_bytes(v: &mut Vec<u8>, r: &Rc) {
-    let (t, a, b) = match *r {
-        Rc::Own(x) => (0u8, x, 0),
-        Rc::B3(x) => (1, x, 0),
-        Rc::B2(x) => (2, x, 0),
-        Rc::Carried(x) => (3, x as u64, 0),
-        Rc::Answer(x) => (4, x as u64, 0),
-        Rc::FrontEnd(x) => (5, x, 0),
-        Rc::Val(x) => (6, x, 0),
-        Rc::Aff(x, y) => (7, x, y),
-        Rc::Slot(x) => (8, x, 0),
-    };
-    v.push(t);
-    v.extend_from_slice(&a.to_le_bytes());
-    v.extend_from_slice(&b.to_le_bytes());
-}
-
-/// One record's bytes (little endian): its fields in order.
-fn record_bytes(r: &GroupRec) -> Vec<u8> {
-    let mut v = Vec::new();
-    let u64s = |v: &mut Vec<u8>, xs: &[u64]| {
-        v.extend_from_slice(&(xs.len() as u64).to_le_bytes());
-        for x in xs {
-            v.extend_from_slice(&x.to_le_bytes());
-        }
-    };
-    v.extend_from_slice(&(r.runs.len() as u64).to_le_bytes());
-    for run in &r.runs {
-        v.extend_from_slice(&run.body.to_le_bytes());
-        v.extend_from_slice(&run.count.to_le_bytes());
-        v.extend_from_slice(&(run.base.len() as u32).to_le_bytes());
-        for (x, d) in run.base.iter().zip(&run.stride) {
-            rc_bytes(&mut v, x);
-            v.extend_from_slice(&d.to_le_bytes());
-        }
-    }
-    u64s(&mut v, &r.slots);
-    for x in [r.addrs, r.b3, r.b2] {
-        v.extend_from_slice(&x.to_le_bytes());
-    }
-    u64s(
-        &mut v,
-        &r.outputs
-            .iter()
-            .flat_map(|&(a, b)| [a, b])
-            .collect::<Vec<_>>(),
-    );
-    u64s(&mut v, &r.unread);
-    v.extend_from_slice(&(r.front_reads.len() as u64).to_le_bytes());
-    for x in &r.front_reads {
-        rc_bytes(&mut v, x);
-    }
-    v.extend_from_slice(&r.label.to_le_bytes());
-    v.push(r.label_fixed as u8);
-    v.extend_from_slice(&r.stream);
-    v
-}
-
-/// Reads one record [`record_bytes`] wrote.
-fn record_of(d: &[u8]) -> Result<GroupRec, String> {
-    struct Cur<'d> {
-        d: &'d [u8],
-        at: usize,
-    }
-    impl Cur<'_> {
-        fn take(&mut self, n: usize) -> Result<&[u8], String> {
-            let s = self
-                .d
-                .get(self.at..self.at + n)
-                .ok_or("a truncated memo record")?;
-            self.at += n;
-            Ok(s)
-        }
-        fn u64(&mut self) -> Result<u64, String> {
-            Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-        }
-        fn rc(&mut self) -> Result<Rc, String> {
-            let t = self.take(1)?[0];
-            let (a, b) = (self.u64()?, self.u64()?);
-            Ok(match t {
-                0 => Rc::Own(a),
-                1 => Rc::B3(a),
-                2 => Rc::B2(a),
-                3 => Rc::Carried(a as u32),
-                4 => Rc::Answer(a as u32),
-                5 => Rc::FrontEnd(a),
-                6 => Rc::Val(a),
-                7 => Rc::Aff(a, b),
-                8 => Rc::Slot(a),
-                _ => return Err("a memo recipe tag".into()),
-            })
-        }
-        fn u64s(&mut self) -> Result<Vec<u64>, String> {
-            let n = self.u64()? as usize;
-            (0..n).map(|_| self.u64()).collect()
-        }
-        fn rcs(&mut self) -> Result<Vec<Rc>, String> {
-            let n = self.u64()? as usize;
-            (0..n).map(|_| self.rc()).collect()
-        }
-    }
-    let mut c = Cur { d, at: 0 };
-    let nr = c.u64()? as usize;
-    let mut runs = Vec::with_capacity(nr.min(1 << 16));
-    for _ in 0..nr {
-        let body = u128::from_le_bytes(c.take(16)?.try_into().unwrap());
-        let count = u32::from_le_bytes(c.take(4)?.try_into().unwrap());
-        let n = u32::from_le_bytes(c.take(4)?.try_into().unwrap()) as usize;
-        let mut base = Vec::with_capacity(n.min(1 << 10));
-        let mut stride = Vec::with_capacity(n.min(1 << 10));
-        for _ in 0..n {
-            base.push(c.rc()?);
-            stride.push(c.u64()? as i64);
-        }
-        runs.push(Run {
-            body,
-            count,
-            base,
-            stride,
-        });
-    }
-    let slots = c.u64s()?;
-    let (addrs, b3, b2) = (c.u64()?, c.u64()?, c.u64()?);
-    let flat = c.u64s()?;
-    if flat.len() % 2 != 0 {
-        return Err("a memo record's outputs are not pairs".into());
-    }
-    let outputs: Vec<(u64, u64)> = flat.chunks(2).map(|p| (p[0], p[1])).collect();
-    let unread = c.u64s()?;
-    let front_reads = c.rcs()?;
-    let label = c.u64()?;
-    let label_fixed = c.take(1)?[0] != 0;
-    let stream: KeyDigest = c.take(MACRO_DIGEST)?.try_into().unwrap();
-    if c.at != d.len() {
-        return Err("bytes after a memo record".into());
-    }
-    Ok(GroupRec {
-        runs,
-        slots,
-        addrs,
-        b3,
-        b2,
-        outputs,
-        unread,
-        front_reads,
-        label,
-        label_fixed,
-        stream,
-        slot_words: SlotWords::default(),
-    })
-}
-
-/// The release memo being written: confirmed records appended to `path` as they are confirmed
-/// (nothing held), the index (key, offset, length) written beside it at `path.idx` by
-/// [`MemoStore::finish`].
-pub(crate) struct MemoStore {
-    path: String,
-    inner: Mutex<(std::fs::File, u64, Vec<(String, u64, u64)>)>,
-    /// When set, only these keys' records are written; the others are counted
-    /// ([`MemoStore::counted`]: records, bytes).
-    only: Option<std::collections::HashSet<String>>,
-    /// When set, only the keys of these macro classes ([`macro_key_class`]: `K`, `C`) are written.
-    classes: Option<String>,
-    counted: Mutex<(usize, u64)>,
-}
-
-impl MemoStore {
-    pub(crate) fn create(
-        path: &str,
-        only: Option<std::collections::HashSet<String>>,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
-            path: path.to_string(),
-            inner: Mutex::new((std::fs::File::create(path)?, 0, Vec::new())),
-            only,
-            classes: None,
-            counted: Mutex::new((0, 0)),
-        })
-    }
-    /// Writes only the keys of the macro classes `classes` (`K`, `C`).
-    pub(crate) fn with_classes(mut self, classes: Option<String>) -> Self {
-        self.classes = classes;
-        self
-    }
-    /// Every confirmed record, written or not: (records, bytes).
-    pub(crate) fn counted(&self) -> (usize, u64) {
-        *self.counted.lock().unwrap()
-    }
-    /// Whether a record of key `key` is written (by the keys and the classes asked for).
-    fn writes(&self, key: &str) -> bool {
-        let class = |c: &String| macro_key_class(key).is_some_and(|k| c.contains(k));
-        self.only.as_ref().is_none_or(|o| o.contains(key))
-            && self.classes.as_ref().is_none_or(class)
-    }
-    fn append(&self, key: &str, rec: &GroupRec) -> std::io::Result<()> {
-        use std::io::Write as _;
-        let b = record_bytes(rec);
-        {
-            let mut c = self.counted.lock().unwrap();
-            c.0 += 1;
-            c.1 += (key.len() + b.len()) as u64;
-        }
-        if !self.writes(key) {
-            return Ok(());
-        }
-        let mut g = self.inner.lock().unwrap();
-        let at = g.1;
-        g.0.write_all(&b)?;
-        g.1 += b.len() as u64;
-        g.2.push((key.to_string(), at, b.len() as u64));
-        Ok(())
-    }
-    /// Leaves `key`'s record out of the index (its bytes stay in the file, unread).
-    fn forget(&self, key: &str) {
-        self.counted.lock().unwrap().0 -= 1;
-        self.inner.lock().unwrap().2.retain(|(k, ..)| k != key);
-    }
-    /// Writes the index; returns (records, bytes).
-    pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
-        let g = self.inner.lock().unwrap();
-        let mut v: Vec<u8> = b"S2MIDX04".to_vec();
-        v.extend_from_slice(&(g.2.len() as u64).to_le_bytes());
-        for (k, at, len) in &g.2 {
-            v.extend_from_slice(&(k.len() as u64).to_le_bytes());
-            v.extend_from_slice(k.as_bytes());
-            v.extend_from_slice(&at.to_le_bytes());
-            v.extend_from_slice(&len.to_le_bytes());
-        }
-        std::fs::write(format!("{}.idx", self.path), &v)?;
-        Ok((g.2.len(), g.1))
-    }
-}
-
-/// A release memo read lazily: its index in memory, a record read from the file the first
-/// time its key is asked for.
-pub(crate) struct MemoIndex {
-    file: Mutex<std::fs::File>,
-    idx: HashMap<String, (u64, u64)>,
-}
-
-impl MemoIndex {
-    pub(crate) fn open(path: &str) -> Result<Self, String> {
-        let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
-        if d.len() < 16 || &d[..8] != b"S2MIDX04" {
-            return Err(format!("{path}.idx: not a memo index"));
-        }
-        let u = |d: &[u8], at: usize| -> Result<u64, String> {
-            Ok(u64::from_le_bytes(
-                d.get(at..at + 8)
-                    .ok_or("a truncated memo index")?
-                    .try_into()
-                    .unwrap(),
-            ))
-        };
-        let n = u(&d, 8)? as usize;
-        let mut at = 16usize;
-        let mut idx = HashMap::with_capacity(n);
-        for _ in 0..n {
-            let kl = u(&d, at)? as usize;
-            at += 8;
-            let key = String::from_utf8(d.get(at..at + kl).ok_or("a memo key")?.to_vec())
-                .map_err(|_| "a memo key")?;
-            at += kl;
-            let (o, l) = (u(&d, at)?, u(&d, at + 8)?);
-            at += 16;
-            idx.insert(key, (o, l));
-        }
-        Ok(Self {
-            file: Mutex::new(std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?),
-            idx,
-        })
-    }
-    pub(crate) fn len(&self) -> usize {
-        self.idx.len()
-    }
-    pub(crate) fn has(&self, key: &str) -> bool {
-        self.idx.contains_key(key)
-    }
-    /// The record of `key`, read from the file; `None` when the memo has no such key.
-    fn read(&self, key: &str) -> Option<Result<GroupRec, String>> {
-        use std::io::{Read as _, Seek as _};
-        let &(at, len) = self.idx.get(key)?;
-        let mut b = vec![0u8; len as usize];
-        let r = (|| {
-            let mut f = self.file.lock().unwrap();
-            f.seek(std::io::SeekFrom::Start(at))
-                .map_err(|e| e.to_string())?;
-            f.read_exact(&mut b).map_err(|e| e.to_string())?;
-            drop(f);
-            record_of(&b)
-        })();
-        Some(r)
-    }
-}
-
 /// The class of a stored macro's key ([`WhirBlockPlan::s2_group_key`]) by its table families: `K`
 /// (KECCAK_RND and LOCAL_BYTES tables only), `C` (CPU tables only) or `E` (ECDAS tables only);
 /// `None` otherwise.
-pub(crate) fn macro_key_class(key: &str) -> Option<char> {
+fn macro_key_class(key: &str) -> Option<char> {
     let fams: Vec<&str> = key
         .split('|')
         .next()
@@ -4613,17 +4492,8 @@ pub(crate) fn macro_key_class(key: &str) -> Option<char> {
     }
 }
 
-/// The release macros of K and C groups (change L, stored macros): per structural key, a
-/// group's record without its literal lanes.
-#[cfg(test)]
-pub(crate) struct Macros {
-    pub(crate) recs: HashMap<String, Arc<GroupRec>>,
-    /// The file's header digest ([`MacroFile::digest`]).
-    pub(crate) digest: MacroDigest,
-}
-
 /// The magic of a release macro file ([`macros_bytes`], [`MacroFile`]).
-const MACROS_MAGIC: &[u8; 8] = b"DBMAC004";
+const MACROS_MAGIC: &[u8; 8] = b"DBMAC006";
 
 /// The width in bytes of the suite's macro digests (the header's and each record's). A file
 /// states its width (the byte after the magic); a file of another width is refused by name. The
@@ -4651,8 +4521,8 @@ enum MacroPart {
 /// a prefix of the other's.
 fn macro_hash(part: MacroPart, pieces: &[&[u8]]) -> MacroDigest {
     let context = match part {
-        MacroPart::Header => "lambda-vm DBMAC004 header",
-        MacroPart::Record => "lambda-vm DBMAC004 record",
+        MacroPart::Header => "lambda-vm DBMAC006 header",
+        MacroPart::Record => "lambda-vm DBMAC006 record",
     };
     #[cfg(not(feature = "blake2b-320"))]
     {
@@ -4682,112 +4552,30 @@ fn macro_header_digest(head: &[u8]) -> MacroDigest {
     )
 }
 
-/// LEB128 of `x` (at most 10 bytes).
-fn put_var(v: &mut Vec<u8>, mut x: u64) {
-    while x >= 0x80 {
-        v.push(x as u8 | 0x80);
-        x >>= 7;
+/// A macro file of records already encoded ([`record4_bytes`]), in the order given: a program
+/// package's empty one, and the tests' files.
+#[cfg(any(test, feature = "designb-v3"))]
+pub(crate) fn macros_file_of(recs: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut head = Vec::new();
+    head.extend_from_slice(&(recs.len() as u64).to_le_bytes());
+    for (k, b) in recs {
+        head.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        head.extend_from_slice(k.as_bytes());
+        head.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        head.extend_from_slice(&macro_hash(MacroPart::Record, &[b]));
     }
-    v.push(x as u8);
+    macros_file(&head, recs.iter().map(|(_, b)| b.as_slice()))
 }
 
-/// One recipe, compact: its tag, its first payload as LEB128, and the second only for `Rc::Aff`
-/// (every other kind has none).
-fn rc4_bytes(v: &mut Vec<u8>, r: &Rc) {
-    let (t, a) = match *r {
-        Rc::Own(x) => (0u8, x),
-        Rc::B3(x) => (1, x),
-        Rc::B2(x) => (2, x),
-        Rc::Carried(x) => (3, x as u64),
-        Rc::Answer(x) => (4, x as u64),
-        Rc::FrontEnd(x) => (5, x),
-        Rc::Val(x) => (6, x),
-        Rc::Aff(x, _) => (7, x),
-        Rc::Slot(x) => (8, x),
-    };
-    v.push(t);
-    put_var(v, a);
-    if let Rc::Aff(_, y) = *r {
-        put_var(v, y);
-    }
-}
-
-/// One record of a `DBMAC004` file (little endian, LEB128 counts and words): the record's bodies
-/// once each (16 bytes each, in first use), then per run its body's number, its count and width,
-/// a flag for a stride that is not all zero (then the strides, zigzag), and its recipes
-/// ([`rc4_bytes`]); then the literal lanes, the three bases, the outputs, the `unread` offsets
-/// (zigzag deltas), the front reads, the label, `label_fixed` (0 or 1) and the stream digest.
-fn record4_bytes(r: &GroupRec) -> Vec<u8> {
-    let mut v = Vec::new();
-    let zig = |x: i64| ((x << 1) ^ (x >> 63)) as u64;
-    let mut bodies: Vec<u128> = Vec::new();
-    let mut body_no: HashMap<u128, u64> = HashMap::new();
-    let nos: Vec<u64> = r
-        .runs
-        .iter()
-        .map(|run| {
-            *body_no.entry(run.body).or_insert_with(|| {
-                bodies.push(run.body);
-                bodies.len() as u64 - 1
-            })
-        })
-        .collect();
-    put_var(&mut v, bodies.len() as u64);
-    for b in &bodies {
-        v.extend_from_slice(&b.to_le_bytes());
-    }
-    put_var(&mut v, r.runs.len() as u64);
-    for (run, no) in r.runs.iter().zip(nos) {
-        assert_eq!(
-            run.stride.len(),
-            run.base.len(),
-            "a run's strides and recipes differ in number"
-        );
-        put_var(&mut v, no);
-        put_var(&mut v, run.count as u64);
-        put_var(&mut v, run.base.len() as u64);
-        let strided = run.stride.iter().any(|&d| d != 0);
-        v.push(strided as u8);
-        for x in &run.base {
-            rc4_bytes(&mut v, x);
-        }
-        if strided {
-            for &d in &run.stride {
-                put_var(&mut v, zig(d));
-            }
-        }
-    }
-    let vars = |v: &mut Vec<u8>, xs: &mut dyn ExactSizeIterator<Item = u64>| {
-        put_var(v, xs.len() as u64);
-        xs.for_each(|x| put_var(v, x));
-    };
-    vars(&mut v, &mut r.slots.iter().copied());
-    for x in [r.addrs, r.b3, r.b2] {
-        put_var(&mut v, x);
-    }
-    vars(
-        &mut v,
-        &mut r
-            .outputs
-            .iter()
-            .flat_map(|&(a, b)| [a, b])
-            .collect::<Vec<_>>()
-            .into_iter(),
-    );
-    let mut prev = 0u64;
-    let deltas: Vec<u64> = r
-        .unread
-        .iter()
-        .map(|&x| zig(x.wrapping_sub(std::mem::replace(&mut prev, x)) as i64))
-        .collect();
-    vars(&mut v, &mut deltas.into_iter());
-    put_var(&mut v, r.front_reads.len() as u64);
-    for x in &r.front_reads {
-        rc4_bytes(&mut v, x);
-    }
-    put_var(&mut v, r.label);
-    v.push(r.label_fixed as u8);
-    v.extend_from_slice(&r.stream);
+/// A macro file of a header and its records, the header's digest computed here.
+#[cfg(any(test, feature = "designb-v3"))]
+fn macros_file<'a>(head: &[u8], recs: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut v = MACROS_MAGIC.to_vec();
+    v.push(MACRO_DIGEST as u8);
+    v.extend_from_slice(&macro_header_digest(head));
+    v.extend_from_slice(&(head.len() as u64).to_le_bytes());
+    v.extend_from_slice(head);
+    recs.for_each(|b| v.extend_from_slice(b));
     v
 }
 
@@ -4934,46 +4722,13 @@ fn record4_of(d: &[u8]) -> Result<GroupRec, String> {
         label,
         label_fixed,
         stream,
-        slot_words: SlotWords::default(),
     })
-}
-
-/// A macro file ([`MacroFile`]) of `recs`, in the order given.
-pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
-    let bodies: Vec<(&str, Vec<u8>)> = recs
-        .iter()
-        .map(|(k, r)| (k.as_str(), record4_bytes(r)))
-        .collect();
-    macros_file_of(&bodies)
-}
-
-/// A macro file of records already encoded ([`record4_bytes`]), in the order given.
-fn macros_file_of(recs: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut head = Vec::new();
-    head.extend_from_slice(&(recs.len() as u64).to_le_bytes());
-    for (k, b) in recs {
-        head.extend_from_slice(&(k.len() as u64).to_le_bytes());
-        head.extend_from_slice(k.as_bytes());
-        head.extend_from_slice(&(b.len() as u64).to_le_bytes());
-        head.extend_from_slice(&macro_hash(MacroPart::Record, &[b]));
-    }
-    macros_file(&head, recs.iter().map(|(_, b)| b.as_slice()))
-}
-
-/// A macro file of a header and its records, the header's digest computed here.
-fn macros_file<'a>(head: &[u8], recs: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
-    let mut v = MACROS_MAGIC.to_vec();
-    v.push(MACRO_DIGEST as u8);
-    v.extend_from_slice(&macro_header_digest(head));
-    v.extend_from_slice(&(head.len() as u64).to_le_bytes());
-    v.extend_from_slice(head);
-    recs.for_each(|b| v.extend_from_slice(b));
-    v
 }
 
 /// Where a [`MacroFile`]'s bytes are read from.
 enum MacroSrc {
-    /// The whole file, in memory.
+    /// The whole file, in memory: a package that is being made.
+    #[cfg(any(test, feature = "designb-v3"))]
     Bytes(Vec<u8>),
     /// The file, through the handle opened at its first read: a file replaced by a rename never
     /// reaches a running verifier, and one overwritten in place is caught by each record's
@@ -4992,6 +4747,7 @@ impl MacroSrc {
     fn read(&self, at: u64, n: usize) -> Result<Vec<u8>, String> {
         let mut b = vec![0u8; n];
         match self {
+            #[cfg(any(test, feature = "designb-v3"))]
             MacroSrc::Bytes(d) => {
                 let s = usize::try_from(at)
                     .ok()
@@ -5030,13 +4786,14 @@ pub(crate) struct MacroTop {
 
 impl MacroTop {
     /// The top of a macro file held in memory ([`Self::read`]).
+    #[cfg(any(test, feature = "designb-v3"))]
     pub(crate) fn of_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let len = bytes.len();
         Self::read(MacroSrc::Bytes(bytes), len)
     }
 
     /// The top of the macro file at `path` ([`Self::read`]); its records stay on disk.
-    pub(crate) fn of_path(path: &str) -> Result<Self, String> {
+    pub(crate) fn of_path(path: &std::path::Path) -> Result<Self, String> {
         let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let len = usize::try_from(f.metadata().map_err(|e| e.to_string())?.len())
             .map_err(|_| "a macro file too large for this platform")?;
@@ -5045,25 +4802,27 @@ impl MacroTop {
         Self::read(MacroSrc::File(f), len)
     }
 
-    /// ★ A `DBMAC004` file (little endian) starts with the magic, the width of its digests (one
+    /// ★ A `DBMAC006` file (little endian) starts with the magic, the width of its digests (one
     /// byte, the suite's [`MACRO_DIGEST`]), the header's digest ([`macro_header_digest`]) and the
     /// header's length; then the header ([`MacroFile::of_top`]) and the records. Reads the header
-    /// and checks it against the stated digest. Refuses a `DBMAC003` file by name, a file of
+    /// and checks it against the stated digest. Refuses a `DBMAC003`, `DBMAC004` or `DBMAC005` file by name, a file of
     /// another digest width by name, a truncated top or header, a header digest that differs and
     /// a read the system refuses (its error named).
     fn read(src: MacroSrc, len: usize) -> Result<Self, String> {
         let top = src
             .read(0, MACROS_TOP.min(len))
             .map_err(|e| format!("reading its first bytes: {e}"))?;
-        if top.len() >= 8 && &top[..8] == b"DBMAC003" {
-            return Err("a DBMAC003 file: this verifier reads DBMAC004 only".into());
+        for old in ["DBMAC003", "DBMAC004", "DBMAC005"] {
+            if top.starts_with(old.as_bytes()) {
+                return Err(format!("a {old} file: this verifier reads DBMAC006 only"));
+            }
         }
         if top.len() < 9 || &top[..8] != MACROS_MAGIC {
-            return Err("not a DBMAC004 file".into());
+            return Err("not a DBMAC006 file".into());
         }
         if top[8] as usize != MACRO_DIGEST {
             return Err(format!(
-                "a DBMAC004 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
+                "a DBMAC006 file of {}-byte digests: this verifier's suite takes {MACRO_DIGEST}",
                 top[8]
             ));
         }
@@ -5092,7 +4851,7 @@ impl MacroTop {
     }
 }
 
-/// A release macro file (`DBMAC004`). [`MacroTop`] reads and checks its header against the
+/// A release macro file (`DBMAC006`). [`MacroTop`] reads and checks its header against the
 /// header's digest (the digest a verifier key pins); [`Self::of_top`] parses it and indexes every
 /// key. A record is read, checked against its digest in the header, decoded and checked the first
 /// time it is asked for ([`Self::get`]), and kept: a verify reads, hashes and decodes only the few
@@ -5115,18 +4874,6 @@ struct MacroAt {
 }
 
 impl MacroFile {
-    /// ★ Opens a release macro file held in memory: [`MacroTop::of_bytes`], then [`Self::of_top`].
-    pub(crate) fn open(bytes: Vec<u8>) -> Result<Self, String> {
-        Self::of_top(MacroTop::of_bytes(bytes)?)
-    }
-
-    /// ★ Opens the release macro file at `path`, reading its header only: [`MacroTop::of_path`],
-    /// then [`Self::of_top`]. A verifier with a key compares the top's digest with the key's pin
-    /// first (`designb_host::verify::check_macros_pin`); a release tool opens here.
-    pub(crate) fn open_path(path: &str) -> Result<Self, String> {
-        Self::of_top(MacroTop::of_path(path)?)
-    }
-
     /// ★ Parses a top's header: the record count, then per record its key (length, bytes), its
     /// record's length and the record's digest; the records ([`record4_bytes`]) follow the header
     /// in its order, back to back. Refuses a key that is not a K, C or E group's
@@ -5199,9 +4946,35 @@ impl MacroFile {
         self.recs.keys().map(String::as_str)
     }
 
+    /// The templates the file's records name.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(crate) fn named_templates(&self) -> Result<std::collections::HashSet<u128>, String> {
+        let mut out = std::collections::HashSet::new();
+        for key in self.keys() {
+            let rec = self.get(key).ok_or("a key of the file")??;
+            out.extend(rec.runs.iter().map(|r| r.body));
+        }
+        Ok(out)
+    }
+
     /// How many records the file holds.
     pub(crate) fn len(&self) -> usize {
         self.recs.len()
+    }
+
+    /// Refuses a file with a record that is not its digest's in the header.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn check_records(&self) -> Result<(), String> {
+        for m in self.recs.values() {
+            let bytes = self.record_bytes_at(&m.at)?;
+            if macro_hash(MacroPart::Record, &[&bytes]) != m.digest {
+                return Err(format!(
+                    "macro {} differs from its digest in the header",
+                    m.no
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A record's bytes, as the file holds them.
@@ -5256,298 +5029,29 @@ impl MacroFile {
     }
 }
 
-/// The records of a `DBMAC003` file (the format before [`MacroFile`]'s), in its order, each
-/// decoded with the record codec of that format ([`record_of`]); its digest is checked. The
-/// release tool's converter and the decode-equal check use it; no verifier reads that format.
-#[cfg(test)]
-pub(crate) fn macros_v3_records(d: &[u8]) -> Result<Vec<(String, GroupRec)>, String> {
-    if d.len() < 48 || &d[..8] != b"DBMAC003" {
-        return Err("not a DBMAC003 file".into());
-    }
-    if d[8..40] != *blake3::hash(&d[40..]).as_bytes() {
-        return Err("the DBMAC003 digest differs from its header".into());
-    }
-    let mut at = 40usize;
-    let mut take = |n: usize| -> Result<&[u8], String> {
-        let end = at
-            .checked_add(n)
-            .filter(|&e| e <= d.len())
-            .ok_or_else(|| format!("truncated at byte {at}"))?;
-        Ok(&d[std::mem::replace(&mut at, end)..end])
-    };
-    let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes")) as usize;
-    let n = u64_(take(8)?);
-    let mut out = Vec::with_capacity(n.min(1 << 16));
-    for no in 0..n {
-        let kl = u64_(take(8)?);
-        let key = std::str::from_utf8(take(kl)?)
-            .map_err(|_| format!("macro {no}: a key that is not UTF-8"))?
-            .to_string();
-        let rl = u64_(take(8)?);
-        let rec = record_of(take(rl)?).map_err(|e| format!("macro {no}: {e}"))?;
-        out.push((key, rec));
-    }
-    if at != d.len() {
-        return Err(format!("{} bytes past the last macro", d.len() - at));
-    }
-    Ok(out)
-}
-
-/// Every record of a macro file at once ([`MacroFile`]), for the tests that walk them all.
-#[cfg(test)]
-pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
-    let f = MacroFile::open(d.to_vec())?;
-    let recs = f.recs.keys().map(|k| {
-        let rec = f.get(k).expect("a key of the file")?;
-        Ok((k.clone(), rec))
-    });
-    Ok(Macros {
-        recs: recs.collect::<Result<_, String>>()?,
-        digest: f.digest,
-    })
-}
-
 /// Where the memo's records live besides memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Disk<'a> {
     #[default]
     None,
     /// The release sweep: confirmed records are appended here, only a marker kept.
+    #[cfg(test)]
     Write(&'a MemoStore),
     /// The release memo, frozen: a key it holds is read on first use.
+    #[cfg(test)]
     Read(&'a MemoIndex),
     /// The release macro file: a record is decoded and checked on first use.
     Macros(&'a MacroFile),
 }
 
-/// The walk's level-1 schedule of one program (the closed block, or one two-card range leaf):
-/// what a key-reading verifier evaluates, with no whole-program emission (only the front, the
-/// tail and the groups the memo does not hold are emitted, each on a builder of its own).
-pub(crate) struct WalkSchedule {
-    /// Per leaf, in program order: its template id (the release ROM's key).
-    pub(crate) seg_body: Vec<u128>,
-    /// Per leaf: its words, `words[word_off[i]..word_off[i + 1]]`: write base, B3L row base,
-    /// B2L row base, one word per outside run, then (from its body's `val0`) its literal lanes.
-    pub(crate) words: Vec<u64>,
-    pub(crate) word_off: Vec<u32>,
-    /// The leaves as entries (affine runs of one template), as the prover's paged order cuts them.
-    pub(crate) entries: Vec<Entry>,
-    /// Each chip's pages ([`layout`], B3L included; the prover keeps B3L in emission order).
-    pub(crate) pages: Vec<Vec<Page>>,
-    /// Template ids the release ROM lacks (closure misses), distinct, in id order.
-    pub(crate) missing: Vec<u128>,
-}
+#[cfg(test)]
+#[path = "sched2_testkit.rs"]
+mod testkit;
+#[cfg(test)]
+pub(crate) use testkit::*;
 
-/// [`WalkSchedule`] of program `of` of `plan`. `release`: the release ROM's ids (a miss is an id
-/// outside it); the bodies themselves are read from `ctx.rom`, where a miss's derived body is held.
-/// `with_pages`: also the entries and the page layout (a verifier lays out its own pages and asks
-/// for none; they are left empty then).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn schedule_plan(
-    ctx: &Ctx<'_>,
-    plan: &WhirBlockPlan,
-    of: PartsOf,
-    release: &std::collections::HashSet<u128>,
-    workers: usize,
-    with_pages: bool,
-    st: &mut Stats,
-) -> Result<WalkSchedule, String> {
-    let t_all = Instant::now();
-    let parts = walk_parts(ctx, plan, of, workers, st)?;
-    let flats = expand_parts(&parts, workers, st);
-    st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-    // `S2_ENTRIES=1`: the verifier's direct entries ([`entries_of_parts`]) against the affine runs
-    // of the expanded leaves, entry for entry (the gate of the hierarchical schedule).
-    if with_pages && std::env::var("S2_ENTRIES").is_ok_and(|v| v == "1") {
-        let t = Instant::now();
-        let r = entries_of_parts(&parts, workers);
-        st.entries_ms += t.elapsed().as_secs_f64() * 1e3;
-        let (want, n) = leaf_runs(&flats);
-        let r = r.and_then(|(mine, leaves, literal)| {
-            st.leaves += leaves;
-            st.entries += mine.len();
-            st.literal_leaves += literal;
-            entries_equal(&mine, &want)?;
-            (leaves == n)
-                .then_some(())
-                .ok_or_else(|| format!("{leaves} leaves against {n}"))
-        });
-        // Two-card: one comparison a range leaf; the first difference is kept.
-        st.entries_cmp = Some(match st.entries_cmp.take() {
-            Some(Err(e)) => Err(e),
-            _ => r,
-        });
-    }
-    let t = Instant::now();
-    let n: usize = flats.iter().map(|f| f.len()).sum();
-    let mut seg_body = Vec::with_capacity(n);
-    let mut words = Vec::with_capacity(flats.iter().map(|f| f.words.len()).sum());
-    let mut word_off = Vec::with_capacity(n + 1);
-    word_off.push(0u32);
-    for f in &flats {
-        if f.off.first().is_some_and(|&o| o != 0)
-            || f.off.last().is_some_and(|&o| o as usize != f.words.len())
-            || f.off.len().saturating_sub(1) != f.bodies.len()
-        {
-            return Err("schedule v2: a part's leaves do not cover its words".into());
-        }
-        let base = words.len() as u32;
-        seg_body.extend_from_slice(&f.bodies);
-        words.extend_from_slice(&f.words);
-        word_off.extend(f.off.iter().skip(1).map(|o| o + base));
-    }
-    // The distinct ids (a run of one template repeats its id), then those the release ROM lacks.
-    let mut distinct: IdMap<u128, ()> = IdMap::default();
-    let mut last = None;
-    for b in &seg_body {
-        if last != Some(*b) {
-            distinct.insert(*b, ());
-            last = Some(*b);
-        }
-    }
-    let mut missing: Vec<u128> = distinct
-        .into_keys()
-        .filter(|b| !release.contains(b))
-        .collect();
-    missing.sort_unstable();
-    st.flat_ms += t.elapsed().as_secs_f64() * 1e3;
-    let (entries, pages) = if with_pages {
-        let t = Instant::now();
-        let (entries, _, _) = entries_of(&flats);
-        let romv: RomMap = {
-            let r = ctx.rom.lock().unwrap();
-            let mut m = RomMap::default();
-            for e in &entries {
-                if let std::collections::hash_map::Entry::Vacant(v) = m.entry(e.body) {
-                    v.insert(r[&e.body].clone().ok_or("a used body is not held")?);
-                }
-            }
-            m
-        };
-        let pages = layout(&entries, &romv);
-        st.layout_ms += t.elapsed().as_secs_f64() * 1e3;
-        (entries, pages)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    Ok(WalkSchedule {
-        seg_body,
-        words,
-        word_off,
-        entries,
-        pages,
-        missing,
-    })
-}
-
-/// [`schedule_plan`] of a statement: its level-1 plan (one card), or under a two-card range
-/// file's leaf map `map` its cluster plan and one schedule per range leaf.
-pub(crate) fn schedule(
-    ctx: &Ctx<'_>,
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-    map: Option<&super::super::cluster_levels::LeafMap>,
-    release: &std::collections::HashSet<u128>,
-    workers: usize,
-    st: &mut Stats,
-) -> Result<Vec<WalkSchedule>, String> {
-    schedule_with_roots(ctx, elf, statement, map, None, release, workers, st)
-}
-
-/// [`schedule`] with the plan's prepared roots given (`roots`: per prepared stack its group and
-/// roots) instead of committed: the plan commits nothing (a measurement of a perfect lookup).
-pub(crate) fn schedule_with_roots(
-    ctx: &Ctx<'_>,
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-    map: Option<&super::super::cluster_levels::LeafMap>,
-    roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
-    release: &std::collections::HashSet<u128>,
-    workers: usize,
-    st: &mut Stats,
-) -> Result<Vec<WalkSchedule>, String> {
-    let from = match roots {
-        Some(r) => super::super::whir_block::PreparedRootsFrom::Given(r),
-        None => super::super::whir_block::PreparedRootsFrom::Commit,
-    };
-    schedule_from(ctx, elf, statement, map, from, release, workers, st)
-}
-
-/// [`schedule`] with the prepared roots read from the release key by each stack's inputs (no
-/// column built, nothing committed); a stack the key lacks is refused by name.
-pub(crate) fn schedule_keyed(
-    ctx: &Ctx<'_>,
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-    map: Option<&super::super::cluster_levels::LeafMap>,
-    key: &super::super::verifier_key::VerifierKey,
-    release: &std::collections::HashSet<u128>,
-    workers: usize,
-    st: &mut Stats,
-) -> Result<Vec<WalkSchedule>, String> {
-    let from = super::super::whir_block::PreparedRootsFrom::Verifier(
-        super::super::verifier_key::KeyMode::Strict(key),
-    );
-    schedule_from(ctx, elf, statement, map, from, release, workers, st)
-}
-
-/// [`schedule`] with the plan's prepared roots from `from`.
-pub(crate) fn schedule_from(
-    ctx: &Ctx<'_>,
-    elf: &[u8],
-    statement: &crate::block_whir::OwnedBlockStatement,
-    map: Option<&super::super::cluster_levels::LeafMap>,
-    from: super::super::whir_block::PreparedRootsFrom<'_>,
-    release: &std::collections::HashSet<u128>,
-    workers: usize,
-    st: &mut Stats,
-) -> Result<Vec<WalkSchedule>, String> {
-    let t_plan = Instant::now();
-    // The plan's group shapes from the release shape table, as the walk takes them.
-    use super::super::whir_block::s2::SHAPES;
-    SHAPES.with(|s| s.set(Some(ctx.table)));
-    let format = crate::block_whir::BlockFormat::DEFAULT;
-    let made: Result<(WhirBlockPlan, usize), String> = match map {
-        None => {
-            let opts = super::super::proof::block_base_options_under(&format.zf);
-            let plan = super::super::levels::level_plan_with(
-                elf.into(),
-                &opts,
-                &format,
-                statement.view(),
-                from,
-                None,
-                false,
-            );
-            plan.map(|p| (p, 1))
-        }
-        Some(m) => {
-            let opts = super::super::proof::block_base_options_under(&format.zf);
-            let plan = super::super::cluster_levels::cluster_plan_from(
-                elf.into(),
-                &opts,
-                &format,
-                statement.view(),
-                from,
-                Some(m),
-            );
-            plan.map(|p| (p, m.num_leaves()))
-        }
-    };
-    SHAPES.with(|s| s.set(None));
-    let (plan, n) = made?;
-    st.plan_ms += t_plan.elapsed().as_secs_f64() * 1e3;
-    (0..n)
-        .map(|k| {
-            let of = if map.is_none() || n == 1 {
-                PartsOf::Closed
-            } else {
-                PartsOf::Leaf(k)
-            };
-            schedule_plan(ctx, &plan, of, release, workers, true, st)
-        })
-        .collect()
-}
+#[cfg(all(test, feature = "designb-v3"))]
+pub(crate) use tests::macros_of;
 
 #[cfg(test)]
 mod tests {
@@ -5669,6 +5173,150 @@ mod tests {
     }
     use super::*;
 
+    /// ★ A template that neither file holds is taken from the walk's own bodies when a group the walk
+    /// emitted has it and no record names it, under the empty ROM and any other alike; else it stays
+    /// missing, and the proof is refused. The program's own file serves emitted templates alone.
+    #[test]
+    fn only_an_emitted_template_is_taken_from_the_walk() {
+        let body = |n: u64| {
+            let mut b = super::super::Body {
+                rows: [0; NUM_CHIPS],
+                width: [0; NUM_CHIPS],
+                cst: Default::default(),
+                word: Default::default(),
+                n_words: 3,
+                val0: 3,
+                n_instrs: 1,
+                label: "leaf",
+                nz: Default::default(),
+            };
+            (b.rows[0], b.width[0]) = (1, 1);
+            b.cst[0].push(crate::tables::types::FE::from(n));
+            b.word[0].push(super::super::NONE);
+            Some(Arc::new(b))
+        };
+        let held: Rom = Mutex::new([(0xa, body(1)), (0xb, body(2)), (0xc, body(3))].into());
+        let group = |captured: bool| GroupPart {
+            rec: Arc::new(kcclose::test_rec(1)),
+            args: Args {
+                label: 0,
+                carried: Vec::new(),
+                answers: Vec::new(),
+                hinted_end: 0,
+            },
+            cap: captured.then(Vec::new),
+            lanes: None,
+            f: 1,
+            b3: 0,
+            b2: 0,
+            cut: None,
+            calls: Vec::new(),
+            ports: Vec::new(),
+        };
+        let parts = |groups: Vec<GroupPart>| WalkParts {
+            front: Flat::default(),
+            groups,
+            tail: Flat::default(),
+            front_end: 1,
+            absolute: Arc::from(Vec::new()),
+            keys: Vec::new(),
+        };
+        let (rom, facts) = (RomMap::default(), FactsMap::default());
+        let ids = || vec![0xa, 0xb, 0xc];
+        let take = |held: &Rom, p: &WalkParts| {
+            let (local, missing) = local_bodies(held, p, ids(), (&rom, &facts));
+            let (r, f) = local.unwrap_or_default();
+            assert_eq!(r.len(), f.len());
+            (r.len(), missing)
+        };
+        assert_eq!(take(&held, &parts(vec![group(false)])), (3, vec![]));
+        assert_eq!(take(&held, &parts(vec![group(true)])), (0, ids()));
+        // The same templates emitted beside: the record's stay refused.
+        let both = parts(vec![group(false), group(true)]);
+        assert_eq!(take(&held, &both), (0, ids()));
+        // One this walk never derived.
+        held.lock().unwrap().remove(&0xb);
+        assert_eq!(take(&held, &parts(vec![group(false)])), (2, vec![0xb]));
+        let (none, missing) = local_bodies(&held, &both, Vec::new(), (&rom, &facts));
+        assert!(
+            none.is_none() && missing.is_empty(),
+            "a full ROM is read as before"
+        );
+        // What a walk takes under a ROM that holds bodies, and what stays missing.
+        held.lock().unwrap().insert(0xb, body(2));
+        let under = |rom: &[u128], captured: bool, lacking: Vec<u128>| {
+            let rom: RomMap = rom.iter().map(|h| (*h, body(1).unwrap())).collect();
+            let facts: FactsMap = rom
+                .iter()
+                .map(|(h, b)| (*h, super::super::verify::Facts::of(b)))
+                .collect();
+            let parts = parts(vec![group(false), group(captured)]);
+            let (with, missing) = local_bodies(&held, &parts, lacking, (&rom, &facts));
+            let mut taken: Vec<u128> = with.map_or_else(Vec::new, |(r, f)| {
+                assert!(rom.keys().all(|h| r.contains_key(h) && f.contains_key(h)));
+                assert_eq!(r.len(), f.len());
+                r.keys().filter(|h| !rom.contains_key(h)).copied().collect()
+            });
+            taken.sort_unstable();
+            (taken, missing)
+        };
+        // A ROM of one: the emitted templates it lacks are taken; a record's are refused.
+        assert_eq!(under(&[0xa], false, vec![0xc]), (vec![0xc], vec![]));
+        assert_eq!(
+            under(&[0xa], false, vec![0xb, 0xc]),
+            (vec![0xb, 0xc], vec![])
+        );
+        assert_eq!(under(&[0xa], true, vec![0xc]), (vec![], vec![0xc]));
+        // A template the walk never derived is refused under it too.
+        assert_eq!(under(&[0xa], false, vec![0xc, 0xd]), (vec![0xc], vec![0xd]));
+        // The program's own (`rom` holds it, and it counts as lacking in the shared one): it stands for
+        // the emitted template, never for one that a record names.
+        assert_eq!(under(&[0xa, 0xc], false, vec![0xc]), (vec![], vec![]));
+        assert_eq!(under(&[0xa, 0xc], true, vec![0xc]), (vec![], vec![0xc]));
+        assert_eq!(
+            under(&[0xa, 0xc], false, vec![0xb, 0xc]),
+            (vec![0xb], vec![])
+        );
+    }
+
+    /// ★ The release memo holds a key's record when it was recorded twice or more and all agree, whatever
+    /// the order: one that differs drops it, also after two that agreed.
+    #[test]
+    fn a_memo_record_needs_all_its_recordings_to_agree() {
+        let path = std::env::temp_dir().join(format!("memo-rule-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let store = MemoStore::create(path, None).expect("the memo file");
+        let memo: Memo = Mutex::new(HashMap::new());
+        let mut gst = Stats::default();
+        let cases: [(&str, &[u32], bool); 7] = [
+            ("one", &[1], false),
+            ("two", &[1, 1], true),
+            ("three", &[1, 1, 1], true),
+            ("last differs", &[1, 1, 2], false),
+            ("second differs", &[1, 2, 1], false),
+            ("first differs", &[2, 1, 1], false),
+            ("agree again after", &[1, 1, 2, 1, 1], false),
+        ];
+        for (key, recordings, _) in &cases {
+            for (n, reps) in recordings.iter().enumerate() {
+                let (rec, disk) = (kcclose::test_rec(*reps), Disk::Write(&store));
+                recorded(&memo, disk, key, rec, n as u64, false, &mut gst).expect("recorded");
+            }
+        }
+        let held = cases.iter().filter(|c| c.2).count();
+        assert_eq!(store.finish().unwrap().0, held);
+        assert_eq!(store.counted().0, held);
+        let back = MemoIndex::open(path).expect("the index");
+        for (key, _, written) in &cases {
+            assert_eq!(back.has(key), *written, "{key}");
+        }
+        let read = back.read("two").expect("held").expect("reads");
+        assert_eq!(read.runs, kcclose::test_rec(1).runs);
+        for end in ["", ".idx"] {
+            std::fs::remove_file(format!("{path}{end}")).unwrap();
+        }
+    }
+
     /// The one-pass cut equals the tree's on random scope nests: empty scopes, scopes holding
     /// only empty scopes, runs before, between and after children, the root's own run.
     #[test]
@@ -5741,7 +5389,6 @@ mod tests {
             label: 5,
             label_fixed: false,
             stream: [7; MACRO_DIGEST],
-            slot_words: SlotWords::default(),
         }
     }
 
@@ -5809,7 +5456,7 @@ mod tests {
         let other = if MACRO_DIGEST == 32 { 40 } else { 32 };
         let mut d = good.clone();
         d[8] = other;
-        assert!(refused(&d).contains(&format!("a DBMAC004 file of {other}-byte digests")));
+        assert!(refused(&d).contains(&format!("a DBMAC006 file of {other}-byte digests")));
         // The header's digest is of its own domain: the same bytes hashed as a record (or with
         // the plain suite hash) are not it.
         let hl = u64::from_le_bytes(good[MACROS_TOP - 8..MACROS_TOP].try_into().unwrap()) as usize;
@@ -5820,10 +5467,12 @@ mod tests {
         assert_ne!(crate::lfm::verifier_key::key_digest(head), header);
         let mut d = good.clone();
         d[0] = b'X';
-        assert!(refused(&d).contains("not a DBMAC004 file"));
+        assert!(refused(&d).contains("not a DBMAC006 file"));
         let mut d = good.clone();
-        d[..8].copy_from_slice(b"DBMAC003");
-        assert!(refused(&d).contains("a DBMAC003 file"));
+        for old in ["DBMAC003", "DBMAC004", "DBMAC005"] {
+            d[..8].copy_from_slice(old.as_bytes());
+            assert!(refused(&d).contains(&format!("a {old} file")));
+        }
         assert!(refused(&good[..good.len() - 3]).contains("truncated"));
         let mut long = good.clone();
         long.push(0);
@@ -5985,44 +5634,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// ★ The release converter and its decode-equal check: every record of the `DBMAC003` file at
-    /// `MACROS3` decodes to the same record from the `DBMAC004` file at `MACROS4` (written here
-    /// from the first when it does not exist), the same keys and no other. Prints both sizes, the
-    /// header's size and its digest (the key's pin).
-    #[test]
-    #[ignore = "needs a DBMAC003 release file (MACROS3)"]
-    fn dbmac003_converts_to_dbmac004_decode_equal() {
-        let p3 = std::env::var("MACROS3").expect("MACROS3");
-        let p4 = std::env::var("MACROS4").expect("MACROS4");
-        let d3 = std::fs::read(&p3).expect("MACROS3");
-        let old = macros_v3_records(&d3).expect("a DBMAC003 file");
-        if !std::path::Path::new(&p4).exists() {
-            std::fs::write(&p4, macros_bytes(&old)).expect("MACROS4");
-        }
-        let f = MacroFile::open_path(&p4).expect("a DBMAC004 file");
-        assert_eq!(f.len(), old.len(), "record count");
-        for (k, r) in &old {
-            let got = f
-                .get(k)
-                .expect("the key is held")
-                .expect("the record is sound");
-            assert!(*got == *r, "macro {k:.80}: decodes differently");
-        }
-        let n4 = std::fs::metadata(&p4).unwrap().len();
-        let top = std::fs::read(&p4).unwrap()[..MACROS_TOP].to_vec();
-        let hl = u64::from_le_bytes(top[MACROS_TOP - 8..].try_into().unwrap());
-        println!(
-            "DBMAC004 DECODE-EQUAL {} records: DBMAC003 {} B -> DBMAC004 {n4} B (header {hl} B, \
-             digest {})",
-            old.len(),
-            d3.len(),
-            f.digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-    }
-
     /// ★ The full-emission walk is refused when any one of its counters says it took something of the
     /// release, and leaves that differ in a body, a word, their place or their number are named.
     #[test]
@@ -6056,6 +5667,47 @@ mod tests {
         assert!(differ(&|f| f.words[0] = 9).contains("part 1, leaf 0"));
         assert!(differ(&|f| f.push(8, &[3])).contains("leaf 2 of 2 against 3"));
         assert!(same_leaves(&a, &a[..1]).is_err());
+    }
+
+    /// A walk that one group's error ends keeps what the others took by key alone and every misfit named, the
+    /// failed group's own too, and returns that error; a walk with no error adds the same counts.
+    #[test]
+    fn a_groups_error_keeps_what_the_walk_took_by_key() {
+        let misfit = |group| Misfit {
+            group,
+            class: 'K',
+            key: [0; 32],
+            record: None,
+            what: "it is another".into(),
+        };
+        let walked = |last: Result<u8, String>, st: &mut Stats| {
+            let of = |kc_replayed, stamped, misfits| Stats {
+                kc_replayed,
+                stamped,
+                stamped_leaves: 7 * stamped,
+                misfits,
+                ..Stats::default()
+            };
+            let groups = vec![
+                Some((Ok(0), of(1, 0, vec![]), 0.0)),
+                Some((Ok(1), of(0, 0, vec![misfit(1)]), 0.0)),
+                Some((Ok(2), of(0, 3, vec![]), 0.0)),
+                Some((last, of(0, 0, vec![misfit(3)]), 0.0)),
+            ];
+            groups_walked(groups, st).map(|g| g.into_iter().map(|g| g.0).collect::<Vec<_>>())
+        };
+        for (last, want) in [
+            (Ok(3), Ok(vec![0, 1, 2, 3])),
+            (Err("its own".to_string()), Err("its own".to_string())),
+        ] {
+            let mut st = Stats::default();
+            assert_eq!(walked(last, &mut st), want);
+            assert_eq!([st.kc_replayed, st.stamped, st.stamped_leaves], [1, 3, 21]);
+            let named: Vec<usize> = st.misfits.iter().map(|m| m.group).collect();
+            assert_eq!(named, [1, 3]);
+        }
+        let none = groups_walked::<u8>(vec![None], &mut Stats::default());
+        assert!(none.is_err_and(|e| e.contains("without a result")));
     }
 
     /// A toy group part on a uniform-literal builder after a one-constant release prologue (the
@@ -6147,7 +5799,6 @@ mod tests {
             label: 0,
             label_fixed: false,
             stream,
-            slot_words: SlotWords::default(),
         };
         // The walk's stripped run of the same structure digests the same, whatever the value.
         for v in [2, 4, 1 << 40] {
@@ -6416,14 +6067,23 @@ mod tests {
         let mut rows = fresh();
         rows.rows[c] += 1;
         refused(rows, "another row count");
-        // The id hashes a chip's rows and cells but not its width.
+        // ★ The id covers what a template states beside its cells: three bodies of the same cells
+        // that differ in one such field each have three ids, none of them the honest one's.
+        let id = |change: fn(&mut Body, usize)| {
+            let mut b = fresh();
+            change(&mut b, c);
+            super::super::body_id(&b)
+        };
+        let ids = [
+            h,
+            id(|b, c| b.width[c] += 1),
+            id(|b, _| b.val0 += 1),
+            id(|b, _| b.n_words += 1),
+        ];
+        let distinct: std::collections::BTreeSet<u128> = ids.into_iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "{ids:032x?}");
         let mut wide = fresh();
         wide.width[c] += 1;
-        assert_eq!(
-            super::super::body_id(&wide),
-            h,
-            "the width is not in the id"
-        );
         refused(wide, "another width");
     }
 
@@ -7048,7 +6708,7 @@ mod tests {
                 );
                 ix
             });
-        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC004` file), the verifier's
+        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC006` file), the verifier's
         // walk with them: frozen, K and C groups captured on a hit.
         let macros = std::env::var("S2_MACROS").ok().map(|path| {
             let m = parse_macros(&std::fs::read(&path).expect("the macro file"))
@@ -7388,76 +7048,278 @@ mod tests {
         );
     }
 
-    /// ★ The release sweep keeps a key's record only when all of its recordings agree, in whatever
-    /// order they come: with one that differs among them the key has no record (its written one is
-    /// not in the index), and no error is given. Two agreeing recordings of another key, whose
-    /// labels differ, are kept.
-    #[test]
-    fn a_key_whose_recordings_disagree_has_no_record() {
-        let (good, bad) = ("CPU/(42, 3)/None;|Lx", "CPU/(42, 4)/None;|Lx");
-        let a = macro_rec();
-        let mut b = a.clone();
-        b.addrs += 1;
-        for (n, order) in [[&a, &a, &b], [&a, &b, &a], [&b, &a, &a]]
-            .into_iter()
-            .enumerate()
+    /// A release macro of a group's confirmed record: its structure alone. `None` for a record that holds a
+    /// fitted word.
+    fn macro_of(mut r: GroupRec) -> Option<GroupRec> {
+        let fitted = |x: &Rc| matches!(x, Rc::Aff(..));
+        if r.runs.iter().any(|run| run.base.iter().any(fitted)) || r.front_reads.iter().any(fitted)
         {
-            let name = format!("lean-memo-{n}-{}.bin", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            let path = path.to_str().unwrap();
-            let store = MemoStore::create(path, None).unwrap();
-            let mut m = HashMap::new();
-            let mut step = |key: &str, rec: &GroupRec| {
-                lean_record(&mut m, Disk::Write(&store), key, rec.clone(), true).unwrap()
-            };
-            let did: Vec<Lean> = order.into_iter().map(|r| step(bad, r)).collect();
-            assert_eq!(did[0], Lean::First);
-            assert_eq!(
-                did.iter().filter(|d| **d == Lean::Differs).count(),
-                1,
-                "{did:?}"
-            );
-            // Two agreeing recordings after a disagreement do not bring the key back.
-            assert_eq!((step(bad, &a), step(bad, &a)), (Lean::Same, Lean::Same));
-            let mut other_label = a.clone();
-            other_label.label += 7;
-            assert_eq!(step(good, &a), Lean::First);
-            assert_eq!(step(good, &other_label), Lean::Confirmed);
-            assert_eq!(step(good, &a), Lean::Same);
-            assert_eq!(store.finish().unwrap().0, 1);
-            assert_eq!(store.counted().0, 1);
-            let back = MemoIndex::open(path).unwrap();
-            assert!(!back.has(bad), "order {n}: the key kept a record");
-            let kept = back.read(good).expect("a record").expect("it reads");
-            assert_eq!((kept.addrs, &kept.runs), (a.addrs, &a.runs));
-            std::fs::remove_file(path).unwrap();
-            std::fs::remove_file(format!("{path}.idx")).unwrap();
+            return None;
         }
+        r.slots.clear();
+        // The commit label of whichever group the sweep recorded, and whether it met another: no
+        // walk that captures reads them, and the file is to be one whatever the sweep's order. A
+        // walk that does not capture takes the record for no other label.
+        (r.label, r.label_fixed) = (0, true);
+        Some(r)
     }
 
-    /// A release recording holds the level-1 program of its build's posture: under `test-security`
-    /// (fewer queries) it would be another, smaller program's, so it is refused.
-    fn refuse_the_test_posture() {
-        if cfg!(feature = "test-security") {
-            panic!(
-                "a release recording in a test-security build: refused (build without that feature)"
-            );
+    /// A macro library of `plan`'s own K, C and E groups, each recorded by two walks that agree, and the
+    /// templates its records name.
+    #[cfg(feature = "designb-v3")]
+    pub(crate) fn macros_of(plan: &WhirBlockPlan) -> (Vec<u8>, std::collections::BTreeSet<u128>) {
+        let (rom, dmap, memo, scratch) = Default::default();
+        let mask = mult_mask();
+        let ctx = Ctx {
+            rom: &rom,
+            dmap: &dmap,
+            memo: &memo,
+            mask: &mask,
+            table: super::super::super::whir_block::lean_plan::release_table(plan.elf_bytes())
+                .expect("a shape table"),
+            scratch: &scratch,
+            learn: true,
+            lean: true,
+            disk: Disk::None,
+            capture: false,
+            kc: KcWalk::Apart,
+        };
+        for _ in 0..2 {
+            let mut st = Stats::default();
+            let of = PartsOf::Closed;
+            schedule_entries(&ctx, plan, of, &Default::default(), 4, &mut st, None)
+                .expect("a walk");
         }
+        let mut recs: Vec<(String, GroupRec)> = Vec::new();
+        for (key, state) in memo.into_inner().unwrap() {
+            if let (Some(_), MemoState::Confirmed(rec)) = (macro_key_class(&key), state)
+                && let Some(rec) = macro_of((*rec).clone())
+            {
+                recs.push((key, rec));
+            }
+        }
+        recs.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(!recs.is_empty(), "no K, C or E group");
+        let runs = recs.iter().flat_map(|(_, r)| &r.runs);
+        let named = runs.map(|r| r.body).collect();
+        (macros_bytes(&recs), named)
     }
 
-    /// A test-security build refuses to record or write the release macros, before it reads
-    /// anything.
-    #[cfg(feature = "test-security")]
+    /// A K / C group's bundle record is taken only when it gives its lanes and states its macro's
+    /// structure. Any other is named and the group's own capture is taken; under the full check it is held
+    /// to the capture instead.
+    #[cfg(feature = "parallel")]
     #[test]
-    fn a_test_posture_build_records_no_release_macros() {
-        for record in [sched2_memo_release, sched2_macros_out] {
-            let why = std::panic::catch_unwind(record).unwrap_err();
-            let why = why.downcast_ref::<&str>().expect("a named refusal");
-            assert!(
-                why.contains("a release recording in a test-security build: refused"),
-                "{why}"
-            );
+    fn a_kc_record_that_does_not_fit_its_macro_leaves_the_capture() {
+        let rec = kcclose::test_rec(10);
+        let fits = super::super::super::kc_bundle::KcRecord {
+            stream: rec.stream,
+            addrs: rec.addrs,
+            outputs: rec.outputs.clone(),
+            consts: rec.slots.clone(),
+            derived: Vec::new(),
+        };
+        let edits: [fn(&mut super::super::super::kc_bundle::KcRecord); 4] = [
+            |r| r.stream[0] ^= 1,
+            |r| r.addrs += 1,
+            |r| r.outputs.push((1, 2)),
+            |r| r.consts.push(0),
+        ];
+        let taken =
+            |kr: super::super::super::kc_bundle::KcRecord, lanes: Result<(), String>, full| {
+                let kr: &'static _ = Box::leak(Box::new(kr));
+                kc_taken(
+                    Some(([7; crate::lfm::verifier_key::KEY_DIGEST_BYTES], kr, lanes.map(|()| kr.consts.clone()))),
+                    &rec,
+                    full,
+                )
+            };
+        for full in [false, true] {
+            assert!(matches!(kc_taken(None, &rec, full), KcTaken::Capture(None)));
+            assert!(matches!(
+                taken(fits.clone(), Ok(()), full),
+                KcTaken::Record(d, lanes) if d == [7; crate::lfm::verifier_key::KEY_DIGEST_BYTES] && lanes == rec.slots
+            ));
         }
+        for edit in edits {
+            let mut kr = fits.clone();
+            edit(&mut kr);
+            assert!(matches!(
+                taken(kr.clone(), Ok(()), false),
+                KcTaken::Capture(Some((d, what))) if d == [7; crate::lfm::verifier_key::KEY_DIGEST_BYTES] && what.contains("another structure")
+            ));
+            assert!(matches!(taken(kr, Ok(()), true), KcTaken::Held(_)));
+        }
+        let no_lanes = || Err("no lanes".to_string());
+        assert!(matches!(
+            taken(fits.clone(), no_lanes(), false),
+            KcTaken::Capture(Some((_, what))) if what == "no lanes"
+        ));
+        assert!(matches!(taken(fits, no_lanes(), true), KcTaken::Held(_)));
+    }
+
+    /// What a first pass took for a group is its emission only when every leaf, size, bus output and read is:
+    /// a second pass names the first leaf that is not, and the word.
+    #[test]
+    fn a_record_that_is_not_the_emission_is_named() {
+        let own = kcclose::test_rec(10);
+        let args = Args {
+            label: 3,
+            carried: vec![11, 12, 13],
+            answers: Vec::new(),
+            hinted_end: 0,
+        };
+        let differs =
+            |taken: &GroupRec, slots: &[u64]| emission_difference(taken, slots, &own, &args, 1000);
+        assert_eq!(differs(&own, &own.slots), None);
+        // The literal lane: the group's one leaf of body 0xc, after ten repeats of two leaves.
+        let (leaf, what) = differs(&own, &[43]).expect("another literal");
+        assert_eq!(
+            (leaf, what.as_str()),
+            (Some(20), "leaf 20 of 27: word 0 is 43, emitted 42")
+        );
+        let (leaf, what) = differs(&own, &[]).expect("no literal");
+        assert_eq!(
+            (leaf, what.as_str()),
+            (None, "0 literal lanes for 1 literal words")
+        );
+        let edits: [(fn(&mut GroupRec), Option<usize>, &str); 9] = [
+            (|r| r.runs[0].body = 0xd, Some(0), "template"),
+            (
+                |r| r.runs[1].base[1] = Rc::Carried(1),
+                Some(1),
+                "word 1 is 12, emitted 13",
+            ),
+            (
+                |r| r.runs[1].base[2] = Rc::Val(8),
+                Some(1),
+                "word 2 is 8, emitted 7",
+            ),
+            (|r| drop(r.runs.pop()), None, "26 leaves, emitted 27"),
+            (|r| r.addrs += 1, None, "addresses"),
+            (|r| r.b3 += 1, None, "hash rows"),
+            (|r| r.outputs.push((1, 2)), None, "bus outputs"),
+            (|r| r.unread.push(3), None, "unread selects"),
+            (|r| r.front_reads.push(Rc::Answer(0)), None, "front reads"),
+        ];
+        for (edit, leaf, what) in edits {
+            let mut taken = own.clone();
+            edit(&mut taken);
+            let (at, why) = differs(&taken, &own.slots).expect(what);
+            assert!(at == leaf && why.contains(what), "{what}: {at:?} {why}");
+        }
+    }
+
+    /// ★ A record is shared only when it is the first of its key in every field: one that differs
+    /// anywhere stays its group's own, and the first stays the first.
+    #[test]
+    fn only_an_equal_record_is_shared() {
+        let firsts = Mutex::new(HashMap::new());
+        let of = |key: &'static str, edit: &dyn Fn(&mut GroupRec)| {
+            let mut r = kcclose::test_rec(3);
+            edit(&mut r);
+            one_record(&firsts, key, r)
+        };
+        let (first, again) = of("a", &|_| {});
+        assert!(!again);
+        let edits: [&dyn Fn(&mut GroupRec); 13] = [
+            &|r| r.runs[0].body ^= 1,
+            &|r| r.runs[0].count += 1,
+            &|r| r.runs[0].stride[0] ^= 1,
+            &|r| r.runs[0].base[0] = Rc::Val(1 << 40),
+            &|r| r.runs.truncate(1),
+            &|r| r.addrs += 1,
+            &|r| r.b3 += 1,
+            &|r| r.b2 += 1,
+            &|r| r.label_fixed ^= true,
+            &|r| r.outputs.push((1, 2)),
+            &|r| r.unread.push(u64::MAX),
+            &|r| r.front_reads.push(Rc::Answer(9)),
+            &|r| r.stream[31] ^= 1,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let (r, again) = of("a", edit);
+            assert!(!again && !Arc::ptr_eq(&r, &first), "edit {i}");
+        }
+        let (r, again) = of("a", &|_| {});
+        assert!(again && Arc::ptr_eq(&r, &first));
+        assert!(!of("another key", &|_| {}).1);
+    }
+
+    /// ★ Equal groups of a verifier's walk hold one record and one structure, each group its own literal
+    /// lanes, and the walk's leaves are those of a walk whose groups hold a record each. With no body
+    /// in any file every template is still taken from the walk: a shared record is an emitted one.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn equal_groups_hold_one_record() {
+        use super::super::tests::Spec;
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        let spec = Spec::Slot {
+            cpu: 24,
+            krnd: 0,
+            ecdas: 0,
+            h: 0,
+            runtime: &[],
+            private: 0,
+        };
+        let plan = super::super::verify::tests::plan_of_spec(&elf, &spec);
+        let (rom, dmap, mask) = (Rom::default(), DMap::default(), mult_mask());
+        let table = super::super::super::whir_block::lean_plan::release_table(plan.elf_bytes())
+            .expect("a shape table");
+        // `learn`: each group keeps the record it made.
+        let walk = |learn: bool| {
+            let (memo, scratch) = Default::default();
+            let ctx = Ctx {
+                rom: &rom,
+                dmap: &dmap,
+                memo: &memo,
+                mask: &mask,
+                table,
+                scratch: &scratch,
+                learn,
+                lean: false,
+                disk: Disk::None,
+                capture: false,
+                kc: KcWalk::Apart,
+            };
+            let mut st = Stats::default();
+            let (held, facts, preps) = Default::default();
+            let with = Some((&held, &facts, &preps));
+            let of = PartsOf::Closed;
+            let w = schedule_entries(&ctx, &plan, of, &Default::default(), 4, &mut st, with)
+                .expect("a walk");
+            assert!(
+                preps.lock().unwrap().is_empty(),
+                "nothing kept for a later walk"
+            );
+            assert!(
+                w.missing.is_empty() && w.local.is_some(),
+                "every body is taken"
+            );
+            (w.v2.expect("the units"), st)
+        };
+        let ((one, st), (apart, own)) = (walk(false), walk(true));
+        assert!(own.shared == 0 && own.hits == 0, "a record a group");
+        let (parts, theirs) = (one.parts.as_ref().unwrap(), apart.parts.as_ref().unwrap());
+        let by_rec: std::collections::HashSet<_> =
+            parts.groups.iter().map(|g| Arc::as_ptr(&g.rec)).collect();
+        assert_eq!(by_rec.len() + st.shared, parts.groups.len());
+        assert!(st.shared >= 2, "three equal groups of CPU tables");
+        let mut lanes_differ = false;
+        for (i, a) in parts.groups.iter().enumerate() {
+            assert!(a.cap.is_none() && a.rec.slots.is_empty());
+            assert_eq!(a.slots(), theirs.groups[i].slots());
+            for (j, b) in parts.groups.iter().enumerate().skip(i + 1) {
+                if Arc::ptr_eq(&a.rec, &b.rec) {
+                    assert!(Arc::ptr_eq(&one.preps[i], &one.preps[j]));
+                    lanes_differ |= a.slots() != b.slots();
+                }
+            }
+        }
+        assert!(lanes_differ, "groups of one record with lanes of their own");
+        let leaves = |p: &WalkParts| expand_parts(p, 4, &mut Stats::default());
+        let n = same_leaves(&leaves(parts), &leaves(theirs)).expect("the same leaves");
+        assert!(n > 0 && one.totals() == apart.totals());
     }
 
     /// Change L: the release macros of K and C groups from a release memo (`S2_MEMO`, the release
@@ -7469,7 +7331,6 @@ mod tests {
     #[test]
     #[ignore = "design B release macros: needs S2_MEMO and S2_MACRO_OUT; box CPU only"]
     fn sched2_macros_out() {
-        refuse_the_test_posture();
         let path = std::env::var("S2_MEMO").expect("S2_MEMO");
         let out = std::env::var("S2_MACRO_OUT").expect("S2_MACRO_OUT");
         let classes = std::env::var("S2_MACRO_CLASSES").unwrap_or_else(|_| "C".into());
@@ -7484,30 +7345,24 @@ mod tests {
             if !classes.contains(c) {
                 continue;
             }
-            let mut r = ix.read(k).expect("a held key").expect("a record");
-            let fitted = |x: &Rc| matches!(x, Rc::Aff(..));
-            if r.runs.iter().any(|run| run.base.iter().any(fitted))
-                || r.front_reads.iter().any(fitted)
-            {
+            let r = ix.read(k).expect("a held key").expect("a record");
+            let lanes = r.slots.len();
+            let Some(r) = macro_of(r) else {
                 println!(
                     "S2X LEFT OUT {c} (a fitted word): {}",
                     &k[..k.len().min(120)]
                 );
                 continue;
-            }
+            };
             println!(
                 "S2X MACRO {c}: {} runs, {} leaves, {} literal lanes dropped, {} addrs | {}..{}",
                 r.runs.len(),
                 r.leaves(),
-                r.slots.len(),
+                lanes,
                 r.addrs,
                 &k[..k.len().min(60)],
                 &k[k.len().saturating_sub(48)..]
             );
-            r.slots.clear();
-            // Nothing reads a macro's label (the walk takes the group's own), and which statement's
-            // the sweep kept follows its threads: left out, so two recordings give one file.
-            (r.label, r.label_fixed) = (0, false);
             recs.push((k.clone(), r));
         }
         // `S2_MACRO_MUTATE`: mutants for the refusal runs. `1-all` / `1-<classes>`: every record's
@@ -7592,20 +7447,9 @@ mod tests {
     /// `S2_ROM`, with the ELF `S2_ELF`; `S2_SPEC_WORKERS` statements at once (default 8), each
     /// walked on `S2_WORKERS` threads (default 2). The confirmed records are written to
     /// `S2_MEMO_OUT` and read back (equal record for record).
-    ///
-    /// For a release: the lib test binary of a build WITHOUT `test-security`, the release's own ROM
-    /// file, and an allocator that gives freed pages back (this harness keeps them by default, and
-    /// the sweep then holds about 96 GB instead of 9):
-    /// `env -i PATH=/usr/bin:/bin HOME=$HOME CUDA_VISIBLE_DEVICES= RUST_MIN_STACK=67108864
-    /// RAYON_NUM_THREADS=16 _RJEM_MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0
-    /// S2_ROM=<ROM> S2_ELF=<guest> S2_MEMO_OUT=<memo> S2_MEMO_CLASSES=KC S2_SPEC_WORKERS=3
-    /// S2_WORKERS=5 <binary> --ignored --exact --nocapture <this test's path>`, then
-    /// [`sched2_macros_out`] with `S2_MEMO=<memo> S2_MACRO_OUT=<macros> S2_MACRO_CLASSES=KC`. The
-    /// macros file is the same whatever the worker counts.
     #[test]
     #[ignore = "design B release memo: needs S2_ROM, S2_ELF, S2_MEMO_OUT; box CPU only"]
     fn sched2_memo_release() {
-        refuse_the_test_posture();
         use super::super::tests::{Spec, mix_kinds, release_blocks, release_specs, spec_statement};
         let elf = std::fs::read(std::env::var("S2_ELF").expect("S2_ELF")).expect("elf");
         let out = std::env::var("S2_MEMO_OUT").expect("S2_MEMO_OUT");
@@ -7784,21 +7628,6 @@ mod tests {
                 MemoState::Inconsistent => inc += 1,
             }
         }
-        // The keys the sweep drops because their recordings disagree, by class; the ones of the
-        // classes asked for (no macro in the file) by name.
-        let mut dropped = std::collections::BTreeMap::new();
-        for (k, _) in m
-            .iter()
-            .filter(|(_, v)| matches!(v, MemoState::Inconsistent))
-        {
-            *dropped.entry(macro_key_class(k)).or_insert(0usize) += 1;
-            if store.classes.is_some() && store.writes(k) {
-                println!("S2M DROPPED {k}: its recordings disagree");
-            }
-        }
-        println!(
-            "S2M DROPPED keys whose recordings disagree, by class (None: not K, C or E): {dropped:?}"
-        );
         let key = key.into_inner().unwrap();
         let key_out = format!("{out}.key");
         std::fs::write(&key_out, key.to_bytes()).expect("write the key");
@@ -7846,6 +7675,363 @@ mod tests {
             t0.elapsed().as_secs_f64(),
         );
         assert!(same, "the memo file does not read back");
+    }
+
+    /// What a gate of shared macros counts a walked group as.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GateGroup {
+        /// Its record captured it.
+        Captured,
+        /// Of a class that takes records, and the library holds none for it.
+        NoRecord,
+        /// Its record stands beside a K or C group that the admission leaves to the full emission.
+        NotAdmitted,
+        /// Its record was tried and does not fit it.
+        Misfit,
+        /// Its record was not tried, and nothing says why.
+        Emitted,
+        /// Of a class that takes no record, whether the library holds one or not.
+        OtherClass,
+    }
+
+    impl GateGroup {
+        const ALL: [Self; 6] = [
+            Self::Captured,
+            Self::NoRecord,
+            Self::NotAdmitted,
+            Self::Misfit,
+            Self::Emitted,
+            Self::OtherClass,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Captured => "captured",
+                Self::NoRecord => "without a record",
+                Self::NotAdmitted => "not admitted",
+                Self::Misfit => "misfits",
+                Self::Emitted => "emitted beside their record",
+                Self::OtherClass => "of a class that takes none",
+            }
+        }
+
+        /// The group of key `key` and class `class`, by what its own walk did with it
+        /// ([`Stats::group_how`]). A group takes records when it is of a macro's class, or holds a kind
+        /// whose values are the table's own (the walk's rule for an instance group; the gate has no
+        /// piece library, which would take the F, W and P groups).
+        fn of(key: &str, class: char, has_record: bool, how: u8) -> Self {
+            let own_values = || {
+                let kinds = key.split('|').next().unwrap_or("").split(';');
+                kinds
+                    .map(|t| t.split('/').next())
+                    .any(|k| matches!(k, Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")))
+            };
+            match (has_record, how) {
+                (true, 2) => Self::Captured,
+                (true, 3) => Self::Misfit,
+                _ if !(matches!(class, 'K' | 'C' | 'E') || own_values()) => Self::OtherClass,
+                (false, _) => Self::NoRecord,
+                (true, _) if matches!(class, 'K' | 'C') => Self::NotAdmitted,
+                (true, _) => Self::Emitted,
+            }
+        }
+    }
+
+    /// ★ A guest is counted as a user of a record only where the record captured one of its groups: not
+    /// for a group the admission leaves out, nor for one that does not fit.
+    #[test]
+    fn a_macro_gate_counts_a_guest_by_its_captures_alone() {
+        use GateGroup::*;
+        for (key, class, has_record, how, want) in [
+            ("KECCAK_RND/1|x", 'K', true, 2, Captured),
+            ("KECCAK_RND/1|x", 'K', true, 0, NotAdmitted),
+            ("KECCAK_RND/1|x", 'K', true, 3, Misfit),
+            ("KECCAK_RND/1|x", 'K', false, 0, NoRecord),
+            ("ECDAS/1|x", 'E', true, 0, Emitted),
+            ("LT/1;CPU/2|x", 'F', true, 0, Emitted),
+            ("LT/1;CPU/2|x", 'F', true, 2, Captured),
+            ("LT/1|CPU/2", 'F', true, 0, OtherClass),
+            ("LT/1|x", 'W', false, 0, OtherClass),
+        ] {
+            let got = GateGroup::of(key, class, has_record, how);
+            assert_eq!(got, want, "{key} {class} {has_record} {how}");
+        }
+    }
+
+    /// ★ The gate of a macro library shared by programs. The synthetic statements of the release sweep
+    /// (`DBH_HEIGHTS`, `DBH_BLOCKS`, `DBH_TWO`, as [`sched2_memo_release`]) under each guest of
+    /// `S2_ELFS` (paths, `:` between them; two at least, which must differ) are walked as a verify
+    /// walks them, the groups captured by the macros `S2_MACROS` over the ROM `S2_ROM`, and every
+    /// walk's leaves are held to its full emission's. A guest uses a record only where the record
+    /// captured one of its groups in a walk that equalled its full emission ([`GateGroup`]). Fails on a
+    /// difference, on a group that has a record and does not fit it, and unless two guests use every
+    /// record. `S2_MACROS_OUT`: where to write the library when the gate passes; nothing is written
+    /// there on any failure. `S2_MACROS_KEEP`: where to write the records that two guests use when the
+    /// others are all that failed, for a gate of their own.
+    #[test]
+    #[ignore = "the shared macros' gate: needs S2_ROM, S2_MACROS and S2_ELFS; box CPU only"]
+    fn a_shared_macro_library_serves_two_programs() {
+        use super::super::tests::{release_blocks, release_specs, spec_statement, two_card_map};
+        use std::collections::{BTreeMap, BTreeSet};
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let count = |k: &str, d| std::env::var(k).map_or(d, |v| v.parse().expect(k));
+        let (spec_workers, walk_workers) = (count("S2_SPEC_WORKERS", 4), count("S2_WORKERS", 3));
+        let heights: Vec<usize> = std::env::var("DBH_HEIGHTS").map_or_else(
+            |_| (0..=21).collect(),
+            |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+        );
+        let [out, keep] = ["S2_MACROS_OUT", "S2_MACROS_KEEP"].map(|k| std::env::var(k).ok());
+        let at = |p: &Option<String>| p.as_ref().map(|p| std::path::absolute(p).expect("a path"));
+        assert!(
+            out.is_none() || at(&out) != at(&keep),
+            "S2_MACROS_OUT and S2_MACROS_KEEP name one file"
+        );
+        let loaded = super::super::tests::load_rom(&env("S2_ROM")).expect("a release ROM");
+        let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
+        let rom: Rom = Mutex::new(loaded);
+        let file = MacroFile::open_path(&env("S2_MACROS")).expect("macros");
+        file.check_records().expect("the records' digests");
+        let guests: Vec<Vec<u8>> = env("S2_ELFS")
+            .split(':')
+            .map(|p| std::fs::read(p).expect("a guest"))
+            .collect();
+        let distinct: BTreeSet<&[u8]> = guests.iter().map(|g| &g[..]).collect();
+        assert!(
+            distinct.len() == guests.len() && guests.len() >= 2,
+            "two guests"
+        );
+        super::super::FULL_CHECK.store(true, Ordering::SeqCst);
+        // Each record's guests, with the groups of each that it captured.
+        let met: Mutex<BTreeMap<String, BTreeMap<usize, usize>>> = Default::default();
+        let mut failed: Vec<String> = Vec::new();
+        let specs = release_specs(&heights, &release_blocks());
+        for (g, elf) in guests.iter().enumerate() {
+            let table: &'static ShapeTable = Box::leak(Box::new(
+                ShapeTable::from_release(elf).expect("shape table"),
+            ));
+            let key = Mutex::new(
+                super::super::super::verifier_key::VerifierKey::from_elf(elf).expect("the key"),
+            );
+            let (dmap, memo, scratch) = Default::default();
+            let mask = mult_mask();
+            let next = AtomicUsize::new(0);
+            let totals = Mutex::new([0usize; 8]);
+            let wrong = Mutex::new(Vec::new());
+            // The layouts of level 1's constants met: each one's groups and its first statement.
+            let layouts: Mutex<BTreeMap<String, (usize, String)>> = Default::default();
+            std::thread::scope(|sc| {
+                for _ in 0..spec_workers {
+                    sc.spawn(|| {
+                        let ctx = Ctx {
+                            rom: &rom,
+                            dmap: &dmap,
+                            memo: &memo,
+                            mask: &mask,
+                            table,
+                            scratch: &scratch,
+                            learn: false,
+                            lean: false,
+                            disk: Disk::Macros(&file),
+                            capture: true,
+                            kc: Default::default(),
+                        };
+                        while let Some(spec) = specs.get(next.fetch_add(1, Ordering::SeqCst)) {
+                            let mut st = Stats::default();
+                            let walked = spec_statement(elf, spec).and_then(|statement| {
+                                use super::super::super::levels::level_plan_with;
+                                use super::super::super::verifier_key::KeyMode;
+                                use super::super::super::whir_block::PreparedRootsFrom;
+                                use super::super::super::whir_block::s2::SHAPES;
+                                let format = crate::block_whir::BlockFormat::DEFAULT;
+                                let opts = super::super::super::proof::block_base_options_under(
+                                    &format.zf,
+                                );
+                                let two = matches!(spec, super::super::tests::Spec::Two(_));
+                                let map = two
+                                    .then(|| two_card_map(statement.groups.len()))
+                                    .transpose()?;
+                                let from =
+                                    PreparedRootsFrom::Verifier(KeyMode::CaptureInputs(&key));
+                                SHAPES.with(|s| s.set(Some(table)));
+                                let (elf, view) = (elf.as_slice().into(), statement.view());
+                                let plan = match &map {
+                                    None => level_plan_with(
+                                        elf, &opts, &format, view, from, None, false,
+                                    ),
+                                    Some(m) => {
+                                        super::super::super::cluster_levels::cluster_plan_from(
+                                            elf,
+                                            &opts,
+                                            &format,
+                                            view,
+                                            from,
+                                            Some(m),
+                                        )
+                                    }
+                                };
+                                SHAPES.with(|s| s.set(None));
+                                let plan = plan?;
+                                let leaves = map.as_ref().map_or(1, |m| m.num_leaves());
+                                let mut classes = Vec::new();
+                                for k in 0..leaves {
+                                    let of = match leaves {
+                                        1 => PartsOf::Closed,
+                                        _ => PartsOf::Leaf(k),
+                                    };
+                                    let groups = plan.s2_groups_of(of)?;
+                                    classes.extend(plan.group_classes_of(&groups));
+                                    schedule_entries(
+                                        &ctx,
+                                        &plan,
+                                        of,
+                                        &release,
+                                        walk_workers,
+                                        &mut st,
+                                        None,
+                                    )?;
+                                }
+                                Ok(classes)
+                            });
+                            let classes = match walked {
+                                Ok(classes) => classes,
+                                Err(e) => {
+                                    let e: String = e.chars().take(300).collect();
+                                    wrong.lock().unwrap().push(format!("{spec:?}: {e}"));
+                                    continue;
+                                }
+                            };
+                            assert_eq!(st.keys.len(), classes.len());
+                            assert_eq!(st.keys.len(), st.group_how.len());
+                            let groups: Vec<(&String, GateGroup)> = st
+                                .keys
+                                .iter()
+                                .zip(&classes)
+                                .zip(&st.group_how)
+                                .map(|((k, &c), &how)| {
+                                    (k, GateGroup::of(k, c, file.recs.contains_key(k), how))
+                                })
+                                .collect();
+                            let n = |x| groups.iter().filter(|g| g.1 == x).count();
+                            // The walk's own counters say the same.
+                            let captured = n(GateGroup::Captured) == st.captured;
+                            let admitted = n(GateGroup::NotAdmitted) <= st.kc_ineligible;
+                            if !captured
+                                || !admitted
+                                || n(GateGroup::Misfit) + st.capture_mismatch > 0
+                                || n(GateGroup::Emitted) > 0
+                            {
+                                wrong.lock().unwrap().push(format!(
+                                    "{spec:?}: {} groups captured (the walk's count {}), {} not \
+                                     admitted (of {}), {} misfits ({}), {} emitted beside their record",
+                                    n(GateGroup::Captured),
+                                    st.captured,
+                                    n(GateGroup::NotAdmitted),
+                                    st.kc_ineligible,
+                                    n(GateGroup::Misfit),
+                                    st.capture_mismatch,
+                                    n(GateGroup::Emitted),
+                                ));
+                                continue;
+                            }
+                            for k in &st.keys {
+                                let layout = k.rsplit('|').next().unwrap_or("").to_string();
+                                let mut l = layouts.lock().unwrap();
+                                l.entry(layout)
+                                    .or_insert_with(|| (0, format!("{spec:?}")))
+                                    .0 += 1;
+                            }
+                            let mut t = totals.lock().unwrap();
+                            t[0] += 1;
+                            // Of every leaf: the walk's own count is the last leaf's.
+                            t[1] += groups.len();
+                            for (at, x) in GateGroup::ALL.into_iter().enumerate() {
+                                t[2 + at] += n(x);
+                            }
+                            let mut met = met.lock().unwrap();
+                            for (k, _) in groups.iter().filter(|g| g.1 == GateGroup::Captured) {
+                                let guests = met.entry((*k).clone()).or_default();
+                                *guests.entry(g).or_default() += 1;
+                            }
+                        }
+                    });
+                }
+            });
+            let [walks, groups, rest @ ..] = totals.into_inner().unwrap();
+            println!(
+                "S2G guest {g}: {walks} statements equal to their full emission, {groups} groups: {}",
+                (GateGroup::ALL.iter().zip(rest))
+                    .map(|(x, n)| format!("{n} {}", x.name()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            for (layout, (n, first)) in layouts.into_inner().unwrap() {
+                println!("S2G guest {g}: layout {layout}: {n} groups, first in {first}");
+            }
+            failed.extend(
+                wrong
+                    .into_inner()
+                    .unwrap()
+                    .into_iter()
+                    .map(|w| format!("guest {g}: {w}")),
+            );
+        }
+        let met = met.into_inner().unwrap();
+        let by = |n: usize| {
+            file.keys()
+                .filter(|k| met.get(*k).map_or(0, BTreeMap::len) == n)
+                .collect::<Vec<_>>()
+        };
+        for n in 0..2 {
+            for k in by(n) {
+                println!(
+                    "S2G used by {n} guests (guest: groups {:?}): {}..{}",
+                    met.get(k).unwrap_or(&BTreeMap::new()),
+                    &k[..40],
+                    &k[k.len() - 40..]
+                );
+            }
+        }
+        for g in 0..guests.len() {
+            let alone = |m: &&BTreeMap<usize, usize>| m.len() == 1;
+            let lost: usize = met.values().filter(alone).filter_map(|m| m.get(&g)).sum();
+            println!("S2G guest {g}: {lost} groups captured by a record no other guest uses");
+        }
+        for f in &failed {
+            println!("S2G WRONG {f}");
+        }
+        let short = by(0).len() + by(1).len();
+        // `S2_MACROS_OUT`: the library itself, once the gate passes on it. `S2_MACROS_KEEP`: the records
+        // two guests used, for a gate of their own, of a library that failed for no other reason. So a
+        // shortfall of coverage writes it and still fails, on purpose: it is not a library that passed.
+        let pass = short == 0 && failed.is_empty();
+        if let (Some(out), false) = (&out, pass) {
+            println!("S2G NOT WRITTEN {out}: the gate fails");
+        }
+        let keep = keep.filter(|_| failed.is_empty());
+        for out in keep.into_iter().chain(out.filter(|_| pass)) {
+            let mut kept: Vec<(String, GroupRec)> = (2..=guests.len())
+                .flat_map(by)
+                .map(|k| {
+                    let rec = file.get(k).expect("held").expect("a record");
+                    (k.to_string(), (*rec).clone())
+                })
+                .collect();
+            kept.sort_by(|a, b| a.0.cmp(&b.0));
+            std::fs::write(&out, macros_bytes(&kept)).expect("write the kept records");
+            println!("S2G WROTE {} records to {out}", kept.len());
+        }
+        println!(
+            "S2G SUMMARY records {} used by two guests or more {} | wrong {} | {}",
+            file.len(),
+            file.len() - short,
+            failed.len(),
+            if short == 0 && failed.is_empty() {
+                "PASS"
+            } else {
+                "FAIL"
+            }
+        );
+        assert!(short == 0 && failed.is_empty());
     }
 
     /// The plan's parts (`take_plan_split`: frame, local lookups, prepared stacks, group costs,

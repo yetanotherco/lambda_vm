@@ -20,7 +20,7 @@ use super::{
         LAST_FILE_MAGIC, LastLevel, ProofCompression, compression_file, compression_file_parts,
         encode_wrap, put_group_point_sets, take_group_point_sets, wrap_stream_setting,
     },
-    levels::{self, Level, LevelStop, is_last_level, level_rounds},
+    levels::{self, Level, LevelStop, Refused, is_last_level, level_rounds},
     merkle_cap::CapMux,
     proof::LfmFilled,
     whir_block::{
@@ -34,7 +34,7 @@ use super::{
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
-        wlfm_leg_arena, wlfm_leg_builder, wlfm_leg_program,
+        wlfm_leg_arena, wlfm_leg_builder,
     },
 };
 use crate::{
@@ -637,14 +637,7 @@ pub(crate) enum LeafArena {
 }
 
 impl LeafArena {
-    pub(crate) fn prove(self, level: &Level, clock: Clock) -> Result<WlfmProof, String> {
-        match self {
-            Self::Whole(arena) => prove_level_staged(level, &arena, clock, "leaf"),
-            Self::Streamed(filled) => prove_filled_level(level, *filled, clock, "leaf"),
-        }
-    }
-
-    /// [`Self::prove`], handing `sink` the join's leg arena over this leaf in
+    /// Proves the leaf, handing `sink` the join's leg arena over this leaf in
     /// pieces as the prove opens its groups: the front (index 0) once its
     /// roots and answers exist, then group `g`'s words (index `g + 1`). The
     /// same words as the leg arena of the proof ([`wlfm_leg_arena`]), and the
@@ -1046,9 +1039,9 @@ fn range_leaf_from_keyed(
     Ok(words)
 }
 
-/// Design B verifier, the stand-in schedule of range leaf `leaf`: its instructions as the
-/// two-card prover pages them, its address count and its census marks.
-#[cfg_attr(feature = "canon-tiers", allow(dead_code))]
+/// Tests: range leaf `leaf`'s instructions as the two-card prover pages them, its address count and
+/// its census marks.
+#[cfg(test)]
 pub(crate) fn range_leaf_source(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -1277,26 +1270,6 @@ pub(crate) fn prebuild_weakened_leaf(
     )
 }
 
-pub(crate) fn prove_closed_leaf(
-    plan: &WhirBlockPlan,
-    pre: LeafPrebuild,
-    last: LastLevel,
-    clock: Clock,
-    prove: impl FnOnce(&Level) -> Result<WlfmProof, String>,
-) -> Result<WlfmProof, String> {
-    let (child, proof) = pre.prove(0, clock, |level| {
-        Ok((levels::child_of(plan, level), prove(level)?))
-    })?;
-    let arena = wlfm_leg_arena(&child, &proof)?;
-    prove_join_program(
-        || Ok(wlfm_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail)),
-        &[arena],
-        level_rounds(plan),
-        last,
-        clock,
-    )
-}
-
 /// Each leaf's group points in leaf order: what a range file carries
 /// (`last_level::CLUSTER_COMPRESSION_FILE_VERSION`). Empty for stacked leaves.
 pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
@@ -1312,8 +1285,7 @@ pub(crate) struct JoinFormat {
 }
 
 impl JoinFormat {
-    /// A range leaf's, and a one-leaf run's closed program: every level's
-    /// stop, the pinned last level.
+    /// A range leaf's: every level's stop, the pinned last level.
     pub(crate) fn leaf() -> Self {
         Self {
             stop: LevelStop::DEFAULT,
@@ -1587,6 +1559,8 @@ fn prove_range_wrap(
         if tier && index == 2 && !w {
             match super::designb_tier::release_range_tiers()? {
                 Some(file) => {
+                    file.holds_words(range_file_words(false, map.num_leaves()))
+                        .map_err(|e| format!("the range tier file: {e}"))?;
                     file.lookup(&super::designb_tier::level1_tier(artifacts))
                         .map_err(|e| format!("the range join (design B change U): {e}"))?;
                 }
@@ -1893,9 +1867,17 @@ fn check_range_compression(
     // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
     // Its pin travels down to each leaf's walk (`keyed_shape`): review R-KCREPLAY-RO C2.
     #[cfg(not(feature = "blake2b-320"))]
-    let kc = super::designb_host::verify::check_kc_pin(key.verifier_key())?;
+    let took = super::designb_host::verify::ByKey::default();
+    #[cfg(not(feature = "blake2b-320"))]
+    let kc = Some(super::designb_host::verify::check_kc_pin(
+        key.verifier_key(),
+        &took,
+    )?);
+    // A BLAKE2b-320 build checks range files without the release key: files named for it are refused.
     #[cfg(feature = "blake2b-320")]
     super::release_files::refuse_key_files()?;
+    #[cfg(feature = "blake2b-320")]
+    let kc = None;
     super::last_level::refuse_w_last_without_w(compression.last(), w_on())?;
     let mut lap = super::verify_stamps::Lap::start();
     // Design W ([`w_on`]): the range tier file the key pins picks the inner version taken (a
@@ -1924,7 +1906,7 @@ fn check_range_compression(
     {
         return Err("the range file's leaf map disagrees with the coordinator's map".into());
     }
-    let tier_build = match check {
+    let mut tier_build = match check {
         FileCheck::TierBuild { out, chain } => Some((out, chain)),
         FileCheck::Public | FileCheck::Shipment { .. } => None,
     };
@@ -1962,282 +1944,308 @@ fn check_range_compression(
         let mut plan = cluster_plan_from(program, &options, &format, statement, roots, Some(&map))?;
         let bounds = cluster_bounds(&plan)?;
         lap.stamp("range derive plan");
-        let mut digests = Vec::new();
-        let mut children = Vec::with_capacity(map.num_leaves());
-        // Each leaf derived in pieces, as level 1 is: never the whole
-        // program, never its columns; its shape as the whole build's, its
-        // columns' values at the file's points folded piece by piece.
-        #[cfg(not(feature = "blake2b-320"))]
-        let key = super::designb_host::verify::release_key()?;
-        #[cfg(feature = "blake2b-320")]
-        let key: Option<std::convert::Infallible> = None;
-        // One leaf: its shape, its digest words and its child. With the release key the leaves are
-        // derived concurrently, each on a thread of its own (its stamps replayed in leaf order); else
-        // one after another.
-        let derive_leaf = |leaf: usize,
-                           points: &[Vec<crate::tables::types::FEE>],
-                           lap: &mut super::verify_stamps::Lap|
-         -> Result<(Vec<super::LfmWord>, WlfmChild), String> {
-            let mut words = Vec::new();
-            let name = format!("range leaf {leaf}");
-            let level = levels::PiecesLevel {
-                of: PartsOf::Leaf(leaf),
-                name: &name,
-                at: (LevelStop::DEFAULT, 1),
-                last: LastLevel::pinned(),
-                bound: bounds.leaves[leaf],
-            };
-            // Design B on two cards: with the release key the leaf's shape comes from the walk's
-            // schedule (its rows by chip, as level 1's on one card: [`levels::keyed_shape`], no
-            // count pass) and its digest from the key ([`range_leaf_from_keyed`]: the memory
-            // premises, the bodies at the file's points); the pieces fold is not run. Else the
-            // count pass and the fold run (their checks) and the digest comes from the whole
-            // PAGED leaf.
-            let build = match key {
-                #[cfg(not(feature = "blake2b-320"))]
-                Some(key) => {
-                    let keyed = levels::keyed_shape(&plan, key, level, points, true, lap, Some(kc))
-                        .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-                    words.extend(
-                        range_leaf_from_keyed(&plan, key, leaf, &keyed)
-                            .map_err(|error| format!("range leaf {leaf}: {error}"))?,
-                    );
-                    keyed.build
-                }
-                #[cfg(feature = "blake2b-320")]
-                Some(never) => match never {},
-                None => {
-                    let shape = levels::shape_in_pieces(&plan, level, points, true, lap)
-                        .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-                    let ((build, tables, values), expanded) =
-                        levels::fold_in_pieces(&plan, shape, lap)
-                            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-                    // The leaf's digest from the whole PAGED leaf; the pieces fold above runs
-                    // for its checks and its values are unused.
-                    let _ = (&tables, &values);
-                    words.extend(paged_leaf_digest(
-                        &plan,
-                        leaf,
-                        bounds.leaves[leaf],
-                        &expanded,
-                    )?);
-                    build
-                }
-            };
-            let child = leaf_child(&plan, &build);
-            drop(build);
-            lap.stamp(&format!("range check leaf {leaf} digest"));
-            Ok((words, child))
-        };
-        let leaf_points: Vec<_> = points.iter().take(map.num_leaves()).enumerate().collect();
-        let derived: Vec<Result<(Vec<super::LfmWord>, WlfmChild), String>> =
-            if key.is_some() && leaf_points.len() > 1 {
-                let armed = super::verify_stamps::armed();
-                let t = Instant::now();
-                let out: Vec<_> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = leaf_points
-                        .iter()
-                        .map(|&(leaf, points)| {
-                            let derive_leaf = &derive_leaf;
-                            scope.spawn(move || {
-                                let run = || {
-                                    let mut lap = super::verify_stamps::Lap::start();
-                                    derive_leaf(leaf, points, &mut lap)
-                                };
-                                if armed {
-                                    super::verify_stamps::record_with_census(run)
-                                } else {
-                                    (run(), Vec::new(), Vec::new())
-                                }
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                (
-                                    Err("a range leaf's derivation panicked".to_string()),
-                                    Vec::new(),
-                                    Vec::new(),
-                                )
-                            })
-                        })
-                        .collect()
-                });
-                let mut results = Vec::with_capacity(out.len());
-                for (verdict, stamps, census) in out {
-                    super::verify_stamps::replay(stamps, census);
-                    results.push(verdict);
-                }
-                lap.take();
-                super::verify_stamps::stamp_part(
-                    "range leaves concurrently (wall)",
-                    t.elapsed().as_secs_f64(),
-                );
-                results
-            } else {
-                leaf_points
-                    .iter()
-                    .map(|&(leaf, points)| derive_leaf(leaf, points, &mut lap))
-                    .collect()
-            };
-        for d in derived {
-            let (words, child) = d?;
-            digests.extend(words);
-            children.push(child);
-        }
-        if w_on() {
-            return check_w_range(
-                &mut plan,
-                &children,
-                digests,
-                &points,
-                wire,
-                compression,
-                tier_build,
-                &mut lap,
-            );
-        }
-        let last = compression.last();
-        let stop = compression.stop();
-        let mut artifacts = join_level(
-            &children,
-            &plan.child_layout(),
-            stop,
-            last,
-            level_rounds(&plan),
-            on_host,
-            Some(bounds.join),
-        )?
-        .build
-        .artifacts;
-        lap.stamp("range derive join");
-        // ★ Design B change U on two cards: the leaves and the join derived as above (the join's
-        // identity its own), the levels above the join looked up by the JOIN's tier in the
-        // release's range tier file ([`super::designb_tier::TierFile::range_rule`]), the last
-        // level rebuilt from its entry.
-        if super::designb_tier::TIER_KEY {
-            let leaves = map.num_leaves();
-            let join_child =
-                range_wrap_child(&plan, &artifacts, range_tier_words(&plan, leaves, 2));
-            if let Some((out, chain)) = tier_build {
-                if artifacts.prep != WlfmPrep::Digested {
-                    return Err("the range join is the last level: no tier chain above it".into());
-                }
-                let tier = super::designb_tier::level1_tier(&artifacts);
-                let entry = if chain {
-                    Some(levels::tier_chain_from(
-                        &plan, join_child, 2, false, stop, last, None,
-                    )?)
-                } else {
-                    None
+        let statement = *plan.id();
+        // As one card's ([`levels::with_second_pass`]): everything from the leaves' walks on.
+        levels::with_second_pass(kc, &statement, |kc| {
+            let mut digests = Vec::new();
+            let mut children = Vec::with_capacity(map.num_leaves());
+            // Each leaf derived in pieces, as level 1 is: never the whole
+            // program, never its columns; its shape as the whole build's, its
+            // columns' values at the file's points folded piece by piece.
+            #[cfg(not(feature = "blake2b-320"))]
+            let key = super::designb_host::verify::release_key()?;
+            #[cfg(feature = "blake2b-320")]
+            let key: Option<std::convert::Infallible> = None;
+            // One leaf: its shape, its digest words and its child. With the release key the leaves are
+            // derived concurrently, each on a thread of its own (its stamps replayed in leaf order); else
+            // one after another.
+            let derive_leaf = |leaf: usize,
+                               points: &[Vec<crate::tables::types::FEE>],
+                               lap: &mut super::verify_stamps::Lap|
+             -> Result<(Vec<super::LfmWord>, WlfmChild), String> {
+                let mut words = Vec::new();
+                let name = format!("range leaf {leaf}");
+                let level = levels::PiecesLevel {
+                    of: PartsOf::Leaf(leaf),
+                    name: &name,
+                    at: (LevelStop::DEFAULT, 1),
+                    last: LastLevel::pinned(),
+                    bound: bounds.leaves[leaf],
                 };
-                *out = Some(RangeTierBuilt {
-                    tier,
-                    leaves,
-                    entry,
-                    w: None,
-                });
-                return Ok(());
+                // Design B on two cards: with the release key the leaf's shape comes from the walk's
+                // schedule (its rows by chip, as level 1's on one card: [`levels::keyed_shape`], no
+                // count pass) and its digest from the key ([`range_leaf_from_keyed`]: the memory
+                // premises, the bodies at the file's points); the pieces fold is not run. Else the
+                // count pass and the fold run (their checks) and the digest comes from the whole
+                // PAGED leaf.
+                let build = match key {
+                    #[cfg(not(feature = "blake2b-320"))]
+                    Some(key) => {
+                        let keyed = levels::keyed_shape(&plan, key, level, points, true, lap, kc)
+                            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+                        words.extend(
+                            range_leaf_from_keyed(&plan, key, leaf, &keyed)
+                                .map_err(|error| format!("range leaf {leaf}: {error}"))?,
+                        );
+                        keyed.build
+                    }
+                    #[cfg(feature = "blake2b-320")]
+                    Some(never) => match never {},
+                    None => {
+                        let shape = levels::shape_in_pieces(&plan, level, points, true, lap)
+                            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+                        let ((build, tables, values), expanded) =
+                            levels::fold_in_pieces(&plan, shape, lap)
+                                .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+                        // The leaf's digest from the whole PAGED leaf; the pieces fold above runs
+                        // for its checks and its values are unused.
+                        #[cfg(not(feature = "blake2b-320"))]
+                        {
+                            let _ = (&tables, &values);
+                            words.extend(paged_leaf_digest(
+                                &plan,
+                                leaf,
+                                bounds.leaves[leaf],
+                                &expanded,
+                            )?);
+                        }
+                        // A BLAKE2b-320 build pages no leaf: the pieces fold's values are the digest's.
+                        #[cfg(feature = "blake2b-320")]
+                        words.extend(super::wlfm::digest_of_values(
+                            &build.artifacts,
+                            &tables,
+                            &expanded,
+                            &values,
+                        )?);
+                        build
+                    }
+                };
+                let child = leaf_child(&plan, &build);
+                drop(build);
+                lap.stamp(&format!("range check leaf {leaf} digest"));
+                Ok((words, child))
+            };
+            let leaf_points: Vec<_> = points.iter().take(map.num_leaves()).enumerate().collect();
+            let derived: Vec<Result<(Vec<super::LfmWord>, WlfmChild), String>> =
+                if key.is_some() && leaf_points.len() > 1 {
+                    let armed = super::verify_stamps::armed();
+                    let t = Instant::now();
+                    let out: Vec<_> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = leaf_points
+                            .iter()
+                            .map(|&(leaf, points)| {
+                                let derive_leaf = &derive_leaf;
+                                scope.spawn(move || {
+                                    let run = || {
+                                        let mut lap = super::verify_stamps::Lap::start();
+                                        derive_leaf(leaf, points, &mut lap)
+                                    };
+                                    if armed {
+                                        super::verify_stamps::record_with_census(run)
+                                    } else {
+                                        (run(), Vec::new(), Vec::new())
+                                    }
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    (
+                                        Err("a range leaf's derivation panicked".to_string()),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    )
+                                })
+                            })
+                            .collect()
+                    });
+                    let mut results = Vec::with_capacity(out.len());
+                    for (verdict, stamps, census) in out {
+                        super::verify_stamps::replay(stamps, census);
+                        results.push(verdict);
+                    }
+                    lap.take();
+                    super::verify_stamps::stamp_part(
+                        "range leaves concurrently (wall)",
+                        t.elapsed().as_secs_f64(),
+                    );
+                    results
+                } else {
+                    leaf_points
+                        .iter()
+                        .map(|&(leaf, points)| derive_leaf(leaf, points, &mut lap))
+                        .collect()
+                };
+            for d in derived {
+                let (words, child) = d?;
+                digests.extend(words);
+                children.push(child);
             }
-            // The join publishes each leaf's identity after the leaves' digests.
-            for child in children.iter() {
-                digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
+            if w_on() {
+                return check_w_range(
+                    &mut plan,
+                    &children,
+                    digests,
+                    &points,
+                    wire,
+                    compression,
+                    tier_build.as_mut().map(|(out, chain)| (&mut **out, *chain)),
+                    &mut lap,
+                );
             }
-            let final_artifacts = if artifacts.prep == WlfmPrep::Digested {
-                if points.len() != leaves + 1 {
-                    return Err(format!(
+            let last = compression.last();
+            let stop = compression.stop();
+            let mut artifacts = join_level(
+                &children,
+                &plan.child_layout(),
+                stop,
+                last,
+                level_rounds(&plan),
+                on_host,
+                Some(bounds.join),
+            )?
+            .build
+            .artifacts;
+            lap.stamp("range derive join");
+            // ★ Design B change U on two cards: the leaves and the join derived as above (the join's
+            // identity its own), the levels above the join looked up by the JOIN's tier in the
+            // release's range tier file ([`super::designb_tier::TierFile::range_rule`]), the last
+            // level rebuilt from its entry.
+            if super::designb_tier::TIER_KEY {
+                let leaves = map.num_leaves();
+                let join_child =
+                    range_wrap_child(&plan, &artifacts, range_tier_words(&plan, leaves, 2));
+                if let Some((out, chain)) = &mut tier_build {
+                    if artifacts.prep != WlfmPrep::Digested {
+                        return Err(
+                            "the range join is the last level: no tier chain above it".into()
+                        );
+                    }
+                    let tier = super::designb_tier::level1_tier(&artifacts);
+                    let entry = if *chain {
+                        Some(levels::tier_chain_from(
+                            &plan, join_child, 2, false, stop, last, None,
+                        )?)
+                    } else {
+                        None
+                    };
+                    **out = Some(RangeTierBuilt {
+                        tier,
+                        leaves,
+                        entry,
+                        w: None,
+                    });
+                    return Ok(());
+                }
+                // The join publishes each leaf's identity after the leaves' digests.
+                for child in children.iter() {
+                    digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
+                }
+                let final_artifacts = if artifacts.prep == WlfmPrep::Digested {
+                    if points.len() != leaves + 1 {
+                        return Err(format!(
                         "a tier range file carries each leaf's points and the join's, not {} sets",
                         points.len()
-                    ));
-                }
-                let expanded = expand_group_points(&artifacts, &points[leaves])?;
-                digests.extend(derive_digest_words(&artifacts, &expanded)?);
-                digests.extend(super::designb_tier::id_words(&artifacts.program_id));
-                drop(artifacts);
-                lap.stamp("range check join digest");
-                let file = super::designb_tier::required_range_tiers()?;
-                let last_artifacts = levels::tier_upper_last(
-                    &join_child,
-                    levels::TierBase {
-                        file,
-                        rule: super::designb_tier::TierFile::range_rule(stop, last, leaves),
-                    },
-                    last,
-                )?;
-                lap.stamp("range tier lookup");
-                last_artifacts
-            } else {
-                if points.len() != leaves {
-                    return Err("the range file has extra ordinary level points".into());
-                }
-                artifacts
-            };
-            drop(join_child);
-            super::last_level::check_block_form(&final_artifacts)?;
-            let (words, state) = tight_public_words(&plan, &digests);
-            let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
-            lap.stamp("range decode final proof");
-            verify_wlfm(&final_artifacts, &proof, &proof.public_words)
-                .map_err(|error| format!("the range wrap does not verify: {error}"))?;
-            lap.stamp("range check final proof");
-            if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
-                return Err("the range wrap does not claim this block".into());
-            }
-            lap.stamp("range check claims");
-            plan.keep_verified_roots();
-            return Ok(());
-        }
-        if tier_build.is_some() {
-            return Err("a range tier build needs design B change U (feature designb-v3)".into());
-        }
-        let mut remaining = points[map.num_leaves()..].iter();
-        for index in 2..=levels::MAX_LEVELS {
-            if artifacts.prep != WlfmPrep::Digested {
-                if remaining.next().is_some() {
-                    return Err("the range file has extra ordinary level points".into());
-                }
-                super::last_level::check_block_form(&artifacts)?;
+                    )
+                    .into());
+                    }
+                    let expanded = expand_group_points(&artifacts, &points[leaves])?;
+                    digests.extend(derive_digest_words(&artifacts, &expanded)?);
+                    digests.extend(super::designb_tier::id_words(&artifacts.program_id));
+                    drop(artifacts);
+                    lap.stamp("range check join digest");
+                    let file = super::designb_tier::required_range_tiers()?;
+                    file.holds_words(range_file_words(false, leaves))
+                        .map_err(|e| format!("the range tier file: {e}"))?;
+                    let last_artifacts = levels::tier_upper_last(
+                        &join_child,
+                        levels::TierBase {
+                            file,
+                            rule: super::designb_tier::TierFile::range_rule(stop, last, leaves),
+                        },
+                        last,
+                    )?;
+                    lap.stamp("range tier lookup");
+                    last_artifacts
+                } else {
+                    if points.len() != leaves {
+                        return Err("the range file has extra ordinary level points".into());
+                    }
+                    artifacts
+                };
+                drop(join_child);
+                super::last_level::check_block_form(&final_artifacts)?;
                 let (words, state) = tight_public_words(&plan, &digests);
-                let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;
+                let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
                 lap.stamp("range decode final proof");
-                verify_wlfm(&artifacts, &proof, &proof.public_words)
-                    .map_err(|error| format!("the range wrap does not verify: {error}"))?;
+                verify_wlfm(&final_artifacts, &proof, &proof.public_words)
+                    .map_err(range_wrap_refused)?;
                 lap.stamp("range check final proof");
                 if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
-                    return Err("the range wrap does not claim this block".into());
+                    return Err(Refused::at_last_proof(
+                        "the range wrap does not claim this block",
+                    ));
                 }
                 lap.stamp("range check claims");
                 plan.keep_verified_roots();
                 return Ok(());
             }
-            let points = remaining
-                .next()
-                .ok_or_else(|| format!("the range file has no points for level {index}"))?;
-            let child =
-                range_wrap_child(&plan, &artifacts, plan.top_layout().total() + digests.len());
-            let expanded = expand_group_points(&artifacts, points)?;
-            digests.extend(derive_digest_words(&artifacts, &expanded)?);
-            drop(artifacts);
-            lap.stamp(&format!("range check level {index} digest"));
-            artifacts = levels::build_level_bound(
-                // The chain's lean tail, as the prover's `levels::next_program` cuts it.
-                levels_leg_program(&child)?.with_lean_tail(levels::chain_lean_tail(
+            if tier_build.is_some() {
+                return Err(
+                    "a range tier build needs design B change U (feature designb-v3)".into(),
+                );
+            }
+            let mut remaining = points[map.num_leaves()..].iter();
+            for index in 2..=levels::MAX_LEVELS {
+                if artifacts.prep != WlfmPrep::Digested {
+                    if remaining.next().is_some() {
+                        return Err("the range file has extra ordinary level points".into());
+                    }
+                    super::last_level::check_block_form(&artifacts)?;
+                    let (words, state) = tight_public_words(&plan, &digests);
+                    let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;
+                    lap.stamp("range decode final proof");
+                    verify_wlfm(&artifacts, &proof, &proof.public_words)
+                        .map_err(range_wrap_refused)?;
+                    lap.stamp("range check final proof");
+                    if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
+                        return Err(Refused::at_last_proof(
+                            "the range wrap does not claim this block",
+                        ));
+                    }
+                    lap.stamp("range check claims");
+                    plan.keep_verified_roots();
+                    return Ok(());
+                }
+                let points = remaining
+                    .next()
+                    .ok_or_else(|| format!("the range file has no points for level {index}"))?;
+                let child =
+                    range_wrap_child(&plan, &artifacts, plan.top_layout().total() + digests.len());
+                let expanded = expand_group_points(&artifacts, points)?;
+                digests.extend(derive_digest_words(&artifacts, &expanded)?);
+                drop(artifacts);
+                lap.stamp(&format!("range check level {index} digest"));
+                artifacts = levels::build_level_bound(
+                    // The chain's lean tail, as the prover's `levels::next_program` cuts it.
+                    levels_leg_program(&child)?.with_lean_tail(levels::chain_lean_tail(
+                        levels::ChainKind::after(&child.artifacts),
+                        index + 1,
+                    )),
+                    child.artifacts.rounds,
+                    on_host,
+                    (stop, index + 1),
+                    last,
                     levels::ChainKind::after(&child.artifacts),
-                    index + 1,
-                )),
-                child.artifacts.rounds,
-                on_host,
-                (stop, index + 1),
-                last,
-                levels::ChainKind::after(&child.artifacts),
-            )?
-            .build
-            .artifacts;
-            lap.stamp(&format!("range derive level {}", index + 1));
-        }
-        Err("the range chain did not reach a wrap".into())
+                )?
+                .build
+                .artifacts;
+                lap.stamp(&format!("range derive level {}", index + 1));
+            }
+            Err("the range chain did not reach a wrap".into())
+        })
     })
 }
 
@@ -2998,26 +3006,6 @@ pub(crate) fn build_early_join(
     })
 }
 
-fn prove_join_program(
-    program: impl FnOnce() -> Result<LfmProgram, String>,
-    arenas: &[Vec<super::LfmWord>],
-    rounds: Option<u8>,
-    last: LastLevel,
-    clock: Clock,
-) -> Result<WlfmProof, String> {
-    let level = build_join_program(
-        program,
-        rounds,
-        JoinFormat {
-            last,
-            ..JoinFormat::leaf()
-        },
-        None,
-        clock,
-    )?;
-    prove_level_staged(&level, arenas, clock, "join")
-}
-
 fn build_join_program(
     program: impl FnOnce() -> Result<LfmProgram, String>,
     rounds: Option<u8>,
@@ -3642,51 +3630,50 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             options,
             compression,
         )
-        .map(|(cluster_tcp::RangeOutcome::Levels(levels), clock, cycles)| (*levels, clock, cycles))
     };
-    let ((statement, map, proof, points, join_level, plan), clock, cycles) =
-        match retry_disconnected(resident, run) {
-            Ok(result) => {
-                if let Some(session) = guest.session() {
-                    session.all_back();
-                }
-                result
+    let (outcome, clock, cycles) = match retry_disconnected(resident, run) {
+        Ok(result) => {
+            if let Some(session) = guest.session() {
+                session.all_back();
             }
-            // The handshake cannot tell which side's files or build are the wrong ones. Only a
-            // coordinator held to the release's key knows that its own proof will be taken.
-            Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
-                return Err(format!(
-                    "{error}; `fallback local` proves a refused worker's block only under \
+            result
+        }
+        // The handshake cannot tell which side's files or build are the wrong ones. Only a
+        // coordinator held to the release's key knows that its own proof will be taken.
+        Err(error @ crate::Error::ClusterRefused(_)) if topology.local_fallback() && !keyed => {
+            return Err(format!(
+                "{error}; `fallback local` proves a refused worker's block only under \
                      --verifier-key, which holds this coordinator's own files to the release"
-                ));
-            }
-            Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
-                if let Some(session) = guest.session() {
-                    let workers = topology.workers();
-                    match &error {
-                        crate::Error::ClusterStalled(id, _) => session.passed_a_limit(*id, workers),
-                        crate::Error::ClusterFailed(id, why) => session.reported(*id, workers, why),
-                        _ => {}
-                    }
+            ));
+        }
+        Err(error) if topology.local_fallback() && (!resident || falls_back(&error)) => {
+            if let Some(session) = guest.session() {
+                let workers = topology.workers();
+                match &error {
+                    crate::Error::ClusterStalled(id, _) => session.passed_a_limit(*id, workers),
+                    crate::Error::ClusterFailed(id, why) => session.reported(*id, workers, why),
+                    _ => {}
                 }
-                forget();
-                let cuts = topology.resolved_cuts(program, input, options)?;
-                let count = cluster_tcp::count_local_fallback();
-                if let Some(session) = guest.session() {
-                    session.log_missing_workers();
-                }
-                eprintln!(
-                    "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
-                );
-                #[cfg(test)]
-                FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
-                return prove_reference_for_program(program, input, options, &cuts, compression);
             }
-            Err(error) => return Err(error.to_string()),
-        };
-    let Some(map) = map else {
+            forget();
+            let cuts = topology.resolved_cuts(program, input, options)?;
+            let count = cluster_tcp::count_local_fallback();
+            if let Some(session) = guest.session() {
+                session.log_missing_workers();
+            }
+            eprintln!(
+                "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
+            );
+            #[cfg(test)]
+            FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
+            return prove_reference_for_program(program, input, options, &cuts, compression);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let cluster_tcp::RangeOutcome::Levels(levels) = outcome else {
         return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
+    let (statement, map, proof, points, join_level, plan) = *levels;
     compressed_join_shipment(
         program,
         statement,
@@ -3990,6 +3977,12 @@ fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, m
 
 /// Pins that must run under the deterministic settings rerun themselves in a
 /// child of the test binary.
+///
+/// The three pins of a two-leaf range file (`two_leaf_program_ids_are_pinned`, its twin at the
+/// production posture and `calls_blocks_statements_programs_and_files_are_pinned`) hold the programs
+/// the general build derives for its two leaves and their join. They take their fixture ELF only as
+/// clang 18.1.3 assembles it, so no workflow runs them: a change that moves level 1's program or the
+/// block's statement must run them by hand with that assembler's ELFs and record the new values.
 #[cfg(test)]
 pub(crate) mod pin_process {
     const FIXED: [&str; 2] = [
@@ -4157,23 +4150,35 @@ impl WPlanBits {
         }
     }
 
+    /// [`Self::of`] of every plan a verifier of this build derives: all of it is the format's.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn of_format() -> Self {
+        let state_words = super::whir_block::STATE_WORDS;
+        // As `levels::level_rounds` reads it from a plan's chains: the round form is the format's, at
+        // every stack height.
+        let format = crate::block_whir::BlockFormat::DEFAULT.chain_config(&[]);
+        let form = super::whir_chain::ChainShape::for_hash(&format, 27, Default::default());
+        Self {
+            top: BlockLayout::top(state_words).total(),
+            child_layout: BlockLayout::child(state_words),
+            cap_mux: Some(CapMux::Packed),
+            greedy_lean_tail: false,
+            rounds: match form.form {
+                multilinear::whir_chain::RoundForm::Unset => None,
+                multilinear::whir_chain::RoundForm::Whir(w) => u8::try_from(w.shrink()).ok(),
+            },
+        }
+    }
+
     /// The plan bits as the W rule states them: a release built under other bits is refused by
     /// the rule's comparison, by name, before any lookup.
     fn rule_words(&self) -> String {
-        // The layout written as the release's W tier files state it: `BlockLayout`'s debug form of
-        // the day, its descriptor words (removed since, always 0) included. The rule's text is a
-        // pinned format: it must not move with the struct.
+        // The rule's text is a pinned format: it must not move with the struct.
         let l = &self.child_layout;
         format!(
-            "plan bits: top {} child layout BlockLayout {{ state_words: {}, out_halves: {}, \
-             desc_words: 0, has_sum: {} }} cap mux {:?} greedy lean tail {} rounds {:?}",
-            self.top,
-            l.state_words,
-            l.out_halves,
-            l.has_sum,
-            self.cap_mux,
-            self.greedy_lean_tail,
-            self.rounds
+            "plan bits: top {} child layout BlockLayout {{ state_words: {}, \
+             has_sum: {} }} cap mux {:?} greedy lean tail {} rounds {:?}",
+            self.top, l.state_words, l.has_sum, self.cap_mux, self.greedy_lean_tail, self.rounds
         )
     }
 
@@ -4193,6 +4198,16 @@ impl WPlanBits {
     /// the ones the leaf points are computed from.
     fn leaf_words(&self, leaves: usize) -> usize {
         self.top + (DIGEST_PUBLIC_WORDS + super::designb_tier::ID_WORDS) * leaves
+    }
+}
+
+/// The public words of the last level of a range tier file's chains over `leaves` leaves (design W's with
+/// `w`): the block's, each leaf's and the join's columns digest and identity; under W the join's.
+pub(crate) fn range_file_words(w: bool, leaves: usize) -> usize {
+    let bits = WPlanBits::of_format();
+    match w {
+        true => bits.join_words(leaves),
+        false => bits.leaf_words(leaves + 1),
     }
 }
 
@@ -4265,6 +4280,8 @@ impl WList {
         if file.entries.is_empty() || file.entries.iter().any(|e| e.levels != 2) {
             return Err("a W list entry states no single wrap: refused".into());
         }
+        file.holds_words(WPlanBits::of_format().wrap_words())
+            .map_err(|e| format!("the W list: {e}"))?;
         // One wrap identity, one wrap: entries (of two leaf tiers) that share a wrap identity
         // state the same shape and closing roots.
         let mut by_id: std::collections::BTreeMap<Commitment, &super::designb_tier::TierEntry> =
@@ -4412,10 +4429,10 @@ impl WList {
 pub(crate) fn w_list() -> Result<&'static WList, String> {
     static LIST: std::sync::OnceLock<Result<WList, String>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
-        let path = std::env::var("LAMBDA_DESIGNB_W_LIST")
-            .map_err(|_| "design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("the W list {path} does not read: {e}"))?;
+        let path = super::bound_files::named("LAMBDA_DESIGNB_W_LIST")
+            .ok_or("design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("the W list {} does not read: {e}", path.display()))?;
         WList::from_bytes(&bytes)
     })
     .as_ref()
@@ -4425,7 +4442,7 @@ pub(crate) fn w_list() -> Result<&'static WList, String> {
 /// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
 #[cfg(feature = "canon-tiers")]
 pub(crate) fn w_list_digest() -> Result<Option<super::verifier_key::KeyDigest>, String> {
-    if !super::designb_tier::TIER_KEY || std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() {
+    if !super::designb_tier::TIER_KEY || !super::bound_files::given("LAMBDA_DESIGNB_W_LIST") {
         return Ok(None);
     }
     Ok(Some(w_list()?.digest()))
@@ -4443,7 +4460,7 @@ pub(crate) fn w_list_file() -> Result<Option<&'static super::designb_tier::TierF
         Ok(list) => Ok(Some(&list.file)),
         Err(_)
             if W_RELEASE.load(std::sync::atomic::Ordering::Relaxed)
-                && std::env::var_os("LAMBDA_DESIGNB_W_LIST").is_none() =>
+                && !super::bound_files::given("LAMBDA_DESIGNB_W_LIST") =>
         {
             Ok(None)
         }
@@ -5355,7 +5372,7 @@ fn check_w_range(
     compression: ProofCompression,
     tier_build: Option<(&mut Option<RangeTierBuilt>, bool)>,
     lap: &mut super::verify_stamps::Lap,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     let leaves = children.len();
     let (stop, last) = (compression.stop(), compression.last());
     if let Some((out, _)) = tier_build {
@@ -5384,7 +5401,8 @@ fn check_w_range(
         return Err(format!(
             "a W range file carries each leaf's points only, not {} sets",
             points.len()
-        ));
+        )
+        .into());
     }
     for child in children {
         digests.extend(super::designb_tier::id_words(&child.artifacts.program_id));
@@ -5406,6 +5424,8 @@ fn check_w_range(
     {
         return Err("the range tier file is not the W chain rule's of this W list: refused".into());
     }
+    file.holds_words(range_file_words(true, leaves))
+        .map_err(|e| format!("the range tier file: {e}"))?;
     let key = list.pair_key(children)?;
     let entry = file
         .lookup(&key)
@@ -5416,15 +5436,21 @@ fn check_w_range(
     let (words, state) = tight_public_words(plan, &digests);
     let proof = decode_tight(wire, &TightShape::of(&final_artifacts)?, words, state)?;
     lap.stamp("range decode final proof");
-    verify_wlfm(&final_artifacts, &proof, &proof.public_words)
-        .map_err(|error| format!("the range wrap does not verify: {error}"))?;
+    verify_wlfm(&final_artifacts, &proof, &proof.public_words).map_err(range_wrap_refused)?;
     lap.stamp("range check final proof");
     if !top_claims(plan, &proof.public_words[..plan.top_layout().total()]) {
-        return Err("the range wrap does not claim this block".into());
+        return Err(Refused::at_last_proof(
+            "the range wrap does not claim this block",
+        ));
     }
     lap.stamp("range check claims");
     plan.keep_verified_roots();
     Ok(())
+}
+
+/// The refusal of a two-card file by its last proof's check.
+fn range_wrap_refused(why: String) -> Refused {
+    Refused::by_check(&why, format!("the range wrap does not verify: {why}"))
 }
 
 /// Design W: a wrap's execution streamed over its leaf's arena pieces beside the leaf's prove,
@@ -5505,11 +5531,13 @@ mod w_tests {
 
     /// Design W: entries of two leaf tiers may share a wrap (one identity, one shape and roots);
     /// two entries that state one wrap identity with another closing root or shape are refused.
+    #[cfg(not(feature = "blake2b-320"))]
     #[test]
     fn a_w_list_refuses_one_wrap_identity_with_two_wraps() {
         use super::super::designb_tier::TierEntry;
+        // Eight groups, the last a wrap's public words: 9, on 16 rows.
         let shape = |x: u32| crate::lfm::l1_key::LastShape {
-            lfm_chunks: vec![vec![x]],
+            lfm_chunks: [vec![vec![x]; 7], vec![vec![16]]].concat(),
             b3l: Default::default(),
             rounds: Some(3),
         };
@@ -5534,6 +5562,50 @@ mod w_tests {
                 .err()
                 .unwrap_or_else(|| panic!("one identity, another {what}: accepted"));
             assert!(e.contains("one wrap identity"), "{e}");
+        }
+        let mut other = entry(64, 1, 8, 7);
+        other.last.lfm_chunks[7] = vec![8];
+        let e = WList::new(vec![entry(32, 2, 8, 7), other]).err();
+        let e = e.expect("a block's words, not a wrap's");
+        assert!(
+            e.contains("tier entry 1 has 8 rows for the public words"),
+            "{e}"
+        );
+    }
+
+    /// ★ The words a range file's last level publishes are the ones the range verifier derives: over two
+    /// leaves 16, and under design W 18. A file whose entries state another table is refused, a
+    /// one-card file's 8 too.
+    #[cfg(not(feature = "blake2b-320"))]
+    #[test]
+    fn a_range_files_public_words_follow_from_its_leaves() {
+        use super::super::designb_tier::{TierEntry, TierFile};
+        assert_eq!(
+            (range_file_words(false, 2), range_file_words(true, 2)),
+            (16, 18)
+        );
+        let shape = |rows: u32| crate::lfm::l1_key::LastShape {
+            lfm_chunks: vec![vec![rows]; 8],
+            b3l: Default::default(),
+            rounds: Some(3),
+        };
+        let file = |rows: u32| {
+            let entry = TierEntry {
+                l1: shape(64),
+                levels: 4,
+                upper_ids: vec![[1; std::mem::size_of::<Commitment>()]; 2],
+                last: shape(rows),
+                last_roots: vec![[2; std::mem::size_of::<Commitment>()]],
+            };
+            TierFile::new_at(2, b"rule".to_vec(), vec![entry]).unwrap()
+        };
+        for (w, rows) in [(false, 16), (true, 32)] {
+            let words = range_file_words(w, 2);
+            file(rows).holds_words(words).expect("its own table");
+            for other in [8, rows / 2, rows * 2] {
+                let e = file(other).holds_words(words).unwrap_err();
+                assert!(e.contains("rows for the public words"), "{e}");
+            }
         }
     }
 
@@ -5641,6 +5713,34 @@ mod w_tests {
         assert!(asked < pin, "asked before the range tier file's pin");
     }
 
+    /// The rule an import holds a two-card release to is the format's alone, the same for every program
+    /// and output, and its text is pinned: a change of it is a change of the files' format.
+    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+    #[test]
+    fn the_w_rule_is_the_formats_text() {
+        const TEXT: &str = "design B tier chain v2 | stop Wrap { polys: 2 } | last LastLevel { evaluated: \
+            true, first_fold: Some(4), final_poly: Vars(9), rate: Eight, shrink: Some(2), \
+            argue_bin: Some(30), grind: Some(27) } | levers WlfmLevers { prep: Evaluated, \
+            final_poly: Vars(9), fold: None, first_fold: Some(4), shrink: Some(2), argue_bin: \
+            Some(30), grind: Some(27), cuts: ChipCuts {}, witness_mult: false } | canon \
+            2616e2d4d421177451b0165c56f8862a975203a41b97a84f32e6e44e6548b151 | lean tail \
+            Some(16) / None | last level recut v1: heads and selects one table each, rounds in \
+            2^18 chunks and one rounded remainder, where its body is bounded at 300000 bytes \
+            or more | range join level 2 | leaves 2 | design W: a closing wrap a leaf at level \
+            2 (never last), the join of the wraps by catalog legs at level 3, keyed by the \
+            wraps' shapes (every wrap's round form) | plan bits: top 4 child layout \
+            BlockLayout { state_words: 2, has_sum: true } cap \
+            mux Some(Packed) greedy lean tail false rounds Some(3) | W list \
+            82251ccb74df6f1b0a2fc33f79ec0f06c83d199383f116542a7d454054c2b15d";
+        let three = ProofCompression::Three;
+        let hex = TEXT.rsplit(' ').next().unwrap();
+        let list: [u8; 32] =
+            std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+        let bits = WPlanBits::of_format();
+        let rule = w_rule(three.stop(), three.last(), 2, &list, &bits);
+        assert_eq!(String::from_utf8(rule).unwrap(), TEXT);
+    }
+
     /// Design W: the range tier file's key holds every wrap's whole shape, its round form included
     /// (two wrap pairs that differ only in wrap 1's round form have two keys), and the W rule states
     /// the plan bits every W level is built under (other bits, another rule).
@@ -5666,7 +5766,6 @@ mod w_tests {
             top: 12,
             child_layout: BlockLayout {
                 state_words: 2,
-                out_halves: 4,
                 has_sum: true,
             },
             cap_mux: None,
@@ -5677,12 +5776,11 @@ mod w_tests {
         let rule =
             |bits: &WPlanBits| w_rule(LevelStop::Levels(3), LastLevel::pinned(), 2, &list, bits);
         assert_eq!(rule(&bits), rule(&bits), "the rule is a function");
-        // The plan bits' words are the release W tier files': the layout as its debug form stated
-        // it when they were made (descriptor words 0 included).
+        // The plan bits' words are the release W tier files'.
         assert_eq!(
             bits.rule_words(),
-            "plan bits: top 12 child layout BlockLayout { state_words: 2, out_halves: 4, \
-             desc_words: 0, has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
+            "plan bits: top 12 child layout BlockLayout { state_words: 2, \
+             has_sum: true } cap mux None greedy lean tail false rounds Some(3)"
         );
         for other in [
             WPlanBits {
@@ -5710,6 +5808,7 @@ mod w_tests {
     /// Design W is chosen by the pinned range tier file's rule, never by an environment word: a W rule
     /// is one, a U range rule is not; the W file's inner version is its own, and the retired PoC
     /// version (0x97) is refused at the header by name.
+    #[cfg(not(feature = "blake2b-320"))]
     #[test]
     fn w_is_chosen_by_the_rule_and_the_poc_version_is_refused_by_name() {
         use crate::lfm::last_level::{
@@ -5719,7 +5818,6 @@ mod w_tests {
             top: 12,
             child_layout: BlockLayout {
                 state_words: 2,
-                out_halves: 4,
                 has_sum: true,
             },
             cap_mux: None,

@@ -41,7 +41,7 @@ fn main() {
 }
 
 /// `lean_plan rompin <key in> <ROM file> <key out>`: the verifier key pinning the design B level-1
-/// ROM file's index digest (`LAMBDA_DESIGNB_KEY`, `DBROM003`, a version-6 key; its other pins kept).
+/// ROM file's index digest (`LAMBDA_DESIGNB_KEY`, `DBROM005`, a version-6 key; its other pins kept).
 fn rompin(args: &[String]) {
     let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
         &std::fs::read(&args[2]).expect("the key reads"),
@@ -49,7 +49,7 @@ fn rompin(args: &[String]) {
     .expect("a verifier key");
     let rom = std::fs::read(&args[3]).expect("the ROM file reads");
     let pin =
-        lambda_vm_prover::lfm::kc_release::designb_rom_pin(&rom).expect("a DBROM003 ROM file");
+        lambda_vm_prover::lfm::kc_release::designb_rom_pin(&rom).expect("a DBROM005 ROM file");
     pinned_as(
         "ROMPIN rom index digest",
         &args[4],
@@ -76,11 +76,11 @@ fn pinned_as(
     vk: lambda_vm_prover::lfm::verifier_key::VerifierKey,
     pin: &[u8],
 ) {
-    use lambda_vm_prover::lfm::verifier_key::key_hex;
+    use lambda_vm_prover::lfm::verifier_key::{KEY_HASH, key_hex};
     let bytes = vk.to_bytes();
     std::fs::write(out, &bytes).expect("the key writes");
     println!(
-        "{what} {} -> key {} bytes, digest {}",
+        "{what} {} -> key {} bytes, {KEY_HASH} {}",
         key_hex(pin),
         bytes.len(),
         key_hex(&key_digest(&bytes))
@@ -215,13 +215,18 @@ fn main() {
             // `lean_plan keyplan <verifier key> <jobs.tsv>`: design B's key-path plan (the lean
             // parts) against the full verifier plan, both under the strict release key, on every
             // statement and (LP_FAULTS != 0) its faults; with LAMBDA_DESIGNB_KEY set and
-            // LP_ROWS=1, level 1's rows by chip by the count pass and by the walk.
+            // LP_ROWS=1, level 1's rows by chip by the count pass and by the walk (a build with the
+            // design B features only: refused here, before any job, in another).
+            let rows_on = std::env::var("LP_ROWS").is_ok_and(|v| v == "1");
+            if rows_on && let Err(why) = lean_plan::key_rows_have_the_walk() {
+                eprintln!("lean_plan keyplan: {why}");
+                std::process::exit(1);
+            }
             let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
                 .expect("a verifier key");
             let jobs = std::fs::read_to_string(&args[3]).expect("jobs");
             let faults_on = std::env::var("LP_FAULTS").map_or(true, |v| v != "0");
-            let rows_on = std::env::var("LP_ROWS").is_ok_and(|v| v == "1");
             let (mut agree, mut disagree, mut fault_agree, mut fault_disagree) = (0, 0, 0, 0);
             let (mut rows_equal, mut rows_differ) = (0, 0);
             let (mut today_ms, mut lean_ms) = (Vec::new(), Vec::new());
@@ -440,7 +445,7 @@ fn main() {
                 blake3::hash(&out).to_hex()
             );
         }
-        Some("tierceil") | Some("tiercheck") => {
+        Some("tierceil") | Some("tiercheck") | Some("tierroom") => {
             // `lean_plan tierceil <verifier key> <jobs.tsv> <compression> <rows> <mode> <index>
             // <out dir>`: design B change U's tiers from level-1 rows alone, anchored on the first
             // job's plan. <rows>: one statement a line, its rows by chip (the tierkey census's
@@ -499,6 +504,14 @@ fn main() {
             builder
                 .anchor_on(&elf, st.view(), &vk)
                 .expect("the anchor's plan");
+            // `lean_plan tierroom <verifier key> <jobs.tsv> <compression> <rows> <mode> all -`: the
+            // rows each candidate's own tier holds by group of tables, nothing built.
+            if args[1] == "tierroom" {
+                for c in &candidates {
+                    println!("{:?}", builder.room_of(*c).expect("a tier"));
+                }
+                return;
+            }
             if args[1] == "tiercheck" {
                 let (mut ok, mut refused) = (0usize, 0usize);
                 for (i, c) in candidates.iter().enumerate() {
@@ -531,16 +544,10 @@ fn main() {
                     seeds.push(e.path());
                 }
             }
-            // A seed that does not read or parse is skipped with a warning: one bad file in the
-            // out dir must not stop every later job (it only costs a rebuild of its tiers).
             for s in &seeds {
-                match std::fs::read(s)
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| builder.seed(&b))
-                {
-                    Ok(_) => {}
-                    Err(e) => eprintln!("WARN skipping seed tier file {}: {e}", s.display()),
-                }
+                builder
+                    .seed(&std::fs::read(s).expect("a seed reads"))
+                    .expect("a seed tier file");
             }
             let t = std::time::Instant::now();
             match builder.build_one(c) {
@@ -1037,9 +1044,9 @@ fn main() {
         #[cfg(feature = "canon-tiers")]
         Some("macpin") => {
             // `lean_plan macpin <key in> <macro file> <key out>`: the verifier key pinning the
-            // design B release macros (`LAMBDA_DESIGNB_MACROS`, `DBMAC004`: its header digest; its
+            // design B release macros (`LAMBDA_DESIGNB_MACROS`, `DBMAC006`: its header digest; its
             // other pins kept).
-            use lambda_vm_prover::lfm::verifier_key::key_hex;
+            use lambda_vm_prover::lfm::verifier_key::{KEY_HASH, key_hex};
             let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
                 &std::fs::read(&args[2]).expect("the key reads"),
             )
@@ -1050,10 +1057,50 @@ fn main() {
             let bytes = vk.with_designb_macros(pin).to_bytes();
             std::fs::write(&args[4], &bytes).expect("the key writes");
             println!(
-                "MACPIN macros {} -> key {} bytes, digest {}",
+                "MACPIN macros {} -> key {} bytes, {KEY_HASH} {}",
                 key_hex(&pin),
                 bytes.len(),
                 key_hex(&key_digest(&bytes))
+            );
+        }
+        #[cfg(feature = "designb-v3")]
+        Some("ladder") => {
+            // `lean_plan ladder <elf> <compression> <index|count> <out file>`: entry <index> of the VM's
+            // own tier file (`lfm/ladder.rs`), a tier file of that one entry; `count` prints how many
+            // there are, the smallest first. A process an entry, then `tiermerge <file> new <entries>`.
+            // Any program that runs on no input serves as <elf>: no entry depends on it. A size the format
+            // refuses at this compression ends with its refusal and no file. A tier file named in the
+            // environment would give the sizes its shapes, so none may be.
+            if std::env::var_os("LAMBDA_DESIGNB_TIERS").is_some() {
+                eprintln!(
+                    "LADDER: unset LAMBDA_DESIGNB_TIERS: the sizes are this source's: refused"
+                );
+                std::process::exit(2);
+            }
+            let elf = std::fs::read(&args[2]).expect("the ELF reads");
+            let code: u8 = args[3].parse().expect("a compression code");
+            let mut builder = lean_plan::TierBuilder::new(code).expect("a tier builder");
+            builder.anchor_on_run(&elf).expect("the program runs");
+            let sizes = builder.ladder().expect("the sizes");
+            if args[4] == "count" {
+                println!("LADDER {}", sizes.len());
+                return;
+            }
+            let (rows, size) = sizes[args[4].parse::<usize>().expect("an index")];
+            let t = std::time::Instant::now();
+            let (built, file) = match builder.build_one(size) {
+                Ok(entry) => entry.expect("the first entry"),
+                Err(e) => {
+                    eprintln!("LADDER {}: no entry of {rows} rows: {e}", args[4]);
+                    std::process::exit(1);
+                }
+            };
+            assert_eq!(built, rows);
+            std::fs::write(&args[5], &file).expect("the entry writes");
+            println!(
+                "LADDER {} rows {rows} in {:.1}s of level-1 rows {size:?}",
+                args[4],
+                t.elapsed().as_secs_f64()
             );
         }
         Some("tiermerge") => {

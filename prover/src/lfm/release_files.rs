@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::bound_files::{BUNDLE, FILES, MACROS, RANGE_TIERS, ROM, TIERS, W_LIST, given};
 use super::designb_tier::{TIER_KEY, TierFile};
 use super::last_level::ProofCompression;
 use super::verifier_key::{KEY_DIGEST_BYTES, KeyDigest, VerifierKey};
@@ -22,7 +23,7 @@ static WITHOUT_BUNDLE: AtomicBool = AtomicBool::new(cfg!(test));
 /// bundle named: its cuts would be taken after all.
 pub fn allow_no_bundle() -> Result<(), String> {
     let (name, env) = FILES[BUNDLE];
-    if std::env::var_os(env).is_some() {
+    if given(env) {
         return Err(format!(
             "--no-kc-bundle with a {name} named ({env}): refused"
         ));
@@ -54,9 +55,15 @@ pub(crate) fn last_proof_refusal(why: String) -> String {
     with_both_causes(why, pinned)
 }
 
+/// Whether the last proof's refusal `why` is its layer relation's: the first check that reads level 1's
+/// digest, so the one that refuses a proof of another program.
+pub(crate) fn reads_another_program(why: &str) -> bool {
+    why.contains("LayerRelationMismatch")
+}
+
 fn with_both_causes(why: String, pinned: Option<&str>) -> String {
     match pinned {
-        Some(name) if why.contains("LayerRelationMismatch") => format!(
+        Some(name) if reads_another_program(&why) => format!(
             "{why}: the proof does not match the program this key rebuilds. Either the proof is \
              wrong, or it was made with another K / C and piece bundle than the one this key pins \
              ({name})"
@@ -69,7 +76,7 @@ fn with_both_causes(why: String, pinned: Option<&str>) -> String {
 /// another one than the release's, so its file would be refused only once it is proved.
 pub(crate) fn refuse_without_bundle() -> Result<(), String> {
     bundle_rule(
-        std::env::var_os(FILES[BUNDLE].1).is_some(),
+        given(FILES[BUNDLE].1),
         WITHOUT_BUNDLE.load(Ordering::SeqCst),
     )
 }
@@ -82,18 +89,17 @@ fn bundle_rule(given: bool, allowed: bool) -> Result<(), String> {
     Err(format!(
         "layout v3: no {name} ({env}): a verifier whose key pins one refuses this proof. Either \
          take the release files of this guest (README.md, section \"Release files\"), or, for a \
-         program that has none, build the format without design B (`cargo build -p cli \
-         --no-default-features`). To make a new bundle's recordings, prove with --no-kc-bundle: \
-         refused"
+         program that has none, make its package with `cli program-key` and prove with \
+         `cli prove-program`. To make a new bundle's recordings, prove with --no-kc-bundle: refused"
     ))
 }
 
-/// ★ Where a BLAKE2b-320 build derives level 1 itself and has no release key path (every 160-bit
-/// two-card file; a one-card file in the build without design B's `canon-tiers`), a file of the
-/// release key given to its verifier is refused by name, never ignored.
+/// ★ Where a BLAKE2b-320 build derives level 1 itself and has no release key path (the build without
+/// design B's `canon-tiers`), a file of the release key given to its verifier is refused by name,
+/// never ignored.
 #[cfg(feature = "blake2b-320")]
 pub(crate) fn refuse_key_files() -> Result<(), String> {
-    key_files_rule(|env| std::env::var_os(env).is_some())
+    key_files_rule(given)
 }
 
 /// [`refuse_key_files`]'s rule over the words that are `given`.
@@ -112,14 +118,6 @@ fn key_files_rule(given: impl Fn(&str) -> bool) -> Result<(), String> {
     }
 }
 
-/// The files' places in [`FILES`].
-const MACROS: usize = 0;
-const BUNDLE: usize = 1;
-const ROM: usize = 2;
-const TIERS: usize = 3;
-const RANGE_TIERS: usize = 4;
-const W_LIST: usize = 5;
-
 /// Why this process cannot check a file it proved, if it cannot. A verifier takes the release
 /// files only under a key that pins them, so a check without that key would refuse a good proof.
 pub(crate) fn unchecked_without(key: Option<&VerifierKey>) -> Result<Option<String>, String> {
@@ -132,15 +130,13 @@ pub(crate) fn unchecked_without(key: Option<&VerifierKey>) -> Result<Option<Stri
     })
 }
 
-/// The release files by the environment word that names each, in the wire's order.
-const FILES: [(&str, &str); 6] = [
-    ("release macros", "LAMBDA_DESIGNB_MACROS"),
-    ("K / C and piece bundle", "LAMBDA_DESIGNB_KC_BUNDLE"),
-    ("level-1 ROM", "LAMBDA_DESIGNB_KEY"),
-    ("one-card tier file", "LAMBDA_DESIGNB_TIERS"),
-    ("range tier file", "LAMBDA_DESIGNB_RANGE_TIERS"),
-    ("W list", "LAMBDA_DESIGNB_W_LIST"),
-];
+/// Holds the files of the program this process is bound to prove to the program's key, before it
+/// proves: a range tier file only when the key pins one (a one-card program has none).
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn hold_program(key: &VerifierKey) -> Result<(), String> {
+    ReleaseFiles::loaded()?.held(key, key.designb_range_tiers().is_some())?;
+    parse_macros()
+}
 
 /// The profiles a tier file can be built for.
 const PROFILES: [ProofCompression; 6] = [
@@ -261,6 +257,8 @@ const MOST_MACHINES: usize = 16;
 
 /// Parses the header of the release macros given, if any: a file cut short stops a process at its
 /// start, not at its first block.
+/// Asked after a key's pin was held ([`ReleaseFiles::hold_loaded`]), or by a process that is to
+/// prove, whose own files these are ([`ReleaseFiles::loaded_to_prove`]).
 fn parse_macros() -> Result<(), String> {
     #[cfg(feature = "canon-tiers")]
     super::designb_host::verify::release_macros()?;
@@ -334,13 +332,18 @@ impl ReleaseFiles {
     /// pins, the bundle is given exactly when the key pins one, and what every proof of this build
     /// needs is there. An error names the file.
     pub(crate) fn held_to(&self, key: &VerifierKey) -> Result<(), String> {
+        self.held(key, TIER_KEY)
+    }
+
+    /// [`Self::held_to`], a range tier file needed or not.
+    fn held(&self, key: &VerifierKey, range_needed: bool) -> Result<(), String> {
         let v3 = cfg!(feature = "designb-v3");
         for (file, pin, needed) in [
             (MACROS, key.designb_macros(), v3),
             (BUNDLE, key.designb_kc_bundle(), false),
             (ROM, key.designb_rom(), false),
             (TIERS, key.designb_tiers(), TIER_KEY),
-            (RANGE_TIERS, key.designb_range_tiers(), TIER_KEY),
+            (RANGE_TIERS, key.designb_range_tiers(), range_needed),
         ] {
             let (name, env) = FILES[file];
             let given = self.0[file];
@@ -543,7 +546,7 @@ pub(crate) mod tests {
     /// bundle and a missing tier file are each refused by name, and so is a W list the range tier
     /// file's rule does not name.
     #[test]
-    #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+    #[cfg(feature = "designb-v3")]
     fn a_key_takes_only_the_release_files_it_pins() {
         let key = VerifierKey::new(b"elf")
             .with_designb_macros([1; KEY_DIGEST_BYTES])
@@ -701,65 +704,117 @@ pub(crate) mod tests {
         }
     }
 
-    /// ★ A release macro file cut one byte short, its header whole, is refused by name when a
-    /// process that is to prove starts. The files are read once a process, so the start is a
-    /// process of its own ([`a_start_on_a_cut_file`]).
-    #[test]
+    /// Runs the ignored test `name` of this module alone, in a process of its own (the release files
+    /// are read once a process), with only `files` (a place in [`FILES`], its bytes) given.
     #[cfg(feature = "canon-tiers")]
-    fn a_cut_macro_file_is_refused_at_startup() {
-        use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
-        let key = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
-        let mut bytes = macros_bytes(&[(key.into(), test_rec(10))]);
-        bytes.pop();
-        // Beside it two tier files with no entry, which a key of this build must pin too.
-        let tiers = |first| TierFile::new_at(first, b"r".to_vec(), Vec::new()).unwrap();
-        let given = [
-            (MACROS, bytes),
-            (TIERS, tiers(1).to_bytes()),
-            (RANGE_TIERS, tiers(2).to_bytes()),
-        ]
-        .map(|(file, bytes)| {
-            let name = format!("cut-macros-{file}-{}.bin", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            std::fs::write(&path, bytes).unwrap();
-            (FILES[file].1, path)
-        });
+    fn in_a_process_of_its_own(name: &str, files: &[(usize, Vec<u8>)]) {
         let mut start = std::process::Command::new(std::env::current_exe().unwrap());
         for (_, env) in FILES {
             start.env_remove(env);
         }
-        let name = "lfm::release_files::tests::a_start_on_a_cut_file";
+        let mut paths = Vec::new();
+        for (file, bytes) in files {
+            let file_name = format!("{name}-{file}-{}.bin", std::process::id());
+            let path = std::env::temp_dir().join(file_name);
+            std::fs::write(&path, bytes).unwrap();
+            start.env(FILES[*file].1, &path);
+            paths.push(path);
+        }
+        let name = format!("lfm::release_files::tests::{name}");
         let out = start
-            .args(["--exact", name, "--ignored", "--nocapture"])
-            .envs(given.iter().map(|(env, path)| (*env, path)))
+            .args(["--exact", &name, "--ignored", "--nocapture"])
             .output()
             .unwrap();
-        for (_, path) in &given {
+        for path in paths {
             std::fs::remove_file(path).unwrap();
         }
         let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
-    /// [`a_cut_macro_file_is_refused_at_startup`]'s process.
+    /// ★ A release macro file cut one byte short, its header whole, is refused by name when a
+    /// process starts: one that is to prove ([`a_start_on_a_cut_file`]), and one that holds its
+    /// files to a verifier key that pins them ([`a_start_under_a_key_on_a_cut_file`]).
+    #[test]
+    #[cfg(feature = "canon-tiers")]
+    fn a_cut_macro_file_is_refused_at_startup() {
+        use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
+        let key = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
+        let mut cut = macros_bytes(&[(key.into(), test_rec(10))]);
+        cut.pop();
+        let tiers = |level| {
+            let file = TierFile::new_at(level, b"a test's".to_vec(), Vec::new()).unwrap();
+            file.to_bytes()
+        };
+        in_a_process_of_its_own("a_start_on_a_cut_file", &[(MACROS, cut.clone())]);
+        in_a_process_of_its_own(
+            "a_start_under_a_key_on_a_cut_file",
+            &[(MACROS, cut), (TIERS, tiers(1)), (RANGE_TIERS, tiers(2))],
+        );
+    }
+
+    /// [`a_cut_macro_file_is_refused_at_startup`]'s process that is to prove.
     #[test]
     #[cfg(feature = "canon-tiers")]
     #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
     fn a_start_on_a_cut_file() {
-        let files = ReleaseFiles::loaded().expect("the header is whole");
+        ReleaseFiles::loaded().expect("the header is whole");
         let e = ReleaseFiles::loaded_to_prove().unwrap_err();
         assert!(
             e.contains("release macros") && e.contains("macro 0: truncated"),
             "{e}"
         );
-        // The verify-side start: under a key that pins these very files (so every pin holds), the
-        // parse refuses it too.
-        let mut key = VerifierKey::new(b"elf").with_designb_macros(files.0[MACROS].unwrap());
-        if let (Some(one), Some(range)) = (files.0[TIERS], files.0[RANGE_TIERS]) {
-            key = key.with_designb_tiers(one).with_designb_range_tiers(range);
-        }
-        assert_eq!(files.held_to(&key), Ok(()));
+    }
+
+    /// [`a_cut_macro_file_is_refused_at_startup`]'s process under a key that pins its files.
+    #[test]
+    #[cfg(feature = "canon-tiers")]
+    #[ignore = "run in a process of its own by a_cut_macro_file_is_refused_at_startup"]
+    fn a_start_under_a_key_on_a_cut_file() {
+        let files = ReleaseFiles::loaded().expect("the header is whole");
+        let pin = |file: usize| files.0[file].expect("given");
+        let key = VerifierKey::new(b"elf")
+            .with_designb_macros(pin(MACROS))
+            .with_designb_tiers(pin(TIERS))
+            .with_designb_range_tiers(pin(RANGE_TIERS));
+        files.held_to(&key).expect("the pinned files");
         let e = ReleaseFiles::hold_loaded(&key).unwrap_err();
-        assert!(e.contains("macro 0: truncated"), "{e}");
+        assert!(
+            e.contains("release macros") && e.contains("macro 0: truncated"),
+            "{e}"
+        );
+    }
+
+    /// ★ The macros pin is compared before the header is parsed: a file whose header does not
+    /// parse is refused for the pin under a key that pins another file, and for its header only
+    /// under the key that pins it.
+    #[test]
+    #[cfg(feature = "canon-tiers")]
+    fn the_macros_pin_is_held_before_the_header_is_parsed() {
+        use crate::lfm::designb_host::sched2::{kcclose::test_rec, macros_bytes};
+        let bytes = macros_bytes(&[("no group's key".into(), test_rec(10))]);
+        in_a_process_of_its_own("a_pin_on_a_header_that_does_not_parse", &[(MACROS, bytes)]);
+    }
+
+    /// [`the_macros_pin_is_held_before_the_header_is_parsed`]'s process.
+    #[test]
+    #[cfg(feature = "canon-tiers")]
+    #[ignore = "run in a process of its own by the_macros_pin_is_held_before_the_header_is_parsed"]
+    fn a_pin_on_a_header_that_does_not_parse() {
+        use crate::lfm::designb_host::verify::{check_macros_pin, release_macros_digest};
+        let own = release_macros_digest()
+            .expect("the header's digest is the one the file states")
+            .expect("given");
+        let mut other = own;
+        other[0] ^= 1;
+        let under =
+            |pin| check_macros_pin(Some(&VerifierKey::new(b"elf").with_designb_macros(pin)));
+        let e = under(other).unwrap_err();
+        assert!(
+            e.contains("are not the ones the verifier key pins") && !e.contains("macro 0"),
+            "{e}"
+        );
+        let e = under(own).unwrap_err();
+        assert!(e.contains("macro 0") && !e.contains("pins"), "{e}");
     }
 }

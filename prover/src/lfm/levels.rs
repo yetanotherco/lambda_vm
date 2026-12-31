@@ -327,7 +327,7 @@ pub(crate) const LEVEL1_WITNESS_MULT: bool =
 /// ★ FORMAT: whether the 160-bit suite (`blake2b-320`) takes witness multiplicities: in design B's
 /// build (`canon-tiers`) alone, where the release key's level-1 bodies leave the counts out, so the
 /// columns digest must too. A verifier constant; its files take versions of their own
-/// ([`super::last_level::LAST_FILE_VERSION_SEC160_WM`]) and refuse the ones before by name.
+/// ([`super::last_level::SEC160_FILE_VERSIONS`]) and refuse the ones before by name.
 pub(crate) const SEC160_WITNESS_MULT: bool =
     cfg!(all(feature = "blake2b-320", feature = "canon-tiers"));
 
@@ -447,7 +447,10 @@ fn canon_choose(
         return Ok(());
     };
     // The choice reads every one of these: the cache is keyed by all of them.
-    let config = canon_config(stop, index, last, kind, rate, levers, rounds, &rows);
+    let mut config = canon_config(stop, index, last, kind, rate, levers, rounds, &rows);
+    if OWN_TIERS.get() {
+        config.push_str(" | own tiers");
+    }
     // This thread's shape reads of the level take this configuration's choice (not another
     // level's of equal rows, chosen at once under another configuration).
     ct::bind_config(&rows, &config);
@@ -455,6 +458,9 @@ fn canon_choose(
         return Ok(());
     }
     let t0 = std::time::Instant::now();
+    // The natural layout, which no level is built under here, only sets what a tier is held to: whether
+    // it ends the chain is asked of its size alone, so a tier that opens as the last level is chosen
+    // exactly where it was before that was asked ([`opens_as_last`]).
     // (groups, polys, last) of the level's shape under `m`: arithmetic on the rows and each
     // AIR kind's width ([`super::wlfm::wlfm_shape_facts`]), no table's AIR built.
     let facts = |m: Mode| -> Result<(usize, usize, bool), String> {
@@ -467,7 +473,9 @@ fn canon_choose(
         let polys = layouts.iter().map(|l| l.num_polys()).sum();
         let is_last = match stop {
             LevelStop::Wrap { polys } => {
-                index >= WRAP_MIN_LEVEL && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+                index >= WRAP_MIN_LEVEL
+                    && fits_wrap_shapes(&f.shapes, last.rate, polys)?
+                    && (m == Mode::Natural || opens_as_last(kind, &f.shapes, &f.counts, last.rate)?)
             }
             _ => is_last_level(stop, index, f.sizes.len()),
         };
@@ -484,7 +492,10 @@ fn canon_choose(
             let slow_polys: usize = layouts.iter().map(|l| l.num_polys()).sum();
             let slow_last = match stop {
                 LevelStop::Wrap { polys } => {
-                    index >= WRAP_MIN_LEVEL && fits_wrap(a, last.rate, polys)?
+                    index >= WRAP_MIN_LEVEL
+                        && fits_wrap(a, last.rate, polys)?
+                        && (m == Mode::Natural
+                            || opens_as_last(kind, &a.shapes(&a.airs()), &a.counts, last.rate)?)
                 }
                 _ => is_last_level(stop, index, a.sizes.len()),
             };
@@ -575,6 +586,26 @@ pub(crate) fn is_range_leaf_format(last: LastLevel) -> bool {
     last == LastLevel::pinned()
 }
 
+thread_local! {
+    /// Whether this thread makes tier entries for a program ([`on_own_tiers`]).
+    static OWN_TIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, which makes or checks tier entries, with level 1 on its own tier: no tier file is asked for,
+/// so the process may still be bound to a program after it. Its choices are published apart from a
+/// prove's or a verify's.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn on_own_tiers<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            OWN_TIERS.set(self.0);
+        }
+    }
+    let _back = Back(OWN_TIERS.replace(true));
+    f()
+}
+
 /// ★ Design B change U: level 1's mode on the release's tier file. Its tier under the canonical
 /// rule's choice `i` when the file has it (or when no file is set: the release's builder reads
 /// natural tiers); else the least entry whose chunks hold every LFM group's and every lean
@@ -587,6 +618,9 @@ fn tier_cover(
     rounds: Option<u8>,
     i: usize,
 ) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    if OWN_TIERS.get() {
+        return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
+    }
     let Some(file) = super::designb_tier::release_tiers()? else {
         return Ok(super::wlfm::canon_tiers::Mode::Tier(i));
     };
@@ -627,36 +661,25 @@ fn w_leaf_cover(
     }
 }
 
-/// [`tier_cover`]'s rule on `file` for the level named `what`.
-fn cover_in(
-    file: &super::designb_tier::TierFile,
+/// Why level 1's thread stopped: a level whose tier was refused ([`cover_in`]) leaves the threads
+/// that wait for that tier to unwind, and the reason is in this prove's own `builder`.
+fn level1_panicked<T>(builder: &Option<Result<T, String>>) -> String {
+    match builder {
+        Some(Err(why)) => format!("level 1's thread panicked beside its builder's refusal: {why}"),
+        _ => "level 1's thread panicked".into(),
+    }
+}
+
+/// What a tier that covers the level named `what`, of rows `rows`, must hold ([`cover_in`]).
+fn tier_needs(
     what: &str,
     rows: &super::wlfm::ProgramRows,
     levers: &WlfmLevers,
     rounds: Option<u8>,
-    i: usize,
-) -> Result<super::wlfm::canon_tiers::Mode, String> {
+) -> Result<super::designb_tier::TierNeeds, String> {
     use super::compiler::chip;
-    use super::designb_tier::{TierNeeds, tier_bytes};
-    use super::wlfm::canon_tiers::{self as ct, Mode};
-    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
-    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
-    let tier = super::l1_key::LastShape {
-        lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
-        b3l: [
-            v(&b3l.rounds),
-            v(&b3l.heads),
-            v(&b3l.muxes),
-            v(&b3l.caps),
-            v(&b3l.cap_reads),
-            v(b3l.b2l_rounds()),
-            v(b3l.b2l_heads()),
-        ],
-        rounds,
-    };
-    if file.lookup(&tier).is_ok() {
-        return Ok(Mode::Tier(i));
-    }
+    use super::designb_tier::TierNeeds;
+    use super::wlfm::canon_tiers::Mode;
     // What a covering tier must hold: each LFM group's rows (the range group's natural chunks)
     // and each lean family's (the round rows as the natural shape cuts them).
     let (natural_lfm, natural_b3l) = super::wlfm::chunks_under(Mode::Natural, rows, &levers.cuts)?;
@@ -679,7 +702,7 @@ fn cover_in(
         ));
     }
     let sum = |l: &[usize]| l.iter().map(|&n| n as u64).sum::<u64>();
-    let needs = TierNeeds {
+    Ok(TierNeeds {
         lfm: groups
             .iter()
             .zip(&natural_lfm)
@@ -695,7 +718,87 @@ fn cover_in(
             sum(natural_b3l.b2l_heads()),
         ],
         rounds,
+    })
+}
+
+/// Refuses a one-card tier file with no entry that holds the most rows of a run's level 1
+/// ([`super::ladder::MOST_ROWS`]) in every chip at once: a
+/// run could need more of one chip than each entry has, and no proof of it would verify. Asked
+/// only where the chains have the setting those rows were counted for.
+#[cfg(feature = "designb-v3")]
+pub(crate) fn holds_most_rows(
+    file: &super::designb_tier::TierFile,
+    last: LastLevel,
+    stop: LevelStop,
+) -> Result<(), String> {
+    let width = super::compiler::emit_rows(&[], 0, 0).into_array();
+    let rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: false,
+        lean_tail: level_lean_tail(1),
+        real: super::ladder::MOST_ROWS,
+        width: width.map(|group| group.width),
     };
+    let kind = ChainKind::Bound([0; std::mem::size_of::<multilinear::whir_commit::Commitment>()]);
+    let (_, levers) = level_format(1, last, kind, known_last(stop, 1));
+    // The round form is an entry's own: a run's, one for every statement, is the entries'.
+    let forms: std::collections::BTreeSet<_> = file.entries.iter().map(|e| e.l1.rounds).collect();
+    for rounds in forms {
+        let needs = tier_needs("level 1", &rows, &levers, rounds)?;
+        if file.cover(&needs).is_none() {
+            return Err(format!(
+                "no entry of the tier file holds the most rows a run's level 1 can have in every chip \
+                 ({:?}): a run above it would be proved and refused. Leave --tiers out for the VM's own \
+                 file: refused",
+                super::ladder::MOST_ROWS
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`tier_needs`] of `plan`'s level 1 with rows by chip `totals` under `compression`.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn level1_needs(
+    plan: &WhirBlockPlan,
+    totals: [usize; super::compiler::NUM_CHIPS],
+    compression: ProofCompression,
+) -> Result<super::designb_tier::TierNeeds, String> {
+    let (rows, _) = on_own_tiers(|| level1_shape_for_tiers(plan, totals, compression))?;
+    let (stop, last) = (compression.stop(), compression.last());
+    let (_, levers) = level_format(1, last, level1_kind(plan), known_last(stop, 1));
+    tier_needs("level 1", &rows, &levers, level_rounds(plan))
+}
+
+/// [`tier_cover`]'s rule on `file` for the level named `what`.
+fn cover_in(
+    file: &super::designb_tier::TierFile,
+    what: &str,
+    rows: &super::wlfm::ProgramRows,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    i: usize,
+) -> Result<super::wlfm::canon_tiers::Mode, String> {
+    use super::designb_tier::tier_bytes;
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let (lfm, b3l) = super::wlfm::chunks_under(Mode::Tier(i), rows, &levers.cuts)?;
+    let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+    let tier = super::l1_key::LastShape {
+        lfm_chunks: lfm.iter().map(|c| v(c)).collect(),
+        b3l: [
+            v(&b3l.rounds),
+            v(&b3l.heads),
+            v(&b3l.muxes),
+            v(&b3l.caps),
+            v(&b3l.cap_reads),
+            v(b3l.b2l_rounds()),
+            v(b3l.b2l_heads()),
+        ],
+        rounds,
+    };
+    if file.lookup(&tier).is_ok() {
+        return Ok(Mode::Tier(i));
+    }
+    let needs = tier_needs(what, rows, levers, rounds)?;
     let entry = file.cover(&needs).ok_or_else(|| {
         format!(
             "{what}'s tier is not in the release's tier file and no entry covers its rows \
@@ -839,7 +942,9 @@ pub(crate) fn prepare_as_level_bound(
             // selector); kept so that a c5w3 ask derives as before.
             let wide_own = ProofCompression::WIDE.is_some_and(|w| last == w.last());
             let min = if wide_own { 4 } else { WRAP_MIN_LEVEL };
-            let fits = index >= min && fits_wrap(a, last.rate, polys)?;
+            let fits = index >= min
+                && fits_wrap(a, last.rate, polys)?
+                && opens_as_last(kind, &a.shapes(&a.airs()), &a.counts, last.rate)?;
             if fits {
                 wrap_polys = Some(polys);
             }
@@ -947,6 +1052,25 @@ pub(crate) fn fits_wrap_shapes(
             .map_err(|e| format!("wrap layout: {e:?}"))?
             .num_polys()
             <= max_polys)
+}
+
+/// Whether a level of these shapes can be a chain's last under `kind`. A tier chain's last level opens
+/// its instruction columns, the first `counts` of each table, as ONE polynomial beside the rest. Their
+/// layout keeps the table order, so columns that nearly fill a power of two can spill into a second
+/// one, which the opening does not take: such a level is closed by another above it.
+fn opens_as_last(
+    kind: ChainKind,
+    shapes: &[(usize, usize)],
+    counts: &[usize],
+    rate: WlfmRate,
+) -> Result<bool, String> {
+    if kind != ChainKind::TierClosing {
+        return Ok(true);
+    }
+    let heights: Vec<u8> = shapes.iter().map(|&(_, n)| n as u8).collect();
+    let config = super::wlfm::wlfm_config(rate, shapes);
+    let (_, fixed) = super::wlfm::closing_stack_layout(counts, &heights, &config)?;
+    Ok(fixed.num_polys() == 1)
 }
 
 /// The wrap's post-condition (`LevelStop::Wrap`'s contract): the level taken as the last one is
@@ -1730,6 +1854,12 @@ static LEVEL1_PROGRAM_FAULT_FOR_TEST: std::sync::atomic::AtomicBool =
 pub(crate) fn set_level1_program_fault_for_test(on: bool) {
     LEVEL1_PROGRAM_FAULT_FOR_TEST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Tests only: the early statement's program is made even when the final statement is already in
+/// (process wide), so a test of its fallback does not depend on which comes first.
+#[cfg(test)]
+pub(crate) static ALWAYS_EARLY_PROGRAM_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// `program`, faulted when a test asked ([`set_level1_program_fault_for_test`]).
 #[cfg(test)]
@@ -3552,7 +3682,7 @@ pub(crate) fn derive_levels_last(
 #[cfg(test)]
 pub(crate) fn paged_level1_program(plan: &WhirBlockPlan) -> Result<LfmProgram, String> {
     let (program, ..) = level1_program(plan)?;
-    let pages = cfg!(all(feature = "parallel", not(feature = "blake2b-320")));
+    let pages = cfg!(feature = "parallel");
     if pages && program.page.is_none() {
         return Err("level 1's program is not paged".into());
     }
@@ -3727,8 +3857,11 @@ pub(super) fn verify_blake3_block_compression_using(
         // The K / C bundle likewise (a version-7 key; the walk's shadow mode).
         // Its pin travels down to the walk (`level1_schedule`): review R-KCREPLAY-RO C2.
         #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
+        let took = super::designb_host::verify::ByKey::default();
+        #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
         let kc = Some(super::designb_host::verify::check_kc_pin(
             key.verifier_key(),
+            &took,
         )?);
         #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
         super::release_files::refuse_key_files()?;
@@ -3758,15 +3891,17 @@ pub(super) fn verify_blake3_block_compression_using(
             let _ = crate::alloc_purge::purge_now();
         }
         lap.stamp("purge after the plan");
-        let verdict = verify_levels_with_points(
-            &plan,
-            compression.stop(),
-            last,
-            LastProof::Tight(body),
-            &points,
-            true,
-            kc,
-        );
+        let verdict = with_second_pass(kc, plan.id(), |kc| {
+            verify_levels_with_points(
+                &plan,
+                compression.stop(),
+                last,
+                LastProof::Tight(body),
+                &points,
+                true,
+                kc,
+            )
+        });
         lap.take();
         if verdict.is_ok() {
             plan.keep_verified_roots();
@@ -4210,6 +4345,7 @@ pub(crate) fn verify_levels_with_digests(
         false,
         None,
     )
+    .map_err(|r| r.why)
 }
 
 /// The last proof as the verifier reads it: the published file's tight body
@@ -4222,6 +4358,270 @@ enum LastProof<'a> {
     Tight(&'a [u8]),
 }
 
+/// Where a pass refuses a file, for what follows the refusal ([`with_second_pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum At {
+    /// Before the last proof is checked: level 1 (its walk, shape, tier, points, items, premises, digest),
+    /// the levels above it, and the last proof's decoding, whose sizes follow from them. Also a panic.
+    Levels,
+    /// The last proof's layer relation ([`super::release_files::reads_another_program`]), the first check
+    /// that reads level 1's digest.
+    Relation,
+    /// Any other check of the last proof, or its claim of the block. A record that does not fit has another
+    /// digest and is refused by the relation before.
+    LastProof,
+}
+
+impl At {
+    /// ★ The one rule of which refusals a second pass decides, given that the first pass took something by
+    /// key alone: the layer relation's. A record that does not fit its group gives level 1 another digest,
+    /// so it is refused there, also when it changes the rows by chip or the tier entry. It is refused
+    /// earlier ([`Self::Levels`]), with no second pass, only when no tier entry covers those rows, when the
+    /// file's points or its last proof no longer have the shape that follows from them, or a premise breaks.
+    fn decided_by_a_second_pass(self) -> bool {
+        matches!(self, Self::Relation)
+    }
+}
+
+/// A pass's refusal. One in words alone is of the levels ([`At::Levels`]).
+pub(super) struct Refused {
+    why: String,
+    at: At,
+}
+
+impl Refused {
+    /// The last proof's check refused by `why`, told as `told`.
+    pub(super) fn by_check(why: &str, told: String) -> Self {
+        let at = if super::release_files::reads_another_program(why) {
+            At::Relation
+        } else {
+            At::LastProof
+        };
+        Self { why: told, at }
+    }
+
+    /// The last proof's claim refused.
+    pub(super) fn at_last_proof(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            at: At::LastProof,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            at: At::Levels,
+        }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        why.to_string().into()
+    }
+}
+
+/// ★ `pass`, the whole check of a file against its plan, under the entry's pin; and once more, with every
+/// group of level 1 emitted, when it refuses where [`At::decided_by_a_second_pass`] says. The first pass
+/// takes the pinned bundle's K / C records and piece templates by their keys alone, so a record that did
+/// not fit would have a valid proof refused, with nothing named.
+///
+/// The verdict is then the second pass's own: it runs every check again, on nothing the first one derived
+/// but the kept bodies, each derived and checked by a walk. Its level 1 holds no record in place of an
+/// emission, so it accepts what a walk without records accepts. It names the groups that did not fit. A
+/// second pass has none after it.
+///
+/// Every refusal of a first pass that took something by key is printed and counted
+/// ([`crate::refused_after_records`]), wherever it comes from.
+pub(super) fn with_second_pass(
+    kc: Option<KcPin>,
+    statement: &[u8],
+    mut pass: impl FnMut(Option<KcPin>) -> Result<(), Refused>,
+) -> Result<(), String> {
+    // A panic of a pass is its refusal.
+    let mut pass =
+        |kc: Option<KcPin>| refuse_a_panic(|| Ok(pass(kc))).unwrap_or_else(|why| Err(why.into()));
+    let refused = match pass(kc) {
+        Ok(()) => return Ok(()),
+        Err(refused) => refused,
+    };
+    #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
+    let (taken, second) = (
+        kc.and_then(|kc| kc.took().taken()),
+        kc.and_then(KcPin::second_pass),
+    );
+    #[cfg(all(feature = "blake2b-320", not(feature = "canon-tiers")))]
+    let (taken, second): (Option<([usize; 3], bool)>, Option<KcPin>) = (None, None);
+    let Some(([groups, pieces, leaves], open)) = taken else {
+        return Err(refused.why);
+    };
+    let name: String = statement[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let second = second.filter(|_| refused.at.decided_by_a_second_pass());
+    crate::REFUSED_AFTER_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "DBV BY KEY: statement {name}: refused at {:?} after {groups} K / C groups and {pieces} pieces \
+         ({leaves} leaves, with those of hint runs) were taken by key alone{}: {}",
+        refused.at,
+        if open {
+            ", in a walk that takes them and did not end"
+        } else {
+            ""
+        },
+        match (refused.at, second) {
+            (_, Some(_)) => "a second pass decides, with every group emitted",
+            (At::LastProof, None) =>
+                "a wrong file: a record that does not fit its group is refused before this check",
+            _ =>
+                "a wrong file, or a record that does not fit its group; the same command with \
+                 DBV_CROSS=1 holds each record to its group and tells which",
+        }
+    );
+    if second.is_none() {
+        return Err(refused.why);
+    }
+    crate::SECOND_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The first pass's freed pages go back first: another thread's arena would not reuse them, and the
+    // second, larger walk's would come on top.
+    let _ = crate::alloc_purge::purge_now();
+    let before = crate::replay_misfits();
+    let verdict = pass(second).map_err(|r| r.why);
+    let named = crate::replay_misfits() - before;
+    eprintln!(
+        "DBV SECOND PASS: statement {name}: {}; {named} groups did not fit what was taken for them by key",
+        if verdict.is_ok() {
+            "ACCEPTED, the first pass had refused a valid proof"
+        } else {
+            "refused again"
+        }
+    );
+    if verdict.is_ok() && named == 0 {
+        // Something taken by key did not fit, and the comparison did not see it: counted all the same.
+        crate::REPLAY_MISFITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("DBV REPLAY MISFIT: statement {name}: a group that the comparison does not name");
+    }
+    verdict
+}
+
+#[cfg(all(test, any(not(feature = "blake2b-320"), feature = "canon-tiers")))]
+mod second_pass_tests {
+    use super::{At, KcPin, Refused, with_second_pass};
+    use crate::lfm::designb_host::verify::ByKey;
+
+    /// The passes made of a file whose first is refused at `at` after a walk that took `taken` (groups,
+    /// pieces, leaves) by key alone, and whose second gives `then`; the verdict.
+    fn passes(at: At, taken: [usize; 3], then: Result<(), At>) -> (usize, Result<(), String>) {
+        let took = ByKey::default();
+        let mut made = 0;
+        let refused = |at: At, why: &str| Refused {
+            why: why.into(),
+            at,
+        };
+        let verdict = with_second_pass(Some(KcPin::for_test(&took)), &[7; 32], |kc| {
+            let kc = kc.expect("a pin");
+            made += 1;
+            assert_eq!(
+                made == 1,
+                kc.second_pass().is_some(),
+                "only the first has another"
+            );
+            if made == 1 {
+                kc.took().walk_begins();
+                kc.took().walk_ends(taken);
+                Err(refused(at, "first"))
+            } else {
+                then.map_err(|at| refused(at, "second"))
+            }
+        });
+        (made, verdict)
+    }
+
+    /// Which refusals a second pass decides, and that it is asked for only when something was taken by key
+    /// alone. A wider rule is a change of [`At::decided_by_a_second_pass`] and of this list.
+    #[test]
+    fn a_second_pass_decides_the_layer_relation_alone() {
+        let first = || Err("first".to_string());
+        for (at, decided) in [
+            (At::Levels, false),
+            (At::Relation, true),
+            (At::LastProof, false),
+        ] {
+            let after = |taken| passes(at, taken, Ok(()));
+            let want = if decided { (2, Ok(())) } else { (1, first()) };
+            assert_eq!(after([3, 0, 0]), want, "{at:?}, groups");
+            assert_eq!(after([0, 2, 5]), want, "{at:?}, pieces");
+            assert_eq!(after([0; 3]), (1, first()), "{at:?}, nothing by key");
+            assert_eq!(after([0, 0, 9]), (1, first()), "{at:?}, hint runs alone");
+        }
+    }
+
+    /// The second pass's verdict stands, whatever refuses it, and there is never a third. Without a pin
+    /// there is no second either.
+    #[test]
+    fn a_second_pass_is_the_last() {
+        for at in [At::Levels, At::Relation, At::LastProof] {
+            assert_eq!(
+                passes(At::Relation, [3, 2, 5], Err(at)),
+                (2, Err("second".to_string()))
+            );
+        }
+        let none = |_: Option<KcPin>| Err(Refused::by_check("LayerRelationMismatch", "it".into()));
+        assert_eq!(
+            with_second_pass(None, &[7; 32], none),
+            Err("it".to_string())
+        );
+    }
+
+    /// Neither the full check nor the release gate's arm leaves a second pass: a record that does not fit
+    /// fails both. A second pass has none in any case.
+    #[test]
+    fn the_full_check_and_the_gate_have_no_second_pass() {
+        let took = ByKey::default();
+        let first = KcPin::for_test(&took);
+        for (arm, full) in [(false, false), (true, false), (false, true), (true, true)] {
+            let second = first.second_pass_unless(arm, full);
+            assert_eq!(
+                second.is_some(),
+                !arm && !full,
+                "arm {arm}, full check {full}"
+            );
+            assert!(second.is_none_or(|s| s.second_pass_unless(false, false).is_none()));
+        }
+    }
+
+    /// Where a refusal is from: only the last proof's layer relation is [`At::Relation`]; words alone are of
+    /// the levels, and so is a panic, which is refused and counted like any other, inside a walk too.
+    #[test]
+    fn a_refusal_says_where_it_is_from() {
+        let of = |why: &str| Refused::by_check(why, String::new()).at;
+        assert_eq!(of("LayerRelationMismatch { layer: 1 }"), At::Relation);
+        assert_eq!(of("FrontierRejected { depth: 18 }"), At::LastProof);
+        assert_eq!(Refused::at_last_proof("claims").at, At::LastProof);
+        assert_eq!(Refused::from("no tier entry").at, At::Levels);
+        assert_eq!(Refused::from("no tier entry".to_string()).at, At::Levels);
+        let took = ByKey::default();
+        let (mut made, counted) = (0, crate::refused_after_records());
+        let verdict = with_second_pass(Some(KcPin::for_test(&took)), &[7; 32], |kc| {
+            made += 1;
+            kc.expect("a pin").took().walk_begins();
+            panic!("a test's panic")
+        });
+        let why = verdict.expect_err("a panic is a refusal");
+        assert!(
+            made == 1 && why.contains("panicked") && why.contains("a test's panic"),
+            "{why}"
+        );
+        assert_eq!(
+            took.taken(),
+            Some(([0; 3], true)),
+            "a walk that did not end"
+        );
+        assert!(crate::refused_after_records() > counted, "counted");
+    }
+}
+
 fn verify_levels_with_points(
     plan: &WhirBlockPlan,
     stop: LevelStop,
@@ -4230,7 +4630,7 @@ fn verify_levels_with_points(
     points: &[&[Vec<crate::tables::types::FEE>]],
     grouped: bool,
     kc: Option<KcPin>,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     check_stop(stop)?;
     let top = plan.top_layout().total();
     let digest_words = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
@@ -4245,7 +4645,8 @@ fn verify_levels_with_points(
             "the last level publishes {} words; with level 1 bound by evaluation it publishes the block's {top} and the columns digests' {}",
             proof.public_words.len(),
             digest_words * points.len()
-        ));
+        )
+        .into());
     }
     #[cfg(test)]
     let published = |proof: &WlfmProof, index: usize| {
@@ -4382,14 +4783,17 @@ fn verify_levels_with_points(
         }
     };
     verify_wlfm(&final_artifacts, last, &last.public_words).map_err(|e| {
-        format!(
+        let told = format!(
             "the last level does not verify (this verifier checks the last level's format: \
              {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
-        )
+        );
+        Refused::by_check(&e, told)
     })?;
     lap.stamp("last proof");
     if !top_claims(plan, &last.public_words[..top]) {
-        return Err("the last level does not claim this block".into());
+        return Err(Refused::at_last_proof(
+            "the last level does not claim this block",
+        ));
     }
     lap.stamp("claims");
     drop(final_artifacts);
@@ -4796,7 +5200,8 @@ fn level1_shape<'a>(
     }
 }
 
-/// [`KeyedShape`]: the walk, the shape of its rows by chip, the points checked.
+/// [`KeyedShape`]: the walk, the shape of its rows by chip, the points checked, then the items its
+/// evaluation takes ([`super::designb_host::verify::EntrySchedule::page_items`]).
 #[cfg(any(not(feature = "blake2b-320"), feature = "canon-tiers"))]
 pub(crate) fn keyed_shape<'a>(
     plan: &WhirBlockPlan,
@@ -4815,8 +5220,8 @@ pub(crate) fn keyed_shape<'a>(
         bound,
     } = level;
     let t = std::time::Instant::now();
-    let sched = super::designb_host::verify::level1_schedule(plan, of, key, kc)?;
-    let sched_s = t.elapsed().as_secs_f64();
+    let mut sched = super::designb_host::verify::level1_schedule(plan, of, key, kc)?;
+    let mut sched_s = t.elapsed().as_secs_f64();
     lap.stamp(&format!("{name} key: schedule"));
     let totals = sched.totals(key)?;
     let (rows, build) = level_shape_of_totals(plan, totals, at, last, bound)?;
@@ -4824,6 +5229,12 @@ pub(crate) fn keyed_shape<'a>(
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
     verify_stamps::census(|| format!("{name} rows by chip (the schedule's): {totals:?}"));
     lap.stamp(&format!("{name} shape"));
+    // The items last: a statement that no tier entry covers, or whose points are not its shape's, is
+    // refused before they take their memory.
+    let t = std::time::Instant::now();
+    sched.page_items(plan, of, key)?;
+    sched_s += t.elapsed().as_secs_f64();
+    lap.stamp(&format!("{name} key: items"));
     Ok(KeyedShape {
         build,
         points,
@@ -6374,6 +6785,8 @@ pub fn prove_blake3_block_compression(
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     crate::base_only::refuse_recursion()?;
+    // An earlier prove of this process that failed left its checks unjoined.
+    super::designb_host::forget_v3_checks();
     let run = prove_block_levels_routed(
         elf.into(),
         input,
@@ -6465,7 +6878,7 @@ pub(crate) fn level1_plan(
 /// setup for its pieces ([`level1_arena_pieces`]) made beside the compile's rows and join: it
 /// reads only the instructions, which the first pass leaves. The same program whichever path
 /// lands its arena.
-fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
+pub(crate) fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     use super::builder::census_hook as hook;
     // PoC (design B piece 5): the walk records its census scopes, and the program is paged.
     hook::ON.with(|o| o.set(true));
@@ -6737,7 +7150,7 @@ pub(super) fn prove_block_levels_routed(
                 .into(),
         );
     }
-    let over = prove_levels_with_base(
+    let over = crate::alloc_purge::purge_failed_job(prove_levels_with_base(
         program,
         base_options,
         format,
@@ -6750,7 +7163,7 @@ pub(super) fn prove_block_levels_routed(
             stream_wrap,
         },
         |sinks| one_machine_base(program, input, base_options, format, options, sinks),
-    )?;
+    ))?;
     let (base_proof, base_stamps) = over.base;
     Ok(LevelsRun {
         base_proof,
@@ -7175,6 +7588,13 @@ pub(crate) fn prove_levels_with_base<T>(
                         };
                         let early_program = match (&polled, &early_plan) {
                             (None, Ok((plan, _, _))) => Some(program_step(plan)),
+                            #[cfg(test)]
+                            (_, Ok((plan, _, _)))
+                                if ALWAYS_EARLY_PROGRAM_FOR_TEST
+                                    .load(std::sync::atomic::Ordering::Relaxed) =>
+                            {
+                                Some(program_step(plan))
+                            }
                             _ => None,
                         };
                         let made_at = now();
@@ -7204,6 +7624,9 @@ pub(crate) fn prove_levels_with_base<T>(
                                 ((planned, split, programmed), None)
                             }
                             (None, Ok(_), Some(Err(e))) | (None, Err(e), _) | (Some(e), _, _) => {
+                                // The early program goes, and its check with it; the final
+                                // one's begins its own.
+                                super::designb_host::forget_v3_checks();
                                 (from_final(&statement, &roots)?, Some(e))
                             }
                         };
@@ -7591,7 +8014,7 @@ pub(crate) fn prove_levels_with_base<T>(
         emit_split,
         landing,
         (plan_split, compile_split),
-    ) = level1.map_err(|_| "level 1's thread panicked")??;
+    ) = level1.map_err(|_| level1_panicked(&built_beside))??;
     times.landing = landing;
     times.plan_split = plan_split.unwrap_or_default();
     times.compile_split = compile_split.unwrap_or_default();
@@ -8519,6 +8942,83 @@ mod canon_choice_tests {
                 .map(|b| b.width),
             greedy_lean_tail: false,
             lean_tail: tail,
+        }
+    }
+
+    /// What the choice reads of level 3 of `r` in a tier chain under `m`: its groups, whether it fits the
+    /// wrap, and whether its fixed columns open as a last level's ([`opens_as_last`]).
+    fn facts_of(r: &ProgramRows, m: ct::Mode) -> (usize, bool, bool) {
+        let (stop, last) = (ProofCompression::Four.stop(), ProofCompression::Four.last());
+        let LevelStop::Wrap { polys } = stop else {
+            panic!("compression 4 stops at the wrap");
+        };
+        let kind = ChainKind::TierClosing;
+        let _canon = ct::level_rows(*r, ROUNDS);
+        let (rate, levers) = level_format(3, last, kind, known_last(stop, 3));
+        let facts = || super::super::wlfm::wlfm_shape_facts(r, rate, &levers, ROUNDS);
+        let f = ct::trial(m, facts).expect("a shape");
+        let fits = fits_wrap_shapes(&f.shapes, last.rate, polys).expect("a size");
+        let opens = opens_as_last(kind, &f.shapes, &f.counts, last.rate).expect("a layout");
+        (f.sizes.len(), fits, opens)
+    }
+
+    /// The WHIR round form the block chains use (its default shrink).
+    const ROUNDS: Option<u8> = Some(multilinear::whir_chain::DEFAULT_SHRINK as u8);
+
+    /// ★ The tier choice asks a candidate whether it opens as the last level, and the natural layout,
+    /// which no level is built under, for its size alone.
+    /// - A tier that fits the wrap and spills its fixed columns is passed over, for one that opens.
+    /// - Where the natural layout fits and spills, a tier that does not fit the wrap is still refused:
+    ///   were the natural layout asked too, the choice would be tier 0, which needs a level more.
+    #[test]
+    fn the_tier_choice_asks_only_a_candidate_to_open_as_the_last_level() {
+        let pick = |r: ProgramRows| {
+            let c = ProofCompression::Four;
+            let kind = ChainKind::TierClosing;
+            canon_tier_for_test(r, ROUNDS, (c.stop(), 3), c.last(), kind).expect("a tier")
+        };
+        let level = |[balu, xalu, select, bitdec, lanes, hint, b3l, tail]: [usize; 8]| {
+            let real = [
+                249, balu, xalu, select, bitdec, lanes, hint, 56, b3l, tail, 0, 0, 0,
+            ];
+            rows(real, None)
+        };
+        let natural = ct::Mode::Natural;
+        for (real, tier) in [
+            ([34031, 118655, 22805, 33360, 24549, 15878, 9077, 38928], 6),
+            ([21928, 72227, 5754, 26534, 78914, 40912, 11125, 31499], 2),
+        ] {
+            let r = level(real);
+            let (groups, fits, opens) = facts_of(&r, natural);
+            assert!(
+                fits && opens,
+                "{real:?}: the natural layout is a last level"
+            );
+            let first = facts_of(&r, ct::Mode::Tier(0));
+            assert!(first.0 <= groups, "{real:?}: tier 0 keeps the groups");
+            assert_eq!((first.1, first.2), (true, false), "{real:?}: tier 0 spills");
+            assert_eq!(pick(r), tier, "{real:?}");
+            let chosen = facts_of(&r, ct::Mode::Tier(tier));
+            assert_eq!((chosen.1, chosen.2), (true, true), "{real:?}");
+        }
+        for (real, tier) in [
+            (
+                [45918, 346879, 55197, 28910, 233690, 188618, 19444, 75221],
+                1,
+            ),
+            ([56624, 113275, 13701, 12860, 69556, 41529, 36512, 21297], 4),
+        ] {
+            let r = level(real);
+            let (groups, fits, opens) = facts_of(&r, natural);
+            assert_eq!((fits, opens), (true, false), "{real:?}: natural spills");
+            let first = facts_of(&r, ct::Mode::Tier(0));
+            assert!(
+                first.0 <= groups && !first.1,
+                "{real:?}: only the wrap refuses tier 0"
+            );
+            assert_eq!(pick(r), tier, "{real:?}");
+            let chosen = facts_of(&r, ct::Mode::Tier(tier));
+            assert_eq!((chosen.1, chosen.2), (true, true), "{real:?}");
         }
     }
 

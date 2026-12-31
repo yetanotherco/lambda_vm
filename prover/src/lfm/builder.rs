@@ -307,6 +307,10 @@ pub struct LfmBuilder {
     uniform: bool,
     /// The fresh constants' addresses since the last seal, ascending.
     fresh: Vec<u64>,
+    /// Those of [`Self::fresh`] that answer a pooled request the closed pool lacked, ascending: a
+    /// piece template's row there stands only while the pool still lacks its word.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pool_fresh: Vec<u64>,
     /// Rule 2 of the closed level 1 ([`Self::close_pool`]): past the release constants, a
     /// constant the pool lacks is a fresh row (a literal slot), never interned.
     pool_closed: bool,
@@ -566,6 +570,8 @@ impl LfmBuilder {
         {
             folder.note_fresh(&self.fresh);
             self.fresh.clear();
+            #[cfg(any(test, feature = "canon-tiers"))]
+            self.pool_fresh.clear();
             folder.absorb(&self.instrs);
             self.sealed += self.instrs.len();
             self.instrs.clear();
@@ -594,7 +600,7 @@ impl LfmBuilder {
     pub(crate) fn finish_folding(&mut self) -> Option<(BuilderFolder, super::pieces::SealedPiece)> {
         let mut folder = self.folding.take()?;
         folder.note_fresh(&self.fresh);
-        self.fresh.clear();
+        self.clear_fresh();
         folder.absorb(&self.instrs);
         self.sealed += self.instrs.len();
         self.instrs.clear();
@@ -675,14 +681,22 @@ impl LfmBuilder {
         outside.sort_unstable();
         self.sealed += instrs.len();
         self.base = end;
+        let fresh = std::mem::take(&mut self.fresh);
+        self.clear_fresh();
         super::pieces::SealedPiece {
             first_addr: first,
             end_addr: end,
             instrs,
             reads,
             outside,
-            fresh: std::mem::take(&mut self.fresh),
+            fresh,
         }
+    }
+
+    fn clear_fresh(&mut self) {
+        self.fresh.clear();
+        #[cfg(any(test, feature = "canon-tiers"))]
+        self.pool_fresh.clear();
     }
 
     /// Schedule v2 (test only): hand the builder emptied buffers to fill again (their capacity
@@ -803,7 +817,13 @@ impl LfmBuilder {
             // which part asks for a value first never moves a row.
             #[cfg(test)]
             census_hook::pool_miss(std::panic::Location::caller());
-            return self.word_fresh(value);
+            let out = self.word_fresh(value);
+            // (Noted only while the row's chunk is held: a folding builder may have handed it on.)
+            #[cfg(any(test, feature = "canon-tiers"))]
+            if self.fresh.last() == Some(&out.0) {
+                self.pool_fresh.push(out.0);
+            }
+            return out;
         }
         let out = self.alloc();
         self.push_instr(Instr::Const {
@@ -883,6 +903,17 @@ impl LfmBuilder {
         #[cfg(test)]
         census_hook::branch("pool", true);
         Some(Addr(row))
+    }
+
+    /// Refuses a request left to the pool inside an admitted K / C body: its row is in no key, and
+    /// whether the pool holds the value may differ between two programs that share the key. An
+    /// internal error, never an accepted program: the admission decides every request's row.
+    #[track_caller]
+    pub(crate) fn no_undecided_request(&self) {
+        assert!(
+            self.kc_codes.is_none(),
+            "a constant request with no decided row inside an admitted K / C body"
+        );
     }
 
     /// A K / C body's decided release row ([`kc_body::ConstUse::Release`]): `addr`, checked to be

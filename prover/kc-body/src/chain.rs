@@ -1160,7 +1160,8 @@ fn emit_successor<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
     let mut ports = Ports::<B>::new();
     state.put(&mut ports);
     ports.digest_run(&[root]);
-    ports.ext_run(&[y0, claim]);
+    // The constant 1 too: the body reads it, and a body reads its ports alone.
+    ports.ext_run(&[y0, claim, one]);
     ports.felt_run(nonce.as_slice());
     type Out<E, F, S> = (
         (Vec<OutFelt<F>>, (OutExt<E>, Vec<OutExt<E>>)),
@@ -1170,7 +1171,7 @@ fn emit_successor<B: KcBuild, T: Transcript<B>, P: ChainProbe<B>>(
         b.piece(&key, &ports, |b, _| {
             let mut t = T::resumed(state);
             let w = words::<B>(&root).to_vec();
-            let lanes: RootLanes<B::Felt> = w.iter().map(|c| b.unpack(*c)).collect();
+            let lanes: RootLanes<B::Felt> = w.iter().map(|w| b.unpack(*w)).collect();
             t.absorb_digest_lanes(b, &lanes);
             let z0 = t.sample_ext(b);
             probe.ext(z0);

@@ -31,6 +31,10 @@ default = ["designb-v3"]
 # The 160-bit suite's canonical tiers (with `blake2b-320`); under BLAKE3 it comes with `designb-v3`.
 canon-tiers = ["prover/canon-tiers"]
 designb-v3 = ["prover/designb-v3"]
+# The release's own subcommand, `kc-release-gate`, which no shipped binary needs. A feature of the cli
+# alone: the prover's features are part of the release files' source stamp, and the gate must run on
+# the very prover library the shipped cli links.
+release-tools = []
 test-faults = ["prover/test-faults"]
 # Performance diagnostics: the forced host paths, cross-checks and probes
 # listed in scripts/profiling/README.md. Never in a shipped binary.

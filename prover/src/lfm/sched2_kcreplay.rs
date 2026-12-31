@@ -122,7 +122,9 @@ struct Frozen {
     rec: Arc<GroupRec>,
     vars: Vec<LitR>,
     /// Per literal slot: its recipe (for the literal-lane check).
+    #[allow(dead_code)]
     slot_rec: Vec<LitR>,
+    #[allow(dead_code)]
     nodes: usize,
 }
 
@@ -634,6 +636,7 @@ fn kcreplay() {
     // One oracle walk (every group emitted) per program of a job: the closed block, or each
     // range leaf of a two-card file.
     struct Oracle {
+        #[allow(dead_code)]
         block: u64,
         of: PartsOf,
         plan: Arc<WhirBlockPlan>,
@@ -881,7 +884,7 @@ fn kcreplay() {
                     continue;
                 }
                 train.entry(o.keys[i].clone()).or_default().push(TInst {
-                    slots: g.rec.slots.clone(),
+                    slots: g.slots().to_vec(),
                     x: xs_of(&o, i),
                 });
             }
@@ -1904,6 +1907,7 @@ fn kcreplay() {
                 };
                 let key = ReleaseKey {
                     rom: romv.clone(),
+                    own: Default::default(),
                     facts: romv.iter().map(|(h, b)| (*h, Facts::of(b))).collect(),
                     file_digest: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
                     path: String::new(),

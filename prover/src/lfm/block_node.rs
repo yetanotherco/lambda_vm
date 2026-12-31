@@ -1,6 +1,7 @@
 //! Verify each child with [`super::per_table_aggregator::emit_leg`] and its program ID fixed at
 //! emission. Compare the children's transcript state digests so they share the statement, roots and
-//! challenges. Compare attestation IDs and public output halves so they describe the same block.
+//! challenges. Compare attestation IDs so they describe the same block: the ID is the digest of the
+//! block's statement, its public output's length and bytes included.
 //!
 //! Non-top nodes publish the sum of child bus contributions; the top node requires zero. The
 //! validated partition designates exactly one leaf to subtract the COMMIT target. Each child
@@ -15,33 +16,30 @@ use super::per_table_aggregator::{HintedPublicWord, LegCells, assert_words_equal
 /// ([`crate::b2h::bind_digest`]), two words at 32-byte nodes, three under `blake2b-320`.
 pub const ID_WORDS: usize = super::edsl::NODE_WORDS;
 
-/// Child public words are `[id…, state…, output halves…, bus share]`. The top node omits the bus
+/// Child public words are `[id…, state…, bus share]`, as many for every program and output. The top node omits the bus
 /// share after checking it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockLayout {
     /// Words the transcript state digest occupies: one on an algebraic hash, two
     /// on a byte hash (`edsl::digest_words`).
     pub state_words: usize,
-    pub out_halves: usize,
     /// Whether the last word is the bus sum.
     pub has_sum: bool,
 }
 
 impl BlockLayout {
     /// What a leaf and a non-top node publish.
-    pub fn child(state_words: usize, out_halves: usize) -> Self {
+    pub fn child(state_words: usize) -> Self {
         Self {
             state_words,
-            out_halves,
             has_sum: true,
         }
     }
 
     /// What the top node publishes.
-    pub fn top(state_words: usize, out_halves: usize) -> Self {
+    pub fn top(state_words: usize) -> Self {
         Self {
             state_words,
-            out_halves,
             has_sum: false,
         }
     }
@@ -52,15 +50,12 @@ impl BlockLayout {
     pub fn state(&self, w: usize) -> usize {
         ID_WORDS + w
     }
-    pub fn out_half(&self, i: usize) -> usize {
-        ID_WORDS + self.state_words + i
-    }
     pub fn sum(&self) -> usize {
         assert!(self.has_sum, "the top node publishes no sum");
-        ID_WORDS + self.state_words + self.out_halves
+        ID_WORDS + self.state_words
     }
     pub fn total(&self) -> usize {
-        ID_WORDS + self.state_words + self.out_halves + usize::from(self.has_sum)
+        ID_WORDS + self.state_words + usize::from(self.has_sum)
     }
 }
 
@@ -72,7 +67,6 @@ impl BlockLayout {
 pub(crate) struct BlockBindings {
     id: bool,
     state: bool,
-    out: bool,
     /// The top node's zero assert on the bus sum.
     bus: bool,
 }
@@ -81,7 +75,6 @@ impl BlockBindings {
     pub(crate) const ALL: Self = Self {
         id: true,
         state: true,
-        out: true,
         bus: true,
     };
 
@@ -92,7 +85,6 @@ impl BlockBindings {
         match check {
             "id" => b.id = false,
             "state" => b.state = false,
-            "out" => b.out = false,
             "bus" => b.bus = false,
             other => panic!("no block binding named `{other}`"),
         }
@@ -145,15 +137,6 @@ fn emit_block_bindings(
                 );
             }
         }
-        if checks.out {
-            for i in 0..layout.out_halves {
-                assert_words_equal(
-                    b,
-                    &first.publics[layout.out_half(i)],
-                    &leg.publics[layout.out_half(i)],
-                );
-            }
-        }
     }
     let shares: Vec<Ext> = legs
         .iter()
@@ -196,7 +179,7 @@ fn bind(
     emit_block_publishes(b, &legs[0], layout, (!top).then_some(sum));
 }
 
-/// Republish the first child's id, state and output halves in the form a child
+/// Republish the first child's id and state in the form a child
 /// published them, then the node's sum unless this is the top.
 fn emit_block_publishes(
     b: &mut LfmBuilder,
@@ -214,9 +197,6 @@ fn emit_block_publishes(
         let word = b.pack_word([lanes[0], lanes[1], lanes[2], lanes[3]]);
         b.public(word);
     }
-    for i in 0..layout.out_halves {
-        b.public(first.publics[layout.out_half(i)].lanes[0].as_cell());
-    }
     if let Some(s) = sum {
         b.public(s.as_cell());
     }
@@ -226,25 +206,19 @@ fn emit_block_publishes(
 mod layout_tests {
     use super::BlockLayout;
 
-    /// A layout's positions and total: the id, the state, the output halves, then the bus share
+    /// A layout's positions and total: the id, the state, then the bus share
     /// (a child's; the top node publishes none).
     #[test]
     fn a_layout_is_todays() {
         for state in [1usize, 2] {
-            for out in [0usize, 1, 48, 50] {
-                for (layout, sum) in [
-                    (BlockLayout::child(state, out), true),
-                    (BlockLayout::top(state, out), false),
-                ] {
-                    assert_eq!(
-                        layout.total(),
-                        super::ID_WORDS + state + out + usize::from(sum)
-                    );
-                    assert_eq!(layout.state(0), super::ID_WORDS);
-                    assert_eq!(layout.out_half(0), super::ID_WORDS + state);
-                    if sum {
-                        assert_eq!(layout.sum(), super::ID_WORDS + state + out);
-                    }
+            for (layout, sum) in [
+                (BlockLayout::child(state), true),
+                (BlockLayout::top(state), false),
+            ] {
+                assert_eq!(layout.total(), super::ID_WORDS + state + usize::from(sum));
+                assert_eq!(layout.state(0), super::ID_WORDS);
+                if sum {
+                    assert_eq!(layout.sum(), super::ID_WORDS + state);
                 }
             }
         }

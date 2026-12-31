@@ -1,5 +1,5 @@
 //! The block statement and the last-level proof. Published files (version
-//! [`super::last_level::block_file_version`] of the profile: 44 / 45 one card, 0xac two cards in
+//! [`super::last_level::block_file_version`] of the profile: 56 / 57 one card, 0xb8 two cards in
 //! the design B build)
 //! use a flat statement encoding and extend the tight inner proof to EOF.
 
@@ -461,93 +461,126 @@ mod tests {
         let paths = "before each tree's canonical frontier";
         let pieces = "before the ladder's steps and the chain's rounds were piece calls";
         let grind = "before its last level's own query grind";
-        let before_wm = "send counts are program text";
-        let (own, others): (_, &[(u8, &str)]) =
-            if cfg!(all(feature = "blake2b-320", feature = "canon-tiers")) {
-                let other = "160-bit file of another design B build";
-                let own = crate::lfm::last_level::LAST_FILE_VERSION_COMPRESSION;
-                let all: &[(u8, &str)] = &[
-                    (48, other),
-                    (49, other),
-                    (50, other),
-                    (51, other),
-                    (52, other),
-                ];
-                let mut v = vec![(14, tiers), (15, before_wm)];
-                v.extend(all.iter().copied().filter(|(n, _)| *n != own));
-                if crate::lfm::last_level::SEC160_LAST_GRIND.is_some() {
-                    v.push((53, "paged in page order version 2"));
-                }
-                (own, v.leak())
-            } else if cfg!(feature = "designb-v3") {
-                let order = "paged in page order version 2";
-                let glue = "before the K / C groups' closed items";
-                (
-                    44,
-                    &[
-                        (14, tiers),
-                        (15, change_u),
-                        (21, recut),
-                        (22, glue),
-                        (23, recut),
-                        (27, paths),
-                        (28, paths),
-                        (32, order),
-                        (33, pieces),
-                        (40, order),
-                        (41, pieces),
-                    ],
-                )
-            } else if cfg!(feature = "canon-tiers") {
-                (15, &[(14, tiers), (21, recut), (28, paths), (32, change_u)])
-            } else {
-                (14, &[(15, tiers)])
-            };
-        let (range_own, range_others): (_, &[(u8, &str)]) =
-            if cfg!(all(feature = "blake2b-320", feature = "canon-tiers")) {
-                let other = "160-bit file of another design B build";
-                let own = crate::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION;
-                let mut v = vec![(0x88, tiers), (0x89, before_wm)];
-                v.extend((0xb0..=0xb4).filter(|&n| n != own).map(|n| (n, other)));
-                (own, v.leak())
-            } else if cfg!(feature = "designb-v3") {
-                let order = "paged in page order version 2";
-                (
-                    0xac,
-                    &[
-                        (0x88, tiers),
-                        (0x89, change_u),
-                        (0x95, recut),
-                        (0x98, recut),
-                        (0x99, recut),
-                        (0x9a, recut),
-                        (0x9b, paths),
-                        (0x9d, paths),
-                        (0x9e, paths),
-                        (0x9f, paths),
-                        (0xa0, order),
-                        (0xa1, pieces),
-                        (0xa2, grind),
-                        (0xa3, grind),
-                        (0xa5, pieces),
-                        (0xa7, pieces),
-                        (0xa8, order),
-                        (0xa9, pieces),
-                    ],
-                )
-            } else if cfg!(feature = "canon-tiers") {
-                (
-                    0x89,
-                    &[
-                        (0x88, tiers),
-                        (0x95, recut),
-                        (0x9e, paths),
-                        (0xa0, change_u),
-                    ],
-                )
-            } else {
-                (0x88, &[(0x89, tiers)])
-            };
+        let output = "publish the block's output beside the block's id";
+        let suite = "a file of the 128-bit key suite";
+        // Design B's 160-bit build: its own versions, and every version of the 128-bit suite's.
+        let sec160 = cfg!(all(feature = "blake2b-320", feature = "canon-tiers"));
+        let (own, others): (_, &[(u8, &str)]) = if sec160 {
+            const V3: bool = cfg!(feature = "designb-v3");
+            (
+                if V3 { 60 } else { 62 },
+                &[
+                    (14, output),
+                    (15, output),
+                    (44, output),
+                    (48, output),
+                    (54, output),
+                    (56, suite),
+                    (57, suite),
+                    (58, suite),
+                    (59, suite),
+                    (21, recut),
+                    (28, paths),
+                    (if V3 { 62 } else { 60 }, change_u),
+                ],
+            )
+        } else if cfg!(feature = "designb-v3") {
+            let order = "paged in page order version 2";
+            let glue = "before the K / C groups' closed items";
+            (
+                56,
+                &[
+                    (14, output),
+                    (15, output),
+                    (44, output),
+                    (45, output),
+                    (58, tiers),
+                    (59, change_u),
+                    (21, recut),
+                    (22, glue),
+                    (23, recut),
+                    (27, paths),
+                    (28, paths),
+                    (32, order),
+                    (33, pieces),
+                    (40, order),
+                    (41, pieces),
+                ],
+            )
+        } else if cfg!(feature = "canon-tiers") {
+            (
+                59,
+                &[
+                    (14, output),
+                    (15, output),
+                    (21, recut),
+                    (28, paths),
+                    (32, change_u),
+                    (58, tiers),
+                ],
+            )
+        } else {
+            (58, &[(14, output), (15, output), (59, tiers)])
+        };
+        let (range_own, range_others): (_, &[(u8, &str)]) = if sec160 {
+            const V3: bool = cfg!(feature = "designb-v3");
+            (
+                if V3 { 0xbc } else { 0xbe },
+                &[
+                    (0x88, output),
+                    (0xac, output),
+                    (0xb0, output),
+                    (0xb8, suite),
+                    (0xba, suite),
+                    (0xbb, suite),
+                    (0x95, recut),
+                    (0x9e, paths),
+                ],
+            )
+        } else if cfg!(feature = "designb-v3") {
+            let order = "paged in page order version 2";
+            (
+                0xb8,
+                &[
+                    (0x88, output),
+                    (0x89, output),
+                    (0xac, output),
+                    (0xad, output),
+                    (0xba, tiers),
+                    (0xbb, change_u),
+                    (0x95, recut),
+                    (0x98, recut),
+                    (0x99, recut),
+                    (0x9a, recut),
+                    (0x9b, paths),
+                    (0x9d, paths),
+                    (0x9e, paths),
+                    (0x9f, paths),
+                    (0xa0, order),
+                    (0xa1, pieces),
+                    (0xa2, grind),
+                    (0xa3, grind),
+                    (0xa5, pieces),
+                    (0xa7, pieces),
+                    (0xa8, order),
+                    (0xa9, pieces),
+                ],
+            )
+        } else if cfg!(feature = "canon-tiers") {
+            (
+                0xbb,
+                &[
+                    (0x88, output),
+                    (0x89, output),
+                    (0xba, tiers),
+                    (0x95, recut),
+                    (0x9e, paths),
+                    (0xa0, change_u),
+                ],
+            )
+        } else {
+            (0xba, &[(0x88, output), (0x89, output), (0xbb, tiers)])
+        };
         assert_eq!(LAST_FILE_VERSION_COMPRESSION, own);
         assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, range_own);
         for &(version, why) in others {
@@ -754,6 +787,14 @@ mod tests {
             (
                 &include_bytes!("testdata/range-levels-v85.wproof")[..],
                 "level 1 paged before the Pack-lane relocation rule",
+            ),
+            (
+                &include_bytes!("testdata/basic-program-levels-v14.wproof")[..],
+                "publish the block's output beside the block's id",
+            ),
+            (
+                &include_bytes!("testdata/range-levels-v88.wproof")[..],
+                "publish the block's output beside the block's id",
             ),
         ];
         for (bytes, why) in files {

@@ -651,8 +651,8 @@ mod tests {
             assert!(whir_grind_bits(g) <= g);
         }
     }
-    /// Generates (`prove`) or checks (`verify`) the shipped version-14 fixture
-    /// (`lfm/testdata/basic-program-levels-v14.wproof`) at test security, from
+    /// Generates (`prove`) or checks (`verify`) the shipped version-58 fixture
+    /// (`lfm/testdata/basic-program-levels-v58.wproof`) at test security, from
     /// the ELF kept beside it, which the proof binds. Run with
     /// `LAMBDA_VM_TEST_WRAP_FIXTURE=<path> LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION=prove`,
     /// `DEFAULT_BLOCK_CHILD=1` (block proving runs in a test subprocess
@@ -697,17 +697,17 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "parallel")]
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
     #[test]
     fn the_default_levels_v5_fixture_is_pinned_to_test_security() {
         use crate::lfm::{last_level::ProofCompression, levels_file::BlockLevelsFile};
         use sha2::{Digest, Sha256};
 
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v14.wproof");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v58.wproof");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "b6a6c43faef634456742e58df0fec05cc02e0ff1a936da8ef38ea30babe29b18"
+            "cd5adef1b929397ad3d5ae7e3ee6cf3f238d905636439c7f411aca8d24fa9d92"
         );
         let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
             .expect("read the default test-security fixture");
@@ -732,7 +732,7 @@ mod tests {
     /// test above, run again in a child process with the retired cap-check and level-3 wrap
     /// words set, gives the same verdict (they once made the verifier derive another level-1
     /// program and refuse its own fixture).
-    #[cfg(feature = "parallel")]
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
     #[test]
     fn the_default_levels_v5_fixture_ignores_the_environment() {
         let name =
@@ -760,7 +760,7 @@ mod tests {
     ))]
     fn published_fixture() -> (&'static [u8], crate::lfm::file_tamper_tests::Parts, usize) {
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v14.wproof");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v58.wproof");
         let parts = crate::lfm::file_tamper_tests::Parts::of(bytes, false);
         let path = parts.control(elf, Default::default());
         (elf, parts, path)

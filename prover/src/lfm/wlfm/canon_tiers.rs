@@ -629,6 +629,12 @@ const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
     ],
 ];
 
+/// The rows of chip `c` that rung `j` of the ladder holds at level 1.
+#[cfg(feature = "designb-v3")]
+pub(crate) fn level1_rung(c: usize, j: usize) -> usize {
+    rung_target(REFERENCE[0][c], j)
+}
+
 /// The LFM groups in [`super::table_rows`]' order (`None`: the fixed range group).
 const LFM: [Option<usize>; 9] = [
     Some(chip::CONST),

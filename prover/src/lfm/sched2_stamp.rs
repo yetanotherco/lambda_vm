@@ -13,6 +13,7 @@
 //! checked at the group's end ([`StampCall::selects_hold`]); a group that differs is emitted in full.
 //! The whole form is pinned by the verifier key (section (d) of the K / C bundle).
 
+use super::super::super::builder::WordMap;
 use super::super::super::builder::kc_piece::TemplateReads;
 use super::super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
 use super::*;
@@ -119,24 +120,31 @@ pub(crate) fn same_record(a: &GroupRec, b: &GroupRec) -> Result<(), String> {
             y.get(k)
         ));
     }
+    for (ok, what) in [
+        (a.slots == b.slots, "literal lanes"),
+        ((a.addrs, a.b3, a.b2) == (b.addrs, b.b3, b.b2), "sizes"),
+        (a.outputs == b.outputs, "outputs"),
+    ] {
+        if !ok {
+            return Err(format!("other {what}"));
+        }
+    }
+    other_reads(a, b).map_or(Ok(()), |what| Err(format!("other {what}")))
+}
+
+/// Which of two records' reads differ, if any: the selects they leave unread, or the front's cells they
+/// read (as a set).
+pub(super) fn other_reads(a: &GroupRec, b: &GroupRec) -> Option<&'static str> {
     let set = |r: &GroupRec| {
         let mut v: Vec<(u8, u64)> = r.front_reads.iter().map(rc_payload).collect();
         v.sort_unstable();
         v.dedup();
         v
     };
-    for (ok, what) in [
-        (a.slots == b.slots, "literal lanes"),
-        ((a.addrs, a.b3, a.b2) == (b.addrs, b.b3, b.b2), "sizes"),
-        (a.outputs == b.outputs, "outputs"),
-        (a.unread == b.unread, "unread selects"),
-        (set(a) == set(b), "front reads"),
-    ] {
-        if !ok {
-            return Err(format!("other {what}"));
-        }
+    if a.unread != b.unread {
+        return Some("unread selects");
     }
-    Ok(())
+    (set(a) != set(b)).then_some("front reads")
 }
 
 impl StampCall {
@@ -240,6 +248,21 @@ impl StampCall {
 }
 
 impl Stamp {
+    /// Whether a leaf of the template holds a literal lane.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(super) fn has_lanes(&self) -> bool {
+        !self.lits.is_empty()
+    }
+
+    /// This form with its first literal lane one off; `None` without one.
+    #[cfg(all(test, feature = "designb-v3"))]
+    pub(crate) fn with_another_literal(&self) -> Option<Self> {
+        let mut s = self.clone();
+        let x = s.lits.first_mut()?;
+        *x = x.checked_sub(1).unwrap_or(1);
+        Some(s)
+    }
+
     /// Whether a call with these port addresses has this form's leaves (`abs`: a release constant
     /// or the zero cell).
     pub(crate) fn fits(&self, ports: &[u64], abs: impl Fn(u64) -> bool) -> bool {
@@ -547,6 +570,16 @@ impl CallPart {
     pub(super) fn leaves(&self) -> usize {
         self.n * self.info.prep.leaves
     }
+
+    /// Whether its first leaf in the group is leaf `k` or one before it.
+    pub(super) fn starts_by(&self, k: usize) -> bool {
+        self.leaf <= k
+    }
+
+    /// Its template's key digest.
+    pub(super) fn template(&self) -> [u8; 32] {
+        self.info.digest
+    }
 }
 
 /// The template of one hint leaf of body `body` under the key's ROM, made at its first use and kept:
@@ -562,9 +595,17 @@ pub(super) fn hint_info(body: u128) -> Option<&'static StampInfo> {
         .entry(body)
         .or_insert_with(|| {
             let key = super::super::verify::release_key().ok()??;
-            let i = hint_info_of(body, &key.rom, &key.facts)?;
-            Some(Box::leak(Box::new(i)))
+            Some(Box::leak(Box::new(hint_info_under(body, key)?)))
         })
+}
+
+/// [`hint_info`] under `key`. A template of the program's own file is no record's to name, as in
+/// [`load`].
+fn hint_info_under(body: u128, key: &super::super::verify::ReleaseKey) -> Option<StampInfo> {
+    if key.own.contains(&body) {
+        return None;
+    }
+    hint_info_of(body, &key.rom, &key.facts)
 }
 
 /// [`hint_info`] under a ROM.
@@ -633,19 +674,25 @@ static INFOS: std::sync::OnceLock<Infos> = std::sync::OnceLock::new();
 
 /// Makes [`infos`] from the pinned bundle's piece library under the key's ROM (once a process). A
 /// template whose own memory premises fail, or whose layout v3 template does not give its leaves,
-/// refuses the bundle.
-pub(crate) fn load(rom: &RomMap, facts: &FactsMap) -> Result<(), String> {
+/// refuses the bundle. A template with a leaf among the bound program's own bodies (`own`, which `rom`
+/// holds too) is not made: its calls run their body, which derives each leaf.
+pub(crate) fn load(
+    rom: &RomMap,
+    own: &std::collections::HashSet<u128>,
+    facts: &FactsMap,
+) -> Result<(), String> {
     INFOS
         .get_or_init(|| {
             let Some(rel) = super::super::super::kc_bundle::release_pieces()? else {
                 return Ok(None);
             };
             let t = Instant::now();
+            let shared = |h: &u128| rom.contains_key(h) && !own.contains(h);
             let all: Vec<_> = rel.stamps().collect();
             let made = all
                 .par_iter()
                 .map(|&(d, n, reads, s)| match s {
-                    Some(s) if s.runs.iter().all(|r| rom.contains_key(&r.body)) => {
+                    Some(s) if s.runs.iter().all(|r| shared(&r.body)) => {
                         StampInfo::of((*d, n, reads), s, rom, facts).map(Some).map_err(|e| {
                             format!(
                                 "design B verify: the piece library's template {}: {e}: refused",
@@ -689,7 +736,6 @@ impl StampInfo {
             label: 0,
             label_fixed: true,
             stream: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
-            slot_words: SlotWords::default(),
         });
         let prep = units::Prep::of(&rec, rom, facts)?;
         if prep.rows[compiler::chip::B3L] != s.b3 || prep.rows[compiler::chip::B2L] != s.b2 {
@@ -718,8 +764,11 @@ impl StampInfo {
             }
         }
         let leaves = kcclose::recipe_leaves(&rec);
+        // Each base and each constant takes its place at its first use, found again by value.
         let mut comps: Vec<Comp> = Vec::new();
         let mut consts: Vec<u64> = Vec::new();
+        let mut comp_at: WordMap<Comp, u32> = WordMap::default();
+        let mut const_at: WordMap<u64, u32> = WordMap::default();
         let (mut bodies, mut woff) = (Vec::new(), vec![0u32]);
         // Per word: a base (its index) and an offset, or a constant (its index).
         let mut words: Vec<(bool, u32, i64)> = Vec::new();
@@ -737,17 +786,16 @@ impl StampInfo {
                     _ => return Err("a recipe of another kind".into()),
                 };
                 let o = i64::try_from(o).map_err(|_| "an offset past 2^63")?;
-                let ix = |n: Option<usize>, len: usize| n.unwrap_or(len) as u32;
                 words.push(match c {
                     Ok(c) => {
-                        let i = ix(comps.iter().position(|x| *x == c), comps.len());
+                        let i = *comp_at.entry(c).or_insert(comps.len() as u32);
                         if i as usize == comps.len() {
                             comps.push(c);
                         }
                         (true, i, o)
                     }
                     Err(v) => {
-                        let i = ix(consts.iter().position(|x| *x == v), consts.len());
+                        let i = *const_at.entry(v).or_insert(consts.len() as u32);
                         if i as usize == consts.len() {
                             consts.push(v);
                         }
@@ -888,9 +936,11 @@ pub(super) struct Emission<'a> {
     pub(super) first: u64,
     /// Its leaves (instruction ranges).
     pub(super) leaves: &'a [(usize, usize)],
-    /// The walk's record of the group, its leaves in recipe form and each leaf's first literal
-    /// lane.
+    /// The walk's record of the group, the group's literal lanes (its record may be without them:
+    /// [`GroupPart::slots`]), its leaves in recipe form and each leaf's first literal lane (the lanes
+    /// as many as the leaves take).
     pub(super) rec: &'a GroupRec,
+    pub(super) slots: &'a [u64],
     pub(super) recipes: &'a [(u128, Vec<Rc>)],
     pub(super) lane0: &'a [usize],
     /// An argument recipe's address.
@@ -952,7 +1002,7 @@ pub(super) fn of_call(
                 Rc::Val(0) if x == 0 => Rc::Val(0),
                 Rc::Slot(_) => {
                     lane += 1;
-                    Rc::Slot(*e.rec.slots.get(lane - 1).ok_or("a missing literal lane")?)
+                    Rc::Slot(e.slots[lane - 1])
                 }
                 _ => return Err("a recipe of another kind"),
             });
@@ -1069,6 +1119,31 @@ pub(super) fn of_call(
 
 #[cfg(test)]
 mod tests {
+    /// ★ A hint leaf's template is made from the shared ROM's body, never from the program's own.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn a_hint_template_is_never_the_programs_own_body() {
+        use super::super::super::verify::{self, tests::plan_with_macro_groups};
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        let rom = verify::derived_bodies(&plan_with_macro_groups(&elf)).expect("the bodies");
+        let facts = rom
+            .iter()
+            .map(|(h, b)| (*h, verify::Facts::of(b)))
+            .collect();
+        let mut key = verify::ReleaseKey {
+            rom,
+            own: Default::default(),
+            facts,
+            file_digest: [0; crate::lfm::verifier_key::KEY_DIGEST_BYTES],
+            path: "test".into(),
+        };
+        let hint = |key: &verify::ReleaseKey, h| super::hint_info_under(h, key).is_some();
+        let hints: Vec<u128> = key.rom.keys().copied().filter(|&h| hint(&key, h)).collect();
+        assert!(!hints.is_empty(), "level 1 has hint leaves");
+        key.own.extend(&hints);
+        assert!(hints.iter().all(|&h| !hint(&key, h)));
+    }
+
     use super::super::units::tests::{RB, WB, key2, run, walk};
     use super::items::{
         PartTmpl, V3Call, first_item_difference, l1_items_v3, merge_parts, part_items, rom_rows,
@@ -1130,7 +1205,6 @@ mod tests {
         let rec = GroupRec {
             runs: rb.runs,
             addrs: 8,
-            slot_words: SlotWords::default(),
             ..(*i.rec).clone()
         };
         let mut w = walk(rec, 3, vec![1]);
@@ -1156,6 +1230,53 @@ mod tests {
         g.cut = Some((5, vec![piece(1), piece(3)]));
         edit(g);
         w
+    }
+
+    /// ★ Groups of one record keep what is their own: a walk's templates hold those of every group's
+    /// stamped calls, whichever group came first, and each group with calls has its own structure.
+    #[test]
+    fn groups_of_one_record_keep_their_own_calls() {
+        let k = key2();
+        // A template of the WB leaf alone: the other group's calls read RB, which this one lacks.
+        let wb = Stamp {
+            runs: vec![run(
+                WB,
+                1,
+                vec![Rc::Own(0), Rc::B3(0), Rc::B2(0)],
+                vec![0; 3],
+            )],
+            leaves: 1,
+            reads: Vec::new(),
+            ..stamp()
+        };
+        let none = TemplateReads {
+            consts: &[],
+            ports: &[1],
+        };
+        let i = StampInfo::of(([6; 32], 3, none), &wb, &k.rom, &k.facts).expect("the template");
+        let i: &'static StampInfo = Box::leak(Box::new(i));
+        let only_wb = |g: &mut GroupPart| {
+            g.calls.truncate(1);
+            g.calls[0].info = i;
+            g.cut = None;
+        };
+        for wb_first in [true, false] {
+            let (mut w, other) = (parts(|_| {}), parts(only_wb));
+            let mut g = other.groups.into_iter().next().expect("a group");
+            g.rec = Arc::clone(&w.groups[0].rec);
+            g.f = 100;
+            w.groups.insert(usize::from(!wb_first), g);
+            let mut ids = std::collections::BTreeSet::new();
+            units::bodies_of(&w, |h| {
+                ids.insert(h);
+            });
+            assert_eq!(ids, [WB, RB].into(), "wb_first {wb_first}");
+            let cache = Mutex::new(HashMap::new());
+            let v = units::v2_of(&w, &k.rom, &k.facts, &cache, false).expect("the units");
+            let (a, b) = (&v.preps[0], &v.preps[1]);
+            assert!(!Arc::ptr_eq(a, b) && a.leaves != b.leaves, "{wb_first}");
+            assert_eq!(v.unit_totals().1, a.leaves + b.leaves);
+        }
     }
 
     fn premises(w: WalkParts) -> Result<usize, String> {
@@ -1362,7 +1483,7 @@ mod tests {
             }
             p
         };
-        let v = merge_parts(vec![part(0, 0), part(1, 1), part(2, 3)]);
+        let v = merge_parts(vec![part(0, 0), part(1, 1), part(2, 3)]).unwrap();
         assert_eq!(v.items.len(), 3);
         assert_eq!(first_item_difference(&want, &v), None);
         assert_ne!(v.items[1].tmpl, v.items[2].tmpl);

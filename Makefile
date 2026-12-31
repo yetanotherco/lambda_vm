@@ -794,11 +794,20 @@ CLUSTER_INPUT_TESTS := $(addprefix block_whir::cluster::tcp::input_tests::, \
 	cluster_worker_reports_start_refusals_before_input \
 	a_local_hit_waits_for_the_other_workers_before_starting_commit \
 	coordinator_error_closes_peers_before_joining_range_readers)
+# Two ranges over TCP, and a block that halts in its first window, which the
+# coordinator proves as one range.
+CLUSTER_SMOKE_TESTS := two_leaf_tcp_matches_one_process_reference \
+	a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines \
+	a_halt_in_the_first_window_leaves_the_coordinator_the_only_leaf
 test-cluster-cuda-smoke: compile-programs-asm
-	LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1 \
+	@set -eu; \
+	export LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
+	export LAMBDA_VM_PINNED_POOL_GIB="$${LAMBDA_VM_PINNED_POOL_GIB:-$(CLUSTER_PROCESS_POOL_GIB)}"; \
+	for test in $(CLUSTER_SMOKE_TESTS); do \
 	    $(GPU_TEST_TIMEOUT) cargo nextest run --release -p lambda-vm-prover --lib --features cuda,test-security \
-	    --run-ignored ignored-only --no-tests=fail --test-threads=1 \
-	    -E 'test(=lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference)'
+	        --run-ignored ignored-only --no-tests=fail --test-threads=1 \
+	        -E "test(=lfm::cluster_levels::tests::tcp::$$test)"; \
+	done
 
 test-cluster-cuda: compile-programs-asm
 	@set -eu; \
@@ -980,10 +989,26 @@ lint:
 	# same binary with `diagnostics`, the performance build.
 	cargo clippy -p cli --features cuda -- -D warnings -A clippy::op_ref
 	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
+	# The release's own subcommand (`kc-release-gate`), in no other pass.
+	cargo clippy -p cli --features release-tools -- -D warnings -A clippy::op_ref
+	$(MAKE) check-160
 	# The EthProofs client is a detached workspace (its own lock file and
 	# target), so no pass above reaches it.
 	cargo fmt --check --manifest-path $(ETHPROOFS_CLIENT)
 	cargo clippy --locked --manifest-path $(ETHPROOFS_CLIENT) --all-targets -- -D warnings
+
+# The builds with 40-byte digests (`blake2b-320`), which leave whole modules out
+# (`lfm::designb_host` first of all) and are in no pass above: a use of such a
+# module without its guard breaks them alone. Compiled, not linted: these
+# builds have unused code that `-D warnings` would refuse.
+.PHONY: check-160
+check-160:
+	cargo check -p lambda-vm-prover --features blake2b-320
+	cargo check -p lambda-vm-prover --features blake2b-320,security-160,route2-160
+	cargo check -p lambda-vm-prover --features canon-tiers,blake2b-320
+	cargo check -p cli --no-default-features --features blake2b-320
+	# The cli's default features beside it: `designb-v3` with the modules that build leaves out.
+	cargo check -p cli --features blake2b-320
 
 # The EthProofs client against a local mock API and fake tools: no card, no
 # network, about ten seconds once built.

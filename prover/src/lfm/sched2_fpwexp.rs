@@ -796,7 +796,10 @@ pub(super) fn hybrid(
     let key = verify::release_key()
         .expect("key")
         .expect("LAMBDA_DESIGNB_KEY");
-    let sched = verify::level1_schedule(plan, PartsOf::Closed, key, None).expect("schedule");
+    let mut sched = verify::level1_schedule(plan, PartsOf::Closed, key, None).expect("schedule");
+    sched
+        .page_items(plan, PartsOf::Closed, key)
+        .expect("the items");
     let v2 = sched.v2.as_ref().expect("the walk's units");
     let mut point_of: Vec<Option<usize>> = vec![None; trows.len()];
     for (k, &(t, nv, _)) in tables.iter().enumerate() {
@@ -1023,7 +1026,7 @@ pub(super) fn hybrid(
                     true,
                 )
                 .expect("the v3 cut");
-                let n = pc.instrs;
+                let n = pc.measures.instrs;
                 let mut want: std::collections::BTreeSet<usize> =
                     pc.leaves.iter().map(|l| l.0).collect();
                 want.insert(n);
@@ -1057,13 +1060,13 @@ pub(super) fn hybrid(
                 }
                 let mut got: std::collections::BTreeSet<usize> =
                     pc3.leaves.iter().map(|l| l.0).collect();
-                got.insert(pc3.instrs);
+                got.insert(pc3.measures.instrs);
                 v3_differ += want.symmetric_difference(&got).count();
             }
-            emit_ms += pc.emit_ms;
+            emit_ms += pc.measures.emit_ms;
             all_leaves += fl.len();
-            live_partial += pc.partial;
-            for (sp, st) in pc.spans.iter().zip(&pc.stats) {
+            live_partial += pc.measures.partial;
+            for (sp, st) in pc.spans.iter().zip(&pc.measures.stats) {
                 let e = sstat.entry(sp.2).or_insert([0u64; 13]);
                 for x in 0..9 {
                     e[x] += st[x];
@@ -1073,11 +1076,11 @@ pub(super) fn hybrid(
                 e[11] += (st[3] > 0) as u64;
                 e[12] += (st[7] > 0) as u64;
             }
-            cut_ms += pc.cut_ms;
-            straddle += pc.straddle;
-            tot += pc.instrs;
+            cut_ms += pc.measures.cut_ms;
+            straddle += pc.measures.straddle;
+            tot += pc.measures.instrs;
             let tc = tot_cls.entry(cls).or_default();
-            tc[0] += pc.instrs;
+            tc[0] += pc.measures.instrs;
             let kinds = word_kinds(&parts.groups[u].rec);
             assert_eq!(kinds.len(), fl.words.len(), "kinds of a part");
             let kinds4: Vec<u8> = kinds.iter().map(|&k| if k == 6 { 4 } else { k }).collect();

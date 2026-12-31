@@ -26,6 +26,10 @@
 //! items in their shipped form ([`super::designb_host::sched2::kcclose::encode`]); kept as bytes and
 //! decoded at a record's first use, where the verifier holds them to the record with the same check
 //! as items it searched itself. Pinned with the rest of the file by the version-7 key's bit 4.
+//! Format version 5 has version 4's layout: its keys state the prologue's layout and no program's
+//! root, and a template says which of its fresh rows answer pooled requests. Version 6 has the same
+//! layout: its templates and records name bodies by ids that cover the whole template
+//! ([`super::designb_host::body_id`]).
 //!
 //! The loader ([`KcBundle::parse`]) refuses by name: another magic, version or domain, another
 //! source digest, a truncated or overlong file, a section out of order or with a repeated digest,
@@ -55,15 +59,15 @@ type Lookup<'a, T> = &'a dyn Fn(&KeyDigest) -> Option<Arc<T>>;
 /// A section's entries as parsed: each digest and its bytes.
 type Entries<'a> = Vec<(KeyDigest, &'a [u8])>;
 
-/// The bundle's magic and its format version: 4, and under `blake2b-320` 4 with 160 in its third
+/// The bundle's magic and its format version: 6, and under `blake2b-320` 6 with 160 in its third
 /// byte (its ELF, ROM and macros ids and section (e)'s digests are the 160-bit key suite's, 40
 /// bytes), so a bundle of
 /// one key suite is refused by the other's build by name.
 pub(crate) const KC_BUNDLE_MAGIC: &[u8; 8] = b"LVKCB1\0\0";
 pub(crate) const KC_BUNDLE_VERSION: u32 = if cfg!(feature = "blake2b-320") {
-    4 | (160 << 16)
+    6 | (160 << 16)
 } else {
-    4
+    6
 };
 
 /// The key suite a bundle format version `version` names.
@@ -444,7 +448,7 @@ impl KcBundle {
     }
 
     /// [`Self::parse`] against the source digest `want` (this build's, outside the tests).
-    fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
+    pub(crate) fn parse_for(bytes: &[u8], want: &[u8; 32]) -> Result<Self, String> {
         let mut r = Rd { b: bytes, at: 0 };
         if r.take(8, "magic")? != KC_BUNDLE_MAGIC {
             return Err("not a K / C bundle (magic)".into());
@@ -481,7 +485,11 @@ impl KcBundle {
         // and so is a closed items entry's.
         fn section<'b>(r: &mut Rd<'b>, name: &str, hashed: bool) -> Result<Entries<'b>, String> {
             let n = r.u32(name)? as usize;
-            let mut out: Entries<'b> = Vec::with_capacity(n.min(1 << 20));
+            // An entry takes at least its digest and its length.
+            if n > (r.b.len() - r.at) / (KEY_DIGEST_BYTES + 4) {
+                return Err(format!("the K / C bundle is truncated at its {name}"));
+            }
+            let mut out: Entries<'b> = Vec::with_capacity(n);
             for _ in 0..n {
                 let digest = r.dkey(name)?;
                 let len = r.u32(name)? as usize;
@@ -584,6 +592,16 @@ fn stamp_at(bytes: &[u8]) -> Result<std::ops::Range<usize>, String> {
     Ok(at..r.at)
 }
 
+/// Tests' release tool: the ids of the ROM and the macros a bundle states ([`ReleaseIds`], after the
+/// stamp: the ELF's, the shape table's, the ROM's, the macros') set to `rom` and `macros`.
+#[cfg(test)]
+pub(crate) fn set_release_files(bytes: &mut [u8], rom: &KeyDigest, macros: &KeyDigest) {
+    let rom_at = stamp_at(bytes).expect("a bundle").end + KEY_DIGEST_BYTES + 32;
+    let macros_at = rom_at + KEY_DIGEST_BYTES;
+    bytes[rom_at..macros_at].copy_from_slice(rom);
+    bytes[macros_at..macros_at + KEY_DIGEST_BYTES].copy_from_slice(macros);
+}
+
 /// A bundle's name for people: the first 8 bytes of the BLAKE3 of its bytes without the stamp. A
 /// release's two bundles differ in the stamp alone ([`same_after_the_stamp`]), so the prover that
 /// made a file and the verifier that refuses it print one name, or two when their releases differ.
@@ -656,11 +674,12 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
     static BUNDLE: std::sync::OnceLock<Result<Option<(String, KcBundle)>, String>> =
         std::sync::OnceLock::new();
     BUNDLE
-        .get_or_init(|| match std::env::var(KC_BUNDLE_ENV) {
-            Ok(path) => {
+        .get_or_init(|| match super::bound_files::named(KC_BUNDLE_ENV) {
+            Some(path) => {
                 let t0 = std::time::Instant::now();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
+                let read = std::fs::read(&path);
+                let path = path.display().to_string();
+                let bytes = read.map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 let b = KcBundle::parse(&bytes)
                     .map_err(|e| format!("the design B K / C bundle {path}: {e}"))?;
                 eprintln!(
@@ -679,7 +698,7 @@ pub(crate) fn release_bundle() -> Result<Option<&'static (String, KcBundle)>, St
                 );
                 Ok(Some((path, b)))
             }
-            Err(_) => Ok(None),
+            None => Ok(None),
         })
         .as_ref()
         .map(Option::as_ref)
@@ -1098,10 +1117,11 @@ pub(crate) struct GateWalks {
     /// Groups that have a release macro and didn't fit it: all of them, and those whose structure
     /// differs. Such a group is emitted in full and its proof accepted, so nothing else shows it.
     pub(crate) misfits: [usize; 2],
+    /// Templates a walk took from its own derivation because the ROM holds none: a release's ROM is
+    /// to hold every one, and such a proof is accepted, so nothing else shows it.
+    pub(crate) local: std::collections::BTreeSet<u128>,
     /// Calls stamped, by template digest, of walks whose leaves the full-emission walk gave too.
     pub(crate) stamped: BTreeMap<[u8; 32], u64>,
-    /// Groups that took a release macro, by the macro's key, of the same walks.
-    pub(crate) macros: BTreeMap<String, u64>,
 }
 
 /// [`GateWalks`] while the release gate runs.
@@ -1161,53 +1181,17 @@ impl GateWalks {
         Ok(lines)
     }
 
-    /// Every record of the release macros file (`keys`, its records' keys) was taken by some group
-    /// of a walk whose leaves the full-emission walk gave too, else `Err` naming the ones none took.
-    /// A record names the bodies of its leaves by their 128-bit template ids, and a verify reads
-    /// them from the ROM by those ids alone. The full emission derives each leaf of the group and
-    /// compares the body held under its id with the whole derived template: what ties a record's
-    /// ids to the templates they stand for, once for every later use of the record.
-    pub(crate) fn macros_checked<'k>(
-        &self,
-        keys: impl Iterator<Item = &'k str>,
-    ) -> Result<String, String> {
-        let name = |key: &str| {
-            let class = super::designb_host::sched2::macro_key_class(key).unwrap_or('?');
-            let tables: String = key
-                .split('|')
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(60)
-                .collect();
-            format!("{class} {} {tables}", &hex(&closed_digest(key))[..16])
-        };
-        let keys: Vec<&str> = keys.collect();
-        let mut never: Vec<String> = keys
-            .iter()
-            .filter(|k| !self.macros.contains_key(**k))
-            .map(|k| name(k))
-            .collect();
-        never.sort();
-        let line = format!(
-            "KC RELEASE GATE: {} of {} release macros taken at least once under the full emission \
-             ({} groups)",
-            keys.len() - never.len(),
-            keys.len(),
-            self.macros.values().sum::<u64>()
-        );
-        if never.is_empty() {
-            return Ok(line);
+    /// Refuses proof `name` when a walk of it needed a template the ROM does not hold.
+    pub(crate) fn every_template_held(&self, name: &str) -> Result<(), String> {
+        if self.local.is_empty() {
+            return Ok(());
         }
+        let ids: Vec<String> = self.local.iter().map(|h| format!("{h:032x}")).collect();
         Err(format!(
-            "{line}\nKC RELEASE GATE: FAIL: {} release macros that no proof here took under the \
-             full emission: add proofs with their groups, or leave them out of the file\n{}",
-            never.len(),
-            never
-                .iter()
-                .map(|n| format!("KC RELEASE GATE: never taken: {n}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            "KC RELEASE GATE: FAIL: {name}: the ROM lacks {} templates, which the walk derived \
+             itself: {}",
+            ids.len(),
+            ids.join(", ")
         ))
     }
 
@@ -1443,6 +1427,12 @@ mod tests {
         assert!(e.contains("the piece library"), "{e}");
         assert_eq!(b.ids, ids);
         assert_eq!(b.buses.len(), buses.len());
+        // The test tool's edit of the ROM's and the macros' ids touches those two alone.
+        let mut t = bytes.clone();
+        set_release_files(&mut t, &[8; KEY_DIGEST_BYTES], &[9; KEY_DIGEST_BYTES]);
+        let mut want = ids;
+        (want.rom, want.macros) = ([8; KEY_DIGEST_BYTES], [9; KEY_DIGEST_BYTES]);
+        assert_eq!(KcBundle::parse(&t).expect("parses").ids, want);
         assert_eq!(b.rows.len(), rows.len());
         for list in [vec![None, Some(7u64)], vec![Some(1), Some(2), None]] {
             let d = entry_digest(&super::super::whir_block::kc::fixed_rows_bytes(&list));
@@ -1495,21 +1485,21 @@ mod tests {
         let mut t = bytes.clone();
         t[8] = 3;
         assert!(refused(&t, "version 3").contains("format version 3"));
-        // The suite's tag, byte for byte: format 4, then 160 in the third byte under blake2b-320.
+        // The suite's tag, byte for byte: format 6, then 160 in the third byte under blake2b-320.
         // The other key suite's bundle (its ids another width) is refused by both suites' names,
         // and so is a tag no suite has.
         let (own, other, words) = if cfg!(feature = "blake2b-320") {
             (
-                [4, 0, 0xa0, 0],
-                [4, 0, 0, 0],
-                "format version 4 (the 128-bit key suite's; this build reads version 4, the \
+                [6, 0, 0xa0, 0],
+                [6, 0, 0, 0],
+                "format version 6 (the 128-bit key suite's; this build reads version 6, the \
                  160-bit key suite's)",
             )
         } else {
             (
-                [4, 0, 0, 0],
-                [4, 0, 0xa0, 0],
-                "format version 4 (the 160-bit key suite's; this build reads version 4, the \
+                [6, 0, 0, 0],
+                [6, 0, 0xa0, 0],
+                "format version 6 (the 160-bit key suite's; this build reads version 6, the \
                  128-bit key suite's)",
             )
         };
@@ -1624,13 +1614,16 @@ mod tests {
         let key = w.finish();
         assert_eq!(key.digest(), hash(key.as_bytes()));
         let rows = [None, Some(7u64)];
-        let named = [&b"KCSHAPE1"[..], &fixed_rows_bytes(&rows)].concat();
+        let named = [&b"KCSHAPE2"[..], &fixed_rows_bytes(&rows)].concat();
         assert_eq!(fixed_rows_digest(&rows), hash(&named));
         assert_eq!(entry_digest(&fixed_rows_bytes(&rows)), hash(&named));
-        let words = [1u64, 9, 4, 5, 6, 7, 8];
-        let mut said = b"KCPROLOG".to_vec();
+        // A program's root is stated by its place alone, a word of the VM's list with its value.
+        let vm = super::super::l1_release::release_words()[0];
+        let vm: [u64; 4] = vm.map(|x| math::field::element::FieldElement::canonical(&x));
+        let mut said = b"KCPROLO2".to_vec();
+        let words = [&[2u64, 9, 0, 11, 4][..], &vm].concat();
         said.extend(words.iter().flat_map(|w| w.to_le_bytes()));
-        assert_eq!(prologue_digest_of(&[(9, [5, 6, 7, 8])]), hash(&said));
+        assert_eq!(prologue_digest_of(&[(9, [5, 6, 7, 8]), (11, vm)]), hash(&said));
     }
 
     fn sample_records() -> BTreeMap<KeyDigest, Vec<u8>> {
@@ -1988,42 +1981,15 @@ mod tests {
         }
     }
 
-    /// ★ A release macros file with one record no proof's group took fails the gate, which names
-    /// it, whatever its class; with every record taken it passes.
+    /// A proof that needed a template the ROM lacks fails the release gate, which names it.
     #[test]
-    fn the_gate_fails_on_a_release_macro_no_proof_took() {
-        let keys = [
-            "CPU/(42, 3)/None;|Lx",
-            "KECCAK_RND/(9, 3)/None;|Lx",
-            "ECDAS/(7, 3)/None;|Lx",
-        ];
-        let taken = |by: &[&str]| super::GateWalks {
-            macros: by.iter().map(|k| (k.to_string(), 2)).collect(),
-            ..Default::default()
-        };
-        let line = taken(&keys)
-            .macros_checked(keys.into_iter())
-            .expect("all taken");
-        assert!(
-            line.contains("3 of 3 release macros") && line.contains("(6 groups)"),
-            "{line}"
-        );
-        for (i, class) in ["C ", "K ", "E "].into_iter().enumerate() {
-            let mut some = keys.to_vec();
-            let lost = some.remove(i);
-            let why = taken(&some).macros_checked(keys.into_iter()).unwrap_err();
-            assert!(
-                why.contains("2 of 3 release macros") && why.contains("FAIL: 1 release"),
-                "{why}"
-            );
-            let named = why.lines().last().unwrap();
-            let digest = hex(&closed_digest(lost));
-            assert!(
-                named.contains(&format!("never taken: {class}{}", &digest[..16]))
-                    && named.ends_with(lost.split('|').next().unwrap()),
-                "{why}"
-            );
-        }
+    fn a_template_the_rom_lacks_fails_the_gate() {
+        let mut w = super::GateWalks::default();
+        assert_eq!(w.every_template_held("p"), Ok(()));
+        w.local.extend([0xb, 0xa]);
+        let e = w.every_template_held("p").unwrap_err();
+        assert!(e.contains("FAIL: p: the ROM lacks 2 templates"), "{e}");
+        assert!(e.contains(&format!("{:032x}, {:032x}", 0xa, 0xb)), "{e}");
     }
 
     /// The release gate counts the templates a full emission cross-checked and names the others.
@@ -2271,12 +2237,22 @@ mod tests {
             ]
         );
         let replay = sites(concat!("kc_replay", "("), concat!("fn ", "kc_replay"));
-        assert!(!replay.is_empty());
+        // The second is a second pass's comparison: it gives back words alone, never a record.
         assert!(
-            replay
+            ["walk_parts", "replay_misfit"].iter().all(|by| replay
                 .iter()
-                .all(|(f, func)| f == "lfm/sched2.rs" && func == "walk_parts"),
+                .any(|(f, func)| f == "lfm/sched2.rs" && func == by))
+                && replay.iter().all(|(f, func)| f == "lfm/sched2.rs"
+                    && ["walk_parts", "replay_misfit"].contains(&func.as_str())),
             "{replay:?}"
+        );
+        let compares = sites(
+            concat!("replay_misfit", "("),
+            concat!("fn ", "replay_misfit"),
+        );
+        assert_eq!(
+            compares,
+            vec![("lfm/sched2.rs".to_string(), "walk_parts".to_string())]
         );
         // Review R-KCREPLAY-RO C2: the replay's bundle travels in the walk's context
         // (`sched2::Ctx::kc`), which only the verifier's walk fills: the mode is made in one place,
@@ -2298,11 +2274,47 @@ mod tests {
         // `keyed_shape` -> `level1_schedule` -> `walk_schedule`). The lean_plan example's key
         // rows diagnostic walks without one, so it never replays, whatever a verify earlier in
         // the same process pinned.
-        let made = sites(concat!("KcPin", "(())"), concat!("struct ", "KcPin"));
+        let made = sites(
+            concat!("KcPin", "(Pass::First, "),
+            concat!("struct ", "KcPin"),
+        );
         assert_eq!(
             made,
             vec![("lfm/designb_host/verify.rs".into(), "check_kc_pin".into())]
         );
+        // A second pass's pin comes from a first pass's alone, asked for in one place; its walk is
+        // made from the first pass's mode, and there alone.
+        for (needle, at) in [
+            (
+                concat!("Self", "(Pass::Second, "),
+                ("lfm/designb_host/verify.rs", "second_pass_unless"),
+            ),
+            (
+                concat!(".second_pass_unless", "(arm, super::full_check())"),
+                ("lfm/designb_host/verify.rs", "second_pass"),
+            ),
+            (
+                concat!("KcPin", "::second_pass"),
+                ("lfm/levels.rs", "with_second_pass"),
+            ),
+            (
+                concat!(".emitting_all", "("),
+                ("lfm/designb_host/verify.rs", "walk_on"),
+            ),
+        ] {
+            let found = sites(needle, concat!("fn ", "x"));
+            assert_eq!(
+                found,
+                vec![(at.0.to_string(), at.1.to_string())],
+                "{needle}"
+            );
+        }
+        // The two verify entries, one card's and two cards', alone make passes.
+        let passes = sites(
+            concat!("with_second_pass", "(kc"),
+            concat!("fn ", "with_second_pass"),
+        );
+        assert_eq!(passes, pin);
         let callers = |f: &str| sites(&format!("{f}("), &format!("fn {f}"));
         let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
             v.iter()
@@ -2316,6 +2328,11 @@ mod tests {
         assert_eq!(
             callers("level1_schedule"),
             pairs(&[
+                // A test's walk, with no pin.
+                (
+                    "lfm/designb_host/verify.rs",
+                    "a_macro_record_takes_no_body_of_the_programs_own"
+                ),
                 ("lfm/lean_plan.rs", "compare_key_rows"),
                 ("lfm/levels.rs", "keyed_shape"),
                 // A test-only harness, held to no pin below.
@@ -2345,12 +2362,22 @@ mod tests {
                 );
             }
         }
-        for v in [concat!("Self", "::Replay("), concat!("Self", "::Shadow(")] {
+        for (v, by) in [
+            (
+                concat!("Self", "::Replay("),
+                &["of", "bundle", "emitting_all"][..],
+            ),
+            (concat!("Self", "::Shadow("), &["of", "bundle"][..]),
+            (
+                concat!("Self", "::Emitted("),
+                &["emitting_all", "bundle"][..],
+            ),
+        ] {
             let made = sites(v, concat!("fn ", "x"));
             assert!(!made.is_empty());
             assert!(
                 made.iter()
-                    .all(|(f, func)| f == "lfm/sched2.rs" && (func == "of" || func == "bundle")),
+                    .all(|(f, func)| f == "lfm/sched2.rs" && by.contains(&func.as_str())),
                 "{v}: {made:?}"
             );
         }
@@ -2365,6 +2392,15 @@ mod tests {
             (
                 concat!("KcWalk", "::Shadow("),
                 &[("lfm/designb_host/verify.rs", "walk_on")][..],
+            ),
+            (
+                concat!("KcWalk", "::Emitted("),
+                &[
+                    ("lfm/sched2.rs", "record_group"),
+                    ("lfm/sched2.rs", "schedule_entries"),
+                    ("lfm/sched2.rs", "walk_parts"),
+                    ("lfm/designb_host/verify.rs", "walk_on"),
+                ][..],
             ),
         ] {
             for (f, func) in sites(v, concat!("fn ", "x")) {
@@ -2422,22 +2458,46 @@ mod tests {
         assert_eq!(
             walkers.into_iter().collect::<Vec<_>>(),
             vec![
-                ("lfm/sched2.rs".to_string(), "full_emission".to_string()),
                 ("lfm/sched2.rs".to_string(), "schedule_entries".to_string()),
-                ("lfm/sched2.rs".to_string(), "schedule_of_v2_of".to_string()),
-                ("lfm/sched2.rs".to_string(), "schedule_plan".to_string()),
+                ("lfm/sched2.rs".to_string(), "walk_emitting_all".to_string()),
                 ("lfm/sched2_prec.rs".to_string(), "closed_walk".to_string()),
+                (
+                    "lfm/sched2_testkit.rs".to_string(),
+                    "schedule_of_v2_of".to_string(),
+                ),
+                (
+                    "lfm/sched2_testkit.rs".to_string(),
+                    "schedule_plan".to_string(),
+                ),
             ]
         );
-        // The full check's second walk takes no record, replay or stamp.
+        // The walk with every group emitted, of the full check and of a second pass, takes no record,
+        // replay or stamp, and is refused if it did.
         let text = std::fs::read_to_string(root.join("lfm/sched2.rs")).unwrap();
-        let at = text.find(concat!("fn ", "full_emission(")).unwrap();
-        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
-        for x in ["disk: Disk::None,", "capture: false,", "kc: KcWalk::Off,"] {
-            assert!(body.contains(x), "{x}");
+        let body = |name: &str| {
+            let at = text.find(&format!("fn {name}(")).unwrap();
+            &text[at..at + text[at..].find("\n}\n").unwrap()]
+        };
+        let all = body("walk_emitting_all");
+        for x in ["disk: Disk::None,", "capture: false,", "memo: &memo,"] {
+            assert!(all.contains(x), "{x}");
         }
-        assert_eq!(body.matches(concat!("walk_parts", "(")).count(), 1);
-        assert!(body.contains(concat!("walk_parts", "(&full, ")));
+        assert_eq!(all.matches(concat!("walk_parts", "(")).count(), 1);
+        assert!(all.contains(concat!("walk_parts", "(&full, ")));
+        assert!(all.contains("nothing_taken(st, calls, 0)?;"));
+        assert_eq!(
+            non_test(
+                concat!("walk_emitting_all", "("),
+                concat!("fn ", "walk_emitting_all")
+            )
+            .into_iter()
+            .collect::<Vec<_>>(),
+            ["full_emission", "schedule_entries"]
+                .map(|f| ("lfm/sched2.rs".to_string(), f.to_string()))
+        );
+        assert!(
+            body("full_emission").contains(concat!("walk_emitting_all", "(ctx, KcWalk::Off, "))
+        );
         // The release's recording walks on a context of its own, with no bundle.
         let text = std::fs::read_to_string(root.join("lfm/sched2_prec.rs")).unwrap();
         let at = text.find(concat!("fn ", "closed_walk(")).unwrap();
@@ -2453,11 +2513,22 @@ mod tests {
         );
         assert_eq!(
             entries.into_iter().collect::<Vec<_>>(),
-            vec![(
-                "lfm/designb_host/verify.rs".to_string(),
-                "walk_on".to_string()
-            )]
+            ["derived_bodies", "walk_on"]
+                .map(|f| ("lfm/designb_host/verify.rs".to_string(), f.to_string()))
         );
+        // The walk that derives a program's own bodies takes no record, no replay and no ROM, and
+        // asks for no release file.
+        let text = std::fs::read_to_string(root.join("lfm/designb_host/verify.rs")).unwrap();
+        let at = text.find(concat!("fn ", "derived_bodies(")).unwrap();
+        let body = &text[at..at + text[at..].find("\n}\n").unwrap()];
+        for x in [
+            "disk: sched2::Disk::None,",
+            "capture: false,",
+            "kc: sched2::KcWalk::Apart,",
+            "let (rom, dmap, memo, scratch) = Default::default();",
+        ] {
+            assert!(body.contains(x), "{x}");
+        }
     }
 
     /// The verifier walk's mode: a pinned bundle replays by default and shadows only under the

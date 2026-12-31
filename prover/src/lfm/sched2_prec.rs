@@ -187,12 +187,9 @@ fn group_stamps(
                 lib.kept.len()
             ));
         }
-        let mut lane0 = Vec::with_capacity(recipes.len());
-        let mut n = 0usize;
-        for (_, w) in &recipes {
-            lane0.push(n);
-            n += w.iter().filter(|r| matches!(r, Rc::Slot(_))).count();
-        }
+        let slots = gp.slots();
+        let lane0 = first_lanes(&recipes, slots)
+            .map_err(|e| format!("the piece recording: group {g}: {e}: refused"))?;
         let arg = |r: &Rc| match *r {
             Rc::Carried(i) => gp.args.carried.get(i as usize).copied(),
             Rc::Answer(i) => gp.args.answers.get(i as usize).copied(),
@@ -209,6 +206,7 @@ fn group_stamps(
             first,
             leaves: &leaves,
             rec: &gp.rec,
+            slots,
             recipes: &recipes,
             lane0: &lane0,
             arg: &arg,
@@ -232,6 +230,25 @@ fn group_stamps(
     let r = run();
     SHAPES.with(|s| s.set(None));
     r
+}
+
+/// Each leaf's first literal lane among the group's (`slots`), which are as many as its leaves'
+/// literal words. Another count is a fault of the walk, never a reason to leave a call's template out
+/// of a bundle, so it ends the recording.
+fn first_lanes(recipes: &[(u128, Vec<Rc>)], slots: &[u64]) -> Result<Vec<usize>, String> {
+    let mut lane0 = Vec::with_capacity(recipes.len());
+    let mut n = 0usize;
+    for (_, w) in recipes {
+        lane0.push(n);
+        n += w.iter().filter(|r| matches!(r, Rc::Slot(_))).count();
+    }
+    if n != slots.len() {
+        return Err(format!(
+            "its leaves take {n} literal lanes and it holds {}",
+            slots.len()
+        ));
+    }
+    Ok(lane0)
 }
 
 /// Whether the recording and the walk take the same ports for release constants (or the zero
@@ -488,6 +505,59 @@ mod tests {
         );
     }
 
+    /// A group whose literal lanes are not as many as its leaves' literal words ends the recording.
+    #[test]
+    fn a_missing_literal_lane_ends_the_recording() {
+        use super::{Rc, first_lanes};
+        let leaves = [
+            (1u128, vec![Rc::Slot(0), Rc::Own(0)]),
+            (2, vec![Rc::Own(1)]),
+            (1, vec![Rc::Slot(0), Rc::Slot(0)]),
+        ];
+        assert_eq!(first_lanes(&leaves, &[7, 8, 9]), Ok(vec![0, 1, 1]));
+        for held in [&[][..], &[7, 8], &[7, 8, 9, 10]] {
+            let e = first_lanes(&leaves, held).unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "its leaves take 3 literal lanes and it holds {}",
+                    held.len()
+                )
+            );
+        }
+    }
+
+    /// ★ The literal lanes that a walked group holds beside its record reach the templates cut from its
+    /// calls.
+    #[cfg(feature = "designb-v3")]
+    #[test]
+    fn a_groups_own_lanes_reach_its_calls_templates() {
+        use super::super::super::super::whir_block::lean_plan::release_table;
+        use super::super::super::tests::Spec;
+        use super::{Ctx, Disk, PartsOf, Stamp, closed_cuts};
+        let elf = crate::lfm::output_slot::tests::digest_guest();
+        let plan = super::super::super::verify::tests::plan_of_spec(&elf, &Spec::Gov { h: 0 });
+        let (rom, dmap, memo, scratch) = Default::default();
+        let mask = super::super::super::mult_mask();
+        let ctx = Ctx {
+            rom: &rom,
+            dmap: &dmap,
+            memo: &memo,
+            mask: &mask,
+            table: release_table(plan.elf_bytes()).expect("a shape table"),
+            scratch: &scratch,
+            learn: false,
+            lean: false,
+            disk: Disk::None,
+            capture: false,
+            kc: super::super::KcWalk::Apart,
+        };
+        let cuts = closed_cuts(&ctx, &plan, PartsOf::Closed, true).expect("the cuts");
+        let stamps = cuts.into_iter().flat_map(|c| c.2);
+        let with = stamps.filter(|(_, _, s)| s.as_ref().is_ok_and(Stamp::has_lanes));
+        assert!(with.count() > 0, "a template with a literal lane");
+    }
+
     /// A recorded cut is the piece cut's runs of leaves of one span: a live span its exact key, a
     /// hint span its structural key over the run; leaves of no span are glue.
     #[test]
@@ -519,12 +589,14 @@ mod tests {
                 (6, 7, "hint"),
             ],
             keys: vec![Some(d), None, None, None],
-            partial: 0,
-            instrs: 6,
-            straddle: 0,
-            emit_ms: 0.0,
-            cut_ms: 0.0,
-            stats: vec![[0; 9]; 4],
+            measures: super::super::pcut::CutMeasures {
+                partial: 0,
+                instrs: 6,
+                straddle: 0,
+                emit_ms: 0.0,
+                cut_ms: 0.0,
+                stats: vec![[0; 9]; 4],
+            },
         };
         let calls = cut_calls(&pc, &fl, &kinds);
         assert_eq!(

@@ -203,12 +203,15 @@ fn read_limited_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 /// A coordinator whose own release files are not the ones the release's key pins would have every
 /// file it proves refused, a local fallback's too: with a key given it does not start, and the
-/// error names the file.
+/// error names the file. A key this build cannot verify under ([`VerifierKey::check_build`]) is
+/// refused first: no file it proves could be checked.
 fn hold_release_files(elf: &[u8], key: Option<&VerifierKey>) -> Result<(), RunError> {
     let Some(key) = key else {
         return Ok(());
     };
     key.check(elf)?;
+    key.check_build()
+        .map_err(|why| format!("--verifier-key: {why}"))?;
     ReleaseFiles::hold_loaded(key).map_err(|why| format!("--verifier-key: {why}: refused").into())
 }
 
@@ -609,12 +612,14 @@ fn prove_runs(
         }
         clock.mark("file-check-start");
         let check_start = Instant::now();
+        let misfits = crate::replay_misfits();
         let checked = check_published(number, output, shipment, key);
+        let misfits = crate::replay_misfits() - misfits;
         let check_wall = check_start.elapsed().as_secs_f64();
         clock.mark("file-check-end");
         match checked {
             Ok(_) => {
-                eprintln!("CLUSTER FILE CHECK {number} ACCEPTED {check_wall:.6}");
+                eprintln!("{}", file_accepted_line(number, check_wall, misfits));
                 update_refused_marker(&marker, number, None)?;
             }
             Err(reason) => {
@@ -654,6 +659,19 @@ fn published_line(number: usize, fell_back: bool, wall: f64) -> String {
     } else {
         format!("CLUSTER PROVE RUN {number} PUBLISHED WALL {wall:.6}")
     }
+}
+
+/// The line of a run whose published file passed this process's check, with `misfits` recorded groups that
+/// did not fit ([`crate::replay_misfits`]): a verifier from before the second pass refuses such a file.
+fn file_accepted_line(number: usize, wall: f64, misfits: usize) -> String {
+    let line = format!("CLUSTER FILE CHECK {number} ACCEPTED {wall:.6}");
+    if misfits == 0 {
+        return line;
+    }
+    format!(
+        "{line} MISFIT: {misfits} recorded groups did not fit, their own runs used (see DBV REPLAY \
+         MISFIT above); a verifier without the second pass refuses this file"
+    )
 }
 
 /// The line of a run whose published file this process cannot check.
@@ -770,7 +788,7 @@ const TEMPORARY_NAMES: u32 = 1000;
 /// over `output`; the directory is synced after the rename. Readers opening
 /// `output` see the old file or the complete new one. A temporary left by an
 /// earlier process with the same pid is skipped, never reused or removed.
-fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
     publish_with(output, bytes, |temporary, output| {
         fs::rename(temporary, output)
     })
@@ -797,6 +815,108 @@ pub fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::hard_link(temporary, output)?;
         fs::remove_file(temporary)
     })
+}
+
+/// Whether [`publish_new_together`] can put a file at `output`, asked before a proof is made for it:
+/// the path ends in a file's name, one that no temporary beside another file has, nothing is there,
+/// and the directory takes a new file and a hard link to one.
+pub fn ensure_publishable(output: &Path) -> io::Result<()> {
+    ensure_publishable_with(output, |from, to| fs::hard_link(from, to))
+}
+
+fn ensure_publishable_with(
+    output: &Path,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let refused = |why: &str| Err(io::Error::new(ErrorKind::InvalidInput, why));
+    // `file_name` also takes `out/` and `out/.` for `out`; a link to those fails.
+    let path = output.as_os_str().as_encoded_bytes();
+    let Some(name) = output.file_name() else {
+        return refused("the path has no file name");
+    };
+    if !path.ends_with(name.as_encoded_bytes()) {
+        return refused("the path does not end in a file name");
+    }
+    let name = name.to_string_lossy().to_lowercase();
+    if name.ends_with(".tmp") || name.ends_with(".link") {
+        return refused("a name in .tmp or .link is for temporary files: take another");
+    }
+    ensure_absent(output)?;
+    let (temporary, _) = create_temporary(output)?;
+    let mut names = vec![temporary];
+    let mut result = Err(ErrorKind::AlreadyExists.into());
+    for index in 0..TEMPORARY_NAMES {
+        let other = names[0].with_extension(format!("{index}.link"));
+        result = link(&names[0], &other);
+        match &result {
+            Ok(()) => names.push(other),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {}
+        }
+        break;
+    }
+    let result = result.map_err(|e| {
+        let why = "the file system there refuses hard links, which this command needs";
+        io::Error::new(e.kind(), format!("{why}: {e}"))
+    });
+    reported(result, removed(names.iter().map(PathBuf::as_path)))
+}
+
+/// [`publish_new`] for files that go together: each is written whole beside its place, then linked
+/// there, which never replaces a file. When one can't be, the ones this call put in their places are
+/// removed again. Any that can't be removed is named in the error, as is a sync that failed with both
+/// in place. A reader between the links can meet some alone, and a crash can leave some, or temporaries.
+pub fn publish_new_together(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    let (mut staged, mut placed) = (Vec::new(), 0);
+    let mut run = || {
+        for (output, bytes) in files {
+            let (temporary, file) = create_temporary(output)?;
+            staged.push(temporary);
+            write_synced(file, bytes)?;
+        }
+        for ((output, _), temporary) in files.iter().zip(&staged) {
+            fs::hard_link(temporary, output)?;
+            placed += 1;
+        }
+        Ok(())
+    };
+    let result: io::Result<()> = run();
+    let undone = if result.is_ok() { 0 } else { placed };
+    let undone = files[..undone].iter().map(|(output, _)| *output);
+    reported(
+        result,
+        removed(undone.chain(staged.iter().map(PathBuf::as_path))),
+    )?;
+    let synced = files.iter().try_for_each(|(at, _)| sync_directory(at));
+    synced.map_err(in_place)
+}
+
+/// Removes files this process made; those it couldn't, by name.
+fn removed<'a>(names: impl Iterator<Item = &'a Path>) -> Option<String> {
+    let failed = |name: &Path| {
+        let error = fs::remove_file(name).err()?;
+        Some(format!("{} ({error})", name.display()))
+    };
+    let left: Vec<_> = names.filter_map(failed).collect();
+    (!left.is_empty()).then(|| format!("not removed: {}", left.join(", ")))
+}
+
+/// `result`, with the files `left` behind: in its error, or else in a warning.
+fn reported(result: io::Result<()>, left: Option<String>) -> io::Result<()> {
+    match (result, left) {
+        (Err(error), Some(left)) => Err(io::Error::new(error.kind(), format!("{error}; {left}"))),
+        (Ok(()), Some(left)) => {
+            eprintln!("WARNING: temporary files {left}");
+            Ok(())
+        }
+        (result, None) => result,
+    }
+}
+
+/// The words of a sync that failed once the files were in their places.
+fn in_place(error: io::Error) -> io::Error {
+    let said = format!("the files are in place, but their directory is not synced: {error}");
+    io::Error::new(error.kind(), said)
 }
 
 fn publish_with(
@@ -865,12 +985,159 @@ mod tests {
         assert_eq!(refused.is_err(), crate::lfm::release_files::RELEASE_BUILD);
     }
 
+    /// A coordinator of a build without design B refuses a key that pins a design B release file, by
+    /// name, before it starts a job: the one-shot prove publishes nothing, and the resident one is
+    /// refused before it reads its topology. The resident call under a key that pins none gets past
+    /// it, to the topology that is not there.
+    #[cfg(all(not(feature = "canon-tiers"), not(feature = "blake2b-320")))]
+    #[test]
+    fn a_coordinator_without_design_b_refuses_a_design_b_key_at_its_start() {
+        let elf = include_bytes!("lfm/testdata/basic-program.elf");
+        let dir = scratch("design-b-key");
+        let (guest, output) = (dir.join("guest.elf"), dir.join("block.proof"));
+        let topology = dir.join("topology");
+        fs::write(&guest, elf).unwrap();
+        let resident = |key: &VerifierKey| {
+            let absent = dir.join("no-topology");
+            let level = ProofCompression::DEFAULT;
+            match ResidentCoordinator::new(&absent, elf.to_vec(), level, "", Some(key)) {
+                Ok(_) => panic!("no topology"),
+                Err(e) => e.to_string(),
+            }
+        };
+        let plain = VerifierKey::new(elf);
+        let unpinned = resident(&plain);
+        assert!(!unpinned.contains("design B"), "{unpinned}");
+        let pinned = VerifierKey::new(elf).with_designb_macros([1; 32]);
+        let want = "--verifier-key: a design B verifier key (it pins the release macros)";
+        let e = resident(&pinned);
+        assert!(e.starts_with(want), "{e}");
+        // No worker listens at the topology's address: the refusal comes before one is asked.
+        fs::write(
+            &topology,
+            "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 -\nwindows auto\n",
+        )
+        .unwrap();
+        let runs = NonZeroUsize::MIN;
+        let e = prove(&topology, &guest, None, &output, runs, None, Some(&pinned))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with(want), "{e}");
+        assert!(!output.exists(), "nothing is published");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The coordinator's line for an accepted file is as it was when every recorded group fitted, and says so
+    /// when one did not.
+    #[test]
+    fn a_misfit_is_on_the_file_checks_line() {
+        let line = |misfits| file_accepted_line(3, 0.5, misfits);
+        assert_eq!(line(0), "CLUSTER FILE CHECK 3 ACCEPTED 0.500000");
+        assert!(line(2).starts_with(&format!("{} MISFIT: 2 recorded", line(0))));
+    }
+
     #[test]
     fn an_oversized_input_is_refused_after_one_extra_byte() {
         let mut input = io::Cursor::new([0; 256]);
         let error = read_limited(&mut input, 16).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(input.position(), 17);
+    }
+
+    #[test]
+    fn files_that_go_together_are_all_new_or_none_is_left() {
+        let dir = scratch("together");
+        let at = |name: &str| dir.join(name);
+        let count = || fs::read_dir(&dir).unwrap().count();
+        let (a, b, d) = (at("a"), at("b"), at("d"));
+        for place in [&a, &b] {
+            ensure_publishable(place).unwrap();
+        }
+        assert_eq!(count(), 0, "the question leaves nothing");
+        publish_new_together(&[(&a, b"a"), (&b, b"b")]).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"a");
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        assert_eq!(count(), 2, "no temporary left");
+        // A place taken, by a file or by a directory, is refused before and at the write, whichever
+        // of the two it is: what was there stays, and nothing new does.
+        fs::create_dir(&d).unwrap();
+        let c = at("c");
+        for taken in [&a, &d] {
+            let kind = ensure_publishable(taken).unwrap_err().kind();
+            assert_eq!(kind, ErrorKind::AlreadyExists);
+            for pair in [[&c, taken], [taken, &c]] {
+                let files = pair.map(|place| (place.as_path(), &b"new"[..]));
+                let error = publish_new_together(&files).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+                assert_eq!((fs::read(&a).unwrap(), count()), (b"a".to_vec(), 3));
+            }
+        }
+        // One place given twice.
+        publish_new_together(&[(&c, b"1"), (&c, b"2")]).unwrap_err();
+        assert_eq!(count(), 3);
+        ensure_publishable(&at("absent/c")).unwrap_err();
+        // The second can't be staged: the first is not put in its place.
+        let nowhere = at("absent/c");
+        for pair in [[&c, &nowhere], [&nowhere, &c]] {
+            let files = pair.map(|place| (place.as_path(), &b"new"[..]));
+            let error = publish_new_together(&files).unwrap_err();
+            assert_eq!((error.kind(), count()), (ErrorKind::NotFound, 3));
+        }
+        let error = in_place(io::Error::from(ErrorKind::PermissionDenied));
+        assert!(error.to_string().starts_with("the files are in place"));
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_place_no_file_could_be_put_at_is_refused_before() {
+        let dir = scratch("publishable");
+        let at = |name: &str| dir.join(name);
+        let refused = |place: PathBuf, word: &str| {
+            let error = ensure_publishable(&place).unwrap_err().to_string();
+            assert!(error.contains(word), "{}: {error}", place.display());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        };
+        // A name a temporary could have, beside another file or in the question itself.
+        let pid = std::process::id();
+        for name in [
+            format!("out.{pid}.0.tmp"),
+            format!("out.{pid}.0.0.link"),
+            "OUT.TMP".into(),
+            "out.Link".into(),
+        ] {
+            refused(at(&name), "is for temporary files");
+        }
+        refused(at("out/"), "does not end in a file name");
+        refused(at("out/."), "does not end in a file name");
+        refused(at("absent/.."), "has no file name");
+        ensure_publishable(&at("out.tmp.proof")).unwrap();
+        // A file system that refuses the link, and a probe's name that is taken.
+        let none = |_: &Path, _: &Path| Err(io::Error::from(ErrorKind::Unsupported));
+        let error = ensure_publishable_with(&at("out"), none).unwrap_err();
+        assert!(error.to_string().contains("refuses hard links"), "{error}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let taken = at(&format!("out.{pid}.0.0.link"));
+        fs::write(&taken, b"theirs").unwrap();
+        ensure_publishable(&at("out")).unwrap();
+        assert_eq!(fs::read(&taken).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_removed_is_named() {
+        let dir = scratch("left");
+        let (there, gone) = (dir.join("there"), dir.join("gone"));
+        fs::write(&there, b"").unwrap();
+        let left = removed([there.as_path(), &gone].into_iter()).unwrap();
+        assert!(!there.exists());
+        assert!(left.contains("gone") && !left.contains("there"), "{left}");
+        let error = reported(Err(ErrorKind::NotFound.into()), Some(left)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().contains("not removed: "), "{error}");
+        reported(Ok(()), Some("not removed: x".into())).expect("a warning alone");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

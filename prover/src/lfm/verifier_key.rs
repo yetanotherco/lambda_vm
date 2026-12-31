@@ -34,7 +34,7 @@ const MAGIC_V4: &[u8; 8] = b"LVKEY\0\0\x04";
 /// after the tier file's. Written only for a key that pins a range tier file.
 const MAGIC_V5: &[u8; 8] = b"LVKEY\0\0\x05";
 /// Version 6 (design B's level-1 ROM pinned): version 5's layout, its flags byte with bit 3 (a ROM
-/// pin, [`VerifierKey::designb_rom`]) set and the ROM file's digest after the range tier file's;
+/// pin, [`VerifierKey::designb_rom`]) set and the ROM's index digest after the range tier file's;
 /// bits 0 to 2 as version 5's, each optional. Written only for a key that pins a ROM.
 const MAGIC_V6: &[u8; 8] = b"LVKEY\0\0\x06";
 /// Version 7 (design B's K / C bundle pinned, kcsound stage 3): version 6's layout, its flags byte
@@ -63,6 +63,13 @@ const SUITE_160: u8 = 0x02;
 pub const KEY_DIGEST_BYTES: usize = 32;
 #[cfg(feature = "blake2b-320")]
 pub const KEY_DIGEST_BYTES: usize = 40;
+
+/// The name of the key suite's hash, for a tool's log.
+pub const KEY_HASH: &str = if cfg!(feature = "blake2b-320") {
+    "blake2b-320"
+} else {
+    "blake3"
+};
 
 /// A digest of the key's suite ([`KEY_DIGEST_BYTES`], [`key_digest`]).
 pub type KeyDigest = [u8; KEY_DIGEST_BYTES];
@@ -115,12 +122,27 @@ pub fn key_digest(bytes: &[u8]) -> KeyDigest {
     KeyHasher::new().update(bytes).finalize()
 }
 
-/// What a key pins a release macro file (`DBMAC004`) by: the digest of its header, in the key
+/// The key suite's digest of `bytes` under the domain `context`: BLAKE3's key derivation in the 128-bit
+/// suite; under `blake2b-320`, which has no such mode, the context's length and the context hashed before
+/// the bytes.
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn derived_digest(context: &str, bytes: &[u8]) -> KeyDigest {
+    #[cfg(not(feature = "blake2b-320"))]
+    return blake3::derive_key(context, bytes);
+    #[cfg(feature = "blake2b-320")]
+    KeyHasher::new()
+        .update(&[u8::try_from(context.len()).expect("a short context")])
+        .update(context.as_bytes())
+        .update(bytes)
+        .finalize()
+}
+
+/// What a key pins a release macro file (`DBMAC006`) by: the digest of its header, in the key
 /// suite's width, once the file's magic, width and header are checked against it (the records are
 /// checked as a verifier reads them, each against its digest in the header).
 #[cfg(feature = "canon-tiers")]
 pub fn macro_file_pin(file: &[u8]) -> Result<KeyDigest, String> {
-    super::designb_host::sched2::MacroFile::open(file.to_vec()).map(|m| m.digest)
+    super::designb_host::sched2::MacroTop::of_bytes(file.to_vec()).map(|m| m.digest)
 }
 
 /// A digest in lowercase hex.
@@ -192,16 +214,16 @@ pub struct VerifierKey {
     /// each to its entry's stack digest. A verifier that finds its stack here
     /// takes the entry's roots without building the stack's columns.
     inputs: BTreeMap<KeyDigest, KeyDigest>,
-    /// The digest of the design B release macros this key pins (a `DBMAC004` file's header digest,
+    /// The digest of the design B release macros this key pins (a `DBMAC006` file's header digest,
     /// `designb_host::sched2::MacroFile`); `None`: no macro file is accepted with it.
     designb_macros: Option<KeyDigest>,
-    /// The digest of the design B change-U tier file this key pins (a `DBTIER01` file's,
+    /// The digest of the design B change-U tier file this key pins (a `DBTIER02` file's,
     /// [`super::designb_tier::TierFile::digest`]); `None`: no tier file is accepted with it.
     designb_tiers: Option<KeyDigest>,
-    /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR1` file's:
+    /// The digest of the design B change-U RANGE tier file this key pins (a `DBTIERR2` file's:
     /// the chain above a two-card range join); `None`: no range tier file is accepted with it.
     designb_range_tiers: Option<KeyDigest>,
-    /// The index digest of the design B level-1 ROM file (`DBROM003`, `LAMBDA_DESIGNB_KEY`) this key
+    /// The index digest of the design B level-1 ROM file (`DBROM005`, `LAMBDA_DESIGNB_KEY`) this key
     /// pins: the index the verifier reads is held to it, and each body to its index digest
     /// ([`super::designb_host::verify::check_rom_pin`]); `None`: no ROM is accepted with it.
     designb_rom: Option<KeyDigest>,
@@ -227,8 +249,16 @@ fn verifier_format() -> KeyDigest {
     hash.finalize()
 }
 
+/// [`verifier_format`]'s bytes, which a VM key states ([`super::program_key::VmKey`]).
+#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+pub(crate) fn format_digest() -> KeyDigest {
+    verifier_format()
+}
+
 /// The ELF's canonical prepared stacks under `tag` and `config`: each one's
-/// inputs digest, column digest and columns.
+/// inputs digest, column digest and columns. For each set of dense pages, the
+/// stack of a proof made as one range, and the stack of a proof made as
+/// several when that is another one ([`handed_out_stack`]).
 fn canonical_stacks(
     elf: &[u8],
     tag: &[u8],
@@ -245,6 +275,7 @@ fn canonical_stacks(
     // from 512 to 513 public pages that excludes six-byte candidates.
     // The shared chain cost also decides whether any candidates are used.
     let mut variants = Vec::new();
+    let decode_vars = decode::decode_rows(instructions.len()).trailing_zeros() as usize;
     let mut count = pages.len();
     let max_count = count + BLOCK_MAX_RUNTIME_PAGES as usize;
     while count <= max_count {
@@ -254,44 +285,108 @@ fn canonical_stacks(
             .into_iter()
             .filter_map(|route| route.dense.then_some(route.table))
             .collect();
+        prepared_fit(decode_vars, dense.len(), config)?;
         if variants.last() != Some(&dense) {
             variants.push(dense);
         }
         count = count.next_power_of_two() + 1;
     }
 
-    variants
-        .into_iter()
-        .map(|dense| {
-            let dense: Vec<_> = dense.iter().map(|&page| &pages[page]).collect();
-            prepared_stack(&elf_digest, tag, config, &dense, &instructions)
-        })
+    let mut stacks = Vec::new();
+    for dense in variants {
+        let dense: Vec<_> = dense.iter().map(|&page| &pages[page]).collect();
+        let tables = prepared_tables(&dense, &instructions);
+        let handed_out = handed_out_stack(&elf_digest, tag, config, &tables)?;
+        stacks.push(prepared_stack(&elf_digest, tag, config, tables)?);
+        stacks.extend(handed_out);
+    }
+    Ok(stacks)
+}
+
+/// Refuses a program whose prepared tables, DECODE of 2^`decode_vars` rows and `dense` pages, pass one
+/// group of a proof: 6 x 2^`decode_vars` + 8 x 2^15 x `dense` cells against 4 x 2^27. They are opened as
+/// one stack, so a proof has no place for them. DECODE has a row an instruction, and one more. Every
+/// program of fewer than 2^24 instructions fits: there is room for 1,664 dense pages, and the 256 MiB that
+/// an ELF loads touch fewer, in 256 segments that straddle pages too. One of 2^24 to 2^25 - 1 instructions
+/// fits with at most 1,280 dense pages.
+fn prepared_fit(decode_vars: usize, dense: usize, config: &ChainConfig) -> Result<(), String> {
+    let budget = BlockFormat::DEFAULT.group_polys;
+    let mut shapes = vec![(decode::cols::NUM_COLUMNS, decode_vars)];
+    shapes.resize(1 + dense, (page_w::cols::NUM_COLUMNS, page_w::NUM_VARS));
+    shapes.sort_by_key(|s| std::cmp::Reverse(s.1));
+    match crate::block_whir::over_group_budget(&shapes, config.format.stack, budget) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "the program is too large for one proof group: its decoded code (2^{decode_vars} rows) and \
+             its {dense} dense pages pass the format's {budget} polynomials: refused"
+        )),
+        Err(e) => Err(format!("the prepared tables: {e:?}")),
+    }
+}
+
+/// A prepared table: its page (none for DECODE) and its columns.
+type PreparedTable<'a> = (Option<&'a PageConfig>, Vec<Vec<crate::tables::types::FE>>);
+
+/// A table's height in variables.
+fn height((_, columns): &PreparedTable<'_>) -> usize {
+    columns
+        .first()
+        .map_or(0, |c| c.len().trailing_zeros() as usize)
+}
+
+/// The prepared tables in the order the prover hands them out: the pages in base order, then DECODE.
+fn prepared_tables<'a>(
+    dense: &[&'a PageConfig],
+    instructions: &decode::Instructions,
+) -> Vec<PreparedTable<'a>> {
+    dense
+        .iter()
+        .map(|&page| (Some(page), page_w::preprocessed_columns(page)))
+        .chain(std::iter::once((
+            None,
+            decode::preprocessed_columns(instructions),
+        )))
         .collect()
 }
 
-/// One prepared stack: DECODE and the dense pages in the page group's order
-/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in AIR order, DECODE
-/// before the pages, the pages in base order), the order the verifier lists the statement's
-/// prepared group in (N1, the key miss). Only the shapes and columns enter its column digest.
+/// The prepared stack of a proof made as one range: `tables` in the page group's order
+/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties as handed out), the order the
+/// verifier lists the statement's prepared group in (N1, the key miss). DECODE ties with a page in a
+/// program of 2^14 to 2^15 - 1 instructions.
 fn prepared_stack(
     elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
     config: &ChainConfig,
-    dense: &[&PageConfig],
-    instructions: &decode::Instructions,
+    mut tables: Vec<PreparedTable<'_>>,
 ) -> Result<(KeyDigest, KeyDigest, GroupStack), String> {
-    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> =
-        std::iter::once((None, decode::preprocessed_columns(instructions)))
-            .chain(
-                dense
-                    .iter()
-                    .map(|&page| (Some(page), page_w::preprocessed_columns(page))),
-            )
-            .collect();
-    crate::block_whir::slot_plan::page_group_order(&mut tables, |(_, cols)| {
-        cols.first()
-            .map_or(0, |c| c.len().trailing_zeros() as usize)
-    });
+    crate::block_whir::slot_plan::page_group_order(&mut tables, height);
+    stack_as_listed(elf_digest, tag, config, tables)
+}
+
+/// The prepared stack of a proof made as several ranges, whose last range places `tables` as they are
+/// handed out. `None` when that is [`prepared_stack`]'s order too, as in every program of fewer than
+/// 2^15 instructions, whose DECODE is no taller than a page. Both orders take the same number of
+/// polynomials, so [`prepared_fit`] answers for this one too: DECODE is aligned after the pages to a
+/// multiple of its height, and a polynomial's size is one.
+fn handed_out_stack(
+    elf_digest: &multilinear::whir_commit::Commitment,
+    tag: &[u8],
+    config: &ChainConfig,
+    tables: &[PreparedTable<'_>],
+) -> Result<Option<(KeyDigest, KeyDigest, GroupStack)>, String> {
+    if tables.is_sorted_by(|a, b| height(a) >= height(b)) {
+        return Ok(None);
+    }
+    stack_as_listed(elf_digest, tag, config, tables.to_vec()).map(Some)
+}
+
+/// The stack of `tables` in their order. Only the shapes and columns enter its column digest.
+fn stack_as_listed(
+    elf_digest: &multilinear::whir_commit::Commitment,
+    tag: &[u8],
+    config: &ChainConfig,
+    tables: Vec<PreparedTable<'_>>,
+) -> Result<(KeyDigest, KeyDigest, GroupStack), String> {
     let pages: Vec<Option<&PageConfig>> = tables.iter().map(|(page, _)| *page).collect();
     let prepared: Vec<_> = tables
         .into_iter()
@@ -340,12 +435,15 @@ impl VerifierKey {
         self.elf
     }
 
-    /// The digest of the design B level-1 ROM file this key pins, if any.
+    /// The index digest of the design B level-1 ROM file this key pins, if any: the suite's digest
+    /// ([`key_digest`]'s hash) over the file's index (each body's id, length and digest) and the format
+    /// constants, not over the whole file ([`super::designb_host::verify::rom_index`]).
     pub fn designb_rom(&self) -> Option<KeyDigest> {
         self.designb_rom
     }
 
-    /// This key pinning the design B level-1 ROM file of BLAKE3 digest `digest` (a version-6 key).
+    /// This key pinning the design B level-1 ROM file of index digest `digest`
+    /// ([`super::kc_release::designb_rom_pin`]; a version-6 key).
     pub fn with_designb_rom(mut self, digest: KeyDigest) -> Self {
         self.designb_rom = Some(digest);
         self
@@ -394,8 +492,7 @@ impl VerifierKey {
         for (inputs, digest, stack) in canonical_stacks(elf, &tag, &config)? {
             let prepared = commit_group_on_host(stack, &config)
                 .map_err(|e| format!("prepared stack: {e:?}"))?;
-            key.entries.insert(digest, prepared.roots);
-            key.inputs.insert(inputs, digest);
+            key.insert_by_inputs(&inputs, &digest, prepared.roots)?;
         }
         Ok(key)
     }
@@ -408,6 +505,41 @@ impl VerifierKey {
     /// The number of distinct prepared stacks in this key.
     pub fn stack_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Refuses `given` unless it holds exactly this key's prepared stacks: the same inputs, each to
+    /// the same stack and the same roots ([`super::program_key::check`]: this one from the ELF). One
+    /// that holds some of them, each as here, and no other is refused as an older build's.
+    #[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
+    pub(crate) fn same_stacks(&self, given: &Self) -> Result<(), String> {
+        if self.inputs == given.inputs && self.entries == given.entries {
+            return Ok(());
+        }
+        let some = !given.entries.is_empty()
+            && given
+                .inputs
+                .iter()
+                .all(|i| self.inputs.get(i.0) == Some(i.1))
+            && given
+                .entries
+                .iter()
+                .all(|e| self.entries.get(e.0) == Some(e.1));
+        if some {
+            return Err(format!(
+                "the key holds {} of the ELF's {} prepared stacks, each as the ELF gives it: it was \
+                 made by an older build: make it again: refused",
+                given.entries.len(),
+                self.entries.len()
+            ));
+        }
+        let of_elf = |id: &KeyDigest| self.entries.contains_key(id);
+        Err(format!(
+            "the key's prepared stacks are not the ELF's ({} stacks, {} of the ELF's {}; their roots \
+             or inputs differ): refused",
+            given.entries.len(),
+            given.entries.keys().filter(|id| of_elf(id)).count(),
+            self.entries.len()
+        ))
     }
 
     /// Read a trusted key. The header is followed by the format and ELF
@@ -625,6 +757,32 @@ impl VerifierKey {
         Ok(())
     }
 
+    /// Refuses, by name, a key that pins design B release files in a build without design B: it
+    /// reads none of those files and verifies the general format only, so it would refuse the
+    /// release's proofs later, for another reason.
+    pub fn check_build(&self) -> Result<(), String> {
+        let pins = [
+            ("the release macros", self.designb_macros),
+            ("a tier file", self.designb_tiers),
+            ("a range tier file", self.designb_range_tiers),
+            ("the level-1 ROM", self.designb_rom),
+            ("a K / C bundle", self.designb_kc_bundle),
+        ];
+        let named: Vec<&str> = pins
+            .iter()
+            .filter_map(|&(what, pin)| pin.map(|_| what))
+            .collect();
+        if cfg!(feature = "canon-tiers") || named.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "a design B verifier key (it pins {}): this build has no design B and verifies the \
+             general format only; use the build of the release the key ships with, or a key this \
+             build makes (cli verifier-key): refused",
+            named.join(", ")
+        ))
+    }
+
     pub(super) fn roots(&self, digest: &KeyDigest) -> Option<&[Commitment]> {
         self.entries.get(digest).map(Vec::as_slice)
     }
@@ -687,6 +845,7 @@ impl VerifierKey {
         range: bool,
     ) -> Result<&'a [u8], String> {
         self.check(elf)?;
+        self.check_build()?;
         file.verify_prepared(elf, compression, range, self.read_mode())?;
         Ok(&file.statement.public_output)
     }
@@ -701,6 +860,7 @@ impl VerifierKey {
         chain_config_hash: Option<ChainConfigHash>,
     ) -> Result<EthrexOutput, String> {
         self.check(elf)?;
+        self.check_build()?;
         let output = EthrexOutput::decode(&file.statement.public_output)?;
         output.check_chain_config(chain_config_hash)?;
         file.verify_prepared(elf, compression, range, self.read_mode())?;
@@ -878,6 +1038,82 @@ mod tests {
             designb_range_tiers: None,
             designb_rom: None,
             designb_kc_bundle: None,
+        }
+    }
+
+    /// ★ A program whose prepared tables pass one proof group is refused by its size when its key is
+    /// made, exactly where the packer could no longer keep them together.
+    #[test]
+    fn a_program_past_one_groups_cells_is_refused_by_its_size() {
+        use crate::block_whir::slot_plan::SlotStream;
+        let format = BlockFormat::DEFAULT;
+        let config = format.chain_config(&[]);
+        let groups = |decode_vars: usize, dense: usize| {
+            let mut s = SlotStream::new(config.format.stack.get(), format.group_polys);
+            let pages = (0..dense).map(|_| ("PAGE_W", page_w::cols::NUM_COLUMNS, page_w::NUM_VARS));
+            let decode = ("DECODE", decode::cols::NUM_COLUMNS, decode_vars);
+            for (id, (kind, width, vars)) in pages.chain([decode]).enumerate() {
+                s.prepare(id);
+                s.place(id, kind, (width, vars), false);
+            }
+            s.finish().len()
+        };
+        // 2^26 rows leave room for 512 pages. 1,024 is all that an ELF loads.
+        for (decode_vars, dense) in [(15, 1), (21, 52), (25, 1_024), (26, 512)] {
+            prepared_fit(decode_vars, dense, &config).expect("fits");
+            assert_eq!(groups(decode_vars, dense), 1, "{decode_vars} {dense}");
+        }
+        for (decode_vars, dense) in [(26, 513), (27, 0)] {
+            let e = prepared_fit(decode_vars, dense, &config).unwrap_err();
+            assert!(e.contains("too large for one proof group"), "{e}");
+            assert!(e.contains(&format!("2^{decode_vars} rows")), "{e}");
+        }
+        assert_eq!(groups(26, 513), 2);
+        assert_eq!(decode::decode_rows((1 << 25) - 1), 1 << 25);
+    }
+
+    /// A build without design B refuses a key that pins any design B release file, by name, from both
+    /// verify entries and before it reads the proof; a key that pins none is not refused for it.
+    #[cfg(all(
+        feature = "parallel",
+        not(feature = "canon-tiers"),
+        not(feature = "blake2b-320")
+    ))]
+    #[test]
+    fn a_build_without_design_b_refuses_a_design_b_key_by_name() {
+        let elf = include_bytes!("testdata/basic-program.elf");
+        let bytes = include_bytes!("testdata/basic-program-levels-v58.wproof");
+        let (level, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
+        let key = || VerifierKey::new(elf);
+        assert_eq!(key().check_build(), Ok(()));
+        // The order: a file no verifier takes, its last proof empty. Under a key that pins nothing
+        // the proof's header refuses it, the first thing a verify reads: before any release file the
+        // environment names, and in every security posture. Under a pinned key the key is named, so
+        // the key is asked first.
+        let mut empty = BlockLevelsFile::from_published(bytes, None)
+            .expect("the fixture")
+            .1;
+        empty.last_level.clear();
+        let e = key().verify(elf, &empty, level, false).unwrap_err();
+        assert!(e.contains("truncated LVLF compression header"), "{e}");
+        for (what, pinned) in [
+            ("the release macros", key().with_designb_macros([1; KEY_DIGEST_BYTES])),
+            ("a tier file", key().with_designb_tiers([2; KEY_DIGEST_BYTES])),
+            ("a range tier file", key().with_designb_range_tiers([3; KEY_DIGEST_BYTES])),
+            ("the level-1 ROM", key().with_designb_rom([4; KEY_DIGEST_BYTES])),
+            ("a K / C bundle", key().with_designb_kc_bundle([5; KEY_DIGEST_BYTES])),
+        ] {
+            let want = format!(
+                "a design B verifier key (it pins {what}): this build has no design B and verifies \
+                 the general format only; use the build of the release the key ships with, or a key \
+                 this build makes (cli verifier-key): refused"
+            );
+            for file in [&file, &empty] {
+                let why = pinned.verify(elf, file, level, false).unwrap_err();
+                assert_eq!(why, want);
+            }
+            let why = pinned.verify_ethrex(elf, &file, level, false, None);
+            assert_eq!(why.err(), Some(want));
         }
     }
 
@@ -1402,8 +1638,7 @@ mod tests {
                     &[9; multilinear::whir_hash::WHIR_DIGEST_BYTES],
                     b"pinned tag",
                     &config,
-                    &[&pages[0], &pages[1]],
-                    &instructions,
+                    prepared_tables(&[&pages[0], &pages[1]], &instructions),
                 )
                 .expect("the dense stack");
                 format!(
@@ -1452,9 +1687,47 @@ mod tests {
         assert!(both.roots_by_inputs(&[7; KEY_DIGEST_BYTES]).is_none());
     }
 
+    /// A key that holds some of the ELF's stacks, each right, is refused as an older build's; one with
+    /// another root, another inputs digest or no stack at all is refused as not the ELF's.
+    #[test]
+    fn a_key_short_of_the_elfs_stacks_is_refused_as_an_older_builds() {
+        let digest = |n: u8| [n; KEY_DIGEST_BYTES];
+        let key = |stacks: &[(u8, u8, u8)]| {
+            let mut key = VerifierKey::new(b"an ELF");
+            for &(inputs, stack, root) in stacks {
+                let roots: Vec<Commitment> = vec![core::array::from_fn(|_| root)];
+                key.insert_by_inputs(&digest(inputs), &digest(stack), roots)
+                    .expect("a stack of its own");
+            }
+            key
+        };
+        let elf = key(&[(1, 2, 3), (4, 5, 6)]);
+        elf.same_stacks(&key(&[(4, 5, 6), (1, 2, 3)]))
+            .expect("its own");
+        let said = |given: &[(u8, u8, u8)]| elf.same_stacks(&key(given)).unwrap_err();
+        for one in [(1, 2, 3), (4, 5, 6)] {
+            let e = said(&[one]);
+            assert!(
+                e.contains("1 of the ELF's 2") && e.contains("older build: make it again"),
+                "{e}"
+            );
+        }
+        let others: [&[_]; 4] = [
+            &[(1, 2, 7)],
+            &[(7, 2, 3)],
+            &[(1, 2, 3), (4, 5, 6), (7, 8, 9)],
+            &[],
+        ];
+        for given in others {
+            let e = said(given);
+            assert!(e.contains("are not the ELF's"), "{given:?}: {e}");
+        }
+    }
+
     /// N1 (D-ROUTE2-FIXED-ADMISSION section 3, the key miss): a key built from the ELF ALONE
-    /// (`CENSUS_ELF`) holds one entry and finds each census proof's (`CENSUS_FILES`) prepared
-    /// stack by its inputs (no column built, no host commit), and the keyed verifier accepts. Prints
+    /// (`CENSUS_ELF`) holds two entries, its one set of dense pages in two orders, and finds each
+    /// census proof's (`CENSUS_FILES`) prepared stack by its inputs (no column built, no host commit),
+    /// and the keyed verifier accepts. Prints
     /// `N1KEY` with the warm median of the plan's `plan base fixed columns` part (`N1_ITERS` runs).
     #[test]
     #[ignore = "N1: needs CENSUS_ELF + CENSUS_FILES; verifies census proofs; box CPU"]
@@ -1467,7 +1740,7 @@ mod tests {
             .unwrap_or(5);
         let key = VerifierKey::from_elf(&elf).expect("the ELF key");
         let key = VerifierKey::from_bytes(&key.to_bytes()).expect("the serialized key");
-        assert_eq!(key.stack_count(), 1, "one entry");
+        assert_eq!(key.stack_count(), 2, "one set of pages in two orders");
         println!(
             "N1KEY key: {} entries, {} inputs, {} B",
             key.stack_count(),

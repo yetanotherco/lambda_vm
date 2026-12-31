@@ -1044,7 +1044,7 @@ pub(crate) fn check_one_frontier_chain(chains: usize) -> Result<(), String> {
         return Err(format!(
             "the last level opens {chains} chains, and a file that closes with Merkle frontiers \
              carries one: compression 1 (two levels, the default when neither --compression nor \
-             LAMBDA_VM_COMPRESSION is set) does not take this block; set either to 3 or 4: refused"
+             LAMBDA_VM_COMPRESSION is set) does not take this block; set either to 2, 3 or 4: refused"
         ));
     }
     Ok(())

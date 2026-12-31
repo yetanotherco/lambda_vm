@@ -32,4 +32,3 @@ lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_field_
 lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_bn254_tables_is_pinned
 lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned
 lfm::cluster_levels::production_pin::two_leaf_program_ids_are_pinned_at_the_production_posture
-lfm::l1_open::successor_tests::an_inert_optional_round_changes_nothing

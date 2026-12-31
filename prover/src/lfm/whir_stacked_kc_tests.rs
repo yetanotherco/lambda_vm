@@ -206,7 +206,6 @@ fn emitted(case: &Case, legacy: bool) -> String {
                 &domain,
                 None,
                 None,
-                None,
             )
         } else {
             emit_stacked_verify_chains(

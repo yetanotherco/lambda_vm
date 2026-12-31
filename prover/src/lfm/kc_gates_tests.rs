@@ -1438,3 +1438,160 @@ fn kc_key_prologue_is_the_closed_pool() {
         "the closed pool is not the release prologue"
     );
 }
+
+/// ★ The prologue's digest is its layout: programs whose prepared roots differ share it, and a moved
+/// constant, another word of the VM's list, a root in the place of one, or a root more does not. The
+/// macros' key suffix ([`super::designb_host::sched2::release_rel`]) follows the same rule.
+#[cfg(all(feature = "parallel", any(not(feature = "blake2b-320"), feature = "canon-tiers")))]
+#[test]
+fn the_prologues_digest_holds_no_programs_root() {
+    use super::builder::LfmBuilder;
+    use super::designb_host::sched2::{prologue_digest_of, release_rel};
+    use super::word::LfmWord;
+    let word = |x: u64| -> LfmWord { core::array::from_fn(|i| (x + i as u64).into()) };
+    let vm = super::l1_release::release_words();
+    let of = |words: &[LfmWord]| {
+        let mut b = LfmBuilder::new().with_uniform_literals(true);
+        b.intern_release(words);
+        let end = b.instrs().len();
+        let rel = release_rel(b.instrs(), end);
+        b.close_pool();
+        (
+            prologue_digest_of(&b.closed_prologue().expect("closed")),
+            rel,
+        )
+    };
+    let with =
+        |roots: &[u64]| [&vm[..], &roots.iter().map(|&r| word(r)).collect::<Vec<_>>()].concat();
+    let a = of(&with(&[1_000_003, 2_000_003]));
+    assert_eq!(a, of(&with(&[5_000_011, 7_000_003])), "two programs' roots");
+    let mut other = with(&[1_000_003, 2_000_003]);
+    other[3] = word(9_000_001);
+    let mut swapped = with(&[1_000_003, 2_000_003]);
+    swapped.swap(3, 4);
+    for (what, words) in [
+        ("a root more", with(&[1_000_003, 2_000_003, 3_000_003])),
+        ("a root less", with(&[1_000_003])),
+        ("a word of the list replaced", other),
+        ("two words of the list swapped", swapped),
+    ] {
+        let b = of(&words);
+        assert!(a.0 != b.0 && a.1 != b.1, "{what}");
+    }
+}
+
+/// Every piece body's names: per call of `piece`, the function that makes it and each lowercase name its closure
+/// mentions that is not a method, a field, a function, a macro or a path, sorted. The closure's own
+/// locals are among them: a name more is a change either way.
+fn piece_body_names(src: &str) -> Vec<(String, Vec<String>)> {
+    let code: String = src
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or("").to_string() + "\n")
+        .collect();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = [".piece(", "::piece("]
+        .iter()
+        .filter_map(|call| {
+            code[at..]
+                .find(call)
+                .map(|i| at + i + call.len() - "piece(".len())
+        })
+        .min()
+    {
+        let emitter = code[..i]
+            .rfind("fn ")
+            .map(|f| &code[f + 3..])
+            .and_then(|f| f.split(['<', '(']).next())
+            .expect("a piece is called in a function")
+            .to_string();
+        let open = i + "piece".len();
+        let mut depth = 0usize;
+        let end = code[open..]
+            .char_indices()
+            .find_map(|(k, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(open + k)
+            })
+            .expect("a call ends");
+        let call = &code[open + 1..end];
+        let body = &call[call.find('|').expect("a piece's body is a closure")..];
+        let bytes = body.as_bytes();
+        let mut names = std::collections::BTreeSet::new();
+        let mut k = 0;
+        while k < bytes.len() {
+            if !(bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                k += 1;
+                continue;
+            }
+            let from = k;
+            while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                k += 1;
+            }
+            let name = &body[from..k];
+            let before = body[..from].trim_end();
+            let after = body[k..].trim_start();
+            let member = before.ends_with('.') && !before.ends_with("..");
+            let called = after.starts_with('(') || after.starts_with('!');
+            let path = after.starts_with("::") || before.ends_with("::");
+            let number = from > 0 && bytes[from - 1].is_ascii_digit();
+            let word = [
+                "as", "else", "false", "for", "if", "in", "let", "match", "move", "mut", "ref",
+                "return", "true", "usize", "u64", "while", "_",
+            ];
+            if name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && !(member || called || path || number || word.contains(&name))
+            {
+                names.insert(name.to_string());
+            }
+        }
+        out.push((emitter, names.into_iter().collect()));
+        at = end;
+    }
+    out
+}
+
+/// ★ What each piece's body mentions is pinned. A template stands for its body at every call of its
+/// key, for any program, so a body may read its key's words and literals and its ports alone: a
+/// closure can capture anything else in scope and no compiler error says so. A name that appears
+/// here for the first time must be a key word, a key literal, a port, a value made in the body from
+/// them, or a value the emission does not read.
+#[test]
+fn a_pieces_body_names_what_its_key_and_ports_hold() {
+    let mut found: Vec<String> = Vec::new();
+    let batch = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/lfm/whir_batch.rs"),
+    )
+    .expect("source");
+    for (file, src) in sources()
+        .into_iter()
+        .chain([("whir_batch.rs".into(), batch)])
+    {
+        for (emitter, names) in piece_body_names(&src) {
+            found.push(format!("{file} {emitter}: {}", names.join(" ")));
+        }
+    }
+    let want: Vec<&str> = include_str!("testdata/piece_body_names.txt")
+        .lines()
+        .collect();
+    assert_eq!(found, want, "\n{}\n", found.join("\n"));
+}
+
+/// The reader of a piece's names sees a captured value, and takes no method, field or function.
+#[test]
+fn a_captured_name_is_seen() {
+    let src = r#"fn emit<B>(b: &mut B) {
+        let key = PieceKey { label: "p", words: vec![n as u64] };
+        let OutExt(x) = b.piece(&key, &ports, |b, _| {
+            let y = b.emul(plan.height, make(w)); // not_a_name
+            OutExt(B::Ext::from(y))
+        });
+        let other = outside; }"#;
+    let names = piece_body_names(src);
+    let want: Vec<String> = ["b", "plan", "w", "y"].map(String::from).into();
+    assert_eq!(names, vec![("emit".to_string(), want)]);
+}

@@ -4732,6 +4732,89 @@ where
     multilinear::gpu::upload_tables(&tables).map(Arc::new)
 }
 
+/// The next group's columns on their way up beside an argue: the argue may
+/// take their room back while it runs ([`Self::give_back`]); what is left is
+/// the next turn's ([`Self::take`]).
+#[derive(Default)]
+struct EarlyUpload {
+    state: std::sync::Mutex<EarlyState>,
+    settled: std::sync::Condvar,
+}
+
+#[derive(Default)]
+enum EarlyState {
+    #[default]
+    Rising,
+    /// The upload's answer, `None` when the card declined the columns.
+    Up(Store),
+    /// Given back, taken, or its upload never ended.
+    Gone,
+}
+
+/// The upload thread's half: an upload that ends without an answer (a panic)
+/// leaves nothing to wait for.
+struct RisingUpload(Arc<EarlyUpload>);
+
+impl RisingUpload {
+    fn done(self, store: Store) {
+        self.0.set(EarlyState::Up(store));
+    }
+}
+
+impl Drop for RisingUpload {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        if matches!(*state, EarlyState::Rising) {
+            *state = EarlyState::Gone;
+        }
+        drop(state);
+        self.0.settled.notify_all();
+    }
+}
+
+impl EarlyUpload {
+    fn rising(self: &Arc<Self>) -> RisingUpload {
+        RisingUpload(Arc::clone(self))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EarlyState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, state: EarlyState) {
+        *self.lock() = state;
+    }
+
+    /// Waits for the upload, then drops its columns from the card. `false`
+    /// when there are none to drop.
+    fn give_back(&self) -> bool {
+        let mut state = self.lock();
+        while matches!(*state, EarlyState::Rising) {
+            state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        match std::mem::replace(&mut *state, EarlyState::Gone) {
+            EarlyState::Up(Some(store)) => {
+                drop(store);
+                true
+            }
+            // Declined by the card: the next turn reads that answer.
+            other => {
+                *state = other;
+                false
+            }
+        }
+    }
+
+    /// The upload's answer once its thread has ended; `None` when the columns
+    /// were given back.
+    fn take(&self) -> Option<Store> {
+        match std::mem::replace(&mut *self.lock(), EarlyState::Gone) {
+            EarlyState::Up(store) => Some(store),
+            EarlyState::Rising | EarlyState::Gone => None,
+        }
+    }
+}
+
 /// The columns a group's stack holds, in table order: each table's columns
 /// `outside()..width` (all of them unless a closing level leaves its prefix
 /// out), each read on the host only by a path that asks
@@ -6276,6 +6359,13 @@ where
 /// answer when the other card's own failure is there.
 const OTHER_CARD_FAILED: &str = "the other card's phase B failed";
 
+/// Whether a card's phase-B error is the card's own failure, which takes it out
+/// of use for the process: not the other card's, and not a refusal for the
+/// host's memory.
+fn blames_card(error: &MlError) -> bool {
+    matches!(error, MlError::DeviceFailed { stage } if *stage != OTHER_CARD_FAILED)
+}
+
 struct PhaseBDriverError {
     error: MlError,
     backend: Option<usize>,
@@ -7261,10 +7351,15 @@ where
             let second_declined_ref = &second_declined;
             let (argue_result, argue_end, next_store, joined, opened, open_paid) =
                 std::thread::scope(|scope| {
-                    let uploader = next.map(|next| {
+                    let early = next.map(|_| Arc::new(EarlyUpload::default()));
+                    let uploader = next.zip(early.clone()).map(|(next, early)| {
                         scope.spawn(move || {
-                            on_lane_upload(indexed, card_id, move || upload_group(next))
+                            let up = early.rising();
+                            up.done(on_lane_upload(indexed, card_id, move || upload_group(next)))
                         })
+                    });
+                    let give_back = early.clone().map(|early| {
+                        Box::new(move || early.give_back()) as Box<dyn FnOnce() -> bool>
                     });
                     let (opening_done, opening_release) = if prev.is_some() && !prev_on_own_card {
                         let (done, release) = std::sync::mpsc::channel();
@@ -7552,9 +7647,15 @@ where
                         Ok(())
                     };
                     let argue_result =
-                        multilinear::gpu_fused::with_opening_release(opening_release, run_argue);
+                        multilinear::gpu_fused::with_next_upload(give_back, move || {
+                            multilinear::gpu_fused::with_opening_release(opening_release, run_argue)
+                        });
                     let argue_end = Instant::now();
-                    let next_store = uploader.map(|handle| handle.join());
+                    // `None` inside: the argue took its room back, and the
+                    // group's columns go up at its own turn.
+                    let next_store = uploader
+                        .zip(early)
+                        .map(|(handle, early)| handle.join().map(|()| early.take()));
                     let joined = argue_end.elapsed().as_secs_f64();
                     // What of the previous group's openings outlasted the argue
                     // and the upload: the overlap's cost on this thread.
@@ -7598,9 +7699,9 @@ where
                 // The wait for the upload after the argument ended is the next
                 // group's upload cost; the rest of it hid behind this argument.
                 stamps[next].upload_b += joined;
-                pre_uploaded = Some(next_store.map_err(|_| MlError::DeviceFailed {
+                pre_uploaded = next_store.map_err(|_| MlError::DeviceFailed {
                     stage: "uploading the next group's columns",
-                })?);
+                })?;
             }
             if let (Some(opened), Some(earlier)) = (opened, prev.take()) {
                 // The previous group's openings ran beside this argue: one window
@@ -8115,7 +8216,7 @@ where
             Ok(out) => outs.push(out),
             Err(PhaseBDriverError { error, backend }) => {
                 let cancelled = matches!(&error, MlError::DeviceFailed { stage } if *stage == OTHER_CARD_FAILED);
-                if !cancelled && !split_on_host && matches!(&error, MlError::DeviceFailed { .. }) {
+                if !split_on_host && blames_card(&error) {
                     if indexed {
                         multilinear::gpu::mark_indexed_card_failed(
                             backend.unwrap_or(cards[lane]),
@@ -10166,5 +10267,55 @@ mod overlap_plan_tests {
             6 * GIB,
         );
         assert_eq!(need, 3 * GIB + 15 * GIB + OVERLAP_MARGIN_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod early_upload_tests {
+    use super::{EarlyState, EarlyUpload};
+    use std::sync::Arc;
+
+    /// Declined columns are not given back: the next turn reads the card's
+    /// answer. An upload whose thread died leaves nothing to wait for and
+    /// nothing to take, and columns are given back or taken only once.
+    #[test]
+    fn an_early_upload_is_answered_once_and_never_waited_for_in_vain() {
+        let declined = Arc::new(EarlyUpload::default());
+        let waiting = Arc::clone(&declined);
+        let asked = std::thread::spawn(move || waiting.give_back());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!asked.is_finished(), "the upload has not answered");
+        declined.rising().done(None);
+        assert!(!asked.join().expect("answers"), "nothing on the card");
+        assert!(matches!(declined.take(), Some(None)), "the card's answer");
+        assert!(declined.take().is_none(), "taken once");
+
+        let died = Arc::new(EarlyUpload::default());
+        drop(died.rising());
+        assert!(!died.give_back());
+        assert!(died.take().is_none());
+
+        let gone = EarlyUpload::default();
+        gone.set(EarlyState::Gone);
+        assert!(
+            gone.take().is_none(),
+            "given back: up again at its own turn"
+        );
+    }
+}
+
+#[cfg(test)]
+mod card_blame_tests {
+    use super::{MlError, OTHER_CARD_FAILED, blames_card};
+
+    /// ★ Only a card's own failure takes it out of use: a tree refused for the
+    /// host's memory leaves both cards proving the next block.
+    #[test]
+    fn a_host_memory_refusal_never_blames_the_card() {
+        assert!(blames_card(&MlError::DeviceFailed { stage: "encode" }));
+        assert!(!blames_card(&MlError::DeviceFailed {
+            stage: OTHER_CARD_FAILED
+        }));
+        assert!(!blames_card(&MlError::HostMemory { reason: "a tree" }));
     }
 }

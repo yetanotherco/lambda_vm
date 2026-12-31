@@ -17,9 +17,9 @@ use super::compiler::compile;
 use super::executor::execute;
 use super::whir_block::{
     BlockPartition, LeafChecks, WhirBlockPlan, block_leaf_arena, emit_share, group_arena_words,
-    id_words, leaf_arena_under, leaf_program_with, out_halves, partition_groups,
+    id_words, leaf_arena_under, leaf_program_with, partition_groups,
 };
-use super::word::{LfmWord, base_word, word_as_ext};
+use super::word::{LfmWord, word_as_ext};
 
 /// A stack of 2^10 and two polynomials a group: a small program spans several
 /// groups, which is the block's shape at a size a test can prove.
@@ -360,10 +360,6 @@ fn whir_block_leaves_execute_and_close_the_bus() {
         );
         let words = leaves_words(&plan, &proof);
         let id = id_words(plan.id());
-        let out: Vec<LfmWord> = out_halves(&proof.public_output)
-            .into_iter()
-            .map(base_word)
-            .collect();
         let mut sum = FEE::zero();
         for w in &words {
             assert_eq!(w.len(), layout.total());
@@ -375,9 +371,6 @@ fn whir_block_leaves_execute_and_close_the_bus() {
                 words[0][layout.state(0)],
                 "one state across the leaves"
             );
-            for (i, half) in out.iter().enumerate() {
-                assert_eq!(w[layout.out_half(i)], *half);
-            }
             sum += ext_of(&w[layout.sum()]);
         }
         assert_eq!(sum, FEE::zero(), "{name}: the leaves' shares cancel");

@@ -803,7 +803,7 @@ fn desc1t() {
                 b2: g.b2,
                 label: g.args.label,
                 gi: i,
-                slots: g.rec.slots.clone(),
+                slots: g.slots().to_vec(),
             });
         }
         // Census + descriptor, one part at a time, 1 thread.

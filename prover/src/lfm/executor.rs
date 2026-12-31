@@ -821,11 +821,6 @@ fn step(
                     .and_then(|i| table.get(i))
                     .copied()
                     .ok_or(LfmExecError::CapIndexOutOfRange { tag: t, index: i })?;
-                #[cfg(test)]
-                let (tag, at, word) = match test_cap_answer::get(out.0) {
-                    Some(f) => (f.tag.unwrap_or(tag), f.index.unwrap_or(at), f.word),
-                    None => (tag, at, word),
-                };
                 m.write(*out, word)?;
                 sink.put(
                     &mut records.cap_read,
@@ -2445,49 +2440,6 @@ pub fn locate_addr(program: &LfmProgram, addr: u64) -> String {
 #[inline]
 fn zero_over_zero() -> FE {
     FE::one()
-}
-
-/// A test's record of what each level's share of each wave ran, in the order
-/// it ran: `(hash rows, other instructions)` per non-empty level, across the
-/// waves of this thread while recording ([`wave_trace::record`]).
-/// A TEST-ONLY forged answer to a cap read: the read writing cell `out` writes `word` (and records
-/// `tag` / `index` when given) instead of the table's node, so everything downstream executes on the
-/// forged word and only the proof's cap lookup and memory buses stand between the forger and it.
-/// Per thread (cap reads run on the caller under every schedule); restored when the guard drops.
-#[cfg(test)]
-pub(crate) mod test_cap_answer {
-    use std::cell::RefCell;
-
-    use crate::lfm::word::LfmWord;
-    use crate::tables::types::FE;
-
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) struct Forged {
-        pub(crate) tag: Option<FE>,
-        pub(crate) index: Option<FE>,
-        pub(crate) word: LfmWord,
-    }
-
-    std::thread_local! {
-        static ANSWERS: RefCell<Vec<(u64, Forged)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(crate) struct Override(Vec<(u64, Forged)>);
-
-    impl Drop for Override {
-        fn drop(&mut self) {
-            ANSWERS.with(|a| *a.borrow_mut() = std::mem::take(&mut self.0));
-        }
-    }
-
-    /// The reads writing these cells answered as given, until the guard drops.
-    pub(crate) fn set(answers: Vec<(u64, Forged)>) -> Override {
-        Override(ANSWERS.with(|a| a.replace(answers)))
-    }
-
-    pub(super) fn get(out: u64) -> Option<Forged> {
-        ANSWERS.with(|a| a.borrow().iter().find(|(o, _)| *o == out).map(|(_, f)| *f))
-    }
 }
 
 #[cfg(test)]

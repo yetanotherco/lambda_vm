@@ -184,6 +184,8 @@ a median of 124.8 bits on one card and 124.5 on two cards, and the lowest gives
 123.6 (under BCHKS25 Theorem 4.6 as printed: 118.1, 118.0 and 116.8); the
 collision resistance of BLAKE3 is assumed and not part of the sum.
 
+**How the sum moves with the size of the proof.** The target, the size of a chain (at most 4 polynomials of 2^27 values) and its query counts do not depend on the block. The number of chains M does: one for each group of the base and one more, plus the chains of the levels above, which the tier entry fixes (342 at the largest entry). A chain adds about 2^-129.3 with DKT26 Theorem 4.4, where the query term is the largest, and 2^-122.4 with BCHKS25 Theorem 4.6 as printed, where the fold term is. So the sum is about 129.3 - log2 M bits (122.4 - log2 M). The 324 counted proofs have 5 to 52 chains, so the lowest figure above is theirs and not a floor. Over 2,224 mainnet blocks planned under the VM's tier files (statements counted, not proved again) the median is 124.9 bits and the lowest 122.3, at 130 chains (118.0 and 115.4). At the largest entry with the largest base of a statement our prover makes, M = 1,367: 118.9 bits (112.0). The format allows more chains: a group of one table alone may open several. The largest proof made so far has a level 1 of about 306 million rows and about 980 chains, 119.4 bits (112.5), a figure derived from its plan and not counted on the file. No proof has been made above that size.
+
 **The general format** (a build without design B): the weakest round has 129.06 bits under
 [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 (mutual correlated agreement up to the Johnson radius), whose bound is proven
@@ -282,7 +284,7 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   read, and a read of one of the body's own cells comes after its write. What
   a body reads by a fixed address is a release constant; everything else it
   reads from outside is a word of its leaf. The rows are the compiler's, so
-  (U′) holds inside the body by the layout above. The file (`DBROM003`)
+  (U′) holds inside the body by the layout above. The file (`DBROM005`)
   starts with an index: per body its id, length and digest in the key suite
   (BLAKE3, 32 bytes; BLAKE2b-320, 40 bytes, under `blake2b-320`, whose magic
   states that width). The verifier key pins the index digest (over a domain
@@ -297,7 +299,29 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   (`verify::check_premises`): no leaf writes address 0; the leaves' write
   extents, in program order, go upwards without overlap, so two leaves never
   write one address; every outside read starts above 0 and lies inside what the
-  leaves before it wrote. A leaf whose body the file does not hold is refused.
+  leaves before it wrote. The walk derives the body of every leaf it emits. One
+  that a file holds is compared with it in full; one that no file holds is the
+  derived body itself (`sched2::local_bodies`), under the empty ROM and any
+  other alike. For an emitted leaf a ROM is a second copy to compare with, not
+  a source. A body that a stored group names is not emitted there and is never
+  taken from the walk.
+  A package made over a ROM shared by programs has a second file, of the bodies
+  the program's own runs need and that ROM lacks. The program key pins it, and
+  it is read by the same rules, its pin first
+  (`verify::with_own_bodies`); a template both files hold is refused. A leaf the
+  walk emits is compared in full with the body held for it, from either file. A
+  template that a macro or bundle record names is not emitted, so its body is
+  the shared ROM's or the proof is
+  refused (`sched2::local_bodies`); a stored template with a leaf in the
+  program's own file is not loaded, and its calls run their body.
+- *Records shared by programs.* The keys of a K / C record and of a release
+  macro state the layout of level 1's constants: every address, the value of
+  each of the VM's own words, and a program's prepared root by its address
+  alone (`sched2::prologue_digest_of`, `sched2::release_rel`). No admitted K / C
+  body reads a root (`kc_shape::kc_admit`), a request with no decided row inside
+  one is an error, and a macro is used only where its structural digest is that
+  of the group's own run. A bundle, whose records are replayed with nothing
+  emitted, is still refused under another program than the one it was made for.
 - *Stored groups of leaves* (the keccak and CPU group records, and the stored
   templates of repeated calls) are checked by the same two rules, the first
   once per record and the second at each use
@@ -321,7 +345,7 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   too. The bodies a macro names are held to the block's own emission when the
   release is made, not in a verify: the release gate runs every walk against
   its full emission, and fails unless some proof took each K / C record of the
-  bundle, each stamped template with leaves and each record of the macros file.
+  bundle and each stamped template with leaves.
 - *Closed items of a K / C record* (layout v3's items, each a run of leaves
   repeated with an affine step) are the period search's result over the
   record's leaves (`sched2::kcclose::close`). The K / C bundle ships them
@@ -335,8 +359,10 @@ base, the addresses it reads outside itself, its per-block values. (U), (A),
   requires the shipped items to equal a fresh search.
 
 So a read of address 0 is refused at one of two places. A 0 fixed inside a body
-is refused when the file of bodies is made, and only there: the columns hold it
-as a constant, which no later check looks at. A 0 that reaches a leaf through a
+is refused where the body is derived, by whoever makes the file of bodies and by
+the verifier for each leaf it emits. A body that only a record names was derived
+when the file was made, and only then: the columns hold the 0 as a constant,
+which no later check looks at. A 0 that reaches a leaf through a
 word (a leaf's own words, a stored group's arguments, a template's ports, a
 range leaf's words on two cards) is refused for every proof, by the checks
 between leaves.
