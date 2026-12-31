@@ -4760,6 +4760,7 @@ fn level1_from_key(
     let one_by_one = verify::check_premises(key, sched)?;
     lap.stamp("level 1 key: memory premises");
     let (mine, st) = verify::level1_values(
+        plan,
         key,
         sched,
         artifacts,

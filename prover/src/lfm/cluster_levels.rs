@@ -1068,6 +1068,7 @@ fn range_leaf_from_keyed(
     let t = Instant::now();
     verify::check_premises(key, sched)?;
     let (values, st) = verify::level1_values(
+        plan,
         key,
         sched,
         artifacts,

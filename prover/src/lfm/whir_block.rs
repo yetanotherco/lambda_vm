@@ -2156,6 +2156,12 @@ impl WhirBlockPlan {
         self.commit_labels.as_ref().map_or(g, |labels| labels[g])
     }
 
+    /// How many tables group `g` has.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) fn tables_of_group(&self, g: usize) -> usize {
+        self.groups[g].len()
+    }
+
     /// Each of `groups`' class (`'?'` for an unclassed group), in that order: the walk's own
     /// groups (a range leaf's are not leaf 0's, [`Self::leaf_classes_for_test`]).
     #[cfg(any(test, feature = "canon-tiers"))]

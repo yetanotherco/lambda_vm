@@ -92,6 +92,20 @@ pub(crate) static L1_SEEN: std::sync::Mutex<
     Option<(Vec<TableRows>, Vec<(usize, u8, usize)>, Vec<Vec<FEE>>)>,
 > = std::sync::Mutex::new(None);
 
+/// The B3L chip's tables from all of a level's leaves, whose rows are held to the chip's `real`.
+pub(super) fn b3l_values(
+    entries: &[Entry],
+    bodies: &[&Body],
+    w: usize,
+    real: usize,
+    tables: &[(usize, usize, usize)],
+    frame: &LevelFrame,
+) -> Result<Vec<(usize, Vec<FEE>)>, String> {
+    let (chunks, total) = b3l_chunks(entries, bodies, w, 0)?;
+    b3l_rows_fit(total, real)?;
+    b3l_sums((entries, bodies, &chunks), w, real, tables, frame)
+}
+
 /// [`b3l_values`] as it was made before: every B3L row filled into a matrix of the chip's width,
 /// each table folded from its rows. The reference.
 pub(super) fn b3l_values_by_rows(
@@ -103,7 +117,7 @@ pub(super) fn b3l_values_by_rows(
     frame: &LevelFrame,
 ) -> Result<Vec<(usize, Vec<FEE>)>, String> {
     let c = compiler::chip::B3L;
-    let (chunks, _) = b3l_chunks(entries, bodies, w)?;
+    let (chunks, _) = b3l_chunks(entries, bodies, w, 0)?;
     let mut data = vec![FE::zero(); real * w];
     for (ei, q0, q1, row0) in chunks {
         let (e, body) = (&entries[ei], bodies[ei]);
@@ -213,6 +227,8 @@ impl EntrySchedule {
             v2: None,
             #[cfg(feature = "canon-tiers")]
             v3: None,
+            #[cfg(feature = "canon-tiers")]
+            batches: None,
             #[cfg(feature = "canon-tiers")]
             shipped: None,
             #[cfg(feature = "canon-tiers")]
