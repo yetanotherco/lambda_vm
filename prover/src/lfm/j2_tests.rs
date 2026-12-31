@@ -187,11 +187,15 @@ fn j2_dump() {
 fn designs() -> Vec<j2::Design> {
     let v = |s: &str| -> Vec<String> { s.split(',').filter(|x| !x.is_empty()).map(String::from).collect() };
     let mid = "p:query_body,emit_chain,j:chain_round,p:ladder_rounds,p:ladder_head,p:counted_rounds,p:table_term";
+    // A ladder step apart: its round, its equality evaluation, a tree's descent, the relation.
+    let cut = "p:query_body,emit_chain,j:chain_round,p:ladder_rounds,p:ladder_head,p:counted_rounds,p:table_term,\
+               p:sumcheck_round,p:eq_eval,ladder_rel,emit_relation";
     let group = "emit_leaf_group,emit_leaf_front,emit_leaf_tail";
     let all = [
         ("group", "emit_leaf_group", "", "emit_leaf_front,emit_leaf_tail", None),
         ("mid", mid, "emit_weight_at", group, None),
         ("midloop", mid, "emit_weight_at", group, Some(64)),
+        ("cut", cut, "emit_weight_at", group, None),
         ("every", "*", "", "", None),
     ];
     let want = std::env::var("J2_DESIGNS").unwrap_or("group,mid,midloop".into());
