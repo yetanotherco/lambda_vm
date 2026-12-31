@@ -871,9 +871,17 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
     const CASE: &str = "TAMPER_MISFIT";
     let path = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
     let read = |name: &str| std::fs::read(path(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    // `TAMPER_LOW`: level 1 in batches (`VerifyMemory::Low`).
+    // `TAMPER_LOW`: level 1 in batches (`VerifyMemory::Low`). What a walk whose named group fails has walked
+    // by then depends on the file and on the threads, and two expectations below are of one of each: the
+    // one-card proof of mainnet block 25475471 made under the release's words, on one thread. Its ten K / C
+    // groups (0 to 9) pass `low`'s limit on their own, and its four groups with stamped pieces come after.
+    const LOW_IS_OF: &str = "under TAMPER_LOW this is expected of the one-card proof of block 25475471 \
+                             on one thread (RAYON_NUM_THREADS=1), and of no other file or thread count";
     let memory = match std::env::var_os("TAMPER_LOW") {
-        Some(_) => super::verifier_key::VerifyMemory::Low,
+        Some(_) => {
+            assert_eq!(rayon::current_num_threads(), 1, "threads: {LOW_IS_OF}");
+            super::verifier_key::VerifyMemory::Low
+        }
         None => Default::default(),
     };
     let key = VerifierKey::from_bytes(&read("TAMPER_KEY")).expect("the verifier key");
@@ -924,7 +932,7 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
     let walks = || std::mem::take(&mut *super::designb_host::verify::WALKS.lock().unwrap());
     walks();
     let (verdict, passes, named) = run(&parts);
-    // In batches: several, in either pass (run it on one thread).
+    // In batches: several, in either pass.
     let made: Vec<usize> = walks().iter().map(|w| w[0]).collect();
     let batches = memory == super::verifier_key::VerifyMemory::Low;
     assert!(
@@ -943,12 +951,17 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
         println!("MISFIT {what}, a named group fails: {verdict:?}, {still} groups named");
         assert!(verdict.is_err_and(|e| e.contains("failed by a test")));
         assert!(!FAIL_A_NAMED_GROUP.load(SeqCst), "{what}: a group failed");
-        assert_eq!((passes, still), (0, named), "{what}");
+        let of = if batches { LOW_IS_OF } else { "in one pass" };
+        assert_eq!(
+            (passes, still),
+            (0, named),
+            "{what}: passes, groups named: {of}"
+        );
         // Announced when the walk had taken something by key. One that stops at `low`'s limit has not come to
         // the groups with stamped pieces: with no K / C record that fits, it had taken nothing.
         let took = !batches || what == "every stamped run";
         let more = crate::refused_after_records() - announced;
-        assert_eq!(more, usize::from(took), "{what}");
+        assert_eq!(more, usize::from(took), "{what}: refusals announced: {of}");
     }
     // A changed point: the last proof is then read against another digest.
     let changed = changed_point(&parts, 0).file;

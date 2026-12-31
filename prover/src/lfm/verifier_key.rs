@@ -80,8 +80,10 @@ pub enum VerifyMemory {
     /// A statement larger than any block we have met is derived in batches, twice; every other in one pass.
     #[default]
     Auto,
-    /// In batches from about a million leaves on: the least memory on a few threads, in up to twice the
-    /// time. With many threads their own buffers count for more.
+    /// In batches from about a million leaves on: the least memory on a few threads. Measured at one
+    /// thread, with no recorded files, on real proofs of 8.5, 11.8 and 20.0 million leaves: 1.9 times the
+    /// time of one pass, in 0.73 to 0.84 GB for 1.9 to 4.0. With many threads their own buffers count for
+    /// more.
     Low,
     /// Every statement in one pass: the least time, and memory that grows with the statement.
     OnePass,

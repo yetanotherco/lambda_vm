@@ -2460,6 +2460,19 @@ mod tests {
             ]
             .map(|(f, g)| (f.to_string(), g.to_string()))
         );
+        // Its two arms: a second pass's walk emits every group, any other is the first pass's.
+        let arms = body("walk_of_pass");
+        assert_eq!(arms.matches(" => ").count(), 2);
+        for arm in [
+            concat!(
+                "KcWalk",
+                "::Emitted(..) => walk_emitting_all",
+                "(ctx, ctx.kc, plan, of, workers, st, span),"
+            ),
+            concat!("_ => walk_parts", "(ctx, plan, of, workers, st, span),"),
+        ] {
+            assert_eq!(arms.matches(arm).count(), 1, "{arm}");
+        }
         assert!(
             body("full_emission").contains(concat!("walk_emitting_all", "(ctx, KcWalk::Off, "))
         );

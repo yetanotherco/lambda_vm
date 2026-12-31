@@ -4489,7 +4489,8 @@ pub(super) fn with_second_pass(
                 "a wrong file: a record that does not fit its group is refused before this check",
             _ =>
                 "a wrong file, or a record that does not fit its group; the same command with \
-                 DBV_CROSS=1 holds each record to its group and tells which",
+                 DBV_CROSS=1, and without --memory-mode low, holds each record to its group and \
+                 tells which",
         }
     );
     if second.is_none() {

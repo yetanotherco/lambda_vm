@@ -1613,8 +1613,9 @@ fn walk_schedule(
         .map_err(Clone::clone)?;
     // The walk works on its own copy of what earlier walks kept, and only one that returns gives its
     // additions back: a walk that is refused or unwinds leaves nothing and takes nothing from a walk
-    // beside it. A proof refused after its walk returned does leave them: each was derived and
-    // checked here, and is a function of its leaf's structure alone.
+    // beside it. A whole walk given up at the limit is no refusal: the batches go on with its copy, and
+    // what it derived is kept with theirs once they return. A proof refused after its walk returned
+    // leaves them too. Each was derived and checked here, and is a function of its leaf's structure alone.
     let mine = lock_kept(&state.kept).caches();
     let walked = walk_on(state, (&mine.rom, &mine.dmap), t_state, plan, of, key, pin)?;
     lock_kept(&state.kept).merge(&key.rom, mine);
