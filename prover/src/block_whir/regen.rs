@@ -479,6 +479,21 @@ const BLAKE2B_ONCE: u64 = 2505;
 /// a BN254 table. Only a kind's further tables are charged.
 const FIRST_HELD: [&str; 4] = ["BN254", "ECREC_W", "JUMPDEST", "KECCAK_W"];
 
+/// [`TABLE_COSTS`]' line of a kind in the ordinary packing. Level 1's cost follows the
+/// groups: a slot group takes one table of these kinds, so there each brings most of a
+/// group, and an ordinary group takes tens of them. Read on two blocks of SHA-256 calls
+/// of 1 KiB, 1,474 and 1,556 of these tables in 56 groups. Level 1 walks their groups in
+/// 15.1 k instructions a table; 17 k holds it with no help from the other kinds' lines.
+/// The held columns (13.6 to 13.8 MiB) and the finish (3.3 to 4.6 MiB) are what the other
+/// kinds' lines leave of the readings: read them again when those lines change. A BSWAP64
+/// table took at most 10 k instructions on a block of 60 M gas of PUSH32, which has 144 of
+/// them: an ordinary group takes 102. The other kinds keep their line, a slot group's.
+const ORDINARY_COSTS: [(&str, u64, u64, u64); 3] = [
+    ("SHA256_ROUND", 14, 17, 5),
+    ("SHA256_SCHEDULE", 14, 17, 5),
+    ("BSWAP64", 31, 12, 18),
+];
+
 /// The cost of a kind no run measured, or without a line in [`TABLE_COSTS`]
 /// (the tests refuse one): the most a measured call kind takes of each.
 const UNPRICED: (u64, u64, u64) = (189, 357, 195);
@@ -500,11 +515,14 @@ impl TableCost {
         self.held > 0 && self.level1 > 0 && self.finish > 0
     }
 
-    /// The cost of the `tables` tables of `kind`, all it has.
-    fn add(&mut self, kind: &str, tables: u64) {
+    /// The cost of the `tables` tables of `kind`, all it has, in a run packed the
+    /// `ordinary` way or in slot groups.
+    fn add(&mut self, kind: &str, tables: u64, ordinary: bool) {
         let tables = tables.saturating_sub(u64::from(FIRST_HELD.contains(&kind)));
-        let (held, level1, finish) = TABLE_COSTS
+        let (held, level1, finish) = ORDINARY_COSTS
             .iter()
+            .filter(|_| ordinary)
+            .chain(&TABLE_COSTS)
             .find(|cost| cost.0 == kind)
             .map_or(UNPRICED, |cost| (cost.1, cost.2, cost.3));
         self.held = self.held.saturating_add(tables.saturating_mul(held));
@@ -516,8 +534,8 @@ impl TableCost {
     }
 
     /// The cost of every table `header` states, but the once-a-block ones,
-    /// which [`tables_hold`]'s constants hold.
-    fn of(header: &RestHeader) -> Self {
+    /// which [`tables_hold`]'s constants hold. `ordinary`: how the run is packed.
+    fn of(header: &RestHeader, ordinary: bool) -> Self {
         let crate::TableCounts {
             cpu,
             lt,
@@ -561,17 +579,17 @@ impl TableCost {
             ("COPY_W", copy),
             ("ECREC_W", ecrec),
         ] {
-            cost.add(kind, tables as u64);
+            cost.add(kind, tables as u64, ordinary);
         }
         for (kind, tables) in super::WORD_TABLES.iter().zip(header.word_counts) {
-            cost.add(kind, tables as u64);
+            cost.add(kind, tables as u64, ordinary);
         }
         for &[id, tables] in &header.call_counts {
             // The constant tables are in the constants.
             match crate::call_tables::CallTable::from_id(id) {
                 Some(CallTable::Sha256K | CallTable::JumpdestStep) => {}
-                Some(kind) => cost.add(kind.name(), tables),
-                None => cost.add("", tables),
+                Some(kind) => cost.add(kind.name(), tables, ordinary),
+                None => cost.add("", tables, ordinary),
             }
         }
         let pages = header.page_configs.len() as u64;
@@ -591,13 +609,27 @@ impl Workload {
         }
     }
 
-    /// The counts of a finish's `header`, over a run of `cycles`.
-    pub(super) fn of(cycles: u64, header: &RestHeader) -> Self {
+    /// The counts of a finish's `header`, over a run of `cycles` packed as `packing`
+    /// says. A run whose call tables leave the slot plan is costed as packed the ordinary
+    /// way ([`super::slot_plan::leaves_slots`], which the packer asks too).
+    pub(super) fn of(cycles: u64, header: &RestHeader, packing: super::SlotPacking) -> Self {
+        let ordinary = super::ROUTE2_SLOT_GROUPS
+            && (packing == super::SlotPacking::Ordinary || calls_leave_slots(&header.call_counts));
         Self {
             cycles,
-            tables: TableCost::of(header),
+            tables: TableCost::of(header, ordinary),
         }
     }
+}
+
+/// [`super::slot_plan::leaves_slots`] of a header's call tables, `[id, tables]` a kind in AIR
+/// order.
+fn calls_leave_slots(calls: &[[u64; 2]]) -> bool {
+    let calls = calls.iter().filter_map(|&[id, tables]| {
+        let kind = CallTable::from_id(id)?;
+        Some((kind.name(), usize::try_from(tables).ok()?))
+    });
+    super::slot_plan::leaves_slots(calls)
 }
 
 /// What the walk's forecast keeps above its fit.
@@ -1512,7 +1544,7 @@ fn cost_of(tables: &str, pages: u64) -> TableCost {
     let mut cost = TableCost::default();
     for table in tables.split(", ") {
         let (kind, tables) = table.split_once(' ').expect("a kind and its count");
-        cost.add(kind, tables.parse().expect("a count"));
+        cost.add(kind, tables.parse().expect("a count"), false);
     }
     cost.finish += pages * PAGE_FINISH;
     cost
@@ -1886,6 +1918,245 @@ fn a_padded_level_1_is_held_to_the_hosts_memory() {
     assert!(why.contains("past the host's memory, 175.00 GiB"), "{why}");
 }
 
+/// The header of a finish that makes `tables` and `pages` page tables.
+#[cfg(test)]
+fn header_of(tables: &str, pages: usize) -> RestHeader {
+    use crate::tables::page::PageConfig;
+    let count = |kind: &str| {
+        tables.split(", ").find_map(|table| {
+            let (name, count) = table.split_once(' ').expect("a kind and its count");
+            (name == kind).then(|| count.parse::<usize>().expect("a count"))
+        })
+    };
+    let of = |kind| count(kind).unwrap_or(0);
+    let page = PageConfig {
+        page_base: 0,
+        init_values: None,
+        is_private_input: false,
+    };
+    RestHeader {
+        table_counts: crate::TableCounts {
+            cpu: of("CPU"),
+            lt: of("LT"),
+            memw: 0,
+            memw_aligned: 0,
+            load: 0,
+            mul: of("MUL"),
+            dvrm: of("DVRM"),
+            shift: of("SHIFT"),
+            branch: of("BRANCH"),
+            memw_register: of("MEMW_R"),
+            eq: of("EQ"),
+            bytewise: of("BYTEWISE"),
+            store: 0,
+            cpu32: of("CPU32"),
+            keccak: of("KECCAK_W"),
+            keccak_rnd: of("KECCAK_RND"),
+            ecsm: 0,
+            ecdas: of("ECDAS"),
+            hint: 0,
+            copy: of("COPY_W"),
+            blake3: 0,
+            is_wh: 0,
+            ecrec: of("ECREC_W"),
+        },
+        page_configs: vec![page; pages],
+        public_output_bytes: Vec::new(),
+        cpu_heights: Vec::new(),
+        bitwise_last: true,
+        bitwise_from_tables: true,
+        keccak_rnd_first: true,
+        pages_first: true,
+        #[cfg(feature = "parallel")]
+        dense_page_tables: Vec::new(),
+        #[cfg(feature = "parallel")]
+        decode_rows: 1 << 21,
+        word_counts: super::WORD_TABLES.map(of),
+        call_counts: CallTable::ALL
+            .into_iter()
+            .filter_map(|kind| Some([kind.id(), count(kind.name())? as u64]))
+            .collect(),
+        page_run_log2: 0,
+    }
+}
+
+/// ★ A header is forecast on the packing its run is proved in. Blocks of SHA-256 calls whose
+/// call tables leave the slot plan are packed the ordinary way: each is admitted on the
+/// smallest host that holds its forecast, where a slot plan's price refused it.
+#[test]
+fn a_header_is_forecast_on_the_packing_its_run_is_proved_in() {
+    use super::SlotPacking::{Ordinary, Plan};
+    let gib = 1u64 << 30;
+    let forecast = |cycles, tables, pages, packing, pool: u64| {
+        let header = header_of(tables, pages);
+        let work = Workload::of(cycles, &header, packing);
+        tables_hold(work, pool * gib, pool * gib) as f64 / GIB
+    };
+    for (name, cycles, tables, pages, limit, peak) in [
+        (
+            "1 KiB, uncachable",
+            160_432_128,
+            "BRANCH 6, BSWAP64 1, BYTEWISE 7, COPY_W 3, CPU 77, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 5, MEMW_R 3, MEMW_W 13, MEM_LOAD2W 1, MEM_LOAD8 14, MEM_LOADW 3, MEM_STORE2W 2, MEM_STORE8 11, MEM_STOREW 2, MUL 1, SHA256 14, SHA256_ROUND 842, SHA256_SCHEDULE 632, SHIFT 5",
+            63,
+            83,
+            60.0,
+        ),
+        (
+            "1 KiB, fixed size",
+            144_703_488,
+            "BRANCH 6, BSWAP64 1, BYTEWISE 6, COPY_W 3, CPU 69, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 5, MEMW_R 3, MEMW_W 13, MEM_LOAD2W 1, MEM_LOAD8 14, MEM_LOADW 2, MEM_STORE2W 2, MEM_STORE8 10, MEM_STOREW 2, MUL 1, SHA256 14, SHA256_ROUND 889, SHA256_SCHEDULE 667, SHIFT 4",
+            64,
+            83,
+            62.3,
+        ),
+        (
+            "4 KiB, 60 M gas",
+            74_448_896,
+            "BRANCH 4, BSWAP64 1, BYTEWISE 3, COPY_W 1, CPU 36, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 3, MEMW_W 14, MEM_LOAD2W 1, MEM_LOAD8 7, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 4, MEM_STOREW 1, MUL 1, SHA256 17, SHA256_ROUND 1088, SHA256_SCHEDULE 816, SHIFT 2",
+            65,
+            84,
+            65.3,
+        ),
+        (
+            "the longest input",
+            36_700_160,
+            "BRANCH 3, BSWAP64 1, BYTEWISE 2, COPY_W 1, CPU 18, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 4, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 2, MEMW_R 3, MEMW_W 15, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 1, MEM_STOREW 1, MUL 1, SHA256 19, SHA256_ROUND 1209, SHA256_SCHEDULE 907, SHIFT 1",
+            64,
+            86,
+            66.3,
+        ),
+        (
+            "4 KiB, 31.5 M gas",
+            39_845_888,
+            "BRANCH 2, BSWAP64 1, BYTEWISE 2, COPY_W 1, CPU 19, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 3, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 2, MEMW_R 2, MEMW_W 8, MEM_LOAD2W 1, MEM_LOAD8 4, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 2, MEM_STOREW 1, MUL 1, SHA256 9, SHA256_ROUND 571, SHA256_SCHEDULE 429, SHIFT 1",
+            65,
+            55,
+            35.9,
+        ),
+        (
+            "256 bytes, uncachable",
+            278_921_216,
+            "BRANCH 9, BSWAP64 2, BYTEWISE 11, COPY_W 5, CPU 133, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 8, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 9, MEMW_R 3, MEMW_W 11, MEM_LOAD2W 2, MEM_LOAD8 25, MEM_LOADW 5, MEM_STORE2W 3, MEM_STORE8 20, MEM_STOREW 3, MUL 1, SHA256 8, SHA256_ROUND 485, SHA256_SCHEDULE 364, SHIFT 9",
+            61,
+            80,
+            56.2,
+        ),
+    ] {
+        let now = forecast(cycles, tables, pages, Plan, limit / 4);
+        assert_eq!(
+            now,
+            forecast(cycles, tables, pages, Ordinary, limit / 4),
+            "{name}"
+        );
+        assert!(
+            now <= (limit - 10) as f64,
+            "{name}: a host of {limit} GiB admits it"
+        );
+        let over = now - peak;
+        assert!(
+            (2.0..14.0).contains(&over),
+            "{name}: {over:.1} over the peak"
+        );
+        let slots = tables_hold(
+            Workload {
+                cycles,
+                tables: cost_of(tables, pages as u64),
+            },
+            20 * gib,
+            20 * gib,
+        );
+        assert!(slots > 220 * gib, "{name}: in slot groups");
+    }
+}
+
+/// ★ The packer and the forecast take the same packing, on both sides of the threshold: a run of
+/// 127 or 128 groups by the replay stays in the slot plan, one of 129 leaves it. The packer reads
+/// its tables' AIRs, the forecast the header.
+#[test]
+fn the_packer_and_the_forecast_leave_the_slot_plan_together() {
+    use super::SlotPacking::{Ordinary, Plan};
+    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
+    let program = Elf::load(&elf).expect("the ELF loads");
+    for (rounds, schedules, leaves) in [(70, 57, false), (70, 58, false), (70, 59, true)] {
+        let tables = format!(
+            "CPU 7, KECCAK_RND 20, LT 2, MUL 9, DVRM 9, ECDAS 2, SHA256 1, SHA256_ROUND {rounds}, SHA256_SCHEDULE {schedules}, SHA256_K 1"
+        );
+        let header = header_of(&tables, 60);
+        let airs = crate::test_utils::word_airs(
+            &program,
+            &stark::proof::options::ProofOptions::default_test_options(),
+            &header.table_counts,
+            vec![4; header.table_counts.cpu],
+            &[],
+            header.word_counts,
+            &[],
+            &header.call_counts,
+        );
+        let names = airs.air_refs();
+        let names = names.iter().map(|air| air.name());
+        assert_eq!(
+            super::slot_plan::names_leave_slots(names),
+            leaves,
+            "{tables}"
+        );
+        let level1 = |packing| Workload::of(1 << 26, &header, packing).tables.level1;
+        let slots = cost_of(&tables.replace(", SHA256_K 1", ""), 60).level1;
+        assert!(level1(Ordinary) < slots);
+        assert_eq!(
+            level1(Plan),
+            if leaves { level1(Ordinary) } else { slots },
+            "{tables}"
+        );
+    }
+}
+
+/// ★ The replay of the group count rests on one property: a run's call tables reach the
+/// packer kind by kind, in the order the header states them. They come in AIR order, and
+/// here is that order, as the finish hands it on with KECCAK_RND first and BITWISE last.
+#[test]
+fn call_tables_reach_the_packer_kind_by_kind() {
+    use crate::tables::trace_builder::hand_on_order_first;
+    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
+    let program = Elf::load(&elf).expect("the ELF loads");
+    let tables = "CPU 2, KECCAK_RND 3, KECCAK_W 1, LT 2, MUL 1, ECDAS 2, ECREC_W 1, SHA256 2, SHA256_ROUND 5, SHA256_SCHEDULE 4, SHA256_K 1, ARITH256 2, BLAKE2B 1, BLAKE2B_ROUND 3";
+    let header = header_of(tables, 0);
+    let airs = crate::test_utils::word_airs(
+        &program,
+        &stark::proof::options::ProofOptions::default_test_options(),
+        &header.table_counts,
+        vec![4; header.table_counts.cpu],
+        &[],
+        header.word_counts,
+        &[],
+        &header.call_counts,
+    );
+    let kinds: Vec<String> = airs
+        .air_refs()
+        .iter()
+        .map(|air| super::slot_plan::kind_of(air.name()))
+        .collect();
+    let keccak: Vec<usize> = (0..kinds.len())
+        .filter(|&at| kinds[at] == "KECCAK_RND")
+        .collect();
+    let calls: Vec<(String, u64)> = header
+        .call_counts
+        .iter()
+        .map(|&[id, tables]| (CallTable::from_id(id).expect("known").name().into(), tables))
+        .collect();
+    let mut came: Vec<(String, u64)> = Vec::new();
+    for at in hand_on_order_first(kinds.len(), &keccak, Some(0)) {
+        let kind = &kinds[at];
+        if !calls.iter().any(|(name, _)| name == kind) {
+            continue;
+        }
+        match came.last_mut() {
+            Some((last, tables)) if last == kind => *tables += 1,
+            _ => came.push((kind.clone(), 1)),
+        }
+    }
+    assert_eq!(came, calls);
+}
+
 /// ★ What BLAKE2b takes beyond its tables is charged once a block: a block of many
 /// short calls, which fill several tables, pays for the further ones their own cost.
 #[test]
@@ -1910,7 +2181,7 @@ fn more_tables_never_forecast_less() {
             let mut last = (16 * gib).saturating_add(cycles * 74);
             for tables in [2, 40, 400] {
                 let mut work = Workload::cycles(cycles);
-                work.tables.add(kind, tables);
+                work.tables.add(kind, tables, false);
                 assert!(plan(work, 0) >= last, "{kind} {tables}");
                 let kept = if cycles == 1 << 20 { 501 } else { 503 };
                 assert!(plan(work, 500 * gib) >= kept * gib, "{kind} {tables}");
@@ -1972,7 +2243,7 @@ fn every_table_kind_has_a_cost() {
         );
     }
     let mut unknown = TableCost::default();
-    unknown.add("a kind of no list", 1);
+    unknown.add("a kind of no list", 1, false);
     assert_eq!((unknown.held, unknown.level1, unknown.finish), UNPRICED);
 }
 

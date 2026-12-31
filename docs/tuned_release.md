@@ -328,6 +328,30 @@ added. What a miss does:
 | A body the ROM lacks | Nothing is refused: the verifier derives it itself, and prints how many it took (`DBV LOCAL BODIES`). With 3 missing, no time difference was measured; with 35, about 6 ms on a first verify at 1 thread. The release gate fails on one | Add a statement that has it for the next release |
 | A macro record or a recorded piece | Nothing is refused: that part is derived in full, and the verify is slower | Record more blocks |
 
+**A record or piece that is held but does not fit its group** is another matter: the verifier takes both by
+their key alone. No block is known that does this: 2,071 blocks that no record was made from had none. One is a
+fault of the release, so report it. The verifier says so where it can tell, with a line `DBV REPLAY MISFIT` that
+names the group, both keys and what differed, and the commands print the count (`prover::replay_misfits()`).
+
+| What does not fit | A valid proof is |
+|---|---|
+| A K / C record of another structure than its macro record, or whose recipes do not give its lanes | Accepted: the group's own capture is used |
+| A piece whose stamped run fails | Accepted: the group is derived in full |
+| Any other that is not in the next row, a changed count of rows included | Accepted by a second pass: the last proof's layer relation fails, and the file is checked once more with every group derived in full |
+| One that changes the number or the heights of level 1's points, or the shape of the last level; that breaks a memory premise, an item or the evaluation; or that makes the check panic | **Refused**, with a line `DBV BY KEY` that says how many records were taken by key. `DBV_CROSS=1` before the same command names the group |
+| Any piece, at the prover | **Not proved:** the prover holds every piece to its template and hands out no proof that differs (`the prover's check beside its proof`) |
+
+How many rows a misfit can add or lose before it is refused depends on the chip and the block. Under the VM's own tier
+file, over 203 mainnet blocks, the chip nearest its edge had room for 37,000 rows more in the median, 0.4 % of level 1.
+In the tightest block it was 490 rows more, or 62 fewer.
+
+`DBV_CROSS=1` derives every group in full beside the ordinary walk and holds both, so it needs much more memory:
+10 GB for the two-card file of an ordinary block, and up to 30 GB for the heaviest of 2,200 blocks (at 6 threads).
+
+A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof can
+get one too, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
+The full check and the release gate have no second pass and refuse every record that does not fit.
+
 ## The ROM and macro library that programs share
 
 The generic path's `--rom` and `--macros` files are made by steps 3 and 4 and then gated with two guests or
@@ -361,12 +385,20 @@ the second is for.
   Ethereum guest is far below it.
 - One card only in this version. The range tier file and design W's list for two cards: **not run**.
 - The security accounting ([SOUNDNESS.md](../prover/src/lfm/SOUNDNESS.md), section 7) sums the errors of a whole proof. Every opening chain targets 128 bits and has the same size and query counts under every tier entry; what grows with the proof is the number of chains, M. With proven bounds only the sum is about 129.3 - log2 M bits (DKT26 Theorem 4.4), or 122.4 - log2 M under BCHKS25 Theorem 4.6 as printed. The largest of 2,224 mainnet blocks planned under these files has 130 chains: 122.3 bits (115.4). For statements our prover makes, a proof under the largest entry has up to 1,367 chains: 118.9 bits (112.0). The format allows more. No proof has been made above a level 1 of about 306 million rows (about 980 chains: 119.4 bits, 112.5).
-- **Today's prover refuses long SHA-256 runs before it proves.** One of 160 million cycles (inputs of 1,024 bytes) passes the
-  cap of 1,024 groups as planned first, and the prove packs it again into 56 or 58 groups, which the tier file covers. But the
-  prover's memory forecast prices each table by its kind, whatever the packing, and comes to 341.6 GiB, so no host of less
-  than about 350 GiB takes it, until the forecast is corrected (#1142). The runs are provable and verifiable under the VM's
-  tier file: an earlier build of the prover, without that forecast (`5c105eca7`), proved two of them on one card in 40.4 and
-  50.6 s, with 65.0 and 77.3 GiB of memory, and a verifier with these files (`de06dffaa`) took both proofs.
+- **Blocks with very many call tables are packed another way.** The slot plan has one place in a group for each of the two large
+  SHA-256 table kinds, and one for BSWAP64, which PUSH opcodes fill. A block full of either would get about one such table a
+  group, and level 1 grows with the groups. A block whose call tables ask for more than 128 slot groups is packed the ordinary way
+  instead, from its table counts alone: it has the same packing on every machine. BLAKE2b's round tables do not count, since two
+  fill a group either way. No mainnet block we have read comes near: the highest of 2,224 has 18. A block switches from about 4
+  million gas of 4 KiB hashes on, or 52 million of PUSH.
+  - The verifier derives such a block's part of level 1 itself: on one thread about 2 to 3 s for SHA-256 blocks and 4 s for PUSH.
+  - Its memory follows the number of its tables. SHA-256 blocks of 60 million gas, with inputs of 0 bytes to the longest, peak at
+    51 to 66 GiB and are admitted from hosts of 78 to 86. With 31.5 million gas of 4 KiB hashes a block peaks at 36 and needs a
+    host of 55. In slot groups (1,012 of them) it did not fit a host of 120: a prove was stopped at 117 GiB. 60 million gas of
+    PUSH32 peak at 72 GiB, and at 94 in slot groups.
+  - What a packing of its own could still gain: SHA-256 groups in the slot plan, as CPU and KECCAK_RND have, about 31 groups by
+    estimate, would keep the prepared shapes and so the fast verify. It changes the slot list, and with it the format, the key
+    version and the recorded release files, so it belongs with the next change of format.
 - The rows a block is padded up to its tier entry are known only once level 1's program exists, so the memory forecast made
   before the tables are built does not hold them. The prover forecasts level 1 again there, with its padding, and prints it. It
   refuses the block only if that forecast, without its margin, passes the host's memory, not the target 10 GiB under it. So a
