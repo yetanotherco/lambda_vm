@@ -658,16 +658,19 @@ const LEVEL1_ROW: u64 = 598;
 /// Resident bytes charged for a row that pads level 1 up to an entry of a release's tier
 /// file. Four blocks proved with and without 5.0 to 10.2 M such rows, two runs each, peaked
 /// 0 to 1.2 GiB higher with them: 245 bytes a row at most, by the means. What takes it is
-/// not known: that block uploaded less with the padding than without. It is not read for
-/// more rows, and entries pad some blocks by 30 to 270 M.
+/// not known: that block uploaded less with the padding than without. Two blocks padded by
+/// 31 and 59 M rows peaked 24 GiB or more under the forecast made with it.
 const PADDING_ROW: u64 = 245;
 
 /// The memory plan's word on level 1, for the prove it priced last.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Level1Plan {
-    /// [`beside_level1`].
+    /// [`beside_level1`], with its margin.
     beside: u64,
+    margin: u64,
     target: u64,
+    /// The host's memory: what the block must not pass ([`super::memory_limit_of`]).
+    limit: u64,
 }
 
 /// `None` where no plan prices the block from its tables: two cards and ranges.
@@ -678,9 +681,15 @@ pub(super) fn plan_level1(plan: Option<Level1Plan>) {
     *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = plan;
 }
 
-/// The prover's check of a padded level 1 before it runs: of `rows` of its own and `padding`
-/// up to the tier it is proved at. The entry of a tier file is chosen from level 1's rows,
-/// which the header does not state, so the forecast made there holds no padding.
+/// The prover's second forecast, of a padded level 1 before it runs: of `rows` of its own and
+/// `padding` up to the tier it is proved at. The entry of a tier file is chosen from level 1's
+/// rows, which the header does not state, so the forecast made there holds no padding.
+///
+/// It refuses only a block whose forecast, its margin left out, passes the host's memory, not
+/// its target. The header charges level 1 too little on some blocks and the rest too much, and
+/// the two cancel in its forecast. This one corrects the first alone: 60 M gas of PUSH32 is
+/// forecast here at 120 GiB and peaks at 94. Until the header's costs are fitted again, it is a
+/// backstop for the host, and past the target it says so and lets the block be proved.
 pub(crate) fn admit_level1(rows: u64, padding: u64) -> Result<(), String> {
     let plan = *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner());
     admit_under(plan, rows, padding)
@@ -695,10 +704,18 @@ fn admit_under(plan: Option<Level1Plan>, rows: u64, padding: u64) -> Result<(), 
 }
 
 impl Level1Plan {
-    pub(super) fn new(work: Workload, mapped_pool: u64, locked_pool: u64, target: u64) -> Self {
+    pub(super) fn new(
+        work: Workload,
+        mapped_pool: u64,
+        locked_pool: u64,
+        target: u64,
+        limit: u64,
+    ) -> Self {
         Self {
             beside: beside_level1(work, mapped_pool, locked_pool),
+            margin: TABLES_MARGIN.min(grown(work)),
             target,
+            limit,
         }
     }
 
@@ -708,23 +725,33 @@ impl Level1Plan {
             .saturating_add(padding.saturating_mul(PADDING_ROW))
     }
 
+    /// The line this prints for a forecast of `hold`.
+    fn line(self, rows: u64, padding: u64, hold: u64) -> String {
+        let g = |bytes: u64| bytes as f64 / GIB;
+        format!(
+            "BLOCK MEMORY PLAN: level 1 of {rows} rows padded by {padding} · forecast {:.2} GiB, \
+             {:.2} without its margin · target {:.2} GiB{} · limit {:.2} GiB",
+            g(hold),
+            g(hold.saturating_sub(self.margin)),
+            g(self.target),
+            if hold > self.target { ", passed" } else { "" },
+            g(self.limit),
+        )
+    }
+
     fn admit(self, rows: u64, padding: u64) -> Result<(), String> {
         let hold = self.hold(rows, padding);
-        let g = |bytes: u64| bytes as f64 / GIB;
-        eprintln!(
-            "BLOCK MEMORY PLAN: level 1 of {rows} rows padded by {padding} · forecast {:.2} GiB · \
-             target {:.2} GiB",
-            g(hold),
-            g(self.target),
-        );
-        if hold <= self.target {
+        eprintln!("{}", self.line(rows, padding, hold));
+        let least = hold.saturating_sub(self.margin);
+        if least <= self.limit {
             return Ok(());
         }
+        let g = |bytes: u64| bytes as f64 / GIB;
         Err(format!(
-            "the block's memory forecast, {:.2} GiB with level 1's {rows} rows padded by {padding}, \
-             is past the host's target, {:.2} GiB: refused",
-            g(hold),
-            g(self.target),
+            "the block's memory forecast, {:.2} GiB without its margin, with level 1's {rows} rows \
+             padded by {padding}, is past the host's memory, {:.2} GiB: refused",
+            g(least),
+            g(self.limit),
         ))
     }
 }
@@ -1714,48 +1741,74 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
     }
 }
 
-/// ★ The second check refuses by name on the exact byte, and only a padded level 1 of a
-/// prove the plan prices: without canonical tiers nothing pads it, and two cards have no plan.
+/// ★ The second check refuses by name on the exact byte: a forecast that passes the host's
+/// memory with its margin left out. Between the target and there it says that the target is
+/// passed, and the block goes on. It is only for a padded level 1 of a prove the plan prices:
+/// without canonical tiers nothing pads it, and two cards have no plan.
 #[test]
-fn only_a_padded_level_1_past_the_target_is_refused() {
+fn only_a_padded_level_1_past_the_hosts_memory_is_refused() {
     let gib = 1u64 << 30;
     let (rows, padding) = (50_000_000, 10_000_000);
     let takes = rows * LEVEL1_ROW + padding * PADDING_ROW;
-    let plan = |room| {
-        Some(Level1Plan {
-            beside: 20 * gib,
-            target: 20 * gib + room,
-        })
+    let of = |limit| Level1Plan {
+        beside: 20 * gib,
+        margin: 3 * gib,
+        target: limit - 10 * gib,
+        limit,
     };
-    assert!(admit_under(plan(takes), rows, padding).is_ok());
-    let why = admit_under(plan(takes - 1), rows, padding).unwrap_err();
+    let least = 17 * gib + takes;
+    assert!(admit_under(Some(of(least)), rows, padding).is_ok());
+    let why = admit_under(Some(of(least - 1)), rows, padding).unwrap_err();
     for part in [
         "the block's memory forecast",
+        "without its margin",
         "50000000 rows padded by 10000000",
+        "past the host's memory",
         ": refused",
     ] {
         assert!(why.contains(part), "{why}");
     }
-    assert!(admit_under(plan(0), rows, 0).is_ok(), "no padding");
+    let hold = 20 * gib + takes;
+    for (target, passed) in [(hold, false), (hold - 1, true)] {
+        let plan = of(target + 10 * gib);
+        assert!(plan.admit(rows, padding).is_ok());
+        let line = plan.line(rows, padding, plan.hold(rows, padding));
+        assert_eq!(line.contains("GiB, passed"), passed, "{line}");
+    }
+    assert!(
+        admit_under(Some(of(10 * gib)), rows, 0).is_ok(),
+        "no padding"
+    );
     assert!(admit_under(None, u64::MAX, u64::MAX).is_ok(), "no plan");
     // As a prove sets it, and as the next one clears it.
-    plan_level1(plan(0));
+    plan_level1(Some(of(least - 1)));
     assert!(admit_level1(rows, padding).is_err());
     plan_level1(None);
     assert!(admit_level1(rows, padding).is_ok());
+    // The reserve that the target leaves, and no more than the host has.
+    assert!(super::memory_limit_of(110 * gib) <= 120 * gib);
 }
 
-/// ★ A level 1 padded to an entry of a release's tier file is held to the target with its
-/// padding: four blocks padded by 9 to 19 M rows, each on the smallest host that admits it
-/// and refused on one a GiB smaller, where its header alone would pass. The second peaked
-/// over its header's forecast.
+/// ★ The second check refuses no block that its header admits and the host holds: six blocks
+/// padded by 9 to 32 M rows, four on the smallest host whose header admits them and two on
+/// one of 120 GiB. Its forecast is over every peak. One whose header prices level 1 far too
+/// low is refused where its header admits it.
 #[test]
-fn a_padded_level_1_is_held_to_the_target() {
+fn a_padded_level_1_is_held_to_the_hosts_memory() {
     let gib = 1u64 << 30;
     let cost = |held, level1, finish| TableCost {
         held,
         level1,
         finish,
+    };
+    let plan = |work, limit: u64| {
+        let pool = (limit / 4).min(30) * gib;
+        let (target, limit) = ((limit - 10) * gib, limit * gib);
+        assert!(
+            tables_hold(work, pool, pool) <= target,
+            "its header admits it"
+        );
+        Level1Plan::new(work, pool, pool, target, limit)
     };
     // Their headers' tables, as the plan's line gives them, level 1's rows and their
     // padding, and the process's high-water mark in GiB.
@@ -1764,60 +1817,73 @@ fn a_padded_level_1_is_held_to_the_target() {
             "keccak4k + ecrecover + mcopy, 45 M gas",
             23_068_672,
             cost(8659, 41_060, 12_520),
-            62,
+            59,
             50_102_276,
             9_404_416,
-            49.0,
+            47.6,
         ),
         (
             "witness of 5,000 codes",
             16_777_216,
             cost(3730, 55_634, 4270),
-            77,
+            73,
             66_028_548,
             19_315_712,
-            64.2,
+            63.3,
         ),
         (
             "mainnet 26691858",
             321_912_832,
             cost(25_689, 61_431, 7063),
-            89,
+            88,
             73_156_612,
             11_089_920,
-            65.2,
+            65.0,
         ),
         (
             "blsmapfp, 100 M gas",
             351_272_960,
             cost(46_913, 46_371, 25_937),
-            105,
+            99,
             60_792_836,
             17_883_136,
             80.1,
         ),
+        (
+            "push32, 60 M gas",
+            606_076_928,
+            cost(48_711, 59_361, 8975),
+            120,
+            98_664_452,
+            31_511_040,
+            94.4,
+        ),
+        (
+            "keccak of 32 bytes, chained, 60 M gas",
+            369_098_752,
+            cost(29_477, 100_287, 7865),
+            120,
+            123_469_828,
+            17_596_416,
+            100.6,
+        ),
     ] {
-        let work = Workload { cycles, tables };
-        let plan = |limit: u64| {
-            let pool = limit / 4 * gib;
-            let target = (limit - 10) * gib;
-            let header = tables_hold(work, pool, pool) <= target;
-            (Level1Plan::new(work, pool, pool, target), header)
-        };
-        let (here, header) = plan(limit);
-        assert!(header, "{name}: the header admits it");
-        here.admit(rows, padding)
+        let plan = plan(Workload { cycles, tables }, limit);
+        plan.admit(rows, padding)
             .unwrap_or_else(|why| panic!("{name} at {limit}: {why}"));
-        let over = here.hold(rows, padding) as f64 / GIB - peak;
+        let over = plan.hold(rows, padding) as f64 / GIB - peak;
         assert!(
-            (1.5..15.0).contains(&over),
+            (1.0..27.0).contains(&over),
             "{name}: {over:.1} over the peak"
         );
-        let (below, header) = plan(limit - 1);
-        let why = below.admit(rows, padding).unwrap_err();
-        assert!(why.contains("past the host's target"), "{why}");
-        assert!(header, "{name}: its header alone passes there");
     }
+    // 100 M gas of KECCAK over 1 MB, never proved: planned alone.
+    let work = Workload {
+        cycles: 2 << 20,
+        tables: cost(6598, 185_329, 6229),
+    };
+    let why = plan(work, 175).admit(286_390_070, 50_800_846).unwrap_err();
+    assert!(why.contains("past the host's memory, 175.00 GiB"), "{why}");
 }
 
 /// ★ What BLAKE2b takes beyond its tables is charged once a block: a block of many

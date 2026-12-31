@@ -368,8 +368,10 @@ the second is for.
   tier file: an earlier build of the prover, without that forecast (`5c105eca7`), proved two of them on one card in 40.4 and
   50.6 s, with 65.0 and 77.3 GiB of memory, and a verifier with these files (`de06dffaa`) took both proofs.
 - The rows a block is padded up to its tier entry are known only once level 1's program exists, so the memory forecast made
-  before the tables are built does not hold them. The prover forecasts level 1 again there, with its padding, before it runs. A
-  block refused at that point is refused late: the base proof beside it runs to its end first, 16 to 23 s on three blocks.
+  before the tables are built does not hold them. The prover forecasts level 1 again there, with its padding, and prints it. It
+  refuses the block only if that forecast, without its margin, passes the host's memory, not the target 10 GiB under it. So a
+  block padded by many percent can still peak a little above its target: one did, by 0.3 GiB. A block refused at that point is
+  refused late: the base proof beside it runs to its end first, 16 to 23 s on three blocks.
 - A bundle for another program: **not run**. The 160-bit build: **not run**; the VM's tier files are for chains of 128 bits
   with BLAKE3 and the cubic extension, and a build with `security-160`, `blake2b-256` or `ext4` does not take them: it needs
   `--tiers` with entries made in that build.
