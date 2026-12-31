@@ -2011,7 +2011,9 @@ pub fn run_kept() -> Result<(), String> {
         .into_iter()
         .enumerate()
         {
+            let before = sessions();
             let run = prove(kept, arm, f, label)?;
+            say_sessions(label, &before);
             secs[k].push(run.prep + run.phase_a + run.phase_b);
             peaks[k] = peaks[k].max(run.peak);
         }
@@ -2045,6 +2047,31 @@ fn verdict(what: &str, v: Result<(), String>) {
 }
 
 // ----------------------- the covered chips' compiled walks -------------------
+
+type Sessions = std::collections::BTreeMap<(u64, bool), u64>;
+
+fn sessions() -> Sessions {
+    match multilinear::gpu_fused::SESSIONS.lock() {
+        Ok(seen) => seen.clone(),
+        Err(_) => Sessions::new(),
+    }
+}
+
+/// Which zerocheck programs a prove ran compiled and which interpreted.
+fn say_sessions(label: &str, before: &Sessions) {
+    let mut line = [Vec::new(), Vec::new()];
+    for (&(key, compiled), &n) in &sessions() {
+        let n = n - before.get(&(key, compiled)).copied().unwrap_or(0);
+        if n > 0 {
+            line[usize::from(!compiled)].push(format!("{key:016x}x{n}"));
+        }
+    }
+    eprintln!(
+        "J1 SESSIONS {label}: compiled {} | interpreted {}",
+        line[0].join(" "),
+        line[1].join(" ")
+    );
+}
 
 /// Writes the covered forms' zerocheck programs for the chips whose own form
 /// has a compiled walk (`crypto/math-cuda/zc_programs/SELECT`), so that both

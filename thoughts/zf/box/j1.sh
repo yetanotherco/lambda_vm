@@ -30,6 +30,13 @@ build)
   cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1"
   "$0" package; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
   ;;
+again)
+  # A change of the harness alone: the programs of the last `build` stay in the tree.
+  cd "$SRC"; [ "$(grep -c scratch crypto/math-cuda/zc_programs/SELECT)" -eq 4 ] || { echo "VERDICT: NO PROGRAMS"; exit 6; }
+  cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-3.log" 2>&1 || { tail -30 "$LG/build-3.log"; echo "VERDICT: BUILD 3 FAILED"; exit 6; }
+  cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1.new" && mv "$W/bin/cli-j1.new" "$W/bin/cli-j1"
+  "$0" package; echo "VERDICT: BUILT"
+  ;;
 package)
   rm -rf "$W/pkg"; mkdir -p "$W/pkg"
   ( cd "$W/pkg"; "$W/bin/cli-j1" vm-key -o k.key && "$W/bin/cli-j1" program-key k.key "$J1_ELF" --ethrex -o c4.pkg ) > "$LG/package.log" 2>&1 || { tail -5 "$LG/package.log"; echo "VERDICT: PACKAGE FAILED"; exit 6; }

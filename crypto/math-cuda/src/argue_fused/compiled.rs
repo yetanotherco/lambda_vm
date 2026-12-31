@@ -203,6 +203,11 @@ fn walks(be: &'static Backend, index: usize) -> Option<Loaded> {
     .clone()
 }
 
+/// Scratch (J-1): the sessions opened so far by program key and by whether
+/// they run compiled walks.
+pub static SESSIONS: Mutex<std::collections::BTreeMap<(u64, bool), u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 /// A session's compiled walks, from its backend's module.
 pub(super) struct Kernels {
     pub grid_full: Option<CudaFunction>,
@@ -221,8 +226,11 @@ impl Kernels {
             return None;
         }
         let k = key(live.nodes, live.base_consts, live.num_slots);
-        let index = find(programs(), live, k)?;
-        let walks = walks(be, index)?;
+        let found = find(programs(), live, k).and_then(|index| Some((index, walks(be, index)?)));
+        if let Ok(mut seen) = SESSIONS.lock() {
+            *seen.entry((k, found.is_some())).or_insert(0) += 1;
+        }
+        let (index, walks) = found?;
         Some(Self {
             grid_full: walks.grid_full,
             grid_split: walks.grid_split,
