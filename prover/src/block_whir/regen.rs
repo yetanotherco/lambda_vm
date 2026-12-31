@@ -655,9 +655,11 @@ fn beside_level1(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
 /// at least 1.24 rows.
 const LEVEL1_ROW: u64 = 598;
 
-/// Resident bytes a row takes that pads level 1 up to an entry of a release's tier file.
-/// Four blocks proved with and without 5.0 to 10.2 M such rows, two runs each: 0 to 1.2 GiB,
-/// 245 bytes a row at most. It is in the tables' columns alone: no instruction runs in them.
+/// Resident bytes charged for a row that pads level 1 up to an entry of a release's tier
+/// file. Four blocks proved with and without 5.0 to 10.2 M such rows, two runs each, peaked
+/// 0 to 1.2 GiB higher with them: 245 bytes a row at most, by the means. What takes it is
+/// not known: that block uploaded less with the padding than without. It is not read for
+/// more rows, and entries pad some blocks by 30 to 270 M.
 const PADDING_ROW: u64 = 245;
 
 /// The memory plan's word on level 1, for the prove it priced last.
@@ -1736,6 +1738,11 @@ fn only_a_padded_level_1_past_the_target_is_refused() {
     }
     assert!(admit_under(plan(0), rows, 0).is_ok(), "no padding");
     assert!(admit_under(None, u64::MAX, u64::MAX).is_ok(), "no plan");
+    // As a prove sets it, and as the next one clears it.
+    plan_level1(plan(0));
+    assert!(admit_level1(rows, padding).is_err());
+    plan_level1(None);
+    assert!(admit_level1(rows, padding).is_ok());
 }
 
 /// ★ A level 1 padded to an entry of a release's tier file is held to the target with its
