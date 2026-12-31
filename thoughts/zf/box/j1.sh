@@ -37,6 +37,7 @@ package)
 run)
   mode=$2; b=$3; tag=$mode-$b-$(date -u +%H%M%S)
   idle
+  rm -f "$W/out/$b.proof"
   LAMBDA_VM_J1=$mode LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove-program "$W/pkg/c4.pkg" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --time > "$LG/$tag.log" 2>&1 && rc=0 || rc=$?
   grep -a "^G0 LEVEL 1\|^G2 PROVE prep Digested\|^J1 " "$LG/$tag.log" | cut -c1-420 || true
   own=$(grep -ao "^G0 LEVEL 1: .* prove [0-9.]*" "$LG/$tag.log" | grep -o "[0-9.]*$" || echo none)
