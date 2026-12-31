@@ -201,7 +201,7 @@ them for the openings (live regeneration, `LAMBDA_VM_BLOCK_REGEN`) is off in thi
 ### Verify
 
 ```sh
-cli verify <block.proof> <guest.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--verifier-key <KEY>] [--memory auto|low|one-pass] [--time]
+cli verify <block.proof> <guest.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--verifier-key <KEY>] [--memory-mode auto|low|one-pass] [--time]
 ```
 
 In the default design B build the verify also needs the release words (`LAMBDA_DESIGNB_KEY`,
@@ -282,12 +282,13 @@ cli import-release <VM.key> <guest.elf> --verifier-key <KEY> --compression 1|2|3
                 [--prover-key <KEY> --prover-bundle <FILE>]
 cli prove-program <PACKAGE> [--input <FILE>] -o <PROOF> [--output-file <FILE>] [--time]
 cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only]
-                [--chain-config-hash <HEX>] [--memory auto|low|one-pass] [--time]
+                [--chain-config-hash <HEX>] [--memory-mode auto|low|one-pass] [--time]
 ```
 
-`--memory` chooses memory against time for a heavy statement; the verdict is the same. `auto` takes one pass
+`--memory-mode` chooses memory against time for a heavy statement; the verdict is the same. `auto` takes one pass
 up to 10 M leaves of level 1 (the largest of 224 mainnet blocks has 6.67 M) and derives a larger statement in
-batches, twice. `low` does so from 1 M leaves on. `one-pass` never does.
+batches, twice. `low` does so from 1 M leaves on: it is for a few threads, as with many
+their own buffers count for more. `one-pass` never does.
 
 Nobody opens part of a package: it is made beside its place and renamed (after a power loss, make it
 again). It is never written over another one or over a file (an empty directory that another process

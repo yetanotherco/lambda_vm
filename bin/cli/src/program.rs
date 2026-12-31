@@ -214,7 +214,7 @@ pub enum ProgramCommand {
         #[arg(long, value_name = "HEX")]
         chain_config_hash: Option<ChainConfigHash>,
         /// How much memory to take for a heavy statement, against time; the verdict is the same
-        #[arg(long, value_enum, default_value_t)]
+        #[arg(long = "memory-mode", value_enum, default_value_t)]
         memory: Memory,
         /// Print the verifier's steps
         #[arg(long)]

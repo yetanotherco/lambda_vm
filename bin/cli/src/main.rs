@@ -390,7 +390,12 @@ enum Commands {
 
         /// How much memory to take for a heavy statement, against time; the verdict is the same.
         /// It applies to a verify with a key
-        #[arg(long, value_enum, default_value_t, requires = "verifier_key")]
+        #[arg(
+            long = "memory-mode",
+            value_enum,
+            default_value_t,
+            requires = "verifier_key"
+        )]
         memory: Memory,
 
         /// Print the verifier's time: the verification alone, after the
@@ -1563,7 +1568,8 @@ pub(crate) enum Memory {
     /// Only a statement larger than any block met is derived in batches
     #[default]
     Auto,
-    /// The least memory: in batches from about a million leaves on, in about twice the time
+    /// The least memory on a few threads: in batches from about a million leaves on, in up to twice
+    /// the time. With many threads their own buffers count for more
     Low,
     /// The least time: one pass whatever the size, with memory that grows with the statement
     OnePass,
@@ -2473,6 +2479,15 @@ mod tests {
             !ok(&["cli", "verify", "block.proof"]),
             "the ELF is required"
         );
+        // How much memory a verify takes: one of three, for a verify with a key.
+        let verify = ["cli", "verify", "block.proof", "guest.elf"];
+        for mode in ["auto", "low", "one-pass"] {
+            let mode = ["--memory-mode", mode];
+            assert!(ok(&[&verify[..], &["--verifier-key", "k"], &mode].concat()));
+            assert!(!ok(&[&verify[..], &mode].concat()), "a key is required");
+        }
+        let other = ["--verifier-key", "k", "--memory-mode", "less"];
+        assert!(!ok(&[&verify[..], &other].concat()));
         for args in [
             &["cli", "prove", "guest.elf", "-o", "block.proof"][..],
             &["cli", "verify", "block.proof", "guest.elf"][..],
