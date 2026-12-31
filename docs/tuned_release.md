@@ -183,9 +183,9 @@ looks the entries up as a verifier does, and proves such a block alone at the pa
 where a worker's leaf has too many tables, or where the block passes a cap only because it is cut in ranges. That one card
 can prove the largest of these blocks is not shown: nothing above an entry of 306 M rows has been.
 
-**A worker that leaves.** If the worker is lost while a block is proved, the coordinator tries that block once more and then
-reports it as failed. With a line `fallback local` in the topology file it proves the block itself instead, more slowly. The
-line is not there by default, so add it where every block must be proved.
+**A worker that leaves.** If the worker is lost while a block is proved, the block is reported as failed; a coordinator
+that stays for a series of blocks tries it once more first. With a line `fallback local` in the topology file it proves
+the block itself instead, more slowly. The line is not there by default, so add it where every block must be proved.
 
 The list comes first, since the rule of the pair file names its digest:
 

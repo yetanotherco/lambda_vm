@@ -3772,17 +3772,21 @@ pub(crate) fn prove_cluster_attempt<'elf>(
 /// Why the block of an attempt that ended in `error` is to be proved on one card: the coordinator found that
 /// two cannot ([`crate::Error::OneCard`]), or a worker's own range passed a cap of the whole block, which
 /// it reports in words. Or the look for the entries said that both leaves have one, and a leaf as it was
-/// built, here or on a worker, or the pair of their wraps, has none: no fault of the block, so it is proved.
+/// built, here or on a worker, or the pair of their wraps, has none, or a worker's leaf is above the shape
+/// cap the look counted it under: no fault of the block, so it is proved.
 /// A worker can so make its coordinator prove the block alone, as it can by leaving.
 fn one_card_reason(error: &crate::Error) -> Option<&str> {
-    let no_entry = |why: &str| {
-        [levels::NO_ENTRY, NO_PAIR_ENTRY]
-            .iter()
-            .any(|no| why.contains(no))
+    let found_late = |why: &str| {
+        let late = [
+            levels::NO_ENTRY,
+            NO_PAIR_ENTRY,
+            cluster_tcp::WORKER_LEAF_CAP,
+        ];
+        late.iter().any(|no| why.contains(no))
     };
     match error {
         crate::Error::OneCard(why) => Some(why),
-        crate::Error::Prover(why) | crate::Error::ClusterFailed(_, why) if no_entry(why) => {
+        crate::Error::Prover(why) | crate::Error::ClusterFailed(_, why) if found_late(why) => {
             Some(why)
         }
         crate::Error::ClusterFailed(_, why) if why.contains(crate::block_whir::BLOCK_CAP) => {
@@ -6211,11 +6215,12 @@ mod one_card_tests {
         let e = made.err().expect("no proof");
         assert!(e.contains("no proof is made on two cards"), "{e}");
 
-        // ★ The look said yes and a leaf then is another one, on no entry or in no pair: whichever machine
-        // finds it, the block goes to one card and is not lost.
+        // ★ The look said yes and a leaf then is another one, on no entry, in no pair or above the cap on a
+        // worker's: whichever machine finds it, the block goes to one card and is not lost.
         assert_eq!(why([a, a]), None);
         let alone = leaf_on_the_list(&bits, keccak, ZERO).expect_err("no entry");
-        for late in [e, alone] {
+        let tables = format!("{}: 141 tables", cluster_tcp::WORKER_LEAF_CAP);
+        for late in [e, alone, tables] {
             let late = format!("cluster TCP: {late}");
             for error in [
                 crate::Error::Prover(late.clone()),

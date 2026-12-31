@@ -2462,6 +2462,9 @@ fn max_worker_leaf_tables(groups: usize) -> usize {
     bound.saturating_mul(2).min(MAX_WORKER_LEAF_TABLES)
 }
 
+/// What [`worker_child`] says of a leaf above the shape cap. The coordinator proves such a block on one card.
+pub(crate) const WORKER_LEAF_CAP: &str = "worker leaf shapes above the cap";
+
 /// A worker's leaf artifacts as the join's child, refused above the shape
 /// cap: a stated table taller than the format cuts its kind
 /// ([`LeafArtifacts::within_format_heights`]), or more tables than
@@ -2477,9 +2480,9 @@ fn worker_child(
     bound: multilinear::whir_commit::Commitment,
 ) -> Result<WlfmChild, Error> {
     if !artifacts.within_format_heights() {
-        return Err(fail(
-            "worker leaf shapes above the cap: a table taller than the format cuts its kind",
-        ));
+        return Err(fail(format!(
+            "{WORKER_LEAF_CAP}: a table taller than the format cuts its kind"
+        )));
     }
     let artifacts = artifacts
         .into_artifacts(rounds, Some(bound))
@@ -2487,7 +2490,7 @@ fn worker_child(
     let tables = artifacts.table_num_vars.len();
     if !within_worker_leaf_cap(tables, groups) {
         return Err(fail(format!(
-            "worker leaf shapes above the cap: {tables} tables \
+            "{WORKER_LEAF_CAP}: {tables} tables \
              (at most {} for {groups} groups)",
             max_worker_leaf_tables(groups)
         )));

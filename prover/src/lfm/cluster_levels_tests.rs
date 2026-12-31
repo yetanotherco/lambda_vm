@@ -4761,16 +4761,23 @@ mod tcp {
 
     /// Worker 0 states one table above the shape cap, then more tables than
     /// the cap (both self-consistent): each attempt is refused for the cap,
-    /// no join is built from the worker's shapes, and the fallback ships the
-    /// reference.
+    /// no join is built from the worker's shapes, and the block is proved on
+    /// one card, not as its two ranges again.
     ///
     /// Mutation: without the cap the join is built from those shapes.
     fn refused_above_the_shape_cap() {
-        use crate::block_whir::cluster_tcp::WORKER_JOIN_BUILDS;
+        use crate::block_whir::cluster_tcp::{WORKER_JOIN_BUILDS, local_fallbacks};
         use std::sync::atomic::Ordering::SeqCst;
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         for fault in ["oversized-leaf", "too-many-tables-leaf"] {
             let builds = WORKER_JOIN_BUILDS.load(SeqCst);
-            falls_back(Some(fault), "worker leaf shapes above the cap");
+            let fallbacks = local_fallbacks();
+            let file = proof_with(&[2], Some(fault), true)
+                .unwrap_or_else(|e| panic!("{fault}: no proof on one card: {e}"));
+            assert_eq!(local_fallbacks(), fallbacks, "{fault}: the ranges again");
+            let statement = file.statement.view();
+            assert!(shipped_map(&file.file, statement.groups.len()).is_none());
+            verify_shipped(&elf, statement, &file.file).expect("the one-card file verifies");
             assert_eq!(
                 WORKER_JOIN_BUILDS.load(SeqCst),
                 builds,
