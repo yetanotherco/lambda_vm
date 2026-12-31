@@ -269,7 +269,8 @@ fn j2_bulk() {
                             continue;
                         }
                     };
-                    let mut p = j2::sink(&prog(&instrs, &marks), 1 << 6);
+                    let mask = std::env::var("J2_SINK").map_or(112, |v| v.parse().unwrap());
+                    let mut p = j2::sink(&prog(&instrs, &marks), mask);
                     drop((instrs, marks));
                     let nodes = j2::tree(&p);
                     for (k, d) in ds.iter().enumerate() {

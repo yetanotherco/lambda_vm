@@ -1190,6 +1190,21 @@ pub struct Design {
 
 /// One program under a design.
 pub fn design(p: &mut Prog, nodes: &[Node], d: &Design, tag: &str, list: &mut LList) -> (LTot, Vec<(u128, u32)>) {
+    let own = p.labels.len();
+    let tree = design_tree(p, nodes, d, tag);
+    let holes: Vec<bool> = tree.iter().map(|n| n.label != u32::MAX && d.hole.contains(&p.labels[n.label as usize])).collect();
+    let on: Vec<bool> = tree.iter().enumerate().map(|(i, _)| i > 0).collect();
+    let mode = Mode { min: d.fold.unwrap_or(1), calls_only: d.fold.is_none(), hole: Some(&|x| holes[x]), glue: None };
+    let (t, id, _) = lcensus_with(p, &tree, &on, &mode, tag, list);
+    p.labels.truncate(own);
+    // The outer calls: what the control program runs.
+    let mut runs: HashMap<u128, u32> = HashMap::new();
+    (1..tree.len()).filter(|&x| !holes[x]).for_each(|x| *runs.entry(id[x]).or_default() += 1);
+    (t, runs.into_iter().collect())
+}
+
+/// The calls of a design: its routines, its holes and the units of the rest. Adds the units' labels to `p`.
+pub fn design_tree(p: &mut Prog, nodes: &[Node], d: &Design, tag: &str) -> Vec<Node> {
     let is = |v: &[String], x: usize| x > 0 && nodes[x].hi > nodes[x].lo && v.iter().any(|l| *l == p.labels[nodes[x].label as usize]);
     let every = d.routine.iter().any(|r| r == "*");
     let kind: Vec<u8> = (0..nodes.len())
@@ -1207,17 +1222,8 @@ pub fn design(p: &mut Prog, nodes: &[Node], d: &Design, tag: &str, list: &mut LL
     let keep: Vec<(u32, u32, u32)> =
         (1..nodes.len()).filter(|&x| kind[x] == 1 || kind[x] == 2).map(|x| (nodes[x].lo, nodes[x].hi, nodes[x].label)).collect();
     let (tree, names) = with_units(p, &keep, &glue, d.unit);
-    let own = p.labels.len();
     p.labels.extend(names.map(String::from));
-    let holes: Vec<bool> = tree.iter().map(|n| n.label != u32::MAX && d.hole.contains(&p.labels[n.label as usize])).collect();
-    let on: Vec<bool> = tree.iter().enumerate().map(|(i, _)| i > 0).collect();
-    let mode = Mode { min: d.fold.unwrap_or(1), calls_only: d.fold.is_none(), hole: Some(&|x| holes[x]), glue: None };
-    let (t, id, _) = lcensus_with(p, &tree, &on, &mode, tag, list);
-    p.labels.truncate(own);
-    // The outer calls: what the control program runs.
-    let mut runs: HashMap<u128, u32> = HashMap::new();
-    (1..tree.len()).filter(|&x| !holes[x]).for_each(|x| *runs.entry(id[x]).or_default() += 1);
-    (t, runs.into_iter().collect())
+    tree
 }
 
 pub fn ltable(list: &LList) -> String {
