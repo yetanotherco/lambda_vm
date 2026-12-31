@@ -97,8 +97,8 @@ pub fn second_passes() -> usize {
 }
 /// The files this process's verifies refused in a first pass that had taken recorded groups by key alone,
 /// wherever the refusal came from. Most are wrong files. A recorded group that does not fit its record gives
-/// such a refusal too, and a second pass tells the two apart; where there is none, the log line `DBV BY KEY`
-/// says why, or how to.
+/// such a refusal too, and a second pass tells the two apart. Where there is none, the file is a wrong one,
+/// or the full check or the release gate refused it: the log line `DBV BY KEY` says which.
 pub fn refused_after_records() -> usize {
     REFUSED_AFTER_RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }

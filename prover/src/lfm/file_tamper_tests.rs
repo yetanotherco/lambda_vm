@@ -791,16 +791,25 @@ fn a_file_of_another_bundle_is_refused_with_the_pinned_bundles_name() {
 /// What does not fit in one run of [`a_record_that_does_not_fit_is_survived_and_named`]: its name, and
 /// whether the walk itself can tell (the group's own run is then used at once) or only a second pass.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
-const MISFITS: [(&str, bool); 5] = [
+const MISFITS: [(&str, bool); 6] = [
     ("a literal lane of each K / C record", false),
     ("the structure of each K / C record", true),
     ("the affine source of a lane of each K / C record", true),
     ("a literal lane of each piece template that has one", false),
+    (
+        "the last leaf of each piece template that can lose it",
+        false,
+    ),
     ("every stamped run", true),
 ];
+/// The last two of [`MISFITS`]: one made by [`bundle_without_last_leaves`], and one that changes no byte.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+const SHORT: usize = 4;
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+const FAILS: usize = 5;
 
-/// `bundle` with misfit `case` of [`MISFITS`] in it. Every other byte stays, so it is the bundle of the same
-/// build and release.
+/// `bundle` with misfit `case` of [`MISFITS`] in it, one of the first four; as it is for another. Every other
+/// byte stays, so it is the bundle of the same build and release.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 pub(crate) fn bundle_with_a_misfit(bundle: &[u8], case: usize) -> Vec<u8> {
     use super::kc_bundle::KcBundle;
@@ -935,11 +944,17 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
         let bundle = read(KC_BUNDLE_ENV);
         let dir = std::env::temp_dir().join(format!("misfits-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let rom = super::designb_host::verify::release_key().expect("the release's ROM");
+        let rom = &rom.expect("the release's ROM is named").rom;
         for case in 0..=MISFITS.len() {
-            let altered = bundle_with_a_misfit(&bundle, case);
+            let altered = if case == SHORT {
+                bundle_without_last_leaves(&bundle, rom)
+            } else {
+                bundle_with_a_misfit(&bundle, case)
+            };
             assert_eq!(
                 altered == bundle,
-                case >= 4,
+                case >= FAILS,
                 "case {case} changes the bundle"
             );
             let own = VerifierKey::from_bytes(&read("TAMPER_KEY"))
@@ -964,7 +979,7 @@ fn a_record_that_does_not_fit_is_survived_and_named() {
     let case: usize = case.parse().unwrap();
     let (what, at_once) = MISFITS.get(case).copied().unwrap_or(("nothing", true));
     let wrong = case < MISFITS.len();
-    FAIL_STAMPED_RUNS.store(case == 4, SeqCst);
+    FAIL_STAMPED_RUNS.store(case == FAILS, SeqCst);
     let (bytes, elf) = (read("TAMPER_PROOF"), read("TAMPER_ELF"));
     let parts = Parts::of(&bytes, bytes[8] == CLUSTER_COMPRESSION_FILE_VERSION);
     // The verdict, the second passes made and the groups named.

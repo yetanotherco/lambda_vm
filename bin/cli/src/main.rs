@@ -1706,8 +1706,7 @@ impl SecondPass {
             );
         } else if refused > 0 {
             eprintln!(
-                "REFUSED AFTER RECORDS on {file}: DBV BY KEY above says whether a recorded group that \
-                 does not fit could be the cause"
+                "REFUSED AFTER RECORDS on {file}: DBV BY KEY above says why no second pass followed"
             );
         }
         format!("Recorded groups that did not fit, their own runs used here: {misfits}")

@@ -337,8 +337,8 @@ names the group, both keys and what differed, and the commands print the count (
 |---|---|
 | A K / C record of another structure than its macro record, or whose recipes do not give its lanes | Accepted: the group's own capture is used |
 | A piece whose stamped run fails | Accepted: the group is derived in full |
-| Any other, a changed count of rows included | Accepted by a second pass: the last proof's layer relation fails, and the file is checked once more with every group derived in full |
-| One whose rows no tier entry covers (none is known, see above); one that changes the number or the heights of level 1's points, or the shape of the last level; that breaks a memory premise, an item or the evaluation; or that makes the check panic | Accepted by a second pass too: level 1 or a level above it is refused, before the last proof is checked. A line `DBV BY KEY` says where, and how many records were taken by key |
+| One whose rows no tier entry covers (none is known, see above); one that changes the number or the heights of level 1's points, or the shape of the last level; that breaks a memory premise, an item or the evaluation; or that makes the check panic, if the panic unwinds | Accepted by a second pass, which checks the file once more with every group derived in full: level 1 or a level above it is refused, before the last proof is checked. A line `DBV BY KEY` gives the first pass's reason, and how many records were taken by key |
+| Any other, one that changes the count of rows within a tier entry included | Accepted by a second pass too: the last proof's layer relation fails |
 | Any piece, at the prover | **Not proved:** the prover holds every piece to its template and hands out no proof that differs (`the prover's check beside its proof`) |
 
 How many rows a misfit can add or lose before level 1 has another shape depends on the chip and the block.
@@ -347,7 +347,8 @@ In the tightest block it was 490 rows more, or 62 fewer. The PUBLIC chip is not 
 row in any of these blocks, but no group writes to it, so no misfit can.
 
 **Order of deployment:** update every verifier of a tuned release before the coordinators, since an older verifier
-refuses a file whose misfit a newer one accepts.
+refuses a file whose misfit a newer one accepts. A file accepted only after level 1 itself was refused is also refused
+by a verifier whose second pass follows the layer relation alone.
 
 `DBV_CROSS=1` derives every group in full beside the ordinary walk and holds both, so it needs much more memory:
 10 GB for the two-card file of an ordinary block, and up to 30 GB for the heaviest of 2,200 blocks (at 6 threads).
@@ -357,7 +358,8 @@ refused by level 1's columns alone, which name a count of tables and no group.
 A second pass costs time and memory: about what a generic verify costs, on top of the first. A wrong proof gets
 one too when it is refused after the walk took a record by key and before the last proof's checks that follow the
 layer relation, and so does a valid proof made with another bundle than the key pins. Both are refused by it again.
-The full check and the release gate have no second pass and refuse every record that does not fit.
+The full check and the release gate have no second pass and refuse every record that does not fit. A failed
+allocation or a stack overflow is not a panic that unwinds: it ends the process, with no verdict and no second pass.
 
 ## The ROM and macro library that programs share
 
