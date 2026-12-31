@@ -269,6 +269,9 @@ mod wlfm_place_tests;
 // executor before one is written (lane E). No production path reaches it.
 #[cfg(test)]
 mod reach_profile;
+/// Experiment J-3: a machine with a loop, a call and a computed address.
+#[cfg(all(test, feature = "parallel"))]
+mod jm;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

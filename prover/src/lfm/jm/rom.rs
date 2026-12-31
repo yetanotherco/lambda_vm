@@ -1,0 +1,547 @@
+//! The program of the J machine: one table a chip, `LINE` then the chip's
+//! instruction fields (offsets in place of addresses), and [`validate_rom`],
+//! the static checks the memory and control argument leans on.
+//!
+//! The checker reads the TABLES (what a verifier pins) and decodes them; the
+//! routine list beside them is only a claim about where routines and holes
+//! are, and every part of it is checked against the tables.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// An offset from the frame base.
+pub type Off = i64;
+
+pub const CONST: usize = 0;
+pub const BALU: usize = 1;
+pub const XALU: usize = 2;
+pub const HINT: usize = 3;
+pub const LOAD: usize = 4;
+pub const PUBLIC: usize = 5;
+pub const CTRL: usize = 6;
+pub const CHIPS: usize = 7;
+pub const NAMES: [&str; CHIPS] = ["CONST", "BALU", "XALU", "HINT", "LOAD", "PUBLIC", "CTRL"];
+/// Instruction fields a chip fetches, past the line number.
+pub const FIELDS: [usize; CHIPS] = [5, 9, 10, 1, 4, 2, 9];
+
+pub const ADD: usize = 0;
+pub const SUB: usize = 1;
+pub const MUL: usize = 2;
+pub const DIV: usize = 3;
+pub const MULADD: usize = 4;
+pub const MULBASE: usize = 5;
+
+/// Every address is below this.
+pub const ADDR_LIMIT: i128 = 1 << 48;
+/// The largest loop cap: `NMAX - N` is looked up in the 2^16 table.
+pub const MAX_CAP: u64 = (1 << 16) - 1;
+
+/// An instruction as the tables hold it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Const { out: Off, v: [u64; 4] },
+    Balu { op: usize, a: Off, b: Off, c: Off, out: Off },
+    Xalu { op: usize, a: Off, b: Off, c: Off, out: Off },
+    Hint { out: Off },
+    /// `p`: the cell whose value is the base address; `None`: the frame's own.
+    Load { p: Option<Off>, r: Off, w: Off },
+    Public { a: Off, index: u64 },
+    Call { h: Off, first: u64, past: u64 },
+    Loop { h: Off, s: Off, first: u64, past: u64, n: Off, ptr: Off, nmax: u64 },
+}
+
+/// A source line: a control line names its callee and the size of its hole.
+#[derive(Clone, Copy, Debug)]
+pub enum Src {
+    I(Op),
+    Call { h: Off, callee: usize },
+    Loop { h: Off, s: Off, callee: usize, n: Off, ptr: Off, nmax: u64 },
+}
+
+/// One row of a chip's program table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RomLine {
+    pub line: u64,
+    /// Canonical field elements.
+    pub f: Vec<u64>,
+}
+
+/// A block of addresses a routine leaves to the callee of `line`.
+#[derive(Clone, Copy, Debug)]
+pub struct Hole {
+    pub line: u64,
+    pub at: Off,
+    pub size: Off,
+}
+
+#[derive(Clone, Debug)]
+pub struct Routine {
+    pub first: u64,
+    pub len: u64,
+    /// Cells read at `-1 ..= -n_args`.
+    pub n_args: Off,
+    /// Own cells and holes lie in `0 .. frame`.
+    pub frame: Off,
+    pub holes: Vec<Hole>,
+}
+
+impl Routine {
+    pub fn past(&self) -> u64 {
+        self.first + self.len
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Rom {
+    pub chips: [Vec<RomLine>; CHIPS],
+    pub routines: Vec<Routine>,
+    pub main: usize,
+    pub fp0: u64,
+}
+
+/// The Goldilocks prime.
+const P: u64 = 0xFFFF_FFFF_0000_0001;
+
+pub fn field(v: Off) -> u64 {
+    if v < 0 { P - v.unsigned_abs() } else { v as u64 }
+}
+
+fn offset(v: u64) -> Off {
+    if v > P / 2 { -((P - v) as i64) } else { v as i64 }
+}
+
+impl Op {
+    /// The chip and the fields of the row.
+    pub fn encode(&self) -> (usize, Vec<u64>) {
+        let sel = |n: usize, op: usize| (0..n).map(move |i| u64::from(i == op));
+        match *self {
+            Op::Const { out, v } => (CONST, [vec![field(out)], v.to_vec()].concat()),
+            Op::Balu { op, a, b, c, out } => (
+                BALU,
+                [a, b, c, out].map(field).into_iter().chain(sel(5, op)).collect(),
+            ),
+            Op::Xalu { op, a, b, c, out } => (
+                XALU,
+                [a, b, c, out].map(field).into_iter().chain(sel(6, op)).collect(),
+            ),
+            Op::Hint { out } => (HINT, vec![field(out)]),
+            Op::Load { p, r, w } => (
+                LOAD,
+                vec![field(p.unwrap_or(0)), field(r), field(w), u64::from(p.is_some())],
+            ),
+            Op::Public { a, index } => (PUBLIC, vec![field(a), index]),
+            Op::Call { h, first, past } => {
+                (CTRL, vec![1, 0, field(h), 0, first, past, 0, 0, 0])
+            }
+            Op::Loop { h, s, first, past, n, ptr, nmax } => (
+                CTRL,
+                vec![0, 1, field(h), field(s), first, past, field(n), field(ptr), nmax],
+            ),
+        }
+    }
+
+    /// A row's instruction; `None` for a row no instruction encodes to
+    /// (selectors that are not one-hot, a flag that is not a bit, a field set
+    /// that the row's kind does not use).
+    pub fn decode(chip: usize, f: &[u64]) -> Option<Op> {
+        if f.len() != *FIELDS.get(chip)? {
+            return None;
+        }
+        let hot = |s: &[u64]| s.iter().position(|&v| v == 1);
+        let o = |i: usize| offset(f[i]);
+        let op = match chip {
+            CONST => Op::Const { out: o(0), v: [f[1], f[2], f[3], f[4]] },
+            BALU => Op::Balu { op: hot(&f[4..])?, a: o(0), b: o(1), c: o(2), out: o(3) },
+            XALU => Op::Xalu { op: hot(&f[4..])?, a: o(0), b: o(1), c: o(2), out: o(3) },
+            HINT => Op::Hint { out: o(0) },
+            LOAD => Op::Load { p: (f[3] == 1).then(|| o(0)), r: o(1), w: o(2) },
+            PUBLIC => Op::Public { a: o(0), index: f[1] },
+            CTRL if f[0] == 1 => Op::Call { h: o(2), first: f[4], past: f[5] },
+            CTRL => Op::Loop {
+                h: o(2),
+                s: o(3),
+                first: f[4],
+                past: f[5],
+                n: o(6),
+                ptr: o(7),
+                nmax: f[8],
+            },
+            _ => return None,
+        };
+        let unused_c = matches!(op, Op::Balu { op, c, .. } | Op::Xalu { op, c, .. }
+            if op != MULADD && c != 0);
+        (!unused_c && op.encode() == (chip, f.to_vec())).then_some(op)
+    }
+
+    /// The fixed offsets this line reads.
+    pub fn reads(&self) -> Vec<Off> {
+        match *self {
+            Op::Const { .. } | Op::Hint { .. } | Op::Call { .. } => vec![],
+            Op::Balu { op, a, b, c, .. } | Op::Xalu { op, a, b, c, .. } => {
+                if op == MULADD { vec![a, b, c] } else { vec![a, b] }
+            }
+            Op::Load { p, r, .. } => vec![p.unwrap_or(r)],
+            Op::Public { a, .. } => vec![a],
+            Op::Loop { n, .. } => vec![n],
+        }
+    }
+
+    /// The offsets this line writes in its own frame, outside its hole.
+    pub fn writes(&self) -> Vec<Off> {
+        match *self {
+            Op::Const { out, .. }
+            | Op::Balu { out, .. }
+            | Op::Xalu { out, .. }
+            | Op::Hint { out } => vec![out],
+            Op::Load { w, .. } => vec![w],
+            Op::Public { .. } | Op::Call { .. } => vec![],
+            Op::Loop { ptr, .. } => vec![ptr],
+        }
+    }
+
+    fn target(&self) -> Option<(u64, u64)> {
+        match *self {
+            Op::Call { first, past, .. } | Op::Loop { first, past, .. } => Some((first, past)),
+            _ => None,
+        }
+    }
+}
+
+/// A routine's source: its arguments and its lines.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub n_args: Off,
+    pub lines: Vec<Src>,
+}
+
+/// Numbers the lines (one number free after each routine: "past the last
+/// line"), sizes the frames, and writes the tables. Checks nothing.
+/// `sources[i]` may call any routine whose frame is sized before its own: a
+/// callee's index is higher than its caller's.
+pub fn layout(sources: &[Source], fp0: u64) -> Rom {
+    let mut first = 1u64;
+    let mut routines: Vec<Routine> = sources
+        .iter()
+        .map(|s| {
+            let len = s.lines.len() as u64;
+            let r = Routine { first, len, n_args: s.n_args, frame: 0, holes: vec![] };
+            first += len + 1;
+            r
+        })
+        .collect();
+    let mut chips: [Vec<RomLine>; CHIPS] = Default::default();
+    for (k, s) in sources.iter().enumerate().rev() {
+        let mut frame = 0;
+        let mut holes = vec![];
+        for (i, src) in s.lines.iter().enumerate() {
+            let line = routines[k].first + i as u64;
+            let op = match *src {
+                Src::I(op) => op,
+                Src::Call { h, callee } => {
+                    let q = &routines[callee];
+                    holes.push(Hole { line, at: h, size: q.frame });
+                    Op::Call { h, first: q.first, past: q.past() }
+                }
+                Src::Loop { h, s, callee, n, ptr, nmax } => {
+                    let q = &routines[callee];
+                    holes.push(Hole { line, at: h, size: s * nmax as Off });
+                    Op::Loop { h, s, first: q.first, past: q.past(), n, ptr, nmax }
+                }
+            };
+            for w in op.writes() {
+                frame = frame.max(w + 1);
+            }
+            let (chip, f) = op.encode();
+            chips[chip].push(RomLine { line, f });
+        }
+        for h in &holes {
+            frame = frame.max(h.at + h.size);
+        }
+        routines[k].frame = frame;
+        routines[k].holes = holes;
+    }
+    for c in &mut chips {
+        c.sort_by_key(|l| l.line);
+    }
+    Rom { chips, routines, main: 0, fp0 }
+}
+
+/// Why a program is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RomError {
+    /// A row no instruction encodes to.
+    Malformed { line: u64 },
+    /// A line number in two rows, of one chip or of two.
+    LineTwice { line: u64 },
+    /// A routine's line that no chip holds, or a line in no routine.
+    LineMissing { line: u64 },
+    /// The number after a routine's last line is a line.
+    PastEndUsed { line: u64 },
+    /// A control line whose target is no routine's first line and end.
+    BadTarget { line: u64 },
+    /// Two slots of a routine write one offset.
+    DoubleWrite { routine: usize, off: Off },
+    /// An own cell, an argument or a hole meets another, or leaves the frame.
+    Overlap { routine: usize, off: Off },
+    /// A callee's frame, or a loop's passes, do not fit the hole.
+    HoleTooSmall { line: u64 },
+    /// A stride below the body's arguments and frame.
+    StrideTooSmall { line: u64 },
+    /// A loop's cap is 0 or past the range table.
+    BadCap { line: u64 },
+    CallCycle { routine: usize },
+    /// An address at or above 2^48, or at or below 0.
+    AddressRange,
+    /// A read offset not below every offset its line writes.
+    ReadNotBelowWrite { line: u64, off: Off },
+    /// A read of a cell that some run of the routine finds unwritten.
+    NoWriter { line: u64, off: Off },
+    /// An extension quotient that something reads, or that a read at a
+    /// computed address may reach, whose numerator is not a nonzero constant.
+    FreeQuotient { line: u64 },
+    /// A public word outside `main`, or an index published twice.
+    BadPublic { line: u64 },
+}
+
+struct Checked<'a> {
+    rom: &'a Rom,
+    ops: BTreeMap<u64, Op>,
+    /// Per routine: offset written in its frame -> line.
+    writes: Vec<HashMap<Off, u64>>,
+    /// Per routine: (caller, line) of every control line that enters it.
+    sites: Vec<Vec<(usize, u64)>>,
+    index: HashMap<(u64, u64), usize>,
+}
+
+impl Checked<'_> {
+    fn lines(&self, r: usize) -> impl Iterator<Item = (u64, Op)> + '_ {
+        let q = &self.rom.routines[r];
+        self.ops.range(q.first..q.past()).map(|(l, op)| (*l, *op))
+    }
+
+    fn callee(&self, op: &Op) -> Option<usize> {
+        self.index.get(&op.target()?).copied()
+    }
+
+    /// Every (routine, offset) that can be the cell a run of `r` finds at
+    /// `off`; `None` when some run finds no writer there. A pointer cell the
+    /// control chip writes adds nothing to the list. The call graph has no
+    /// cycle and each step goes one level up or down, so this ends.
+    fn resolve(&self, r: usize, off: Off) -> Option<Vec<(usize, Off)>> {
+        if off >= 0 {
+            if self.writes[r].contains_key(&off) {
+                return Some(vec![(r, off)]);
+            }
+            // A result: a cell of a called routine. A loop's passes are not
+            // reached by a fixed offset (how many ran is known at run time).
+            return self.lines(r).find_map(|(_, op)| match op {
+                Op::Call { h, .. } => {
+                    let q = self.callee(&op)?;
+                    let inside = off >= h && off - h < self.rom.routines[q].frame;
+                    inside.then(|| self.resolve(q, off - h)).flatten()
+                }
+                _ => None,
+            });
+        }
+        if self.sites[r].is_empty() {
+            return None;
+        }
+        let mut out = vec![];
+        for &(caller, line) in &self.sites[r] {
+            match self.ops[&line] {
+                Op::Call { h, .. } if off >= -self.rom.routines[r].n_args => {
+                    out.extend(self.resolve_own(caller, h + off)?);
+                }
+                Op::Loop { .. } if off == -1 => {}
+                // A carried value: the owner's start for the first pass, the
+                // pass before for the others.
+                Op::Loop { h, s, .. } if off + s >= 0 => {
+                    out.extend(self.resolve_own(caller, h + off)?);
+                    out.extend(self.resolve(r, off + s)?);
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn resolve_own(&self, r: usize, off: Off) -> Option<Vec<(usize, Off)>> {
+        (off >= 0).then(|| self.resolve(r, off)).flatten()
+    }
+}
+
+/// Every static rule of the memory and control argument, on the tables.
+pub fn validate_rom(rom: &Rom) -> Result<(), RomError> {
+    // Lines: each in one row of one chip, each row an instruction.
+    let mut ops = BTreeMap::new();
+    for (chip, rows) in rom.chips.iter().enumerate() {
+        for row in rows {
+            let op = Op::decode(chip, &row.f).ok_or(RomError::Malformed { line: row.line })?;
+            if ops.insert(row.line, op).is_some() {
+                return Err(RomError::LineTwice { line: row.line });
+            }
+        }
+    }
+    let in_routine: u64 = rom.routines.iter().map(|r| r.len).sum();
+    let mut index = HashMap::new();
+    let mut owner = HashSet::new();
+    for (k, r) in rom.routines.iter().enumerate() {
+        if r.len == 0 || r.first == 0 {
+            return Err(RomError::LineMissing { line: r.first });
+        }
+        for line in r.first..r.past() {
+            if !ops.contains_key(&line) || !owner.insert(line) {
+                return Err(RomError::LineMissing { line });
+            }
+        }
+        if ops.contains_key(&r.past()) {
+            return Err(RomError::PastEndUsed { line: r.past() });
+        }
+        index.insert((r.first, r.past()), k);
+    }
+    if in_routine != ops.len() as u64 {
+        let line = *ops.keys().find(|l| !owner.contains(l)).unwrap_or(&0);
+        return Err(RomError::LineMissing { line });
+    }
+
+    let n = rom.routines.len();
+    let mut c = Checked { rom, ops, writes: vec![HashMap::new(); n], sites: vec![vec![]; n], index };
+    for r in 0..n {
+        for (line, op) in c.lines(r).collect::<Vec<_>>() {
+            if op.target().is_some() {
+                let q = c.callee(&op).ok_or(RomError::BadTarget { line })?;
+                c.sites[q].push((r, line));
+            }
+        }
+    }
+
+    // The call graph.
+    let mut state = vec![0u8; n];
+    fn visit(c: &Checked<'_>, r: usize, state: &mut [u8]) -> Result<(), RomError> {
+        match state[r] {
+            2 => return Ok(()),
+            1 => return Err(RomError::CallCycle { routine: r }),
+            _ => {}
+        }
+        state[r] = 1;
+        for (_, op) in c.lines(r) {
+            if let Some(q) = c.callee(&op) {
+                visit(c, q, state)?;
+            }
+        }
+        state[r] = 2;
+        Ok(())
+    }
+    for r in 0..n {
+        visit(&c, r, &mut state)?;
+    }
+
+    // Addresses: the boot frame holds every other one.
+    let main = &rom.routines[rom.main];
+    let top = i128::from(rom.fp0) + i128::from(main.frame);
+    if rom.fp0 == 0 || main.n_args != 0 || top > ADDR_LIMIT {
+        return Err(RomError::AddressRange);
+    }
+
+    // Each frame: own cells, arguments, holes.
+    for r in 0..n {
+        let q = &rom.routines[r];
+        if q.n_args < 0 || q.frame < 0 || i128::from(q.frame) > ADDR_LIMIT {
+            return Err(RomError::AddressRange);
+        }
+        let lines: Vec<(u64, Op)> = c.lines(r).collect();
+        for (line, op) in &lines {
+            for w in op.writes() {
+                if !(0..q.frame).contains(&w) {
+                    return Err(RomError::Overlap { routine: r, off: w });
+                }
+                if c.writes[r].insert(w, *line).is_some() {
+                    return Err(RomError::DoubleWrite { routine: r, off: w });
+                }
+            }
+        }
+        // Each control line's hole, as the cells the callee side may write.
+        let mut spans: Vec<(Off, Off)> = vec![];
+        for (line, op) in &lines {
+            let Some(k) = c.callee(op) else { continue };
+            let callee = &rom.routines[k];
+            let mut mine = q.holes.iter().filter(|h| h.line == *line);
+            let (Some(hole), None) = (mine.next(), mine.next()) else {
+                return Err(RomError::HoleTooSmall { line: *line });
+            };
+            let size = i128::from(hole.size);
+            let end = i128::from(hole.at) + size;
+            let (from, need) = match *op {
+                Op::Call { h, .. } if h == hole.at => (h, i128::from(callee.frame)),
+                Op::Loop { h, s, nmax, .. } if h == hole.at => {
+                    // The control chip writes each pass's owner pointer at -1.
+                    let args = i128::from(callee.n_args.max(1));
+                    if i128::from(s) < args + i128::from(callee.frame) {
+                        return Err(RomError::StrideTooSmall { line: *line });
+                    }
+                    if nmax == 0 || nmax > MAX_CAP {
+                        return Err(RomError::BadCap { line: *line });
+                    }
+                    (h - 1, i128::from(s) * i128::from(nmax))
+                }
+                _ => return Err(RomError::HoleTooSmall { line: *line }),
+            };
+            if size < need {
+                return Err(RomError::HoleTooSmall { line: *line });
+            }
+            if from < 0 || end > i128::from(q.frame) {
+                return Err(RomError::Overlap { routine: r, off: from });
+            }
+            spans.push((from, end as Off));
+        }
+        if q.holes.len() != spans.len() {
+            return Err(RomError::Overlap { routine: r, off: 0 });
+        }
+        spans.sort_unstable();
+        if let Some(w) = spans.windows(2).find(|w| w[1].0 < w[0].1) {
+            return Err(RomError::Overlap { routine: r, off: w[1].0 });
+        }
+        for &w in c.writes[r].keys() {
+            if spans.iter().any(|&(from, end)| (from..end).contains(&w)) {
+                return Err(RomError::Overlap { routine: r, off: w });
+            }
+        }
+    }
+
+    // Reads: below the line's writes, and of a cell every run writes.
+    let mut read: HashSet<(usize, Off)> = HashSet::new();
+    let mut computed = false;
+    let mut published = HashSet::new();
+    for r in 0..n {
+        for (line, op) in c.lines(r) {
+            let mut writes = op.writes();
+            if let Op::Loop { h, .. } = op {
+                writes.push(h - 1);
+            }
+            for off in op.reads() {
+                if writes.iter().any(|&w| off >= w) {
+                    return Err(RomError::ReadNotBelowWrite { line, off });
+                }
+                let cells = c.resolve(r, off).ok_or(RomError::NoWriter { line, off })?;
+                read.extend(cells);
+            }
+            computed |= matches!(op, Op::Load { p: Some(_), .. });
+            if let Op::Public { index, .. } = op
+                && (r != rom.main || !published.insert(index))
+            {
+                return Err(RomError::BadPublic { line });
+            }
+        }
+    }
+    for r in 0..n {
+        for (line, op) in c.lines(r) {
+            let Op::Xalu { op: DIV, a, out, .. } = op else { continue };
+            let constant = c.writes[r].get(&a).is_some_and(
+                |l| matches!(c.ops[l], Op::Const { v, .. } if v.iter().any(|&x| x != 0)),
+            );
+            if !constant && (computed || read.contains(&(r, out))) {
+                return Err(RomError::FreeQuotient { line });
+            }
+        }
+    }
+    Ok(())
+}

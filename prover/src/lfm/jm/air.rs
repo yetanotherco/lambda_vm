@@ -1,0 +1,862 @@
+//! The chips of the J machine, its fixed tables, prove and verify, and
+//! [`diagnose`]: natively, every rule a set of tables breaks.
+//!
+//! Buses. Memory: a writer SENDS `(address, word)` with a witness count, a
+//! reader receives it once. Step: `(PC, FP)`, one unit of flow from the boot
+//! row and back. Loop: `(PC, FP, passes left, base of the last pass)`. Fetch:
+//! one bus a chip, `(line, instruction)`. Range: 16-bit values. Public:
+//! `(index, word)`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
+
+use math::field::element::FieldElement;
+use math::field::traits::IsPrimeField;
+use multilinear::mle::Mle;
+use rayon::prelude::*;
+use stark::constraints::builder::{ConstraintBuilder, ConstraintSet, EmptyConstraints, RowDomain};
+use stark::lookup::{
+    AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, LinearTerm, Multiplicity,
+    NullBoundaryConstraintBuilder, Packing,
+};
+use stark::multilinear_air::Uniforms;
+use stark::multilinear_block::{self, ArgueDeviation, BlockCommitted, BlockProved, Narrowing};
+use stark::multilinear_table::batched::VerifierChecks;
+use stark::multilinear_table::{CommittedTable, TableLayout, TableStatement};
+use stark::proof::options::ProofOptions;
+use stark::traits::AIR;
+
+use super::rom::{BALU, CHIPS, CONST, CTRL, FIELDS, HINT, LOAD, NAMES, PUBLIC, Rom, XALU};
+use crate::lfm::chips::{balu, const_, hint, public, xalu};
+use crate::lfm::wlfm::{WlfmRate, wlfm_config, wlfm_group_polys};
+use crate::multilinear_prove::{layout_of, stacks};
+use crate::tables::types::{BusId, GoldilocksExtension, GoldilocksField};
+
+pub type F = GoldilocksField;
+pub type E = GoldilocksExtension;
+pub type FE = FieldElement<F>;
+
+pub const MEM: u64 = BusId::LfmMem as u64;
+pub const STEP: u64 = 900;
+pub const LOOP: u64 = 901;
+pub const RANGE: u64 = 902;
+pub const PUBLISH: u64 = 903;
+/// Chip `c` fetches on `FETCH + c`.
+pub const FETCH: u64 = 910;
+
+pub fn bus_name(id: u64) -> String {
+    match id {
+        MEM => "memory".into(),
+        STEP => "step".into(),
+        LOOP => "loop".into(),
+        RANGE => "range".into(),
+        PUBLISH => "public".into(),
+        _ => format!("fetch {}", NAMES[(id - FETCH) as usize]),
+    }
+}
+
+pub fn canon(v: &FE) -> u64 {
+    F::canonical(v.value())
+}
+
+// --------------------------------- columns ---------------------------------
+// The two ALUs, constants, hints and public words keep the columns of
+// `lfm/chips.rs` and add PC and FP (and IS_REAL where the chip has none).
+
+pub mod c {
+    use super::{balu, const_, hint, public, xalu};
+    pub const CONST_REAL: usize = const_::cols::PAD;
+    pub const HINT_REAL: usize = hint::cols::NUM_COLUMNS;
+    pub const PUBLIC_REAL: usize = public::cols::IS_REAL;
+    /// First of the two added columns PC, FP, by chip.
+    pub const PC: [usize; 7] = [
+        const_::cols::NUM_COLUMNS,
+        balu::cols::NUM_COLUMNS,
+        xalu::cols::NUM_COLUMNS,
+        hint::cols::NUM_COLUMNS + 1,
+        load::PC,
+        public::cols::NUM_COLUMNS,
+        ctrl::PC,
+    ];
+    pub const WIDTH: [usize; 7] = [
+        const_::cols::NUM_COLUMNS + 2,
+        balu::cols::NUM_COLUMNS + 2,
+        xalu::cols::NUM_COLUMNS + 2,
+        hint::cols::NUM_COLUMNS + 3,
+        load::NUM,
+        public::cols::NUM_COLUMNS + 2,
+        ctrl::NUM,
+    ];
+
+    pub mod load {
+        pub const PC: usize = 0;
+        pub const FP: usize = 1;
+        pub const IS_REAL: usize = 2;
+        /// The base address: a cell's value, or FP.
+        pub const X: usize = 3;
+        pub const V0: usize = 4;
+        pub const MULT: usize = 8;
+        pub const D0: usize = 9;
+        pub const OFF_P: usize = 12;
+        pub const OFF_R: usize = 13;
+        pub const OFF_W: usize = 14;
+        pub const IS_PTR: usize = 15;
+        pub const NUM: usize = 16;
+    }
+
+    pub mod ctrl {
+        pub const PC: usize = 0;
+        pub const FP: usize = 1;
+        /// The row's kind, each a bit, at most one set.
+        pub const CALL: usize = 2;
+        pub const ENTER: usize = 3;
+        pub const ITER: usize = 4;
+        pub const EXIT: usize = 5;
+        /// Passes left.
+        pub const N: usize = 6;
+        /// Base of the last pass that ran.
+        pub const PREV: usize = 7;
+        /// Reads of a pass's owner pointer, and of the exit pointer.
+        pub const ENV_MULT: usize = 8;
+        pub const PTR_MULT: usize = 9;
+        pub const H: usize = 10;
+        pub const S: usize = 11;
+        pub const FIRST: usize = 12;
+        pub const PAST: usize = 13;
+        pub const OFF_N: usize = 14;
+        pub const OFF_PTR: usize = 15;
+        pub const NMAX: usize = 16;
+        pub const NUM: usize = 17;
+    }
+}
+
+// ------------------------------- constraints -------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub enum Cs {
+    /// Constants and hints: the row's bit and its count.
+    Word { real: usize, mult: usize },
+    Balu,
+    Xalu,
+    Load,
+    Public,
+    Ctrl,
+    /// Today's extension ALU, nothing added.
+    PlainXalu,
+    Empty,
+}
+
+/// `(1 - real) * g = 0` for every column of `gates`, from index `at`.
+fn gate<B: ConstraintBuilder<F, E>>(b: &mut B, at: usize, real: B::Expr, gates: &[usize]) {
+    for (k, &g) in gates.iter().enumerate() {
+        let e = (b.one() - real.clone()) * b.main(0, g);
+        b.emit_base(at + k, e);
+    }
+}
+
+fn bit<B: ConstraintBuilder<F, E>>(b: &mut B, at: usize, v: B::Expr) {
+    let e = v.clone() * (b.one() - v);
+    b.emit_base(at, e);
+}
+
+fn sum<B: ConstraintBuilder<F, E>>(b: &B, first: usize, n: usize) -> B::Expr {
+    (1..n).fold(b.main(0, first), |acc, i| acc + b.main(0, first + i))
+}
+
+impl ConstraintSet<F, E> for Cs {
+    fn max_degree(&self) -> usize {
+        match self {
+            Cs::Balu | Cs::Xalu | Cs::PlainXalu => 3,
+            _ => 2,
+        }
+    }
+
+    fn eval<B: ConstraintBuilder<F, E>>(&self, b: &mut B) {
+        match *self {
+            Cs::Word { real, mult } => {
+                let r = b.main(0, real);
+                bit(b, 0, r.clone());
+                gate(b, 1, r, &[mult]);
+            }
+            Cs::Balu => {
+                use balu::cols as l;
+                balu::BaluConstraints::default().eval(b);
+                let mut gates: Vec<usize> = (0..l::NUM_SELECTORS).map(|i| l::SEL_ADD + i).collect();
+                gates.push(l::MULT);
+                let real = sum(b, l::SEL_ADD, l::NUM_SELECTORS);
+                gate(b, 6, real, &gates);
+            }
+            Cs::Xalu => {
+                use xalu::cols as l;
+                xalu::XaluConstraints.eval(b);
+                let mut gates: Vec<usize> = (0..l::NUM_SELECTORS).map(|i| l::SEL_ADD + i).collect();
+                gates.push(l::MULT);
+                let real = sum(b, l::SEL_ADD, l::NUM_SELECTORS);
+                gate(b, 7 * crate::tables::types::EXT_DEGREE, real, &gates);
+            }
+            Cs::Load => {
+                use c::load as l;
+                let real = b.main(0, l::IS_REAL);
+                bit(b, 0, real.clone());
+                gate(b, 1, real.clone(), &[l::IS_PTR, l::MULT]);
+                // 3: the source lies below the destination, by 1 + a 48-bit D.
+                let d = b.main(0, l::D0)
+                    + b.const_base(1 << 16) * b.main(0, l::D0 + 1)
+                    + b.const_base(1 << 32) * b.main(0, l::D0 + 2);
+                let dest = b.main(0, l::FP) + b.main(0, l::OFF_W);
+                let src = b.main(0, l::X) + b.main(0, l::OFF_R);
+                let e = real.clone() * (dest - b.one() - src - d);
+                b.emit_base(3, e);
+                // 4: without a pointer the base is the frame's own.
+                let e = (real - b.main(0, l::IS_PTR)) * (b.main(0, l::X) - b.main(0, l::FP));
+                b.emit_base(4, e);
+            }
+            Cs::Public => {
+                let r = b.main(0, c::PUBLIC_REAL);
+                bit(b, 0, r);
+            }
+            Cs::Ctrl => {
+                use c::ctrl as l;
+                for k in 0..4 {
+                    let v = b.main(0, l::CALL + k);
+                    bit(b, k, v);
+                }
+                // 4: at most one kind.
+                let real = sum(b, l::CALL, 4);
+                bit(b, 4, real);
+                // 5: a loop ends with no pass left.
+                let e = b.main(0, l::EXIT) * b.main(0, l::N);
+                b.emit_base(5, e);
+                let iter = b.main(0, l::ITER);
+                gate(b, 6, iter, &[l::ENV_MULT]);
+                let exit = b.main(0, l::EXIT);
+                gate(b, 7, exit, &[l::PTR_MULT]);
+            }
+            Cs::PlainXalu => xalu::XaluConstraints.eval(b),
+            Cs::Empty => EmptyConstraints.eval(b),
+        }
+    }
+}
+
+pub type Air = AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), Cs>;
+
+fn mk_air(name: &'static str, width: usize, inter: Vec<BusInteraction>, cs: Cs) -> Air {
+    AirWithBuses::new(
+        width,
+        AuxiliaryTraceBuildData { interactions: inter },
+        &ProofOptions::default_test_options(),
+        1,
+        cs,
+    )
+    .with_name(name)
+}
+
+// ------------------------------- bus terms --------------------------------
+
+fn lin(terms: &[(i64, usize)], k: i64) -> BusValue {
+    let mut v: Vec<LinearTerm> = terms
+        .iter()
+        .map(|&(coefficient, column)| LinearTerm::Column { coefficient, column })
+        .collect();
+    if k != 0 || v.is_empty() {
+        v.push(LinearTerm::Constant(k));
+    }
+    BusValue::Linear(v)
+}
+
+fn col(k: usize) -> BusValue {
+    BusValue::Packed { start_column: k, packing: Packing::Direct }
+}
+
+fn count(cols: &[usize]) -> Multiplicity {
+    match cols {
+        [one] => Multiplicity::Column(*one),
+        _ => Multiplicity::Linear(
+            cols.iter()
+                .map(|&column| LinearTerm::ColumnUnsigned { coefficient: 1, column })
+                .collect(),
+        ),
+    }
+}
+
+/// `inter`, its memory addresses (each one column) read as `FP + offset`.
+fn framed(inter: Vec<BusInteraction>, fp: usize) -> Vec<BusInteraction> {
+    inter
+        .into_iter()
+        .map(|mut i| {
+            if i.bus_id == MEM {
+                let BusValue::Packed { start_column, packing: Packing::Direct } = i.values[0]
+                else {
+                    panic!("a memory address is one column");
+                };
+                i.values[0] = lin(&[(1, fp), (1, start_column)], 0);
+            }
+            i
+        })
+        .collect()
+}
+
+/// The three terms every instruction row adds: fetch, step in, step out.
+fn row_terms(chip: usize, real: &[usize], fields: Vec<BusValue>) -> Vec<BusInteraction> {
+    let (pc, fp) = (c::PC[chip], c::PC[chip] + 1);
+    let fetched: Vec<BusValue> = std::iter::once(col(pc)).chain(fields).collect();
+    vec![
+        BusInteraction::receiver(FETCH + chip as u64, count(real), fetched),
+        BusInteraction::receiver(STEP, count(real), vec![col(pc), col(fp)]),
+        BusInteraction::sender(STEP, count(real), vec![lin(&[(1, pc)], 1), col(fp)]),
+    ]
+}
+
+fn cols(r: std::ops::Range<usize>) -> Vec<BusValue> {
+    r.map(col).collect()
+}
+
+/// The columns that are the count or the gate of a chip's row.
+pub fn real_cols(chip: usize) -> Vec<usize> {
+    match chip {
+        CONST => vec![c::CONST_REAL],
+        BALU => (0..5).map(|i| balu::cols::SEL_ADD + i).collect(),
+        XALU => (0..6).map(|i| xalu::cols::SEL_ADD + i).collect(),
+        HINT => vec![c::HINT_REAL],
+        LOAD => vec![c::load::IS_REAL],
+        PUBLIC => vec![c::PUBLIC_REAL],
+        _ => (0..4).map(|i| c::ctrl::CALL + i).collect(),
+    }
+}
+
+fn chip_interactions(chip: usize) -> Vec<BusInteraction> {
+    let real = real_cols(chip);
+    let fp = c::PC[chip] + 1;
+    let zero = || lin(&[], 0);
+    match chip {
+        CONST => {
+            let l = const_::cols::ADDR;
+            let mut v = framed(const_::bus_interactions(), fp);
+            v.extend(row_terms(chip, &real, cols(l..l + 5)));
+            v
+        }
+        BALU => {
+            let mut v = framed(balu::bus_interactions(), fp);
+            v.extend(row_terms(chip, &real, cols(0..balu::cols::MULT)));
+            v
+        }
+        XALU => {
+            let mut v = framed(xalu::bus_interactions(), fp);
+            v.extend(row_terms(chip, &real, cols(0..xalu::cols::MULT)));
+            v
+        }
+        HINT => {
+            let mut v = framed(hint::bus_interactions(), fp);
+            v.extend(row_terms(chip, &real, vec![col(hint::cols::OUT_ADDR)]));
+            v
+        }
+        PUBLIC => {
+            use public::cols as l;
+            let mut sent = vec![col(l::INDEX)];
+            sent.extend(cols(l::V0..l::V0 + 4));
+            let mut read = vec![lin(&[(1, fp), (1, l::IN_ADDR)], 0)];
+            read.extend(cols(l::V0..l::V0 + 4));
+            let mut v = vec![
+                BusInteraction::receiver(MEM, count(&real), read),
+                BusInteraction::sender(PUBLISH, count(&real), sent),
+            ];
+            v.extend(row_terms(chip, &real, vec![col(l::IN_ADDR), col(l::INDEX)]));
+            v
+        }
+        LOAD => {
+            use c::load as l;
+            let word = |a: BusValue| {
+                let mut v = vec![a];
+                v.extend(cols(l::V0..l::V0 + 4));
+                v
+            };
+            let pointer =
+                vec![lin(&[(1, l::FP), (1, l::OFF_P)], 0), col(l::X), zero(), zero(), zero()];
+            let source = lin(&[(1, l::X), (1, l::OFF_R)], 0);
+            let dest = lin(&[(1, l::FP), (1, l::OFF_W)], 0);
+            let mut v = vec![
+                BusInteraction::receiver(MEM, count(&[l::IS_PTR]), pointer),
+                BusInteraction::receiver(MEM, count(&real), word(source)),
+                BusInteraction::sender(MEM, count(&[l::MULT]), word(dest)),
+            ];
+            v.extend(row_terms(chip, &real, cols(l::OFF_P..l::NUM)));
+            v.extend(
+                (0..3).map(|k| BusInteraction::sender(RANGE, count(&real), vec![col(l::D0 + k)])),
+            );
+            v
+        }
+        _ => {
+            use c::ctrl as l;
+            let fetched = vec![
+                col(l::PC),
+                col(l::CALL),
+                lin(&[(1, l::ENTER), (1, l::ITER), (1, l::EXIT)], 0),
+                col(l::H),
+                col(l::S),
+                col(l::FIRST),
+                col(l::PAST),
+                col(l::OFF_N),
+                col(l::OFF_PTR),
+                col(l::NMAX),
+            ];
+            let called = || lin(&[(1, l::FP), (1, l::H)], 0);
+            let pass = || lin(&[(1, l::PREV), (1, l::S)], 0);
+            let token = |n: BusValue, prev: BusValue| vec![col(l::PC), col(l::FP), n, prev];
+            let base = |a: BusValue, v: usize| vec![a, col(v), zero(), zero(), zero()];
+            let (r, s) = (BusInteraction::receiver, BusInteraction::sender);
+            vec![
+                BusInteraction::receiver(FETCH + CTRL as u64, count(&real), fetched),
+                r(STEP, count(&[l::CALL, l::ENTER]), vec![col(l::PC), col(l::FP)]),
+                s(STEP, count(&[l::CALL, l::EXIT]), vec![lin(&[(1, l::PC)], 1), col(l::FP)]),
+                // A call brackets its callee.
+                s(STEP, count(&[l::CALL]), vec![col(l::FIRST), called()]),
+                r(STEP, count(&[l::CALL]), vec![col(l::PAST), called()]),
+                // A loop starts: the count from memory, at most NMAX.
+                r(MEM, count(&[l::ENTER]), base(lin(&[(1, l::FP), (1, l::OFF_N)], 0), l::N)),
+                s(RANGE, count(&[l::ENTER]), vec![lin(&[(1, l::NMAX), (-1, l::N)], 0)]),
+                s(
+                    LOOP,
+                    count(&[l::ENTER]),
+                    token(col(l::N), lin(&[(1, l::FP), (1, l::H), (-1, l::S)], 0)),
+                ),
+                // A pass, or the end.
+                r(LOOP, count(&[l::ITER, l::EXIT]), token(col(l::N), col(l::PREV))),
+                s(STEP, count(&[l::ITER]), vec![col(l::FIRST), pass()]),
+                r(STEP, count(&[l::ITER]), vec![col(l::PAST), pass()]),
+                s(LOOP, count(&[l::ITER]), token(lin(&[(1, l::N)], -1), pass())),
+                s(
+                    MEM,
+                    count(&[l::ENV_MULT]),
+                    base(lin(&[(1, l::PREV), (1, l::S)], -1), l::FP),
+                ),
+                s(
+                    MEM,
+                    count(&[l::PTR_MULT]),
+                    base(lin(&[(1, l::FP), (1, l::OFF_PTR)], 0), l::PREV),
+                ),
+            ]
+        }
+    }
+}
+
+fn chip_cs(chip: usize) -> Cs {
+    match chip {
+        CONST => Cs::Word { real: c::CONST_REAL, mult: const_::cols::MULT },
+        BALU => Cs::Balu,
+        XALU => Cs::Xalu,
+        HINT => Cs::Word { real: c::HINT_REAL, mult: hint::cols::MULT },
+        LOAD => Cs::Load,
+        PUBLIC => Cs::Public,
+        _ => Cs::Ctrl,
+    }
+}
+
+// --------------------------------- tables ---------------------------------
+
+/// Where each table sits in the list: the chips, their program tables, then
+/// range, boot and expected words.
+pub const ROM_AT: usize = CHIPS;
+pub const RANGE_AT: usize = 2 * CHIPS;
+pub const BOOT_AT: usize = RANGE_AT + 1;
+pub const EXPECTED_AT: usize = RANGE_AT + 2;
+pub const TABLES: usize = RANGE_AT + 3;
+
+pub fn table_name(t: usize) -> String {
+    match t {
+        t if t < CHIPS => NAMES[t].into(),
+        t if t < RANGE_AT => format!("ROM {}", NAMES[t - CHIPS]),
+        RANGE_AT => "RANGE".into(),
+        BOOT_AT => "BOOT".into(),
+        _ => "EXPECTED".into(),
+    }
+}
+
+/// A published word: its index and lanes.
+pub type Word = [u64; 4];
+
+/// What the verifier holds: the program, the boot row, the range table and the
+/// expected words as columns, and the tables' heights. No byte of a proof.
+pub struct Key {
+    airs: Vec<Air>,
+    /// Per table, its leading columns the verifier evaluates itself.
+    pub fixed: Vec<Vec<Vec<FE>>>,
+    pub logs: Vec<usize>,
+}
+
+fn log_of(rows: usize) -> usize {
+    (rows.max(4).next_power_of_two()).trailing_zeros() as usize
+}
+
+fn columns(rows: Vec<Vec<u64>>, log: usize) -> Vec<Vec<FE>> {
+    let w = rows[0].len();
+    (0..w)
+        .map(|k| {
+            // A program table's padding repeats its first row: no new line.
+            (0..1usize << log)
+                .map(|r| FE::from(rows.get(r).unwrap_or(&rows[0])[k]))
+                .collect()
+        })
+        .collect()
+}
+
+/// The verifier's key for `rom`, `expected` and the chips' heights.
+pub fn key(rom: &Rom, expected: &[Word], chip_logs: [usize; CHIPS]) -> Key {
+    let mut airs: Vec<Air> = (0..CHIPS)
+        .map(|k| mk_air(NAMES[k], c::WIDTH[k], chip_interactions(k), chip_cs(k)))
+        .collect();
+    let mut logs = chip_logs.to_vec();
+    let mut fixed: Vec<Vec<Vec<FE>>> = vec![vec![]; CHIPS];
+    for k in 0..CHIPS {
+        let rows: Vec<Vec<u64>> = rom.chips[k]
+            .iter()
+            .map(|l| std::iter::once(l.line).chain(l.f.iter().copied()).collect())
+            .collect();
+        let log = log_of(rows.len());
+        let w = 1 + FIELDS[k];
+        let send = BusInteraction::sender(FETCH + k as u64, count(&[w]), cols(0..w));
+        airs.push(mk_air("ROM", w + 1, vec![send], Cs::Empty));
+        fixed.push(columns(rows, log));
+        logs.push(log);
+    }
+    let take = BusInteraction::receiver(RANGE, count(&[1]), vec![col(0)]);
+    airs.push(mk_air("RANGE", 2, vec![take], Cs::Empty));
+    fixed.push(vec![(0..1u64 << 16).map(FE::from).collect()]);
+    logs.push(16);
+    // One unit of flow: out to main's first line, back from past its last.
+    let main = &rom.routines[rom.main];
+    let boot = vec![
+        BusInteraction::sender(STEP, count(&[3]), vec![col(0), col(2)]),
+        BusInteraction::receiver(STEP, count(&[3]), vec![col(1), col(2)]),
+    ];
+    airs.push(mk_air("BOOT", 4, boot, Cs::Empty));
+    let mut rows = vec![vec![0; 4]; 4];
+    rows[0] = vec![main.first, main.past(), rom.fp0, 1];
+    fixed.push(columns(rows, 2));
+    logs.push(2);
+    let take = BusInteraction::receiver(PUBLISH, count(&[5]), cols(0..5));
+    airs.push(mk_air("EXPECTED", 6, vec![take], Cs::Empty));
+    let log = log_of(expected.len());
+    let mut rows: Vec<Vec<u64>> = expected
+        .iter()
+        .enumerate()
+        .map(|(i, w)| [vec![i as u64], w.to_vec(), vec![1]].concat())
+        .collect();
+    rows.resize(1 << log, vec![0; 6]);
+    fixed.push(columns(rows, log));
+    logs.push(log);
+    Key { airs, fixed, logs }
+}
+
+/// A trace: every table's columns, in [`Key`]'s order.
+#[derive(Clone)]
+pub struct Trace {
+    pub tables: Vec<Vec<Vec<FE>>>,
+}
+
+impl Key {
+    /// Table widths and heights.
+    pub fn shapes(&self) -> Vec<(usize, usize)> {
+        self.airs
+            .iter()
+            .zip(&self.logs)
+            .map(|(a, &l)| (a.trace_layout().0, l))
+            .collect()
+    }
+
+    pub fn interactions(&self, t: usize) -> &[BusInteraction] {
+        self.airs[t].bus_interactions()
+    }
+}
+
+pub type Proved = BlockProved<F, E>;
+
+/// `(commit seconds, prove seconds, proof)`, or the prover's refusal.
+pub fn prove(key: &Key, trace: &Trace) -> Result<(f64, f64, Proved), String> {
+    prove_tables(&key.airs, &key.shapes(), trace)
+}
+
+pub fn prove_tables(
+    airs: &[Air],
+    shapes: &[(usize, usize)],
+    trace: &Trace,
+) -> Result<(f64, f64, Proved), String> {
+    let committed: Vec<CommittedTable<'_, F, E>> = airs
+        .iter()
+        .zip(&trace.tables)
+        .zip(shapes)
+        .map(|((air, cols), &(w, log))| {
+            CommittedTable::new(
+                air.constraint_program(),
+                air.constraints_meta(),
+                air.bus_interactions(),
+                w,
+                log,
+                Uniforms::default(),
+                |k| cols[k as usize].clone(),
+            )
+            .map_err(|e| format!("table: {e:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    let config = wlfm_config(WlfmRate::Two, shapes);
+    let sizes = multilinear_block::block_groups(shapes, config.format.stack, wlfm_group_polys())
+        .map_err(|e| format!("groups: {e:?}"))?;
+    let t = Instant::now();
+    let committed = BlockCommitted::commit::<multilinear::whir_hash::WhirSponge>(
+        committed,
+        &sizes,
+        &config,
+        multilinear::whir_commit::TreeDrop::uniform(0),
+        Narrowing::Wide,
+        false,
+    )
+    .map_err(|e| format!("commit: {e:?}"))?;
+    let commit = t.elapsed().as_secs_f64();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    let t = Instant::now();
+    let proved =
+        multilinear_block::block_prove_on_forks::<F, E, multilinear::whir_hash::WhirSponge>(
+            committed,
+            &config,
+            &mut transcript,
+            &[],
+            &[],
+            &|g| g,
+            &ArgueDeviation::default(),
+        )
+        .map_err(|e| format!("prove: {e:?}"))?;
+    Ok((commit, t.elapsed().as_secs_f64(), proved))
+}
+
+/// The verifier: groups, layouts and statements from the key alone, every
+/// check on, balance 0.
+pub fn verify(key: &Key, proved: &Proved) -> Result<(), String> {
+    verify_tables(&key.airs, &key.shapes(), &key.fixed, proved)
+}
+
+pub fn verify_tables(
+    airs: &[Air],
+    shapes: &[(usize, usize)],
+    fixed: &[Vec<Vec<FE>>],
+    proved: &Proved,
+) -> Result<(), String> {
+    let text = |e: &dyn std::fmt::Debug| format!("{e:?}");
+    let config = wlfm_config(WlfmRate::Two, shapes);
+    let sizes = multilinear_block::block_groups(shapes, config.format.stack, wlfm_group_polys())
+        .map_err(|e| text(&e))?;
+    let (layouts, domains) = stacks(shapes, &sizes, &config).map_err(|e| text(&e))?;
+    let held: Vec<Vec<Mle<F>>> = fixed
+        .iter()
+        .map(|t| t.iter().map(|c| Mle::new(c.clone())).collect::<Result<_, _>>())
+        .collect::<Result<_, _>>()
+        .map_err(|e| text(&e))?;
+    let table_layouts: Vec<TableLayout<'_, F, E>> = airs
+        .iter()
+        .zip(shapes)
+        .map(|(a, &(w, log))| layout_of(a, w, log))
+        .collect::<Result<_, _>>()
+        .map_err(|e| text(&e))?;
+    let statements: Vec<TableStatement<'_, F, E>> = table_layouts
+        .iter()
+        .zip(&held)
+        .map(|(l, h)| l.statement_with_preprocessed(h))
+        .collect();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    multilinear_block::block_verify_with::<F, E, multilinear::whir_hash::WhirSponge>(
+        &proved.0,
+        &proved.4,
+        &proved.1,
+        &proved.2,
+        &[],
+        &statements,
+        &layouts,
+        &domains,
+        &sizes,
+        &FieldElement::<E>::zero(),
+        &config,
+        &mut transcript,
+        VerifierChecks::ALL,
+        None,
+    )
+    .map_err(|e| text(&e))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Accepted,
+    /// By the verifier: the check it names.
+    Refused(String),
+    /// No proof reached the verifier, or it panicked: not evidence.
+    NoEvidence(String),
+}
+
+pub fn judge(key: &Key, trace: &Trace) -> Verdict {
+    let short = |e: String| e.chars().take(160).collect::<String>();
+    match catch_unwind(AssertUnwindSafe(|| prove(key, trace))) {
+        Err(_) => Verdict::NoEvidence("the prover panicked".into()),
+        Ok(Err(e)) => Verdict::NoEvidence(format!("the prover refused: {}", short(e))),
+        Ok(Ok((_, _, proved))) => {
+            match catch_unwind(AssertUnwindSafe(|| verify(key, &proved))) {
+                Err(_) => Verdict::NoEvidence("the verifier panicked".into()),
+                Ok(Err(e)) => Verdict::Refused(short(e)),
+                Ok(Ok(())) => Verdict::Accepted,
+            }
+        }
+    }
+}
+
+// ------------------------- native reading of a trace ------------------------
+
+pub fn value(v: &BusValue, row: &impl Fn(usize) -> FE) -> FE {
+    match v {
+        BusValue::Packed { start_column, packing: Packing::Direct } => row(*start_column),
+        BusValue::Packed { .. } => panic!("this machine packs nothing"),
+        BusValue::Linear(terms) => linear(terms, row),
+    }
+}
+
+fn linear(terms: &[LinearTerm], row: &impl Fn(usize) -> FE) -> FE {
+    let signed = |k: i64| {
+        let v = FE::from(k.unsigned_abs());
+        if k < 0 { FE::zero() - v } else { v }
+    };
+    terms.iter().fold(FE::zero(), |acc, t| {
+        acc + match t {
+            LinearTerm::Column { coefficient, column } => signed(*coefficient) * row(*column),
+            LinearTerm::ColumnUnsigned { coefficient, column } => {
+                FE::from(*coefficient) * row(*column)
+            }
+            LinearTerm::Constant(k) => signed(*k),
+        }
+    })
+}
+
+pub fn times(m: &Multiplicity, row: &impl Fn(usize) -> FE) -> FE {
+    match m {
+        Multiplicity::One => FE::one(),
+        Multiplicity::Column(k) => row(*k),
+        Multiplicity::Linear(terms) => linear(terms, row),
+        _ => panic!("this machine counts by one column or a sum"),
+    }
+}
+
+/// One row read as constants: the value of every constraint on it.
+struct RowEval<'a> {
+    row: &'a dyn Fn(usize) -> FE,
+    out: Vec<(usize, FE)>,
+}
+
+impl ConstraintBuilder<F, E> for RowEval<'_> {
+    type Expr = FE;
+    type ExprE = FieldElement<E>;
+    fn main(&self, offset: usize, k: usize) -> FE {
+        assert_eq!(offset, 0, "no constraint of this machine reads the next row");
+        (self.row)(k)
+    }
+    fn aux(&self, _: usize, _: usize) -> FieldElement<E> {
+        unreachable!("no auxiliary column")
+    }
+    fn challenge(&self, _: usize) -> FieldElement<E> {
+        unreachable!("no challenge")
+    }
+    fn alpha_pow(&self, _: usize) -> FieldElement<E> {
+        unreachable!("no challenge")
+    }
+    fn table_offset(&self) -> FieldElement<E> {
+        unreachable!("no challenge")
+    }
+    fn const_base(&self, v: u64) -> FE {
+        FE::from(v)
+    }
+    fn const_signed(&self, v: i64) -> FE {
+        linear(&[LinearTerm::Constant(v)], &|_| FE::zero())
+    }
+    fn emit_base_rows(&mut self, idx: usize, _: RowDomain, e: FE) {
+        self.out.push((idx, e));
+    }
+    fn emit_ext_rows(&mut self, _: usize, _: RowDomain, _: FieldElement<E>) {
+        unreachable!("no extension constraint")
+    }
+}
+
+/// Everything wrong with a trace, read natively from the same AIRs: the
+/// constraints that fail (table, index, rows), the buses that do not balance
+/// (with how many tokens are off), the fixed columns that are not the
+/// verifier's. Empty: every rule holds.
+pub fn diagnose(key: &Key, trace: &Trace) -> Vec<String> {
+    let mut bad = vec![];
+    let mut net: HashMap<(u64, Vec<u64>), FE> = HashMap::new();
+    let mut failed: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for t in 0..TABLES {
+        let cols = &trace.tables[t];
+        for (k, want) in key.fixed[t].iter().enumerate() {
+            if want != &cols[k] {
+                bad.push(format!("fixed column {k} of {}", table_name(t)));
+            }
+        }
+        let cs = if t < CHIPS { chip_cs(t) } else { Cs::Empty };
+        for r in 0..1usize << key.logs[t] {
+            let row = |k: usize| cols[k][r];
+            if t < CHIPS {
+                let mut e = RowEval { row: &row, out: vec![] };
+                cs.eval(&mut e);
+                for (idx, v) in e.out {
+                    if v != FE::zero() {
+                        *failed.entry((t, idx)).or_default() += 1;
+                    }
+                }
+            }
+            for i in key.interactions(t) {
+                let m = times(&i.multiplicity, &row);
+                if m == FE::zero() {
+                    continue;
+                }
+                let token = i.values.iter().map(|v| canon(&value(v, &row))).collect();
+                let at = net.entry((i.bus_id, token)).or_insert(FE::zero());
+                *at = if i.is_sender { *at + m } else { *at - m };
+            }
+        }
+    }
+    for ((t, idx), rows) in failed {
+        bad.push(format!("constraint {idx} of {} ({rows} rows)", table_name(t)));
+    }
+    let mut buses: BTreeMap<u64, usize> = BTreeMap::new();
+    for ((bus, _), v) in &net {
+        if *v != FE::zero() {
+            *buses.entry(*bus).or_default() += 1;
+        }
+    }
+    bad.extend(buses.iter().map(|(b, n)| format!("{} bus ({n} tokens)", bus_name(*b))));
+    bad
+}
+
+// ----------------------------- the plain form ------------------------------
+
+/// Today's chips, for the same work unrolled: constants, extension ALU, hints
+/// and public words with absolute addresses, and the expected words.
+pub fn plain_airs() -> Vec<Air> {
+    let mut public = public::bus_interactions();
+    public[1].bus_id = PUBLISH;
+    let take = BusInteraction::receiver(PUBLISH, count(&[5]), cols(0..5));
+    vec![
+        mk_air("CONST", const_::cols::NUM_COLUMNS, const_::bus_interactions(), Cs::Empty),
+        mk_air("XALU", xalu::cols::NUM_COLUMNS, xalu::bus_interactions(), Cs::PlainXalu),
+        mk_air("HINT", hint::cols::NUM_COLUMNS, hint::bus_interactions(), Cs::Empty),
+        mk_air("PUBLIC", public::cols::NUM_COLUMNS, public, Cs::Empty),
+        mk_air("EXPECTED", 6, vec![take], Cs::Empty),
+    ]
+}
+
+/// Rows (row-major) as columns, padded with zero rows to `2^log`.
+pub fn transpose(rows: &[FE], width: usize, log: usize) -> Vec<Vec<FE>> {
+    let n = rows.len() / width;
+    assert!(n <= 1 << log, "{n} rows do not fit 2^{log}");
+    (0..width)
+        .into_par_iter()
+        .map(|k| {
+            let mut c: Vec<FE> = (0..n).map(|r| rows[r * width + k]).collect();
+            c.resize(1 << log, FE::zero());
+            c
+        })
+        .collect()
+}
