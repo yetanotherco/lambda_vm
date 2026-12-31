@@ -27,12 +27,17 @@ build)
   cp "$X"/* "$Z/"; grep '^J1 SELECT' "$LG/export.log" | sed 's/^J1 SELECT //' >> "$Z/SELECT"
   touch crypto/math-cuda/build.rs
   cargo build --release --locked -p cli --bin cli --features cuda > "$LG/build-2.log" 2>&1 || { tail -30 "$LG/build-2.log"; echo "VERDICT: BUILD 2 FAILED"; exit 6; }
-  cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1"; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
+  cp "$CARGO_TARGET_DIR/release/cli" "$W/bin/cli-j1"
+  "$0" package; tail -4 "$Z/SELECT"; echo "VERDICT: BUILT"
+  ;;
+package)
+  rm -rf "$W/pkg"; mkdir -p "$W/pkg"
+  ( cd "$W/pkg"; "$W/bin/cli-j1" vm-key -o k.key && "$W/bin/cli-j1" program-key k.key "$J1_ELF" --ethrex -o c4.pkg ) > "$LG/package.log" 2>&1 || { tail -5 "$LG/package.log"; echo "VERDICT: PACKAGE FAILED"; exit 6; }
   ;;
 run)
   mode=$2; b=$3; tag=$mode-$b-$(date -u +%H%M%S)
   idle
-  LAMBDA_VM_J1=$mode LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove "$J1_ELF" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --compression 4 --time > "$LG/$tag.log" 2>&1 && rc=0 || rc=$?
+  LAMBDA_VM_J1=$mode LAMBDA_VM_J1_FORGE=${4:-} "$W/bin/cli-j1" prove-program "$W/pkg/c4.pkg" --input "$J1_IN/input_$b.bin" -o "$W/out/$b.proof" --time > "$LG/$tag.log" 2>&1 && rc=0 || rc=$?
   grep -a "^G0 LEVEL 1\|^G2 PROVE prep Digested\|^J1 " "$LG/$tag.log" | cut -c1-420 || true
   own=$(grep -ao "^G0 LEVEL 1: .* prove [0-9.]*" "$LG/$tag.log" | grep -o "[0-9.]*$" || echo none)
   echo "VERDICT: rc $rc block $b own level 1 $own s · log $LG/$tag.log"
