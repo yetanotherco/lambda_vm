@@ -780,6 +780,49 @@ mod stream {
     }
 }
 
+/// Reads the process's host memory between two steps and, under `SHAPE_FREE_MEMORY_GB`, ends the
+/// run with an error when the next step could pass that many GB: what is resident now plus the
+/// most any leaf or join so far has added (12 GB before one was seen; `setup` steps do not count).
+#[cfg(feature = "cuda")]
+fn memory_gate(step: &str, setup: bool) -> Result<(), String> {
+    static SEEN: std::sync::Mutex<(f64, f64)> = std::sync::Mutex::new((0.0, 0.0));
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return Ok(());
+    };
+    let gb = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+        let kib: f64 = line.split_whitespace().next()?.parse().ok()?;
+        Some(kib * 1024.0 / 1e9)
+    };
+    let (now, peak) = (
+        gb("VmRSS:").unwrap_or_default(),
+        gb("VmHWM:").unwrap_or_default(),
+    );
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, most) = *seen;
+    let most = if last > 0.0 && !setup {
+        most.max(peak - last)
+    } else {
+        most
+    };
+    *seen = (now, most);
+    drop(seen);
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    let next = now + if most > 0.0 { most } else { 12.0 };
+    eprintln!("B2 MEMORY {step} now={now:.1} peak={peak:.1} next_at_most={next:.1}");
+    match std::env::var("SHAPE_FREE_MEMORY_GB") {
+        Ok(limit) => {
+            let limit: f64 = limit
+                .parse()
+                .map_err(|e| format!("SHAPE_FREE_MEMORY_GB: {e}"))?;
+            (next <= limit).then_some(()).ok_or_else(|| {
+                format!("stopped at {step}: the next step could reach {next:.1} GB of {limit} GB")
+            })
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 #[cfg(feature = "cuda")]
 fn prove(
     family: &FamilyProver,
@@ -812,6 +855,7 @@ fn prove(
     } = stream::collect(family, elf, from, started)?;
     let statement = base.statement().to_owned();
     drop(base);
+    memory_gate("base", true)?;
     let branch = usize::from(family.selector && ids == JOIN7);
     let _ = crate::alloc_purge::purge_now();
     let card = card_settle("shape-free one-card entry").ok_or("a CUDA device is required")?;
@@ -866,6 +910,7 @@ fn prove(
             Ok((proof, next_filled))
         })?;
         leaves.push((catalog.children[id].clone(), proof));
+        memory_gate(&format!("leaf {id}"), false)?;
         match next_filled {
             Some(next) => filled = next,
             None => break,
@@ -886,6 +931,7 @@ fn prove(
         "E2 JOIN PROVE block={block} rows={rows} elapsed={:.3}",
         started.elapsed().as_secs_f64()
     );
+    memory_gate("join", false)?;
     if family.selector {
         let active = child_of_build(ceiling, &built, 1);
         let mut active_words = Some(wlfm_leg_arena(&active, &proof)?);

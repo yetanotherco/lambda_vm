@@ -406,7 +406,9 @@ fn leaf_join_box() -> Result<(), String> {
             if let Some(pool) = multilinear::pinned::lock_pool() {
                 eprintln!("B2 POOL LOCKED {} of {} bytes", pool.locked, pool.bytes);
             }
+            memory_gate("before the programs", true)?;
             let mut family = family(&elf, &format, work)?;
+            memory_gate("the programs held", true)?;
             for sample in 0..4 {
                 family.probe = (sample == 3).then_some(wrong_cases as JoinProbe);
                 let started = Instant::now();
