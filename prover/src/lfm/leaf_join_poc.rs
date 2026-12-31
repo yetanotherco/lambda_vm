@@ -245,8 +245,9 @@ fn family(elf: &[u8], format: &BlockFormat, work: &Path) -> Result<FamilyProver,
     })
 }
 
-/// The wrong children a join must refuse, on this run's real leaf proofs.
-#[cfg(feature = "cuda")]
+/// The wrong children a join must refuse, on real leaf proofs: the box run's and the small ones
+/// of [`the_join_refuses_wrong_children_on_small_proofs`]. Children 0 and 1 have one shape, child 2
+/// the other.
 fn wrong_cases(
     program: &LfmProgram,
     catalog: &ChildCatalog,
@@ -269,11 +270,22 @@ fn wrong_cases(
     other_shape[2 * 2 + 1] = good[1].clone();
     let mut unlisted = good.clone();
     unlisted[1][0][0] += FE::one();
+    // Leaf 0 in both slots, the second copy stating leaf 1's groups; and the reverse.
+    let run = catalog.children[0].num_public_words - 1;
+    let mut restated_twice = refill(&[(1, 0)]);
+    restated_twice[2][run] = good[2][run];
+    let mut restated_out = refill(&[(0, 1)]);
+    restated_out[0][run] = good[0][run];
     let mut cases = vec![
         ("an entry of the other shape", other_shape),
         ("an identity not in the catalog", unlisted),
-        ("groups 0 to 6 twice", refill(&[(1, 0)])),
-        ("groups 0 to 6 left out", refill(&[(0, 1)])),
+        ("child 0's groups twice", refill(&[(1, 0)])),
+        ("child 0's groups left out", refill(&[(0, 1)])),
+        (
+            "child 0's groups twice, stated as child 1's",
+            restated_twice,
+        ),
+        ("child 0's groups left out, stated as there", restated_out),
         ("two leaves exchanged", refill(&[(0, 1), (1, 0)])),
     ];
     // Every public word of one child, changed one at a time.
@@ -368,4 +380,136 @@ fn leaf_join_box() -> Result<(), String> {
         }
         mode => Err(format!("unknown action {mode}")),
     }
+}
+
+/// A small leaf that publishes a child's words and its run `begin..end` of `total`; `work` sets
+/// its rows.
+fn small_leaf(
+    layout: crate::lfm::block_node::BlockLayout,
+    [begin, end, total]: [u64; 3],
+    work: u64,
+) -> LfmProgram {
+    use crate::lfm::{
+        builder::{B3Block, B3Cv, Cell},
+        word::base_word,
+    };
+    let mut b = wlfm_leg_builder();
+    let mut cv = B3Cv::Iv;
+    for i in 0..work {
+        let words: [Cell; 4] = core::array::from_fn(|w| {
+            let lanes = core::array::from_fn(|k| FE::from(i * 31 + 7 * w as u64 + k as u64));
+            b.digest_const(lanes).as_cell()
+        });
+        cv = B3Cv::Words(b.b3_compress(cv, B3Block::Lanes(words), 64, 0));
+        let (x, y) = (b.felt_const(FE::from(i + 2)), b.felt_const(FE::from(i + 3)));
+        let product = b.mul(x, y);
+        let want = b.felt_const(FE::from((i + 2) * (i + 3)));
+        b.assert_eq(product, want);
+    }
+    let mut words = vec![base_word(FE::zero()); layout.total()];
+    words[layout.id(0)] = base_word(FE::from(73u64));
+    words.push([u64::from(b'K'), begin, end, total].map(FE::from));
+    for word in words {
+        let cell = b.digest_const(word).as_cell();
+        b.public(cell);
+    }
+    finish_program(b).expect("the small leaf is admitted")
+}
+
+/// Four small leaves of two stated shapes, each proved and verified natively, joined by the
+/// catalog join: the true children are accepted, every wrong one is refused, and a proof whose
+/// statement the prover forged is refused.
+#[test]
+fn the_join_refuses_wrong_children_on_small_proofs() {
+    use crate::lfm::wlfm::{
+        FORGE_PUBLIC_WORD_FOR_TEST, build_wlfm_under, prove_wlfm, test_format, verify_wlfm,
+    };
+    use crate::lfm::{
+        block_node::BlockLayout, executor::execute, whir_block::R2_DESC_PUBLIC_WORDS,
+    };
+    let _fast = test_format::set(Some(2));
+    let layout = BlockLayout::child(3, 2).with_desc(R2_DESC_PUBLIC_WORDS);
+    let shape_of: [usize; 4] = [0, 0, 1, 1];
+    let programs: Vec<_> = [
+        ([0, 7, 14], 300),
+        ([7, 9, 14], 170),
+        ([9, 13, 14], 40),
+        ([13, 14, 14], 9),
+    ]
+    .into_iter()
+    .map(|(run, work)| small_leaf(layout, run, work))
+    .collect();
+    let mut stated = [[0; NUM_CHIPS]; 2];
+    for (program, &shape) in programs.iter().zip(&shape_of) {
+        for (most, rows) in stated[shape].iter_mut().zip(rows_of(program)) {
+            *most = (*most).max(rows);
+        }
+    }
+    // A program with more rows than the shape holds is refused.
+    let large = small_leaf(layout, [0, 7, 14], 300);
+    assert!(large.with_stated_rows(stated[1]).is_err());
+    let levers = levers_bound(REQUEST.last(), KIND, 1, false);
+    let prove = |program: &LfmProgram| {
+        let build = build_wlfm_under(
+            program,
+            crate::lfm::hash::HasherKind::Poseidon1W16,
+            level_rate(),
+            levers,
+            true,
+        )
+        .expect("the small leaf builds");
+        let proof = prove_wlfm(program, &build, &[]).expect("the small leaf proves");
+        (build, proof)
+    };
+    let mut forged = None;
+    let leaves: Vec<_> = programs
+        .into_iter()
+        .zip(&shape_of)
+        .enumerate()
+        .map(|(id, (program, &shape))| {
+            let program = program
+                .with_stated_rows(stated[shape])
+                .expect("fits its shape");
+            let (build, proof) = prove(&program);
+            let a = &build.artifacts;
+            verify_wlfm(a, &proof, &proof.public_words).expect("a padded leaf verifies");
+            let child = WlfmChild {
+                artifacts: a.without_columns(),
+                num_public_words: layout.total() + 1,
+                cap_mux: None,
+            };
+            if id == 0 {
+                // Lane 0 of the run word is the kind, which the join does not compare.
+                FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(Some(layout.total())));
+                let (_, lie) = prove(&program);
+                FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(None));
+                assert!(verify_wlfm(a, &lie, &lie.public_words).is_err());
+                forged = Some((child.clone(), lie));
+            }
+            (child, proof)
+        })
+        .collect();
+    let catalog = ChildCatalog::tagged(
+        leaves.iter().map(|(child, _)| child.clone()).collect(),
+        shape_of.iter().map(|&s| s as u64).collect(),
+    );
+    let program = catalog
+        .join_program(layout, &[0, 0, 2, 2])
+        .expect("the join");
+    let other = catalog
+        .join_program(layout, &[1, 1, 3, 3])
+        .expect("the join");
+    assert!(
+        program.instrs == other.instrs && program.arena_schema.lens == other.arena_schema.lens,
+        "the join depends on which leaf fills a slot"
+    );
+    let ids = [0, 1, 2, 3];
+    wrong_cases(&program, &catalog, &ids, &leaves).unwrap();
+    let mut lying = leaves;
+    lying[0] = forged.expect("leaf 0 was forged");
+    let arenas = catalog.join_arenas(&ids, &lying).expect("arenas");
+    assert!(
+        execute(&program, &arenas).is_err(),
+        "the join accepted a forged statement"
+    );
 }
