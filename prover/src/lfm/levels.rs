@@ -765,7 +765,12 @@ pub(crate) fn level1_needs(
 }
 
 /// [`tier_needs`] of a range leaf of rows by chip `rows`.
-#[cfg(all(test, feature = "designb-v3", not(feature = "blake2b-320")))]
+#[cfg(all(
+    test,
+    feature = "designb-v3",
+    not(feature = "blake2b-320"),
+    not(feature = "test-security")
+))]
 pub(crate) fn range_leaf_needs(
     rows: [usize; super::compiler::NUM_CHIPS],
     rounds: Option<u8>,
