@@ -630,16 +630,95 @@ fn tables_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
     if work.tables == TableCost::default() {
         return 0;
     }
-    // 0.69 GiB a million instructions, over 3.3 GiB.
-    let level1 = (work.tables.level1.saturating_mul(707) / 1000)
-        .saturating_add(buffers(work).min(3380))
-        .saturating_mul(1 << 20);
-    let phase_b = mapped_pool
-        .saturating_add(past_pool(work, locked_pool))
-        .saturating_add(level1);
     phase_a_end(work, mapped_pool, locked_pool)
-        .max(phase_b)
         .saturating_add(TABLES_MARGIN.min(grown(work)))
+        .max(level1_hold(work, mapped_pool, locked_pool))
+}
+
+/// [`tables_hold`]'s part beside phase B and in level 1, on the header's estimate of level
+/// 1's instructions: 0.69 GiB a million.
+fn level1_hold(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
+    let level1 = work.tables.level1.saturating_mul(707) / 1000;
+    beside_level1(work, mapped_pool, locked_pool).saturating_add(level1.saturating_mul(1 << 20))
+}
+
+/// [`level1_hold`] but level 1's program: the pool, the held columns past it, 3.3 GiB of
+/// buffers and the margin.
+fn beside_level1(work: Workload, mapped_pool: u64, locked_pool: u64) -> u64 {
+    mapped_pool
+        .saturating_add(past_pool(work, locked_pool))
+        .saturating_add(buffers(work).min(3380).saturating_mul(1 << 20))
+        .saturating_add(TABLES_MARGIN.min(grown(work)))
+}
+
+/// Resident bytes a row of level 1's own takes: 0.69 GiB a million instructions, each of
+/// at least 1.24 rows.
+const LEVEL1_ROW: u64 = 598;
+
+/// Resident bytes a row takes that pads level 1 up to an entry of a release's tier file.
+/// Four blocks proved with and without 5.0 to 10.2 M such rows, two runs each: 0 to 1.2 GiB,
+/// 245 bytes a row at most. It is in the tables' columns alone: no instruction runs in them.
+const PADDING_ROW: u64 = 245;
+
+/// The memory plan's word on level 1, for the prove it priced last.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Level1Plan {
+    /// [`beside_level1`].
+    beside: u64,
+    target: u64,
+}
+
+/// `None` where no plan prices the block from its tables: two cards and ranges.
+static LEVEL1_PLAN: Mutex<Option<Level1Plan>> = Mutex::new(None);
+
+/// Sets what [`admit_level1`] holds level 1 to from now on.
+pub(super) fn plan_level1(plan: Option<Level1Plan>) {
+    *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner()) = plan;
+}
+
+/// The prover's check of a padded level 1 before it runs: of `rows` of its own and `padding`
+/// up to the tier it is proved at. The entry of a tier file is chosen from level 1's rows,
+/// which the header does not state, so the forecast made there holds no padding.
+pub(crate) fn admit_level1(rows: u64, padding: u64) -> Result<(), String> {
+    match *LEVEL1_PLAN.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(plan) if padding > 0 => plan.admit(rows, padding),
+        _ => Ok(()),
+    }
+}
+
+impl Level1Plan {
+    pub(super) fn new(work: Workload, mapped_pool: u64, locked_pool: u64, target: u64) -> Self {
+        Self {
+            beside: beside_level1(work, mapped_pool, locked_pool),
+            target,
+        }
+    }
+
+    fn hold(self, rows: u64, padding: u64) -> u64 {
+        self.beside
+            .saturating_add(rows.saturating_mul(LEVEL1_ROW))
+            .saturating_add(padding.saturating_mul(PADDING_ROW))
+    }
+
+    fn admit(self, rows: u64, padding: u64) -> Result<(), String> {
+        let hold = self.hold(rows, padding);
+        let g = |bytes: u64| bytes as f64 / GIB;
+        eprintln!(
+            "BLOCK MEMORY PLAN: level 1 of {rows} rows padded by {padding} · forecast {:.2} GiB · \
+             target {:.2} GiB",
+            g(hold),
+            g(self.target),
+        );
+        if hold <= self.target {
+            return Ok(());
+        }
+        Err(format!(
+            "the block's memory forecast, {:.2} GiB with level 1's {rows} rows padded by {padding}, \
+             is past the host's target, {:.2} GiB: refused",
+            g(hold),
+            g(self.target),
+        ))
+    }
 }
 
 /// What phase A leaves resident at its end, no margin: the pool, the held columns it
@@ -1624,6 +1703,81 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
         let price = TABLE_COSTS.iter().find(|cost| cost.0 == kind).expect(kind);
         let cost = cost_of(&format!("{kind} 5"), 0);
         assert_eq!(cost.level1, 4 * price.2, "{kind}");
+    }
+}
+
+/// ★ A level 1 padded to an entry of a release's tier file is held to the target with its
+/// padding: four blocks padded by 9 to 19 M rows, each on the smallest host that admits it
+/// and refused on one a GiB smaller, where its header alone would pass. The second peaked
+/// over its header's forecast.
+#[test]
+fn a_padded_level_1_is_held_to_the_target() {
+    let gib = 1u64 << 30;
+    let cost = |held, level1, finish| TableCost {
+        held,
+        level1,
+        finish,
+    };
+    // Their headers' tables, as the plan's line gives them, level 1's rows and their
+    // padding, and the process's high-water mark in GiB.
+    for (name, cycles, tables, limit, rows, padding, peak) in [
+        (
+            "keccak4k + ecrecover + mcopy, 45 M gas",
+            23_068_672,
+            cost(8659, 41_060, 12_520),
+            62,
+            50_102_276,
+            9_404_416,
+            49.0,
+        ),
+        (
+            "witness of 5,000 codes",
+            16_777_216,
+            cost(3730, 55_634, 4270),
+            77,
+            66_028_548,
+            19_315_712,
+            64.2,
+        ),
+        (
+            "mainnet 26691858",
+            321_912_832,
+            cost(25_689, 61_431, 7063),
+            89,
+            73_156_612,
+            11_089_920,
+            65.2,
+        ),
+        (
+            "blsmapfp, 100 M gas",
+            351_272_960,
+            cost(46_913, 46_371, 25_937),
+            105,
+            60_792_836,
+            17_883_136,
+            80.1,
+        ),
+    ] {
+        let work = Workload { cycles, tables };
+        let plan = |limit: u64| {
+            let pool = limit / 4 * gib;
+            let target = (limit - 10) * gib;
+            let header = tables_hold(work, pool, pool) <= target;
+            (Level1Plan::new(work, pool, pool, target), header)
+        };
+        let (here, header) = plan(limit);
+        assert!(header, "{name}: the header admits it");
+        here.admit(rows, padding)
+            .unwrap_or_else(|why| panic!("{name} at {limit}: {why}"));
+        let over = here.hold(rows, padding) as f64 / GIB - peak;
+        assert!(
+            (1.5..15.0).contains(&over),
+            "{name}: {over:.1} over the peak"
+        );
+        let (below, header) = plan(limit - 1);
+        let why = below.admit(rows, padding).unwrap_err();
+        assert!(why.contains("past the host's target"), "{why}");
+        assert!(header, "{name}: its header alone passes there");
     }
 }
 
