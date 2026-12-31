@@ -788,6 +788,179 @@ fn a_file_of_another_bundle_is_refused_with_the_pinned_bundles_name() {
     }
 }
 
+/// What does not fit in one run of [`a_record_that_does_not_fit_is_survived_and_named`]: its name, and
+/// whether the walk itself can tell (the group's own run is then used at once) or only a second pass.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+const MISFITS: [(&str, bool); 5] = [
+    ("a literal lane of each K / C record", false),
+    ("the structure of each K / C record", true),
+    ("the affine source of a lane of each K / C record", true),
+    ("a literal lane of each piece template that has one", false),
+    ("every stamped run", true),
+];
+
+/// `bundle` with misfit `case` of [`MISFITS`] in it. Every other byte stays, so it is the bundle of the same
+/// build and release.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+pub(crate) fn bundle_with_a_misfit(bundle: &[u8], case: usize) -> Vec<u8> {
+    use super::kc_bundle::KcBundle;
+    let held = KcBundle::parse(bundle).expect("this build's bundle");
+    let mut out = bundle.to_vec();
+    let find = |from: usize, old: &[u8]| {
+        let at = bundle[from..].windows(old.len()).position(|w| w == old);
+        from + at.expect("the entry's bytes")
+    };
+    if case < 3 {
+        for rec in held.records.values() {
+            let mut new = rec.clone();
+            match case {
+                0 => {
+                    let derived = |s: usize| rec.derived.iter().any(|d| d.slot as usize == s);
+                    let slot = (0..rec.consts.len())
+                        .find(|&s| !derived(s))
+                        .expect("a literal");
+                    new.consts[slot] = rec.consts[slot].checked_sub(1).unwrap_or(1);
+                }
+                1 => new.stream[0] ^= 1,
+                _ => {
+                    let aff = new.derived.iter_mut().find_map(|d| d.aff.as_mut());
+                    aff.expect("an affine lane").1.part += 1;
+                }
+            }
+            let (old, new) = (rec.encode(), new.encode());
+            let at = find(0, &old);
+            out[at..at + old.len()].copy_from_slice(&new);
+        }
+    } else if case == 3 {
+        let mut from = 0;
+        for (.., stamp) in held.pieces.expect("a piece library").stamps() {
+            let Some((stamp, new)) = stamp.and_then(|s| Some((s, s.with_another_literal()?)))
+            else {
+                continue;
+            };
+            let bytes = |s: &super::designb_host::sched2::stamp::Stamp| {
+                let mut b = Vec::new();
+                s.encode(&mut b);
+                b
+            };
+            let (old, new) = (bytes(stamp), bytes(&new));
+            from = find(from, &old);
+            out[from..from + old.len()].copy_from_slice(&new);
+        }
+    }
+    out
+}
+
+/// ★ A valid file (`TAMPER_PROOF`, one card or two, of a block that uses K / C records and pieces) verifies
+/// under a bundle that does not fit it, for each kind of misfit of [`MISFITS`]: the groups are counted, and a
+/// second pass is made only where the walk cannot tell. A changed file is still refused, with one second
+/// pass at most, and the full check refuses every such bundle with none. When a group that the walk itself
+/// named then fails, the file is refused and announced, every group still named. Each case is a process of its
+/// own, this test again, since a process reads one bundle. Run by hand with the release's words, like the runs of
+/// this file's header, before a release and on the final version of a change to the walk.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+#[test]
+#[ignore = "needs a release file: TAMPER_PROOF, TAMPER_ELF, TAMPER_KEY and the release's words"]
+fn a_record_that_does_not_fit_is_survived_and_named() {
+    use super::designb_host::{
+        FULL_CHECK,
+        sched2::{FAIL_A_NAMED_GROUP, FAIL_STAMPED_RUNS},
+    };
+    use super::kc_bundle::KC_BUNDLE_ENV;
+    use std::sync::atomic::Ordering::SeqCst;
+    const CASE: &str = "TAMPER_MISFIT";
+    let path = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let read = |name: &str| std::fs::read(path(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    // `TAMPER_LOW`: level 1 in batches (`VerifyMemory::Low`).
+    let memory = match std::env::var_os("TAMPER_LOW") {
+        Some(_) => super::verifier_key::VerifyMemory::Low,
+        None => Default::default(),
+    };
+    let key = VerifierKey::from_bytes(&read("TAMPER_KEY")).expect("the verifier key");
+    let key = key.with_memory(memory);
+    let Ok(case) = std::env::var(CASE) else {
+        let bundle = read(KC_BUNDLE_ENV);
+        let dir = std::env::temp_dir().join(format!("misfits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for case in 0..=MISFITS.len() {
+            let altered = bundle_with_a_misfit(&bundle, case);
+            assert_eq!(
+                altered == bundle,
+                case >= 4,
+                "case {case} changes the bundle"
+            );
+            let own = VerifierKey::from_bytes(&read("TAMPER_KEY"))
+                .expect("the verifier key")
+                .with_designb_kc_bundle(*blake3::hash(&altered).as_bytes());
+            let (b, k) = (dir.join("bundle"), dir.join("key"));
+            std::fs::write(&b, altered).unwrap();
+            std::fs::write(&k, own.to_bytes()).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("lfm::file_tamper_tests::a_record_that_does_not_fit_is_survived_and_named")
+                .envs([(CASE, case.to_string())])
+                .envs([(KC_BUNDLE_ENV, &b), ("TAMPER_KEY", &k)])
+                .status()
+                .unwrap();
+            assert!(status.success(), "case {case}: {:?}", MISFITS.get(case));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    };
+    // The last case: nothing is wrong.
+    let case: usize = case.parse().unwrap();
+    let (what, at_once) = MISFITS.get(case).copied().unwrap_or(("nothing", true));
+    let wrong = case < MISFITS.len();
+    FAIL_STAMPED_RUNS.store(case == 4, SeqCst);
+    let (bytes, elf) = (read("TAMPER_PROOF"), read("TAMPER_ELF"));
+    let parts = Parts::of(&bytes, bytes[8] == CLUSTER_COMPRESSION_FILE_VERSION);
+    // The verdict, the second passes made and the groups named.
+    let run = |parts: &Parts| {
+        let before = (crate::second_passes(), crate::replay_misfits());
+        let verdict = parts.verify(&elf, key.read_mode());
+        let passes = crate::second_passes() - before.0;
+        (verdict, passes, crate::replay_misfits() - before.1)
+    };
+    let walks = || std::mem::take(&mut *super::designb_host::verify::WALKS.lock().unwrap());
+    walks();
+    let (verdict, passes, named) = run(&parts);
+    // In batches: several, in either pass (run it on one thread).
+    let made: Vec<usize> = walks().iter().map(|w| w[0]).collect();
+    let batches = memory == super::verifier_key::VerifyMemory::Low;
+    assert!(
+        made.iter().all(|&n| if batches { n > 1 } else { n == 0 }),
+        "{made:?}"
+    );
+    println!("MISFIT {what}: {made:?} batches a walk");
+    println!("MISFIT {what}: {verdict:?}, {passes} second passes, {named} groups named");
+    assert_eq!(verdict, Ok(()), "{what}");
+    assert_eq!(passes, usize::from(!at_once), "{what}");
+    assert_eq!(named > 0, wrong, "{what}");
+    if wrong && at_once {
+        FAIL_A_NAMED_GROUP.store(true, SeqCst);
+        let announced = crate::refused_after_records();
+        let (verdict, passes, still) = run(&parts);
+        println!("MISFIT {what}, a named group fails: {verdict:?}, {still} groups named");
+        assert!(verdict.is_err_and(|e| e.contains("failed by a test")));
+        assert!(!FAIL_A_NAMED_GROUP.load(SeqCst), "{what}: a group failed");
+        assert_eq!((passes, still), (0, named), "{what}");
+        // Announced when the walk had taken something by key. One that stops at `low`'s limit has not come to
+        // the groups with stamped pieces: with no K / C record that fits, it had taken nothing.
+        let took = !batches || what == "every stamped run";
+        let more = crate::refused_after_records() - announced;
+        assert_eq!(more, usize::from(took), "{what}");
+    }
+    // A changed point: the last proof is then read against another digest.
+    let changed = changed_point(&parts, 0).file;
+    let (verdict, passes, _) = run(&changed);
+    println!("MISFIT {what}, a changed file: {verdict:?}, {passes} second passes");
+    assert!(verdict.is_err() && passes <= 1, "{what}");
+    FULL_CHECK.store(true, SeqCst);
+    let (verdict, passes, _) = run(&parts);
+    println!("MISFIT {what}, the full check: {verdict:?}, {passes} second passes");
+    assert_eq!((verdict.is_err(), passes), (wrong, 0), "{what}");
+}
+
 /// A design W file made before its last level's own query grind (`TAMPER_PROOF`, two cards or one),
 /// read as compression 5 under this build's numbers: only its header bytes changed, and the tier
 /// files and the key that pins them may be the old release's, whose rule is compression 5's. It is

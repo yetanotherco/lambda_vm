@@ -94,11 +94,12 @@ pub(crate) const ROUTE2_SLOT_GROUPS: bool =
 /// attempt. The prover's choice only: the verifier derives labels and order from the statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SlotPacking {
-    /// The slot plan (route 2's slot classes), which leaves the plan up front when it must pass
-    /// [`BLOCK_MAX_GROUPS`] ([`Packer::slot_past_cap`]).
+    /// The slot plan (route 2's slot classes), left up front when the run's call tables ask for too
+    /// many slot groups ([`slot_plan::leaves_slots`]) or it must pass [`BLOCK_MAX_GROUPS`]
+    /// ([`Packer::slot_past_cap`]).
     Plan,
-    /// The group-cap retry: a block whose slot plan passed [`BLOCK_MAX_GROUPS`] after all
-    /// (SHA-256-heavy blocks: one SHA256 table a finish group) is proved again with the page and
+    /// The group-cap retry: a block whose slot plan passed [`BLOCK_MAX_GROUPS`] after all, by
+    /// groups no count of its call tables foresees, is proved again with the page and
     /// once-a-block tables in the slot plan's page group (its prepared roots the key's) and every
     /// other table in the ordinary cell packing from the start: the statement the up-front choice
     /// makes with no slot group sent. Such a statement is not route 2's (governance) and takes
@@ -116,6 +117,19 @@ fn skip_group_cap_choice(_deviations: &Deviations) -> bool {
 
 /// The packer's group-cap refusal, as its message words it ([`Packer::send`], `PackPlan::closed`).
 pub(crate) const GROUP_CAP_REFUSAL: &str = "groups; this one reached";
+
+/// The packer's refusal of its own slot plan where the run should have left it
+/// ([`Packer::held_to_the_choice`]), as its message words it.
+pub(crate) const LOST_CHOICE_REFUSAL: &str = "the packer stayed in the slot plan";
+
+/// The refusal of a slot plan that the run's call tables leave ([`slot_plan::leaves_slots`]), where
+/// the plan alone is counted.
+fn call_groups_refusal() -> Error {
+    Error::InvalidTableCounts(format!(
+        "a block takes at most {} slot {GROUP_CAP_REFUSAL} more by its call tables",
+        slot_plan::MOST_CALL_GROUPS
+    ))
+}
 
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -4944,10 +4958,21 @@ fn prove_block_whir_body(
     let proof = match prove(&mut stamps, SlotPacking::Plan) {
         // The group-cap retry ([`SlotPacking::Ordinary`]): the slot plan passed the cap, the
         // ordinary packing may not. A slow path for rare blocks; a block that fits is untouched.
-        Err(e) if ROUTE2_SLOT_GROUPS && e.to_string().contains(GROUP_CAP_REFUSAL) => {
+        Err(e)
+            if ROUTE2_SLOT_GROUPS
+                && [GROUP_CAP_REFUSAL, LOST_CHOICE_REFUSAL]
+                    .iter()
+                    .any(|refusal| e.to_string().contains(refusal)) =>
+        {
+            let lost = e.to_string().contains(LOST_CHOICE_REFUSAL);
             eprintln!(
-                "ROUTE2 SLOT FALLBACK: the slot plan passed the group cap ({e}); proving again \
-                 with the ordinary packing (the slot plan's page group kept)"
+                "ROUTE2 SLOT FALLBACK: {} ({e}); proving again with the ordinary packing (the slot \
+                 plan's page group kept)",
+                if lost {
+                    "the packer lost the choice of the packing, a fault of this prover"
+                } else {
+                    "the slot plan passed the group cap"
+                }
             );
             stamps = BlockStamps::default();
             prove(&mut stamps, SlotPacking::Ordinary)?
@@ -5656,9 +5681,9 @@ struct SlotBuf<'a> {
     classes: String,
     /// Slot groups sent so far (the machine's `closed` index of the next).
     sent: usize,
-    /// The group-cap choice ([`Packer::slot_past_cap`]) was made (once the run's AIRs are set).
+    /// The choice of the packing ([`Packer::slot_past_cap`]) was made (once the run's AIRs are set).
     decided: bool,
-    /// The group-cap choice left the slot plan: every table but the page group's goes to the
+    /// The choice left the slot plan: every table but the page group's goes to the
     /// ordinary packing; the page group stays the slot plan's (its prepared roots the key's).
     ordinary: bool,
     /// The AIR indices of the prepared tables, from [`Packer::reserve_prepared`].
@@ -6389,8 +6414,9 @@ impl<'a> Packer<'a, '_> {
         }
     }
 
-    /// Route 2's group-cap choice, made once, when the run's AIRs (one per table) are set: whether
-    /// the slot plan must pass [`BLOCK_MAX_GROUPS`]. A lower bound on its finish groups: a finish
+    /// Route 2's choice of the packing, made once, when the run's AIRs (one per table) are set:
+    /// whether its call tables leave the slot plan ([`slot_plan::leaves_slots`]), or it must pass
+    /// [`BLOCK_MAX_GROUPS`]. For the second, a lower bound on its finish groups: a finish
     /// kind with `c` slots a group needs `ceil(n / c)` groups for its `n` tables. The groups sent
     /// so far, that bound and the page group past the cap: the rest leaves the slot plan.
     fn slot_past_cap(&mut self) -> bool {
@@ -6402,11 +6428,25 @@ impl<'a> Packer<'a, '_> {
         if slot.decided {
             return false;
         }
+        // At the first table of the rest, after every streamed one: what was sent before is then
+        // the same whenever the AIRs came.
+        let first = slot.pending.first().and_then(|&id| slot.items[id].as_ref());
+        if !first.is_some_and(|item| matches!(item.key, Key::Air(_))) {
+            return false;
+        }
         let run_airs = slot.run_airs;
         let Some(airs) = run_airs.get() else {
             return false;
         };
         slot.decided = true;
+        if slot_plan::names_leave_slots(airs.air_refs().iter().map(|air| air.name())) {
+            eprintln!(
+                "ROUTE2 SLOT FALLBACK: up front · {sent} groups sent, the call tables take more than {} \
+                 slot groups · the rest packed the ordinary way",
+                slot_plan::MOST_CALL_GROUPS
+            );
+            return true;
+        }
         let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
         for air in airs.air_refs() {
             *counts.entry(slot_plan::kind_of(air.name())).or_default() += 1;
@@ -6454,6 +6494,25 @@ impl<'a> Packer<'a, '_> {
         self.send_slot_group(group)
     }
 
+    /// The memory forecast prices a run whose call tables leave the slot plan as packed the
+    /// ordinary way, so one that stayed in it is refused: it would take a level 1 of hundreds of
+    /// groups more than it was admitted with. The prove answers by packing the run again the
+    /// ordinary way, as past the group cap, and says why.
+    fn held_to_the_choice(&self) -> Result<(), Error> {
+        let slot = self.slot.as_ref().filter(|slot| !slot.ordinary);
+        let Some(airs) = slot.and_then(|slot| slot.run_airs.get()) else {
+            return Ok(());
+        };
+        if slot_plan::names_leave_slots(airs.air_refs().iter().map(|air| air.name())) {
+            return Err(Error::Prover(format!(
+                "{LOST_CHOICE_REFUSAL} with more than {} groups of call tables, which the memory \
+                 forecast priced in the ordinary packing: refused",
+                slot_plan::MOST_CALL_GROUPS
+            )));
+        }
+        Ok(())
+    }
+
     /// Route 2: the finish's groups (leftover CPU, the open tail groups, the
     /// page group), sent.
     fn flush_slots(&mut self) -> Result<(), Error> {
@@ -6461,6 +6520,12 @@ impl<'a> Packer<'a, '_> {
             return Ok(());
         }
         self.drain_slots(true)?;
+        self.held_to_the_choice()?;
+        // A table the drain gave to the ordinary packing is in the main open group.
+        if !self.open_keys.is_empty() {
+            self.open_shapes.clear();
+            self.close()?;
+        }
         let slot = self.slot.as_mut().expect("slot packing");
         let at = self.start.elapsed().as_secs_f64();
         let open_at_last = slot.stream.open_groups();
@@ -6828,6 +6893,9 @@ pub(crate) fn estimate_groups(
         true,
     );
     if slots {
+        if slot_plan::names_leave_slots(tables.iter().map(|table| table.name.as_str())) {
+            return Err(call_groups_refusal());
+        }
         plan = plan.with_slot();
     }
     let indices: std::collections::HashMap<_, _> = tables
@@ -7103,6 +7171,10 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
         }
         // The packer's run: every streamed chunk, then the rest in the order
         // it hands them on (a streamed chunk's slot reaches no packer).
+        if ROUTE2_SLOT_GROUPS && slot_plan::names_leave_slots(rest.names.iter().map(String::as_str))
+        {
+            return Err("the call tables leave the slot plan, which this replays".into());
+        }
         let names: std::collections::HashMap<String, usize> = rest
             .names
             .iter()
@@ -10244,7 +10316,7 @@ fn prove_streamed_on_host<'a>(
                     let cycles = cycles.saturating_add(window as u64);
                     let work = header.map_or_else(
                         || regen::Workload::cycles(cycles),
-                        |header| regen::Workload::of(cycles, header),
+                        |header| regen::Workload::of(cycles, header, packing),
                     );
                     #[cfg(all(test, feature = "cuda"))]
                     memory_plan_card_tests::note(work);

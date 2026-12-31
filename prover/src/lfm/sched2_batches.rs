@@ -197,7 +197,7 @@ impl<'a> Walker<'a> {
     }
 
     fn span(&self, st: &mut Stats, span: Span<'_>) -> Result<WalkParts, String> {
-        walk_parts(self.ctx, self.plan, self.of, self.workers, st, span)
+        walk_of_pass(self.ctx, self.plan, self.of, self.workers, st, span)
     }
 
     /// `parts`, which hold the groups `groups`, with their units and their items under the bodies `with`.

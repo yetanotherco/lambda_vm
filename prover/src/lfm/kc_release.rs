@@ -167,6 +167,14 @@ fn refused_up_front(elf: &[u8], key: &VerifierKey, proofs: usize) -> Result<(), 
     if key.designb_kc_bundle().is_none() {
         return Err("KC RELEASE GATE: refused: the verifier key pins no K / C bundle".into());
     }
+    // The gate counts what one whole walk takes from the release. A walk in batches counts nothing there,
+    // which would pass for nothing wrong.
+    if key.memory() != super::verifier_key::VerifyMemory::Auto {
+        return Err(format!(
+            "KC RELEASE GATE: refused: a key for verifies with memory {:?}; the gate walks whole",
+            key.memory()
+        ));
+    }
     Ok(())
 }
 
@@ -365,15 +373,21 @@ mod tests {
     }
 
     /// The release gate refuses, before it reads a file or a proof: no proof at all, a key of
-    /// another ELF, and a key that pins no K / C bundle. With one proof, the ELF's key and a
+    /// another ELF, a key that pins no K / C bundle, and a key for a memory mode. With one proof, the ELF's key and a
     /// pinned bundle it goes on.
     #[test]
     fn the_gate_refuses_no_proof_another_elf_and_a_key_without_a_bundle() {
+        use crate::lfm::verifier_key::VerifyMemory;
         let elf = b"the guest";
         let key = VerifierKey::new(elf).with_designb_kc_bundle([7; 32]);
         assert_eq!(refused_up_front(elf, &key, 1), Ok(()));
         let why = refused_up_front(elf, &key, 0).unwrap_err();
         assert!(why.contains("refused: no proof given"), "{why}");
+        for memory in [VerifyMemory::Low, VerifyMemory::OnePass] {
+            let key = VerifierKey::new(elf).with_designb_kc_bundle([7; 32]);
+            let why = refused_up_front(elf, &key.with_memory(memory), 1).unwrap_err();
+            assert!(why.contains("the gate walks whole"), "{why}");
+        }
         let why = refused_up_front(b"another guest", &key, 1).unwrap_err();
         assert!(
             why.contains("refused: verifier key ELF digest differs"),

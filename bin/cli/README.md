@@ -287,7 +287,8 @@ cli verify-program <PACKAGE> <PROOF>... [--output-file <FILE>]... [--digest-only
 
 `--memory-mode` chooses memory against time for a heavy statement; the verdict is the same. `auto` takes one pass
 up to 10 M leaves of level 1 (the largest of 224 mainnet blocks has 6.67 M) and derives a larger statement in
-batches, twice. `low` does so from 1 M leaves on: it is for a few threads, as with many
+batches, twice; also one of 334 groups or 6,667 tables, whatever its leaves. The two programs of a two-card
+proof share these limits. `low` does so from 1 M leaves on: it is for a few threads, as with many
 their own buffers count for more. `one-pass` never does.
 
 Nobody opens part of a package: it is made beside its place and renamed (after a power loss, make it

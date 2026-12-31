@@ -302,9 +302,10 @@ pub(crate) fn kc_pin_holds(
 /// ROM or macros ids against the key's own pins) is refused by name. Accepted, the walk runs its
 /// K / C replay ([`super::sched2::KcWalk`]). Without the walk (no `canon-tiers`) nothing is read.
 /// Returns the [`KcPin`] the entry passes down to its walk ([`level1_schedule`]).
-pub(crate) fn check_kc_pin(
+pub(crate) fn check_kc_pin<'a>(
     key: Option<&super::super::verifier_key::VerifierKey>,
-) -> Result<KcPin, String> {
+    took: &'a ByKey,
+) -> Result<KcPin<'a>, String> {
     #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
     {
         use super::super::kc_bundle::{KC_BUNDLE_ENV, KC_PINNED, hex, release_bundle};
@@ -333,7 +334,7 @@ pub(crate) fn check_kc_pin(
     }
     #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
     let _ = key;
-    Ok(KcPin(()))
+    Ok(KcPin(Pass::First, took))
 }
 
 /// ★ A verify entry checked its key's K / C pin ([`check_kc_pin`], called by the two verify
@@ -342,7 +343,84 @@ pub(crate) fn check_kc_pin(
 /// ([`level1_schedule`]). A walk without it (a diagnostic: the lean_plan example's key rows) runs
 /// with no bundle, whatever a verify earlier in the same process pinned.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct KcPin(());
+pub(crate) struct KcPin<'a>(Pass, &'a ByKey);
+
+/// What a verify's walks took by key alone, with nothing of the group's own to hold it to: the K / C groups
+/// replayed from the pinned bundle's records, the piece calls stamped from its templates and the leaves
+/// stamped, those of hint runs too. Written once a walk has walked its groups, or one of them failed, so
+/// that every refusal after that can say so. A walk that a panic ends has no count: it stays open.
+#[derive(Debug, Default)]
+pub(crate) struct ByKey {
+    taken: [std::sync::atomic::AtomicUsize; 3],
+    open: std::sync::atomic::AtomicUsize,
+}
+
+impl ByKey {
+    #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
+    pub(crate) fn walk_begins(&self) {
+        self.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The walk that began has walked its groups, or refused one, and took `taken`.
+    #[cfg_attr(not(feature = "canon-tiers"), allow(dead_code))]
+    pub(crate) fn walk_ends(&self, taken: [usize; 3]) {
+        for (n, more) in self.taken.iter().zip(taken) {
+            n.fetch_add(more, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The groups, the piece calls and the leaves taken, and whether a walk that takes them never ended;
+    /// `None`: nothing was taken by key and every walk ended. Leaves with no piece call are hint runs', which
+    /// come from the group's own first hint and not from the release.
+    pub(crate) fn taken(&self) -> Option<([usize; 3], bool)> {
+        let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::SeqCst);
+        let (taken, open) = (
+            std::array::from_fn(|i| of(&self.taken[i])),
+            of(&self.open) > 0,
+        );
+        (taken[..2] != [0; 2] || open).then_some((taken, open))
+    }
+}
+
+/// Which pass of a verify a walk is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// The one every verify makes: under a pinned bundle the K / C groups are replayed from their records
+    /// and the pieces stamped from their templates, by key alone.
+    First,
+    /// The one after a refusal that a record not fitting its group would give: every group emitted.
+    Second,
+}
+
+impl<'a> KcPin<'a> {
+    /// A first pass's pin with no key checked (tests).
+    #[cfg(test)]
+    pub(crate) fn for_test(took: &'a ByKey) -> Self {
+        Self(Pass::First, took)
+    }
+
+    /// What this verify's walks took by key alone.
+    pub(crate) fn took(self) -> &'a ByKey {
+        self.1
+    }
+
+    /// The second pass's pin, once: a second pass has none after it. None either under the full check
+    /// or the release gate's arm: there the first walk was already held to every group's emission, and a
+    /// record that does not fit is to fail the gate.
+    pub(crate) fn second_pass(self) -> Option<Self> {
+        #[cfg(all(feature = "parallel", feature = "canon-tiers"))]
+        let arm = super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(all(feature = "parallel", feature = "canon-tiers")))]
+        let arm = false;
+        self.second_pass_unless(arm, super::full_check())
+    }
+
+    /// [`Self::second_pass`], with the release gate's arm (`arm`) and the full check (`full`) as given.
+    pub(crate) fn second_pass_unless(self, arm: bool, full: bool) -> Option<Self> {
+        (self.0 == Pass::First && !arm && !full).then_some(Self(Pass::Second, self.1))
+    }
+}
 
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
@@ -1686,6 +1764,10 @@ impl Kept {
 #[cfg(all(test, feature = "canon-tiers"))]
 pub(crate) static WALKS: std::sync::Mutex<Vec<[usize; 4]>> = std::sync::Mutex::new(Vec::new());
 
+/// Tests: the misfits the process's walks named, as printed.
+#[cfg(all(test, feature = "canon-tiers"))]
+pub(crate) static NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// [`walk_schedule`] on the process's walk state `state` (made from `t_state`).
 #[cfg(feature = "canon-tiers")]
 fn walk_on(
@@ -1708,10 +1790,16 @@ fn walk_on(
     // compares it with capture instead. No pin (a diagnostic walk): no bundle.
     #[cfg(feature = "parallel")]
     let kc = match pin {
-        Some(_) => sched2::KcWalk::of(
-            super::super::kc_bundle::pinned_bundle(),
-            super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
-        ),
+        Some(KcPin(pass, _)) => {
+            let first = sched2::KcWalk::of(
+                super::super::kc_bundle::pinned_bundle(),
+                super::super::kc_bundle::KC_SHADOW_ARM.load(std::sync::atomic::Ordering::SeqCst),
+            );
+            match pass {
+                Pass::First => first,
+                Pass::Second => first.emitting_all(state.macros.map(|(_, file)| file))?,
+            }
+        }
         None => sched2::KcWalk::Off,
     };
     #[cfg(not(feature = "parallel"))]
@@ -1746,6 +1834,17 @@ fn walk_on(
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
     let with_units = Some((&key.rom, &key.facts, &state.preps));
     let limits = sched2::batches::limits(plan, of, workers)?;
+    // Under the full check nothing is taken unseen: one pass holds each group to its emission, and level 1's
+    // columns are held to the whole program's in either way of walking.
+    #[cfg(feature = "parallel")]
+    let took = pin
+        .filter(|_| matches!(kc, sched2::KcWalk::Replay(_)) && !super::full_check())
+        .map(KcPin::took);
+    #[cfg(not(feature = "parallel"))]
+    let took: Option<&ByKey> = None;
+    if let Some(took) = took {
+        took.walk_begins();
+    }
     let walked = if limits.begin_whole {
         sched2::schedule_entries(
             &ctx,
@@ -1761,7 +1860,7 @@ fn walk_on(
         Err(sched2::PAST_MOST.into())
     };
     let mut swept = None;
-    let mut ws = match walked {
+    let ws = match walked {
         Err(e) if e == sched2::PAST_MOST => {
             st = sched2::Stats::default();
             let walker = sched2::batches::Walker::new(&ctx, plan, of, &state.preps);
@@ -1771,27 +1870,44 @@ fn walk_on(
                 (&key.rom, &key.facts),
                 limits.batch,
                 &mut st,
-            )?;
-            swept = first.swept;
-            if let Some(s) = &swept {
-                eprintln!(
-                    "DBV WALK: over {} leaves: {} leaves derived in {} batches, twice",
-                    limits.most,
-                    s.leaves,
-                    s.batches()
-                );
-            }
-            sched2::EntryWalk {
-                entries: Vec::new(),
-                leaves: swept.as_ref().map_or(0, |s| s.leaves),
-                missing: first.missing,
-                local: first.local,
-                units: Vec::new(),
-                v2: None,
-            }
+            );
+            first.map(|first| {
+                swept = first.swept;
+                if let Some(s) = &swept {
+                    eprintln!(
+                        "DBV WALK: over {} leaves: {} leaves derived in {} batches, twice",
+                        limits.most,
+                        s.leaves,
+                        s.batches()
+                    );
+                }
+                sched2::EntryWalk {
+                    entries: Vec::new(),
+                    leaves: swept.as_ref().map_or(0, |s| s.leaves),
+                    missing: first.missing,
+                    local: first.local,
+                    units: Vec::new(),
+                    v2: None,
+                }
+            })
         }
-        walked => walked?,
+        walked => walked,
     };
+    // Before a refusal of the walk's own: what it took by key alone, and the groups it found not to fit.
+    if let Some(took) = took {
+        took.walk_ends([st.kc_replayed, st.stamped, st.stamped_leaves]);
+    }
+    #[cfg(feature = "parallel")]
+    if !st.misfits.is_empty() {
+        crate::REPLAY_MISFITS.fetch_add(st.misfits.len(), std::sync::atomic::Ordering::Relaxed);
+        let statement = &super::super::kc_bundle::hex(plan.id())[..16];
+        for m in &st.misfits {
+            eprintln!("DBV REPLAY MISFIT: statement {statement}: {m}; the group's own run is used");
+            #[cfg(test)]
+            NAMED.lock().unwrap().push(m.to_string());
+        }
+    }
+    let mut ws = ws?;
     // The templates the walk emitted that neither file holds, as it derived them.
     let local = ws.local.take().map(|(rom, facts)| {
         let taken = rom.len() - key.rom.len();
@@ -1903,7 +2019,7 @@ fn walk_on(
             st.kc_shadow_equal,
             st.kc_shadow_uncovered
         ),
-        sched2::KcWalk::Off | sched2::KcWalk::Apart => {}
+        sched2::KcWalk::Off | sched2::KcWalk::Apart | sched2::KcWalk::Emitted(..) => {}
     }
     #[cfg(test)]
     WALKS.lock().unwrap().push([
@@ -3068,12 +3184,12 @@ pub(crate) mod tests {
             crate::lfm::verifier_key::VerifierKey::new(&elf).with_designb_macros(file.digest);
         check_macros_pin(Some(&pins)).expect("the pinned macros");
         // The pin a verify entry would hand down.
-        let mut pin = None;
+        let (took, mut pin) = (ByKey::default(), None);
         if let Some((_, b)) = release_bundle().expect("the bundle, if any") {
             pins = pins
                 .with_designb_rom(rom_pin)
                 .with_designb_kc_bundle(b.file_digest);
-            pin = Some(check_kc_pin(Some(&pins)).expect("the pinned bundle"));
+            pin = Some(check_kc_pin(Some(&pins), &took).expect("the pinned bundle"));
         }
         assert_eq!(pin.is_some(), step == "replay");
         let key = ReleaseKey {
