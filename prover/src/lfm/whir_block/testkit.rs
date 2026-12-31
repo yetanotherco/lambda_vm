@@ -502,7 +502,7 @@ pub(crate) fn r2_instance_deltas<'a>(
         return Err("interaction counts differ".into());
     }
     let mut deltas: Vec<Vec<Vec<bool>>> = vec![Vec::with_capacity(canon_b.len()); units.len()];
-    for (j, (c, i)) in canon_b.iter().zip(inst_b).enumerate() {
+    for (j, (c, i)) in canon_b.iter().zip(&**inst_b).enumerate() {
         if c.elements.len() != i.elements.len()
             || c.bus_id != i.bus_id
             || c.numerator.terms() != i.numerator.terms()
@@ -549,7 +549,7 @@ pub(crate) fn r2_instance_deltas<'a>(
             deltas[k].push(r);
         }
     }
-    Ok((deltas, c.buses.swap_remove(0)))
+    Ok((deltas, c.buses.swap_remove(0).into_owned()))
 }
 
 /// The compiled body of a one-table [`Shapes`] (review R-ROUTE2-D10 M2): the compiled DAG, its
@@ -678,7 +678,7 @@ pub(crate) fn r2_kind_air_check<'a>(
         x.terms() == y.terms() && x.constant_term() == y.constant_term()
     };
     if cb.len() != ib.len()
-        || cb.iter().zip(ib).any(|(x, y)| {
+        || cb.iter().zip(&**ib).any(|(x, y)| {
             x.bus_id != y.bus_id
                 || !same_affine(&x.numerator, &y.numerator)
                 || x.elements.len() != y.elements.len()
