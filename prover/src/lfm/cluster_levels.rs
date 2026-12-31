@@ -6256,6 +6256,60 @@ mod one_card_tests {
         assert!(has_pair_entry(&own).is_err());
     }
 
+    /// ★ Over the leaves of 856 blocks and runs, two cards are chosen exactly where the files have the entries:
+    /// each leaf's own tier or one that covers what it needs, and the pair of the two. The entries are found
+    /// here from the files alone, without the choice's own path to them.
+    #[test]
+    #[ignore = "856 pairs of leaves, some seconds: run after a change of the files or of how an entry is chosen"]
+    fn two_cards_are_chosen_where_the_files_have_entries() {
+        use super::super::compiler::{NUM_CHIPS, chip};
+        if !with_the_vms_files("two_cards_are_chosen_where_the_files_have_entries") {
+            return;
+        }
+        let bits = WPlanBits::of_format();
+        let list = &w_list().unwrap().file;
+        let pairs = super::super::designb_tier::required_range_tiers().unwrap();
+        let entry = |rows| {
+            let own = leaf_of_rows(&bits, rows, ZERO).unwrap();
+            let own = super::super::designb_tier::level1_tier(&own.artifacts);
+            let needs = levels::range_leaf_needs(rows, bits.rounds).unwrap();
+            list.lookup(&own).ok().or_else(|| list.cover(&needs))
+        };
+        let (mut two, mut no_size, mut no_pair) = (0, 0, 0);
+        let lines = include_str!("testdata/two-card-leaves.txt").lines();
+        for line in lines.filter(|line| !line.starts_with('#')) {
+            let mut words = line.rsplitn(3, ' ');
+            let mut leaf = || {
+                let mut rows = [0; NUM_CHIPS];
+                let chips = (0..=chip::MUX).filter(|&c| c != chip::PUBLIC);
+                let counts = words.next().expect("a leaf").split(',');
+                let counts: Vec<usize> = counts.map(|n| n.parse().expect("rows")).collect();
+                assert_eq!(counts.len(), chip::MUX, "{line}");
+                chips.zip(counts).for_each(|(c, n)| rows[c] = n);
+                rows[chip::PUBLIC] = leaf_words();
+                rows
+            };
+            let second = leaf();
+            let leaves = [leaf(), second];
+            let why = no_entries_for(&bits, &leaves.map(|rows| (rows, ZERO)), |_, _| None);
+            let why = why.expect("the files read");
+            let sizes: Option<Vec<_>> = leaves.map(entry).into_iter().collect();
+            let wraps = sizes.map(|sizes| sizes.iter().map(|e| e.last.clone()).collect::<Vec<_>>());
+            let held = wraps.as_ref().map(|w| pairs.lookup(&w_pair_key(w)).is_ok());
+            assert_eq!(why.is_none(), held == Some(true), "{line}: {why:?}");
+            match held {
+                Some(true) => two += 1,
+                Some(false) => no_pair += 1,
+                None => no_size += 1,
+            }
+        }
+        assert_eq!(
+            (two, no_size, no_pair),
+            (837, 10, 9),
+            "two cards, no size, no pair"
+        );
+    }
+
     /// ★ What sends a block to one card: the coordinator's own finding, and a worker's range that passed a cap
     /// of the whole block. A worker that failed, was refused or left is not that.
     #[test]

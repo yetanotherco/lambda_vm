@@ -200,8 +200,9 @@ For a pair it leaves out the tool says `LEFT OUT`, writes no file and ends with 
 On a machine with 16 cores, 32 threads and 125 GB the list took about 9 hours of processor time, with up to 32 GB for
 the largest entry, and the pairs 55, with up to 16 GB: about two and a half hours in all.
 
-**The derivation on another machine is still owed for these two files.** No release may take them before it gives the same
-bytes. CI checks the identity every entry states, and builds five again: the smallest wrap, the middle one, the smallest
+**The derivation on another machine was done for these two files too**: from a fresh clone, on another processor model and
+with another thread count, all 745 and 2,398 entries came out equal, by key and byte for byte, and so did both files. A
+change of either file asks for it again. CI checks the identity every entry states, and builds five again: the smallest wrap, the middle one, the smallest
 join that ends at level 3 and at level 4, and a join of two shapes, one of them among the largest.
 
 **How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
