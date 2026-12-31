@@ -154,6 +154,43 @@ source, the toolchain and the kind of processor were the same, nor that the size
 CI builds again only the smallest entry of each number of levels: 2, 3 and 4 at compressions 2 and 3, 2 to 5 at compression
 4, and 2 at compression 1, which has no other. The smallest entries of 5 levels at compressions 2 and 3 are too large for it.
 
+**The files for two cards.** In a proof made on two cards each card makes a level 1 of its own, a leaf, over its
+part of the block, and a wrap over it; one more level joins the two wraps. Such a proof is checked against two
+files, at compression 3 only, pinned in `ladder.rs` beside the others:
+
+| File in `prover/src/lfm/ladder/` | An entry for | Entries | Bytes | BLAKE3 |
+|---|---|---:|---:|---|
+| `two-cards-3.list` | each size of a leaf | 747 | 343,715 | `c21bc6b03b5a440cafaf9033b72cf73e3819955bd4390c847096ed410e0e0131` |
+| `two-cards-3.pairs` | each ordered pair of the list's 51 wrap shapes | 2,398 | 1,293,779 | `e0b1b57d3d53bf69f6f080bedbfa42ba6c031be6e4a538cd814edfc37dafd326` |
+
+No command reads them yet. The list has the dense sizes below but for 20, whose wraps have a shape that at most two
+sizes give, since the pair file grows with the square of the shapes; a coarse size each time the groups double; and
+the largest run. No block and no program is behind an entry.
+
+**The pair file leaves out 203 of the 2,601 pairs.** Their chain needs a fifth level and the builder makes four. In
+each the wrap of a coarse size, or of the largest run, is one of the two; the two largest sizes give no pair at all. A block whose leaves give such a pair has
+to be proved on one card. The pair follows from the shapes of the two leaves, so a prover can know it before it proves
+a leaf; if it does not look, it proves the whole block and the verifier refuses the proof for want of an entry.
+
+The list comes first, since the rule of the pair file names its digest:
+
+```sh
+mkdir wraps pairs
+lp-v two-cards wrap count                                  # 747 and the rows of each leaf, the smallest first
+lp-v two-cards wrap <index> wraps/<index>.tiers            # each index from 0 to 746
+lp-v tiermerge two-cards-3.list new wraps/*.tiers
+lp-v two-cards pair two-cards-3.list count                 # 2,601 and the rows of each of the 51 wrap shapes
+lp-v two-cards pair two-cards-3.list <index> pairs/<index>.tiers   # each index from 0 to 2,600
+lp-v tiermerge two-cards-3.pairs new pairs/*.tiers
+```
+
+For a pair it leaves out the tool says `LEFT OUT`, writes no file and ends with code 0.
+
+On a machine with 16 cores, 32 threads and 125 GB the list took 7.8 hours of processor time, with up to 73 GB for the
+largest entry, and the pairs 62.5, with up to 27 GB; about 3 hours in all. CI builds again the smallest wrap, the
+middle one, and the smallest join that ends at level 3 and at level 4.
+
+
 **How the entries are placed.** 255 are coarse, for any mix of tables, up to the largest run. 737 are dense, on the rungs the
 format itself cuts a level's tables to, where Ethereum blocks lie: 2,226 mainnet blocks told which rungs to take, and no
 entry is a block's own size. So the padding figures on those blocks, below, are in-sample.

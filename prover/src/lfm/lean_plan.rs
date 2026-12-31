@@ -2582,22 +2582,39 @@ impl TwoCardBuilder {
         crate::lfm::last_level::ProofCompression::Three;
 
     pub fn new() -> Result<Self, String> {
-        use crate::lfm::cluster_levels as cl;
         use crate::lfm::designb_tier::{level1_tier, tier_bytes, tier_rows};
-        let bits = cl::WPlanBits::of_format();
+        let bits = crate::lfm::cluster_levels::WPlanBits::of_format();
         let mut leaves = std::collections::BTreeMap::new();
         for rows in crate::lfm::ladder::two_card_sizes() {
-            if rows[crate::lfm::compiler::chip::PUBLIC] != cl::leaf_words() {
-                return Err("a size does not have a leaf's public words".into());
-            }
-            let leaf = crate::lfm::levels::on_own_tiers(|| {
-                cl::leaf_of_rows(&bits, rows, crate::b2h::from32([0; 32]))
-            })?;
+            let leaf = Self::leaf(&bits, rows)?;
             let tier = level1_tier(&leaf.artifacts);
             leaves.insert((tier_rows(&tier), tier_bytes(&tier)), leaf);
         }
         let leaves = leaves.into_iter().map(|((n, _), l)| (n, l)).collect();
         Ok(Self { bits, leaves })
+    }
+
+    /// The leaf of rows by chip `rows`, on its own tier.
+    fn leaf(
+        bits: &crate::lfm::cluster_levels::WPlanBits,
+        rows: [usize; crate::lfm::compiler::NUM_CHIPS],
+    ) -> Result<crate::lfm::wlfm_leg::WlfmChild, String> {
+        use crate::lfm::cluster_levels as cl;
+        if rows[crate::lfm::compiler::chip::PUBLIC] != cl::leaf_words() {
+            return Err("a size does not have a leaf's public words".into());
+        }
+        let bound = crate::b2h::from32([0; 32]);
+        crate::lfm::levels::on_own_tiers(|| cl::leaf_of_rows(bits, rows, bound))
+    }
+
+    /// The tier of the leaf of rows by chip `rows`.
+    #[cfg(test)]
+    pub(crate) fn tier(
+        &self,
+        rows: [usize; crate::lfm::compiler::NUM_CHIPS],
+    ) -> crate::lfm::l1_key::LastShape {
+        let leaf = Self::leaf(&self.bits, rows).expect("a leaf");
+        crate::lfm::designb_tier::level1_tier(&leaf.artifacts)
     }
 
     /// The rows of the leaf of each entry of the list.

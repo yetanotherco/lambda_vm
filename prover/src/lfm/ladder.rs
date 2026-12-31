@@ -292,6 +292,61 @@ const FILES: [(ProofCompression, &[u8], [u8; 32]); 4] = [
     ),
 ];
 
+/// The VM's own files for a proof made on two cards, at compression 3: the list, an entry a size of
+/// [`two_card_sizes`] with the wrap over it, and the pair file, an entry an ordered pair of the list's
+/// distinct wrap shapes with the chain above the two. Each with its digest. The pair file's rule names the
+/// list's digest too.
+struct TwoCardFiles {
+    list: (&'static [u8], [u8; 32]),
+    pairs: (&'static [u8], [u8; 32]),
+}
+
+const TWO_CARDS: TwoCardFiles = TwoCardFiles {
+    list: (
+        include_bytes!("ladder/two-cards-3.list"),
+        [
+            0xc2, 0x1b, 0xc6, 0xb0, 0x3b, 0x5a, 0x44, 0x0c, 0xaf, 0xaf, 0x90, 0x33, 0xb7, 0x2c,
+            0xf7, 0x3e, 0x38, 0x19, 0x95, 0x5b, 0xd4, 0x39, 0x0c, 0x84, 0x70, 0x96, 0xed, 0x41,
+            0x0e, 0x0e, 0x01, 0x31,
+        ],
+    ),
+    pairs: (
+        include_bytes!("ladder/two-cards-3.pairs"),
+        [
+            0xe0, 0xb1, 0xb5, 0x7d, 0x3d, 0x53, 0xbf, 0x69, 0xf6, 0xf0, 0x80, 0xbe, 0xdb, 0xfa,
+            0x42, 0xba, 0x6c, 0x03, 0x1b, 0xe6, 0xe4, 0xa5, 0x38, 0xcd, 0x81, 0x4e, 0xdf, 0xc3,
+            0x7d, 0xaf, 0xd3, 0x26,
+        ],
+    ),
+};
+
+/// The pairs the pair file leaves out: their chain needs a fifth level, and its builder makes four. A block
+/// whose two leaves give one is to be proved on one card. The pair follows from the two leaves' tiers, so it
+/// is known as soon as both leaves' shapes are, before a leaf is proved.
+#[cfg(test)]
+const TWO_CARD_LEFT_OUT: usize = 203;
+
+/// The VM's own list and pair file for `compression` in this build: `None` for one it has none for, and
+/// where [`file`] has none.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn two_card_files(
+    compression: ProofCompression,
+) -> Result<Option<[&'static [u8]; 2]>, String> {
+    if compression != ProofCompression::Three || !is_for_this_build() {
+        return Ok(None);
+    }
+    let TwoCardFiles { list, pairs } = TWO_CARDS;
+    match [list, pairs]
+        .iter()
+        .all(|(b, pin)| TierFile::digest(b) == *pin)
+    {
+        true => Ok(Some([list.0, pairs.0])),
+        false => {
+            Err("the VM's own two-card files are not the ones this source pins: refused".into())
+        }
+    }
+}
+
 /// What an entry's identity takes from the build's chains besides their schedule. A verifier of another
 /// setting refuses every proof made with these entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,10 +433,15 @@ pub(crate) fn is_for_this_build() -> bool {
 
 /// The digest of the pins of all the VM's tier files, for the VM key.
 pub(crate) fn digest() -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key("lambda-vm VM tier files v1");
+    let mut hasher = blake3::Hasher::new_derive_key("lambda-vm VM tier files v2");
     for (compression, _, pin) in &FILES {
         hasher.update(&[compression.code()]).update(pin);
     }
+    let TwoCardFiles { list, pairs } = &TWO_CARDS;
+    hasher
+        .update(b"two cards")
+        .update(&[ProofCompression::Three.code()]);
+    hasher.update(&list.1).update(&pairs.1);
     *hasher.finalize().as_bytes()
 }
 
@@ -611,4 +671,112 @@ fn an_entry_does_not_depend_on_the_leafs_statement() {
     });
     assert_ne!(a.0, b.0);
     assert!(a.1 == b.1);
+}
+
+/// ★ The two-card files are the ones their pins name, and hold a pair of the list's wrap shapes an entry but
+/// for the ones left out. In every posture.
+#[cfg(all(test, not(feature = "blake2b-320")))]
+#[test]
+fn the_two_card_files_have_their_digests() {
+    let TwoCardFiles { list, pairs } = TWO_CARDS;
+    for (bytes, pin) in [list, pairs] {
+        assert_eq!(TierFile::digest(bytes), pin);
+    }
+    let [list, pairs] = [list.0, pairs.0].map(|b| TierFile::from_bytes(b).expect("a tier file"));
+    assert_eq!((list.first, pairs.first), (1, 2));
+    let mut shapes: Vec<_> = list
+        .entries
+        .iter()
+        .map(|e| super::designb_tier::tier_bytes(&e.last))
+        .collect();
+    shapes.sort();
+    shapes.dedup();
+    assert_eq!(shapes.len().pow(2), pairs.entries.len() + TWO_CARD_LEFT_OUT);
+}
+
+/// ★ The two-card files are the ones this source makes.
+/// - Every size has its entry in the list and no other is there. At least three entries share the wrap shape
+///   of each size for Ethereum blocks.
+/// - The pair file is this list's and this build's by its rule, and holds every pair of the wraps of sizes for
+///   Ethereum blocks: each pair it leaves out has the wrap of a size for any mix of tables in it.
+/// - The smallest entries, built again, are the files': of the list, and of the pairs whose chain ends at
+///   level 3 and at level 4. So is the entry in the middle of the list.
+///
+/// A file made before a change of the wrap, the join or level 4 is caught here: make both files again.
+#[cfg(all(test, feature = "designb-v3", not(feature = "test-security")))]
+#[test]
+fn the_two_card_files_are_this_sources() {
+    use super::cluster_levels::{WList, w_pair_key};
+    use super::designb_tier::{TierEntry, tier_bytes, tier_rows};
+    use super::whir_block::lean_plan::TwoCardBuilder;
+    let files = two_card_files(ProofCompression::Three);
+    let [list, pairs] = files.expect("the pinned files").expect("this build's");
+    let list = WList::from_bytes(list).expect("a list");
+    let pairs = TierFile::from_bytes(pairs).expect("a pair file");
+    let builder = TwoCardBuilder::new().expect("the sizes");
+
+    let mut sizes = std::collections::BTreeMap::new();
+    for rows in two_card_sizes() {
+        let tier = builder.tier(rows);
+        sizes.insert((tier_rows(&tier), tier_bytes(&tier)), ());
+    }
+    let mut entries: Vec<&TierEntry> = list.entries().iter().collect();
+    entries.sort_by_key(|e| (tier_rows(&e.l1), tier_bytes(&e.l1)));
+    let there = entries
+        .iter()
+        .map(|e| (tier_rows(&e.l1), tier_bytes(&e.l1)));
+    assert!(sizes.into_keys().eq(there), "make the list again");
+
+    let mut of_blocks: Vec<&TierEntry> = Vec::new();
+    for (i, mut rows) in block_sizes().into_iter().enumerate() {
+        if TWO_CARD_RARE.contains(&i) {
+            continue;
+        }
+        rows[PUBLIC] = LEAF_PUBLIC;
+        let tier = builder.tier(rows);
+        let of = entries.iter().find(|e| e.l1 == tier).expect("its entry");
+        if of_blocks.iter().any(|e| e.last == of.last) {
+            continue;
+        }
+        let sharing = entries.iter().filter(|e| e.last == of.last).count();
+        assert!(sharing >= 3, "size {i}: {sharing}");
+        of_blocks.push(of);
+    }
+
+    assert!(
+        pairs.rule == builder.pair_rule(&list),
+        "make the pair file again"
+    );
+    let of_pair = |pair: [&TierEntry; 2]| {
+        let key = w_pair_key(&pair.map(|e| e.last.clone()));
+        pairs.lookup(&key).ok()
+    };
+    let shapes = list.shapes();
+    let mut held = 0;
+    for a in &shapes {
+        held += shapes.iter().filter(|b| of_pair([a, b]).is_some()).count();
+    }
+    assert_eq!(held, pairs.entries.len(), "an entry of no pair");
+    assert_eq!(shapes.len().pow(2) - held, TWO_CARD_LEFT_OUT);
+    for a in &of_blocks {
+        assert!(of_blocks.iter().all(|b| of_pair([a, b]).is_some()));
+    }
+
+    for i in [0, entries.len() / 2] {
+        let again = builder.wrap_entry(i).expect("the wrap builds");
+        assert!(again == *entries[i], "entry {i}: make the list again");
+    }
+    // The pairs of a shape with itself, the smallest shapes first.
+    let mut shapes = shapes;
+    shapes.sort_by_key(|e| tier_rows(&e.last));
+    for levels in [3, 4] {
+        let ends = |e: &&&TierEntry| of_pair([**e, **e]).is_some_and(|p| p.levels == levels);
+        let e = shapes.iter().find(ends).expect("a pair of these levels");
+        let again = builder.pair_entry(&list, [*e, *e]);
+        let again = again.expect("the pair builds").expect("its levels");
+        assert!(
+            again == *of_pair([*e, *e]).expect("its entry"),
+            "{levels} levels: make the pair file again"
+        );
+    }
 }
