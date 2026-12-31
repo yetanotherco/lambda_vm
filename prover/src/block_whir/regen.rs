@@ -482,11 +482,13 @@ const FIRST_HELD: [&str; 4] = ["BN254", "ECREC_W", "JUMPDEST", "KECCAK_W"];
 /// [`TABLE_COSTS`]' line of a kind in the ordinary packing. Level 1's cost follows the
 /// groups: a slot group takes one table of these kinds, so there each brings most of a
 /// group, and an ordinary group takes tens of them. Read on two blocks of SHA-256 calls
-/// of 1 KiB, 1,474 and 1,556 of these tables in 56 groups: 14 MiB held, 5 MiB in the
-/// finish, and 12 k instructions, or 14 k with level 1 padded to an entry of a release's
-/// tier file. The other kinds keep their line, which is a slot group's.
+/// of 1 KiB, 1,474 and 1,556 of these tables in 56 groups. Level 1 walks their groups in
+/// 15.1 k instructions a table; 17 k holds it with no help from the other kinds' lines.
+/// The held columns (13.6 to 13.8 MiB) and the finish (3.3 to 4.6 MiB) are what the other
+/// kinds' lines leave of the readings: read them again when those lines change. The other
+/// kinds keep their line, which is a slot group's.
 const ORDINARY_COSTS: [(&str, u64, u64, u64); 2] =
-    [("SHA256_ROUND", 14, 14, 5), ("SHA256_SCHEDULE", 14, 14, 5)];
+    [("SHA256_ROUND", 14, 17, 5), ("SHA256_SCHEDULE", 14, 17, 5)];
 
 /// The cost of a kind no run measured, or without a line in [`TABLE_COSTS`]
 /// (the tests refuse one): the most a measured call kind takes of each.
@@ -1427,16 +1429,10 @@ const PROVES: [(&str, bool, u64, &str, u64, u64, f64, f64, f64, f64); 40] = [
 /// [`PROVES`]' tables as their cost.
 #[cfg(test)]
 fn cost_of(tables: &str, pages: u64) -> TableCost {
-    cost_packed(tables, pages, false)
-}
-
-/// [`cost_of`] in a run packed the `ordinary` way or in slot groups.
-#[cfg(test)]
-fn cost_packed(tables: &str, pages: u64, ordinary: bool) -> TableCost {
     let mut cost = TableCost::default();
     for table in tables.split(", ") {
         let (kind, tables) = table.split_once(' ').expect("a kind and its count");
-        cost.add(kind, tables.parse().expect("a count"), ordinary);
+        cost.add(kind, tables.parse().expect("a count"), false);
     }
     cost.finish += pages * PAGE_FINISH;
     cost
@@ -1665,66 +1661,193 @@ fn a_first_table_the_fit_covers_is_not_charged_again() {
     }
 }
 
-/// Blocks of SHA-256 calls: the call tables their headers state, SHA256, SHA256_ROUND and
-/// SHA256_SCHEDULE.
+/// The header of a finish that makes `tables` and `pages` page tables.
 #[cfg(test)]
-fn sha256_calls(calls: u64, rounds: u64, schedules: u64) -> [[u64; 2]; 3] {
-    [
-        [CallTable::Sha256.id(), calls],
-        [CallTable::Sha256Round.id(), rounds],
-        [CallTable::Sha256Schedule.id(), schedules],
-    ]
+fn header_of(tables: &str, pages: usize) -> RestHeader {
+    use crate::tables::page::PageConfig;
+    let count = |kind: &str| {
+        tables.split(", ").find_map(|table| {
+            let (name, count) = table.split_once(' ').expect("a kind and its count");
+            (name == kind).then(|| count.parse::<usize>().expect("a count"))
+        })
+    };
+    let of = |kind| count(kind).unwrap_or(0);
+    let page = PageConfig {
+        page_base: 0,
+        init_values: None,
+        is_private_input: false,
+    };
+    RestHeader {
+        table_counts: crate::TableCounts {
+            cpu: of("CPU"),
+            lt: of("LT"),
+            memw: 0,
+            memw_aligned: 0,
+            load: 0,
+            mul: of("MUL"),
+            dvrm: of("DVRM"),
+            shift: of("SHIFT"),
+            branch: of("BRANCH"),
+            memw_register: of("MEMW_R"),
+            eq: of("EQ"),
+            bytewise: of("BYTEWISE"),
+            store: 0,
+            cpu32: of("CPU32"),
+            keccak: of("KECCAK_W"),
+            keccak_rnd: of("KECCAK_RND"),
+            ecsm: 0,
+            ecdas: of("ECDAS"),
+            hint: 0,
+            copy: of("COPY_W"),
+            blake3: 0,
+            is_wh: 0,
+            ecrec: of("ECREC_W"),
+        },
+        page_configs: vec![page; pages],
+        public_output_bytes: Vec::new(),
+        cpu_heights: Vec::new(),
+        bitwise_last: true,
+        bitwise_from_tables: true,
+        keccak_rnd_first: true,
+        pages_first: true,
+        #[cfg(feature = "parallel")]
+        dense_page_tables: Vec::new(),
+        #[cfg(feature = "parallel")]
+        decode_rows: 1 << 21,
+        word_counts: super::WORD_TABLES.map(of),
+        call_counts: CallTable::ALL
+            .into_iter()
+            .filter_map(|kind| Some([kind.id(), count(kind.name())? as u64]))
+            .collect(),
+        page_run_log2: 0,
+    }
 }
 
-/// ★ A block whose slot plan passes the group cap is proved in the ordinary packing, and
-/// is forecast so: two blocks of 1 KiB SHA-256 calls, each on the smallest host that
-/// admits it, with level 1 padded to a release's tier file. A slot plan's price refused
-/// both on any host under 350 GiB. One of 256 byte calls stays under the cap, with 891
-/// groups, and keeps the slot plan's price.
+/// ★ A header is forecast on the packing its run is proved in. Four blocks of SHA-256
+/// calls pass the group cap, the last two by their round tables alone, and are packed
+/// the ordinary way: each is admitted on the smallest host that holds its forecast,
+/// where a slot plan's price refused it under 350 GiB. One of 256 byte calls stays under the cap, with 891 groups: it keeps the slot
+/// plan's price, and takes the other only when its run is already in its second packing.
 #[test]
-fn a_run_past_the_group_cap_is_forecast_as_packed_again() {
+fn a_header_is_forecast_on_the_packing_its_run_is_proved_in() {
+    use super::SlotPacking::{Ordinary, Plan};
     let gib = 1u64 << 30;
-    let max = super::BLOCK_MAX_GROUPS;
-    for (name, cycles, calls, tables, pages, peak) in [
+    let forecast = |cycles, tables, pages, packing, pool: u64| {
+        let header = header_of(tables, pages);
+        let work = Workload::of(cycles, &header, packing, super::BLOCK_MAX_GROUPS);
+        tables_hold(work, pool * gib, pool * gib) as f64 / GIB
+    };
+    for (name, cycles, tables, pages, limit, peak) in [
         (
             "1 KiB, uncachable",
             160_432_128,
-            sha256_calls(14, 842, 632),
             "BRANCH 6, BSWAP64 1, BYTEWISE 7, COPY_W 3, CPU 77, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 6, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 5, MEMW_R 3, MEMW_W 13, MEM_LOAD2W 1, MEM_LOAD8 14, MEM_LOADW 3, MEM_STORE2W 2, MEM_STORE8 11, MEM_STOREW 2, MUL 1, SHA256 14, SHA256_ROUND 842, SHA256_SCHEDULE 632, SHIFT 5",
             63,
+            83,
             60.0,
         ),
         (
             "1 KiB, fixed size",
             144_703_488,
-            sha256_calls(14, 889, 667),
             "BRANCH 6, BSWAP64 1, BYTEWISE 6, COPY_W 3, CPU 69, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 5, MEMW_R 3, MEMW_W 13, MEM_LOAD2W 1, MEM_LOAD8 14, MEM_LOADW 2, MEM_STORE2W 2, MEM_STORE8 10, MEM_STOREW 2, MUL 1, SHA256 14, SHA256_ROUND 889, SHA256_SCHEDULE 667, SHIFT 4",
             64,
+            83,
             62.3,
         ),
+        (
+            "4 KiB, 60 M gas",
+            74_448_896,
+            "BRANCH 4, BSWAP64 1, BYTEWISE 3, COPY_W 1, CPU 36, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 5, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 3, MEMW_R 3, MEMW_W 14, MEM_LOAD2W 1, MEM_LOAD8 7, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 4, MEM_STOREW 1, MUL 1, SHA256 17, SHA256_ROUND 1088, SHA256_SCHEDULE 816, SHIFT 2",
+            65,
+            84,
+            65.3,
+        ),
+        (
+            "the longest input",
+            36_700_160,
+            "BRANCH 3, BSWAP64 1, BYTEWISE 2, COPY_W 1, CPU 18, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 4, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 2, MEMW_R 3, MEMW_W 15, MEM_LOAD2W 1, MEM_LOAD8 3, MEM_LOADW 1, MEM_STORE2W 1, MEM_STORE8 1, MEM_STOREW 1, MUL 1, SHA256 19, SHA256_ROUND 1209, SHA256_SCHEDULE 907, SHIFT 1",
+            64,
+            86,
+            66.3,
+        ),
     ] {
-        assert!(calls_surely_past(max, &calls), "{name}: past the cap");
-        let hold = |ordinary, pool| {
-            let tables = cost_packed(tables, pages, ordinary);
-            tables_hold(Workload { cycles, tables }, pool, pool)
-        };
-        let forecast = hold(true, 20 * gib);
-        assert!(forecast <= 70 * gib, "{name}: a host of 80 GiB admits it");
-        let over = forecast as f64 / GIB - peak;
+        let now = forecast(cycles, tables, pages, Plan, limit / 4);
+        assert_eq!(
+            now,
+            forecast(cycles, tables, pages, Ordinary, limit / 4),
+            "{name}"
+        );
         assert!(
-            (2.0..10.0).contains(&over),
+            now <= (limit - 10) as f64,
+            "{name}: a host of {limit} GiB admits it"
+        );
+        let over = now - peak;
+        assert!(
+            (2.0..13.0).contains(&over),
             "{name}: {over:.1} over the peak"
         );
-        assert!(hold(false, 20 * gib) > 330 * gib, "{name}: in slot groups");
+        let slots = tables_hold(
+            Workload {
+                cycles,
+                tables: cost_of(tables, pages as u64),
+            },
+            20 * gib,
+            20 * gib,
+        );
+        assert!(slots > 330 * gib, "{name}: in slot groups");
     }
     let tables = "BRANCH 9, BSWAP64 2, BYTEWISE 11, COPY_W 5, CPU 133, CPU32 1, DVRM 1, ECDAS 1, ECREC_W 1, EQ 8, JUMPDEST 1, KECCAK_RND 1, KECCAK_W 1, LT 9, MEMW_R 3, MEMW_W 11, MEM_LOAD2W 2, MEM_LOAD8 25, MEM_LOADW 5, MEM_STORE2W 3, MEM_STORE8 20, MEM_STOREW 3, MUL 1, SHA256 8, SHA256_ROUND 485, SHA256_SCHEDULE 364, SHIFT 9";
-    assert!(!calls_surely_past(max, &sha256_calls(8, 485, 364)));
-    let work = Workload {
-        cycles: 278_921_216,
-        tables: cost_of(tables, 61),
-    };
-    let forecast = tables_hold(work, 26 * gib, 26 * gib) as f64 / GIB;
-    assert!((224.0..225.5).contains(&forecast), "{forecast:.2}");
+    let slots = forecast(278_921_216, tables, 61, Plan, 26);
+    assert!((224.0..225.5).contains(&slots), "{slots:.2}");
+    let again = forecast(278_921_216, tables, 61, Ordinary, 26);
+    assert!(again < 80.0, "{again:.2}");
+}
+
+/// ★ The replay of the group count rests on one property: a run's call tables reach the
+/// packer kind by kind, in the order the header states them. They come in AIR order, and
+/// here is that order, as the finish hands it on with KECCAK_RND first and BITWISE last.
+#[test]
+fn call_tables_reach_the_packer_kind_by_kind() {
+    use crate::tables::trace_builder::hand_on_order_first;
+    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
+    let program = Elf::load(&elf).expect("the ELF loads");
+    let tables = "CPU 2, KECCAK_RND 3, KECCAK_W 1, LT 2, MUL 1, ECDAS 2, ECREC_W 1, SHA256 2, SHA256_ROUND 5, SHA256_SCHEDULE 4, SHA256_K 1, ARITH256 2, BLAKE2B 1, BLAKE2B_ROUND 3";
+    let header = header_of(tables, 0);
+    let airs = crate::test_utils::word_airs(
+        &program,
+        &stark::proof::options::ProofOptions::default_test_options(),
+        &header.table_counts,
+        vec![4; header.table_counts.cpu],
+        &[],
+        header.word_counts,
+        &[],
+        &header.call_counts,
+    );
+    let kinds: Vec<String> = airs
+        .air_refs()
+        .iter()
+        .map(|air| super::slot_plan::kind_of(air.name()))
+        .collect();
+    let keccak: Vec<usize> = (0..kinds.len())
+        .filter(|&at| kinds[at] == "KECCAK_RND")
+        .collect();
+    let calls: Vec<(String, u64)> = header
+        .call_counts
+        .iter()
+        .map(|&[id, tables]| (CallTable::from_id(id).expect("known").name().into(), tables))
+        .collect();
+    let mut came: Vec<(String, u64)> = Vec::new();
+    for at in hand_on_order_first(kinds.len(), &keccak, Some(0)) {
+        let kind = &kinds[at];
+        if !calls.iter().any(|(name, _)| name == kind) {
+            continue;
+        }
+        match came.last_mut() {
+            Some((last, tables)) if last == kind => *tables += 1,
+            _ => came.push((kind.clone(), 1)),
+        }
+    }
+    assert_eq!(came, calls);
 }
 
 /// ★ What BLAKE2b takes beyond its tables is charged once a block: a block of many

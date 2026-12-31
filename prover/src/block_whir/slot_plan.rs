@@ -276,6 +276,7 @@ fn finish_only_slots(kind: &str) -> Option<usize> {
 /// replayed on the kinds only a finish group takes, every table as small as a table gets. A finish
 /// group is a stretch of that order which keeps each kind inside its slots. The replay cuts it in
 /// the fewest such stretches, and neither real sizes nor the other tables of the run join two.
+/// The page group is one more: every run has its tables.
 pub(crate) fn surely_past<'a>(
     max: usize,
     tables: impl IntoIterator<Item = (&'a str, usize)>,
@@ -288,8 +289,8 @@ pub(crate) fn surely_past<'a>(
         }
         for id in 0..tables {
             closed += stream.place(id, kind, (1, 0), false).len();
-            // The open group is one more.
-            if closed + 1 > max {
+            // The open group and the page group.
+            if closed + 2 > max {
                 return true;
             }
         }
@@ -4318,14 +4319,15 @@ mod tests {
             ("SHA256_ROUND", 842),
             ("SHA256_SCHEDULE", 632),
         ];
-        assert!(surely_past(1_485, calls) && !surely_past(1_486, calls));
+        assert!(surely_past(1_486, calls) && !surely_past(1_487, calls));
         // The kinds another class takes prove nothing.
         assert!(!surely_past(
-            1,
+            2,
             [("CPU", 500), ("ECDAS", 500), ("LT", 500), ("PAGE_W", 9)]
         ));
         for (rounds, schedules, vars) in [(485, 364, 17), (40, 30, 21), (7, 90, 24), (1, 1, 10)] {
             let mut run = vec![("CPU", 6, 21); 13];
+            run.push(("DECODE", 6, 21));
             run.extend([("LT", 24, 20); 5]);
             run.extend([("MUL", 60, 21); 2]);
             run.extend(vec![("SHA256_ROUND", 90, vars); rounds]);
@@ -4341,7 +4343,7 @@ mod tests {
                 !surely_past(groups, calls),
                 "{rounds} {schedules}: {groups} groups"
             );
-            assert!(surely_past(rounds + schedules - 2, calls));
+            assert!(surely_past(rounds + schedules - 1, calls));
         }
     }
 
