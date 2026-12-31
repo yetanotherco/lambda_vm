@@ -109,6 +109,19 @@ pub(crate) fn hold_program(key: &VerifierKey) -> Result<(), String> {
     parse_macros()
 }
 
+/// Holds this process's W list to the range tier file that names it, whose pin the caller held. The list
+/// is not parsed for it.
+pub(crate) fn hold_list() -> Result<(), String> {
+    match super::designb_tier::release_range_tiers()? {
+        Some(file) if TIER_KEY => {
+            let mut files = ReleaseFiles::default();
+            files.0[W_LIST] = super::cluster_levels::w_list_unparsed_digest()?;
+            files.list_is_named(&file.rule)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The profiles a tier file can be built for.
 pub(super) const PROFILES: [ProofCompression; 6] = [
     ProofCompression::One,
@@ -409,10 +422,7 @@ impl ReleaseFiles {
         if let Some((path, bundle)) = super::kc_bundle::release_bundle()? {
             super::designb_host::verify::bundle_is_for(path, bundle, key)?;
         }
-        match super::designb_tier::release_range_tiers()? {
-            Some(file) if TIER_KEY => files.list_is_named(&file.rule),
-            _ => Ok(()),
-        }
+        hold_list()
     }
 
     /// The W list is the one the pinned range tier file's rule `rule` names last

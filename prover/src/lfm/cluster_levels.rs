@@ -1906,6 +1906,9 @@ fn check_range_compression(
     // pins it (a tier build reads none: it writes the entry the file will hold).
     if !matches!(check, FileCheck::TierBuild { .. }) {
         super::designb_tier::check_range_tiers_pin(key.verifier_key())?;
+        // Then the list that file names, before a leaf is derived on it ([`check_w_range`] holds the
+        // file's whole rule once the plan is there).
+        super::release_files::hold_list()?;
     }
     // Design B's release macros are taken only under a verifier key that pins them.
     #[cfg(not(feature = "blake2b-320"))]
@@ -4529,15 +4532,29 @@ impl WList {
 /// The W list the prover and the verifier read (`LAMBDA_DESIGNB_W_LIST`), refused by name.
 pub(crate) fn w_list() -> Result<&'static WList, String> {
     static LIST: std::sync::OnceLock<Result<WList, String>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
+    LIST.get_or_init(|| WList::from_bytes(w_list_bytes()?))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// The bytes [`w_list`] parses, read once a process.
+fn w_list_bytes() -> Result<&'static [u8], String> {
+    static BYTES: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
+    let bytes = BYTES.get_or_init(|| {
         let path = super::bound_files::named("LAMBDA_DESIGNB_W_LIST")
             .ok_or("design W reads the release's W list: set LAMBDA_DESIGNB_W_LIST")?;
-        let bytes = std::fs::read(&path)
-            .map_err(|e| format!("the W list {} does not read: {e}", path.display()))?;
-        WList::from_bytes(&bytes)
-    })
-    .as_ref()
-    .map_err(Clone::clone)
+        std::fs::read(&path)
+            .map_err(|e| format!("the W list {} does not read: {e}", path.display()))
+    });
+    bytes.as_deref().map_err(Clone::clone)
+}
+
+/// The digest of the list's bytes, which are not parsed for it; `None` when none is named.
+pub(crate) fn w_list_unparsed_digest() -> Result<Option<[u8; 32]>, String> {
+    if !super::bound_files::given("LAMBDA_DESIGNB_W_LIST") {
+        return Ok(None);
+    }
+    Ok(Some(super::designb_tier::TierFile::digest(w_list_bytes()?)))
 }
 
 /// The W list's digest (of the bytes parsed); `None` when none is named or this build reads none.
@@ -4695,6 +4712,11 @@ pub(crate) fn w_prove(
     inputs: mpsc::Receiver<JoinInput>,
     local_free: mpsc::Receiver<()>,
 ) -> Result<(WlfmProof, JoinPoints, JoinLevel), String> {
+    // The last guard, whatever led here: no proof is made that every verifier refuses. A block without an
+    // entry goes to one card before its leaves are proved ([`no_two_card_entries`]).
+    if !has_pair_entry(&leaves)? {
+        return Err(format!("{NO_PAIR_ENTRY}: no proof is made on two cards"));
+    }
     let n = leaves.len();
     let (stop, last) = (compression.stop(), compression.last());
     let format = JoinFormat::compression(compression);
@@ -5396,6 +5418,12 @@ pub(crate) fn no_two_card_entries(
     if !w_on() {
         return Ok(None);
     }
+    no_entries_for(&WPlanBits::of(plan), &leaf_rows(plan)?, too_large)
+}
+
+/// The rows by chip of each leaf of `plan`, and the statement it is bound to.
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+fn leaf_rows(plan: &WhirBlockPlan) -> Result<Vec<LeafRows>, String> {
     let bounds = cluster_bounds(plan)?;
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = workers.div_ceil(bounds.leaves.len());
@@ -5404,7 +5432,7 @@ pub(crate) fn no_two_card_entries(
         let lean = plan.closed_block_builder().b3_lean();
         Ok::<_, String>(super::pieces::plan_pieces(&counts, lean)?.totals)
     };
-    let leaves = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let leaves = bounds.leaves.iter().enumerate();
         let counted: Vec<_> = leaves
             .map(|(leaf, &bound)| scope.spawn(move || Ok((count(leaf)?, bound))))
@@ -5413,16 +5441,18 @@ pub(crate) fn no_two_card_entries(
             let leaf = leaf.join();
             leaf.unwrap_or_else(|_| Err("a leaf's count panicked".into()))
         });
-        counted.collect::<Result<Vec<_>, String>>()
-    })?;
-    no_entries_for(&WPlanBits::of(plan), &leaves, too_large)
+        counted.collect()
+    })
 }
+
+#[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
+type LeafRows = ([usize; super::compiler::NUM_CHIPS], Commitment);
 
 /// [`no_two_card_entries`] for leaves of these rows by chip, each bound to its statement.
 #[cfg(all(feature = "designb-v3", not(feature = "blake2b-320")))]
 fn no_entries_for(
     bits: &WPlanBits,
-    leaves: &[([usize; super::compiler::NUM_CHIPS], Commitment)],
+    leaves: &[LeafRows],
     too_large: impl Fn(usize, usize) -> Option<String>,
 ) -> Result<Option<String>, String> {
     let mut children = Vec::with_capacity(leaves.len());
@@ -5437,12 +5467,16 @@ fn no_entries_for(
         }
         children.push(child);
     }
-    let pair = w_list()?.pair_key(&children)?;
+    Ok((!has_pair_entry(&children)?).then(|| NO_PAIR_ENTRY.into()))
+}
+
+const NO_PAIR_ENTRY: &str = "the pair file has no entry for the wraps of its two leaves";
+
+/// Whether the pair file has the entry a verifier takes the last level over `leaves` from.
+fn has_pair_entry(leaves: &[WlfmChild]) -> Result<bool, String> {
+    let pair = w_list()?.pair_key(leaves)?;
     let pairs = super::designb_tier::required_range_tiers()?;
-    Ok(match pairs.lookup(&pair) {
-        Ok(_) => None,
-        Err(_) => Some("the pair file has no entry for the wraps of its two leaves".into()),
-    })
+    Ok(pairs.lookup(&pair).is_ok())
 }
 
 /// The public words of a range leaf.
@@ -6122,6 +6156,14 @@ mod one_card_tests {
             let why = why(leaves).expect("no pair");
             assert!(why.contains("the pair file has no entry"), "{why}");
         }
+        // ★ And a prover that was not asked first makes no proof of them.
+        let leaf = |rows| leaf_on_the_list(&bits, rows, ZERO).unwrap();
+        let (_, inputs) = mpsc::channel();
+        let (_, free) = mpsc::channel();
+        let (three, clock) = (ProofCompression::Three, Clock::default());
+        let made = w_prove(vec![leaf(a), leaf(b)], 0, bits, three, clock, inputs, free);
+        let e = made.err().expect("no proof");
+        assert!(e.contains("no proof is made on two cards"), "{e}");
 
         let worker_is_first =
             |leaf, tables| (leaf == 0 && tables > 140).then(|| "too large".into());
@@ -6168,6 +6210,23 @@ mod one_card_tests {
             let made = made.expect("the leaf its prover makes");
             assert_eq!(made.artifacts.table_num_vars.len(), tables);
         }
+
+        // ★ On its own size, as the builder of the files makes one, a leaf finds no entry: a verifier that
+        // made it so would refuse every proof and take none.
+        let bits = WPlanBits::of(&plan);
+        let leaves = leaf_rows(&plan).unwrap().into_iter();
+        let own: Vec<_> = leaves
+            .map(|(rows, bound)| leaf_of_rows(&bits, rows, bound).unwrap())
+            .collect();
+        let list = w_list().unwrap();
+        for leaf in &own {
+            let e = list
+                .lookup(&leaf.artifacts)
+                .map(|_| ())
+                .expect_err("no entry");
+            assert!(e.contains("the leaf's tier is not in the W list"), "{e}");
+        }
+        assert!(has_pair_entry(&own).is_err());
     }
 
     /// ★ What sends a block to one card: the coordinator's own finding, and a worker's range that passed a cap

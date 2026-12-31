@@ -200,7 +200,7 @@ pub fn resident_package_worker(
     crate::setup::install();
     crate::block_whir::declare_pair_worker();
     let prover = Prover::bind(package)?;
-    prover.cluster_compressions()?;
+    hold_chain(prover.cluster_compressions()?, topology.workers())?;
     let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
     let elf = prover.elf().to_vec();

@@ -1249,11 +1249,12 @@ impl Prover {
 
     /// The compression of a cluster's proofs that the package's verifier takes: a block proved as one range
     /// has the package's own, and one proved as several has its pair file's. Refused for a package without
-    /// one.
+    /// one, or whose list is not the one that file names.
     pub fn cluster_compressions(&self) -> Result<cluster_levels::Compressions, String> {
         let ranges = self.ranges.ok_or(
             "the package has no files for two cards, so its verifier takes no proof made on them: refused",
         )?;
+        super::release_files::hold_list()?;
         Ok(cluster_levels::Compressions {
             one_range: self.program.compression,
             ranges,
@@ -1548,6 +1549,10 @@ pub mod plan_check;
 #[cfg(all(test, feature = "test-security"))]
 #[path = "program_key_flow_tests.rs"]
 mod flow_tests;
+
+#[cfg(all(test, not(feature = "test-security"), not(feature = "blake2b-320")))]
+#[path = "program_key_two_card_tests.rs"]
+mod two_card_tests;
 
 #[cfg(test)]
 #[path = "program_key_stack_tests.rs"]
@@ -2069,19 +2074,7 @@ mod tests {
         let gone = cluster_levels::pair_of_rows(rows.try_into().expect("two leaves")).unwrap();
         let write = |name: &str, list: Vec<u8>, pairs: TierFile| {
             let package = made.with_file_name(name);
-            std::fs::create_dir_all(package.join("files")).unwrap();
-            for file in std::fs::read_dir(made.join("files")).unwrap().flatten() {
-                let to = package.join("files").join(file.file_name());
-                std::fs::copy(file.path(), to).unwrap();
-            }
-            std::fs::copy(made.join("guest.elf"), package.join("guest.elf")).unwrap();
-            let pairs = pairs.to_bytes();
-            std::fs::write(package.join("files").join(NAMES[W_LIST]), list).unwrap();
-            std::fs::write(package.join("files").join(NAMES[RANGE_TIERS]), &pairs).unwrap();
-            let mut key =
-                ProgramKey::from_bytes(&read(&made.join("program.key")).unwrap()).unwrap();
-            key.key = key.key.with_designb_range_tiers(TierFile::digest(&pairs));
-            std::fs::write(package.join("program.key"), key.to_bytes()).unwrap();
+            two_card_tests::with_files(&made, &package, Some(&list), &pairs.to_bytes());
         };
         let mut kept = pairs.entries.clone();
         kept.retain(|e| e.l1 != gone);

@@ -1159,16 +1159,7 @@ fn cmd_prove_cluster_series(
     prove_series_blocks(coordinator, series, output_dir)
 }
 
-/// [`cmd_prove_cluster_series`]' blocks by a coordinator that is ready.
-#[cfg_attr(not(feature = "designb-v3"), allow(dead_code))]
-fn prove_cluster_series(
-    coordinator: cluster_runner::ResidentCoordinator,
-    inputs: &Path,
-    output_dir: &Path,
-) -> Result<(), String> {
-    prove_series_blocks(coordinator, series_blocks(inputs, output_dir)?, output_dir)
-}
-
+/// The blocks of `series` ([`series_blocks`]) by a coordinator that is ready.
 fn prove_series_blocks(
     mut coordinator: cluster_runner::ResidentCoordinator,
     (stdin, total, blocks): (bool, String, SeriesBlocks<'_>),

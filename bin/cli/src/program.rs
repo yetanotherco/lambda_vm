@@ -15,8 +15,8 @@ use prover::lfm::program_key::{self, App, NewProgram, Prover, SharedFiles, Verif
 use prover::lfm::verify_stamps;
 
 use super::{
-    ProofOutput, compression_parser, hex, print_verify_steps, prove_block_to, prove_cluster_series,
-    read_block_proof, read_private_input, read_verifier_key,
+    ProofOutput, compression_parser, hex, print_verify_steps, prove_block_to, prove_series_blocks,
+    read_block_proof, read_private_input, read_verifier_key, series_blocks,
 };
 
 #[derive(Subcommand)]
@@ -453,6 +453,11 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             if let Some(output) = &output {
                 writable(output, None)?;
             }
+            // Read before the coordinator starts: a bad list is refused at once.
+            let series = match (&inputs, &output_dir) {
+                (Some(inputs), Some(dir)) => Some((series_blocks(inputs, dir)?, dir)),
+                _ => None,
+            };
             let prover = Prover::bind(&package)?;
             let input = read_private_input(input.as_ref())?;
             prover::lfm::last_level::wrap_stream_setting()?;
@@ -462,9 +467,9 @@ pub fn run(command: ProgramCommand) -> Result<(), String> {
             let named = |e: Box<dyn std::error::Error>| format!("cluster: {e}");
             let mut coordinator =
                 ResidentCoordinator::of_package(&topology, prover, &cards).map_err(named)?;
-            match (inputs, output_dir, output) {
-                (Some(inputs), Some(dir), _) => prove_cluster_series(coordinator, &inputs, &dir),
-                (_, _, Some(output)) => {
+            match (series, output) {
+                (Some((series, dir)), _) => prove_series_blocks(coordinator, series, dir),
+                (None, Some(output)) => {
                     let (seconds, cycles) = coordinator
                         .prove_unchecked_to(&input, &output)
                         .map_err(named)?;
